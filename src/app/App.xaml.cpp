@@ -39,7 +39,8 @@ namespace winrt::MortalSC::implementation
         const bool isAutomationSmoke =
             (cmdLine.find(L"--smoke-test") != std::wstring::npos) ||
             (cmdLine.find(L"--smoke-exit") != std::wstring::npos) ||
-            (cmdLine.find(L"--smoke-record") != std::wstring::npos);
+            (cmdLine.find(L"--smoke-record") != std::wstring::npos) ||
+            (cmdLine.find(L"--smoke-library") != std::wstring::npos);
 
         if (!isAutomationSmoke)
         {

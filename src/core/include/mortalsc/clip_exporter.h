@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace mortalsc {
 
@@ -73,6 +74,7 @@ struct ClipExportResult {
     uint64_t audioSamplesWritten = 0;
     std::string encoderName;
     bool hardwareAccelerated = false;
+    std::vector<std::string> warnings;
 };
 
 using ClipProgressCallback = std::function<void(double progress01)>;
@@ -114,6 +116,29 @@ double ComputeClipExportProgress(
     int64_t currentTimestamp100ns,
     int64_t start100ns,
     int64_t end100ns) noexcept;
+
+// Resolves output MF_MT_VIDEO_ROTATION degrees after SourceReader video processing.
+// Clears passthrough rotation when decoded frames are already physically rotated
+// (dimensions swapped on 90/270 deg, or current media type reports rotation = 0).
+uint32_t ResolveOutputVideoRotation(
+    uint32_t nativeRotationDegrees,
+    uint32_t nativeWidth,
+    uint32_t nativeHeight,
+    uint32_t decodedWidth,
+    uint32_t decodedHeight,
+    bool hasCurrentRotationAttr,
+    uint32_t currentRotationDegrees) noexcept;
+
+// Converts interleaved PCM (8/16/24/32-bit int or 32-bit IEEE float, 1..8 channels,
+// arbitrary sample rate) into stereo 16-bit signed PCM at outSampleRate (default 48000 Hz).
+std::vector<int16_t> ConvertPcmToStereoInt16(
+    const uint8_t* inputData,
+    size_t inputBytes,
+    uint32_t inSampleRate,
+    uint32_t inChannels,
+    uint32_t inBitsPerSample,
+    bool isFloat,
+    uint32_t outSampleRate = 48000);
 
 // Queries container duration and stream metadata via native Media Foundation without full decoding.
 MediaProbeInfo ProbeMp4MediaInfo(const std::string& mp4PathUtf8);

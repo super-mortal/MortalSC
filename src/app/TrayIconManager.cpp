@@ -114,7 +114,7 @@ bool TrayIconManager::Initialize(TrayCallbacks callbacks) {
     return iconAdded_;
 }
 
-void TrayIconManager::Shutdown() {
+void TrayIconManager::RemoveTrayIcon() {
     if (iconAdded_ && hostHwnd_) {
         NOTIFYICONDATAW nid{};
         nid.cbSize = sizeof(nid);
@@ -123,6 +123,10 @@ void TrayIconManager::Shutdown() {
         Shell_NotifyIconW(NIM_DELETE, &nid);
         iconAdded_ = false;
     }
+}
+
+void TrayIconManager::Shutdown() {
+    RemoveTrayIcon();
     if (hostHwnd_) {
         DestroyWindow(hostHwnd_);
         hostHwnd_ = nullptr;
@@ -298,6 +302,14 @@ LRESULT TrayIconManager::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     } else if (wakeMsg_ != 0 && msg == wakeMsg_) {
         if (callbacks_.onShowMainWindow) {
             callbacks_.onShowMainWindow();
+        }
+        return 0;
+    } else if (msg == WM_QUERYENDSESSION) {
+        // Allow Windows Restart Manager, logoff, and shutdown to close MortalSC cleanly.
+        return TRUE;
+    } else if (msg == WM_ENDSESSION) {
+        if (wp != 0 && callbacks_.onEndSession) {
+            callbacks_.onEndSession();
         }
         return 0;
     }

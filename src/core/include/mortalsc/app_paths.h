@@ -42,6 +42,10 @@ std::string BuildUniqueRecordingFilePath(
 // Compares two directory paths on Windows (normalizes separators and ASCII case).
 bool AreSameDirectory(const std::string& dirAUtf8, const std::string& dirBUtf8);
 
+// Compares two file paths on Windows (checks filesystem equivalence when both exist,
+// and falls back to separator- and case-normalized path comparison).
+bool AreSameFilePath(const std::string& pathAUtf8, const std::string& pathBUtf8);
+
 // Resolves a unique destination path inside exportDirUtf8 keeping the source filename
 // and appending _2, _3, ... before the extension if a collision exists.
 std::string BuildUniqueExportFilePath(

@@ -204,6 +204,32 @@ bool AreSameDirectory(const std::string& dirAUtf8, const std::string& dirBUtf8) 
     return normalize(pA) == normalize(pB);
 }
 
+bool AreSameFilePath(const std::string& pathAUtf8, const std::string& pathBUtf8) {
+    if (pathAUtf8.empty() || pathBUtf8.empty()) {
+        return false;
+    }
+    const std::filesystem::path pA = PathFromUtf8(pathAUtf8);
+    const std::filesystem::path pB = PathFromUtf8(pathBUtf8);
+    std::error_code ecA, ecB;
+    if (std::filesystem::exists(pA, ecA) && std::filesystem::exists(pB, ecB)) {
+        std::error_code eqEc;
+        if (std::filesystem::equivalent(pA, pB, eqEc) && !eqEc) {
+            return true;
+        }
+    }
+    auto normalize = [](const std::filesystem::path& p) {
+        std::error_code ec;
+        std::filesystem::path absP = std::filesystem::weakly_canonical(p, ec);
+        std::wstring s = (ec ? p.lexically_normal() : absP).wstring();
+        for (wchar_t& ch : s) {
+            if (ch == L'/') ch = L'\\';
+            else if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+        return s;
+    };
+    return normalize(pA) == normalize(pB);
+}
+
 std::string BuildUniqueExportFilePath(
     const std::string& sourceFilePathUtf8,
     const std::string& exportDirUtf8)

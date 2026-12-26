@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(MortalSC VERSION 0.2.0 LANGUAGES CXX)
+project(MortalSC VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,6 +25,7 @@ add_library(mortal_core STATIC
     src/core/src/recorder.cpp
     src/core/src/mp4_verifier.cpp
     src/core/src/clip_exporter.cpp
+    src/core/src/recording_library.cpp
 )
 
 target_include_directories(mortal_core

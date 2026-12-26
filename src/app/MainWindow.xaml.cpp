@@ -8,9 +8,11 @@
 #include "mortalsc/app_paths.h"
 #include "mortalsc/config.h"
 #include "mortalsc/logger.h"
+#include "mortalsc/recording_library.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <cmath>
@@ -30,22 +32,7 @@ namespace winrt::MortalSC::implementation
 {
     namespace
     {
-        constexpr UINT_PTR kMinMaxSubclassId = 0x4D5301;
-
-        LRESULT CALLBACK MinMaxSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
-        {
-            if (msg == WM_GETMINMAXINFO)
-            {
-                auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-                UINT dpi = GetDpiForWindow(hwnd);
-                if (dpi == 0) dpi = 96;
-                const float scale = static_cast<float>(dpi) / 96.0f;
-                mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(740.0f * scale));
-                mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(540.0f * scale));
-                return 0;
-            }
-            return DefSubclassProc(hwnd, msg, wp, lp);
-        }
+        constexpr UINT_PTR kMainWindowSubclassId = 0x4D5301;
 
         std::wstring FormatDurationMmSs(double seconds)
         {
@@ -63,24 +50,7 @@ namespace winrt::MortalSC::implementation
 
         std::wstring FormatFileSize(uint64_t bytes)
         {
-            wchar_t buf[64];
-            if (bytes >= 1024ULL * 1024ULL * 1024ULL)
-            {
-                swprintf_s(buf, L"%.2f GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
-            }
-            else if (bytes >= 1024ULL * 1024ULL)
-            {
-                swprintf_s(buf, L"%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
-            }
-            else if (bytes >= 1024ULL)
-            {
-                swprintf_s(buf, L"%.1f KB", static_cast<double>(bytes) / 1024.0);
-            }
-            else
-            {
-                swprintf_s(buf, L"%llu B", static_cast<unsigned long long>(bytes));
-            }
-            return buf;
+            return mortalsc::Utf8ToWide(mortalsc::FormatFileSizeHuman(bytes));
         }
 
         bool IsSystemDarkTheme()
@@ -111,18 +81,6 @@ namespace winrt::MortalSC::implementation
             return nullptr;
         }
 
-        Brush LookupThemeBrush(FrameworkElement const& root, const wchar_t* key)
-        {
-            // Lookup from Application resources first (resolves with current theme via FrameworkElement if present)
-            auto appRes = Application::Current().Resources();
-            if (appRes.HasKey(box_value(key)))
-            {
-                return appRes.Lookup(box_value(key)).try_as<Brush>();
-            }
-            (void)root;
-            return nullptr;
-        }
-
         std::wstring BuildFileUriFromPath(const std::wstring& winPath)
         {
             // Convert "C:\dir\file name.mp4" to "file:///C:/dir/file%20name.mp4" via Windows Uri helper
@@ -130,7 +88,62 @@ namespace winrt::MortalSC::implementation
             std::replace(normalized.begin(), normalized.end(), L'\\', L'/');
             return L"file:///" + normalized;
         }
+
+        std::wstring ExtractCommandLineOptionValue(const std::wstring& cmdLine, const std::wstring& flag)
+        {
+            int argc = 0;
+            LPWSTR* argv = CommandLineToArgvW(cmdLine.c_str(), &argc);
+            if (!argv) return {};
+            std::wstring value;
+            for (int i = 1; i < argc; ++i)
+            {
+                if (flag == argv[i] && i + 1 < argc)
+                {
+                    value = argv[i + 1];
+                    break;
+                }
+            }
+            LocalFree(argv);
+            return value;
+        }
     } // namespace
+
+    LRESULT CALLBACK MainWindow::WindowSubclassProc(
+        HWND hwnd,
+        UINT msg,
+        WPARAM wp,
+        LPARAM lp,
+        UINT_PTR,
+        DWORD_PTR refData)
+    {
+        if (msg == WM_GETMINMAXINFO)
+        {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+            UINT dpi = GetDpiForWindow(hwnd);
+            if (dpi == 0) dpi = 96;
+            const float scale = static_cast<float>(dpi) / 96.0f;
+            mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(740.0f * scale));
+            mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(540.0f * scale));
+            return 0;
+        }
+        if (msg == WM_QUERYENDSESSION)
+        {
+            return TRUE;
+        }
+        if (msg == WM_ENDSESSION)
+        {
+            if (wp != 0)
+            {
+                auto* self = reinterpret_cast<MainWindow*>(refData);
+                if (self)
+                {
+                    self->HandleSystemEndSession();
+                }
+            }
+            return 0;
+        }
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
 
     MainWindow::MainWindow()
     {
@@ -147,17 +160,21 @@ namespace winrt::MortalSC::implementation
             (cmdLine.find(L"--smoke-test") != std::wstring::npos) ||
             (cmdLine.find(L"--smoke-exit") != std::wstring::npos);
         m_smokeRecordMode = (cmdLine.find(L"--smoke-record") != std::wstring::npos);
+        m_smokeLibraryMode = (cmdLine.find(L"--smoke-library") != std::wstring::npos);
 
-        // Load persistent config & ensure default folders exist
+        // Load persistent config & ensure default folders exist (avoid mutating user files during library smoke)
         auto cfgRes = mortalsc::LoadAppConfig();
         m_config = cfgRes.value;
-        mortalsc::EnsureDirectoryExists(mortalsc::GetConfigDirUtf8());
-        mortalsc::EnsureDirectoryExists(mortalsc::GetLogsDirUtf8());
-        mortalsc::EnsureDirectoryExists(m_config.recordingDir);
-        mortalsc::EnsureDirectoryExists(m_config.exportDir);
-        if (!std::filesystem::exists(mortalsc::PathFromUtf8(mortalsc::GetConfigFilePathUtf8())))
+        if (!m_smokeLibraryMode)
         {
-            mortalsc::SaveAppConfig(m_config);
+            mortalsc::EnsureDirectoryExists(mortalsc::GetConfigDirUtf8());
+            mortalsc::EnsureDirectoryExists(mortalsc::GetLogsDirUtf8());
+            mortalsc::EnsureDirectoryExists(m_config.recordingDir);
+            mortalsc::EnsureDirectoryExists(m_config.exportDir);
+            if (!std::filesystem::exists(mortalsc::PathFromUtf8(mortalsc::GetConfigFilePathUtf8())))
+            {
+                mortalsc::SaveAppConfig(m_config);
+            }
         }
 
         ConfigureWindowChrome();
@@ -227,8 +244,8 @@ namespace winrt::MortalSC::implementation
         RefreshEncoderCapabilities();
         SyncUiFromConfig();
 
-        // Initialize system tray icon (skipped during --smoke-test automation runs).
-        if (!m_smokeMode)
+        // Initialize system tray icon (skipped during --smoke-test / --smoke-library automation runs).
+        if (!m_smokeMode && !m_smokeLibraryMode)
         {
             mortalsc::ui::TrayCallbacks trayCbs{};
             trayCbs.onShowMainWindow = [this]()
@@ -241,6 +258,10 @@ namespace winrt::MortalSC::implementation
                 {
                     if (m_recorder.GetState() == mortalsc::RecorderState::Idle && !m_countdownOverlay.IsActive())
                     {
+                        if (m_clipExportInProgress)
+                        {
+                            CancelAndJoinClipExport();
+                        }
                         BeginRecordingWorkflow();
                     }
                 });
@@ -269,6 +290,10 @@ namespace winrt::MortalSC::implementation
             trayCbs.onExitRequested = [this]()
             {
                 DispatcherQueue().TryEnqueue([this]() { RequestApplicationExit(); });
+            };
+            trayCbs.onEndSession = [this]()
+            {
+                HandleSystemEndSession();
             };
             m_tray.Initialize(std::move(trayCbs));
         }
@@ -310,7 +335,7 @@ namespace winrt::MortalSC::implementation
         {
             appWin.Closing([this](auto&&, winrt::Microsoft::UI::Windowing::AppWindowClosingEventArgs const& args)
             {
-                if (!m_allowTrueClose && !m_smokeMode && !m_smokeRecordMode)
+                if (!m_allowTrueClose && !m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode)
                 {
                     args.Cancel(true);
                     HideMainWindowToTray();
@@ -318,17 +343,27 @@ namespace winrt::MortalSC::implementation
                 }
                 m_windowClosing.store(true);
                 if (m_previewPosTimer) m_previewPosTimer.Stop();
+                CancelAndJoinLibraryScan();
                 CancelAndJoinClipExport();
                 ReleasePreviewMedia();
                 m_countdownOverlay.Cancel();
                 m_regionOverlay.Cancel();
                 m_floatingBar.Hide();
                 if (m_telemetryTimer) m_telemetryTimer.Stop();
+                if (m_stopRecordThread.joinable())
+                {
+                    m_stopRecordThread.join();
+                }
                 if (m_recorder.GetState() != mortalsc::RecorderState::Idle)
                 {
-                    m_recorder.Stop();
+                    auto stopRes = m_recorder.Stop();
+                    if (stopRes.success && m_markers.Count() > 0)
+                    {
+                        m_markers.SaveSidecar(stopRes.outputPath, false);
+                    }
                 }
                 m_tray.Shutdown();
+                mortalsc::ui::TrayIconManager::ReleaseSingleInstance();
             });
         }
 
@@ -340,20 +375,30 @@ namespace winrt::MortalSC::implementation
         {
             StartSmokeRecordMode(cmdLine);
         }
+        else if (m_smokeLibraryMode)
+        {
+            StartSmokeLibraryMode(cmdLine);
+        }
     }
 
     MainWindow::~MainWindow()
     {
         m_windowClosing.store(true);
+        CancelAndJoinLibraryScan();
         CancelAndJoinClipExport();
+        if (m_stopRecordThread.joinable())
+        {
+            m_stopRecordThread.join();
+        }
         if (m_hwnd && IsWindow(m_hwnd))
         {
-            RemoveWindowSubclass(m_hwnd, &MinMaxSubclassProc, kMinMaxSubclassId);
+            RemoveWindowSubclass(m_hwnd, &MainWindow::WindowSubclassProc, kMainWindowSubclassId);
         }
         m_countdownOverlay.Cancel();
         m_regionOverlay.Cancel();
         m_floatingBar.Hide();
         m_tray.Shutdown();
+        mortalsc::ui::TrayIconManager::ReleaseSingleInstance();
         if (m_windowIconBig) { DestroyIcon(m_windowIconBig); m_windowIconBig = nullptr; }
         if (m_windowIconSmall) { DestroyIcon(m_windowIconSmall); m_windowIconSmall = nullptr; }
     }
@@ -365,7 +410,7 @@ namespace winrt::MortalSC::implementation
 
         if (m_hwnd)
         {
-            SetWindowSubclass(m_hwnd, &MinMaxSubclassProc, kMinMaxSubclassId, 0);
+            SetWindowSubclass(m_hwnd, &MainWindow::WindowSubclassProc, kMainWindowSubclassId, reinterpret_cast<DWORD_PTR>(this));
 
             m_windowIconBig = mortalsc::ui::CreateMortalSCIcon(64, mortalsc::ui::IconVisualState::Idle);
             m_windowIconSmall = mortalsc::ui::CreateMortalSCIcon(32, mortalsc::ui::IconVisualState::Idle);
@@ -430,6 +475,10 @@ namespace winrt::MortalSC::implementation
         {
             RebuildClipMarkersListUi();
         }
+        else if (m_activeView == ActiveView::Library && !m_libraryEntries.empty())
+        {
+            RebuildLibraryListUi();
+        }
     }
 
     void MainWindow::SyncTitleBarCaptionColors(bool darkTheme)
@@ -481,16 +530,33 @@ namespace winrt::MortalSC::implementation
             if (m_previewPosTimer) m_previewPosTimer.Stop();
             ReleasePreviewMedia();
         }
+        if (m_activeView == ActiveView::Library && view != ActiveView::Library)
+        {
+            CancelAndJoinLibraryScan();
+        }
         m_activeView = view;
 
         StudioView().Visibility(view == ActiveView::Studio ? Visibility::Visible : Visibility::Collapsed);
         StudioFooterBar().Visibility(view == ActiveView::Studio ? Visibility::Visible : Visibility::Collapsed);
+        LibraryView().Visibility(view == ActiveView::Library ? Visibility::Visible : Visibility::Collapsed);
         SettingsView().Visibility(view == ActiveView::Settings ? Visibility::Visible : Visibility::Collapsed);
         CompleteView().Visibility(view == ActiveView::Complete ? Visibility::Visible : Visibility::Collapsed);
 
-        if (view == ActiveView::Complete && !m_smokeRecordMode && m_previewPosTimer)
+        if (view == ActiveView::Complete && !m_smokeRecordMode && !m_smokeLibraryMode && m_previewPosTimer)
         {
             m_previewPosTimer.Start();
+        }
+
+        if (view == ActiveView::Library)
+        {
+            NavLibraryIcon().Glyph(L"\uE72B");
+            NavLibraryLabel().Text(L"返回");
+            StartLibraryScan(true);
+        }
+        else
+        {
+            NavLibraryIcon().Glyph(L"\uE8F1");
+            NavLibraryLabel().Text(L"录制库");
         }
 
         if (view == ActiveView::Settings)
@@ -898,9 +964,15 @@ namespace winrt::MortalSC::implementation
         WarningBanner().Visibility(Visibility::Visible);
     }
 
+    void MainWindow::ShowLibraryWarningBanner(const std::wstring& message)
+    {
+        LibraryWarningBannerText().Text(message);
+        LibraryWarningBanner().Visibility(Visibility::Visible);
+    }
+
     IAsyncAction MainWindow::ShowMessageDialogAsync(std::wstring title, std::wstring message)
     {
-        if (m_smokeMode || m_smokeRecordMode)
+        if (m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode)
         {
             mortalsc::LogWarn("Dialog suppressed in smoke mode: " + mortalsc::WideToUtf8(title) + " - " + mortalsc::WideToUtf8(message));
             co_return;
@@ -924,6 +996,12 @@ namespace winrt::MortalSC::implementation
         PersistConfig();
     }
 
+    void MainWindow::NavLibraryButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_clipExportInProgress) return;
+        SwitchView(m_activeView == ActiveView::Library ? ActiveView::Studio : ActiveView::Library);
+    }
+
     void MainWindow::NavSettingsButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
         if (m_clipExportInProgress) return;
@@ -935,9 +1013,39 @@ namespace winrt::MortalSC::implementation
         SwitchView(ActiveView::Studio);
     }
 
+    void MainWindow::CompleteBackButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_clipExportInProgress) return;
+        if (m_completeSource == CompleteSource::Library)
+        {
+            SwitchView(ActiveView::Library);
+        }
+        else
+        {
+            SwitchView(ActiveView::Studio);
+        }
+    }
+
     void MainWindow::DismissWarningButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
         WarningBanner().Visibility(Visibility::Collapsed);
+    }
+
+    void MainWindow::DismissLibraryWarningButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        LibraryWarningBanner().Visibility(Visibility::Collapsed);
+    }
+
+    void MainWindow::LibraryRefreshButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        StartLibraryScan(true);
+    }
+
+    void MainWindow::LibraryOpenFolderButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        const std::string targetDir = m_libraryOverrideDir.empty() ? m_config.recordingDir : m_libraryOverrideDir;
+        mortalsc::EnsureDirectoryExists(targetDir);
+        mortalsc::ui::ShellOpenPath(mortalsc::Utf8ToWide(targetDir));
     }
 
     void MainWindow::ModeScreenCard_Click(IInspectable const&, RoutedEventArgs const&)
@@ -1323,6 +1431,7 @@ namespace winrt::MortalSC::implementation
                 return;
             }
             m_config.recordingDir = pickedUtf8;
+            m_libraryDirty = true;
             PersistConfig();
             SyncUiFromConfig();
         }
@@ -1681,8 +1790,13 @@ namespace winrt::MortalSC::implementation
         UpdateHeaderStatus(mortalsc::RecorderState::Stopping, L"正在封口");
         m_tray.UpdateRecorderState(mortalsc::RecorderState::Stopping);
 
+        if (m_stopRecordThread.joinable())
+        {
+            m_stopRecordThread.join();
+        }
+
         auto dq = DispatcherQueue();
-        std::thread([this, dq, exitAfterStop]()
+        m_stopRecordThread = std::thread([this, dq, exitAfterStop]()
         {
             mortalsc::RecordingResult result = m_recorder.Stop();
             const size_t markerCount = m_markers.Count();
@@ -1704,9 +1818,18 @@ namespace winrt::MortalSC::implementation
             mortalsc::LogInfo("Recording stopped. success=" + std::string(result.success ? "true" : "false") +
                               " path=" + result.outputPath + " bytes=" + std::to_string(result.fileSizeBytes));
 
+            if (m_windowClosing.load())
+            {
+                return;
+            }
+
             dq.TryEnqueue([this, result = std::move(result), markerCount, markersPath = std::move(markersPath), exitAfterStop]()
             {
+                if (m_windowClosing.load()) return;
+
                 m_stoppingInProgress = false;
+                m_currentOutputPath.clear();
+                m_libraryDirty = true;
                 UpdateHeaderStatus(mortalsc::RecorderState::Idle);
                 m_tray.UpdateRecorderState(mortalsc::RecorderState::Idle);
 
@@ -1732,58 +1855,125 @@ namespace winrt::MortalSC::implementation
                         L"结束录制时发生错误：\n" + mortalsc::Utf8ToWide(result.error.message));
                 }
             });
-        }).detach();
+        });
     }
 
     void MainWindow::PopulateCompleteView(
         const mortalsc::RecordingResult& result,
-        size_t markerCount,
-        const std::string& markersPath)
+        size_t,
+        const std::string&)
+    {
+        const std::string codecLabel =
+            (result.stats.activeCodec == mortalsc::VideoCodec::Hevc) ? "HEVC" : "H.264";
+        PopulateCompleteViewFromFile(
+            result.outputPath,
+            CompleteSource::Recording,
+            result.stats.activeDurationSec,
+            result.fileSizeBytes,
+            result.stats.outputWidth,
+            result.stats.outputHeight,
+            static_cast<double>(result.stats.fps),
+            codecLabel);
+    }
+
+    void MainWindow::PopulateCompleteViewFromFile(
+        const std::string& mp4Path,
+        CompleteSource source,
+        double fallbackDurationSec,
+        uint64_t fallbackSizeBytes,
+        uint32_t fallbackWidth,
+        uint32_t fallbackHeight,
+        double fallbackFps,
+        const std::string& fallbackCodec)
     {
         CancelAndJoinClipExport();
-        m_lastCompletedMp4Path = result.outputPath;
-        m_lastCompletedMarkersPath = markersPath;
+        m_completeSource = source;
+        m_lastCompletedMp4Path = mp4Path;
+        m_lastCompletedMarkersPath.clear();
         m_lastExportedMp4Path.clear();
         m_lastClipExportedMp4Path.clear();
         CompleteExportBanner().Visibility(Visibility::Collapsed);
         ClipExportProgressPanel().Visibility(Visibility::Collapsed);
         ClipExportResultBanner().Visibility(Visibility::Collapsed);
 
-        const auto fsPath = mortalsc::PathFromUtf8(result.outputPath);
-        CompleteFileNameText().Text(fsPath.filename().wstring());
-        CompleteDurationText().Text(FormatDurationMmSs(result.stats.activeDurationSec));
-        CompleteSizeText().Text(FormatFileSize(result.fileSizeBytes));
-
-        std::wostringstream spec;
-        spec << result.stats.outputWidth << L"×" << result.stats.outputHeight
-             << L" · " << result.stats.fps << L" FPS · "
-             << (result.stats.activeCodec == mortalsc::VideoCodec::Hevc ? L"HEVC" : L"H.264");
-        CompleteSpecText().Text(spec.str());
-
-        if (markerCount > 0)
+        if (source == CompleteSource::Library)
         {
-            CompleteMarkersText().Text(std::to_wstring(markerCount) + L" 个标记 (.markers.json)");
+            CompleteHeaderTitleText().Text(L"视频预览与剪辑");
+            CompleteBackButtonLabel().Text(L"返回录制库");
         }
         else
         {
-            CompleteMarkersText().Text(L"无标记");
+            CompleteHeaderTitleText().Text(L"录制完成");
+            CompleteBackButtonLabel().Text(L"返回录制台");
         }
 
-        const std::wstring fullPathW = mortalsc::Utf8ToWide(result.outputPath);
+        const auto probe = mortalsc::ProbeMp4MediaInfo(mp4Path);
+        const double resolvedDuration = (probe.valid && probe.durationSeconds > 0.0)
+            ? probe.durationSeconds
+            : std::max(0.0, fallbackDurationSec);
+
+        uint64_t resolvedSize = probe.fileSizeBytes > 0 ? probe.fileSizeBytes : fallbackSizeBytes;
+        if (resolvedSize == 0)
+        {
+            std::error_code szEc;
+            const auto fsz = std::filesystem::file_size(mortalsc::PathFromUtf8(mp4Path), szEc);
+            if (!szEc) resolvedSize = static_cast<uint64_t>(fsz);
+        }
+
+        const auto fsPath = mortalsc::PathFromUtf8(mp4Path);
+        CompleteFileNameText().Text(fsPath.filename().wstring());
+        CompleteDurationText().Text(
+            (resolvedDuration > 0.0 || probe.valid) ? FormatDurationMmSs(resolvedDuration) : L"--:--");
+        CompleteSizeText().Text(FormatFileSize(resolvedSize));
+
+        const uint32_t specW = (probe.valid && probe.videoWidth > 0) ? probe.videoWidth : fallbackWidth;
+        const uint32_t specH = (probe.valid && probe.videoHeight > 0) ? probe.videoHeight : fallbackHeight;
+        const double specFps = (probe.valid && probe.nominalFps > 0.0) ? probe.nominalFps : fallbackFps;
+        const std::string specCodec = mortalsc::CompactVideoCodecLabel(
+            (probe.valid && !probe.videoCodec.empty()) ? probe.videoCodec : fallbackCodec);
+
+        if (specW > 0 && specH > 0)
+        {
+            std::wostringstream spec;
+            spec << specW << L"×" << specH;
+            const int fpsRounded = static_cast<int>(std::lround(specFps));
+            if (fpsRounded > 0)
+            {
+                spec << L" · " << fpsRounded << L" FPS";
+            }
+            if (!specCodec.empty())
+            {
+                spec << L" · " << mortalsc::Utf8ToWide(specCodec);
+            }
+            CompleteSpecText().Text(spec.str());
+        }
+        else
+        {
+            CompleteSpecText().Text(L"媒体信息不可用");
+        }
+
+        const std::string sidecarPath = mortalsc::BuildMarkersSidecarPath(mp4Path);
+        std::error_code mkEc;
+        if (std::filesystem::exists(mortalsc::PathFromUtf8(sidecarPath), mkEc) && !mkEc)
+        {
+            m_lastCompletedMarkersPath = sidecarPath;
+        }
+
+        const std::wstring fullPathW = mortalsc::Utf8ToWide(mp4Path);
         CompletePathText().Text(fullPathW);
         ToolTipService::SetToolTip(CompletePathText(), box_value(fullPathW));
 
         // Load local MP4 into MediaPlayerElement (graceful fallback if playback unavailable)
         ReleasePreviewMedia();
-        if (!m_smokeRecordMode)
+        if (!m_smokeRecordMode && !m_smokeLibraryMode)
         {
             try
             {
                 PreviewFallbackPanel().Visibility(Visibility::Collapsed);
                 PreviewPlayer().Visibility(Visibility::Visible);
                 Uri uri(BuildFileUriFromPath(fullPathW));
-                auto source = winrt::Windows::Media::Core::MediaSource::CreateFromUri(uri);
-                PreviewPlayer().Source(source);
+                auto sourceMedia = winrt::Windows::Media::Core::MediaSource::CreateFromUri(uri);
+                PreviewPlayer().Source(sourceMedia);
             }
             catch (...)
             {
@@ -1797,17 +1987,40 @@ namespace winrt::MortalSC::implementation
             PreviewFallbackPanel().Visibility(Visibility::Visible);
         }
 
-        InitializeClipEditorState(result.outputPath, result.stats.activeDurationSec);
+        InitializeClipEditorState(mp4Path, resolvedDuration, &probe);
+
+        if (!m_completedMarkers.empty())
+        {
+            CompleteMarkersText().Text(std::to_wstring(m_completedMarkers.size()) + L" 个标记 (.markers.json)");
+        }
+        else
+        {
+            CompleteMarkersText().Text(L"无标记");
+        }
     }
 
-    void MainWindow::InitializeClipEditorState(const std::string& mp4Path, double fallbackDurationSec)
+    void MainWindow::InitializeClipEditorState(
+        const std::string& mp4Path,
+        double fallbackDurationSec,
+        const mortalsc::MediaProbeInfo* existingProbe)
     {
         double durationSec = fallbackDurationSec;
-        const auto probe = mortalsc::ProbeMp4MediaInfo(mp4Path);
-        if (probe.valid && probe.durationSeconds > 0.0)
+        if (existingProbe != nullptr)
         {
-            durationSec = probe.durationSeconds;
-            CompleteDurationText().Text(FormatDurationMmSs(durationSec));
+            if (existingProbe->valid && existingProbe->durationSeconds > 0.0)
+            {
+                durationSec = existingProbe->durationSeconds;
+                CompleteDurationText().Text(FormatDurationMmSs(durationSec));
+            }
+        }
+        else
+        {
+            const auto probe = mortalsc::ProbeMp4MediaInfo(mp4Path);
+            if (probe.valid && probe.durationSeconds > 0.0)
+            {
+                durationSec = probe.durationSeconds;
+                CompleteDurationText().Text(FormatDurationMmSs(durationSec));
+            }
         }
 
         m_clipSourceDurationSec = std::max(0.0, durationSec);
@@ -1942,7 +2155,7 @@ namespace winrt::MortalSC::implementation
             setStartBtn.Click([this, markerSec](IInspectable const&, RoutedEventArgs const&)
             {
                 if (m_clipExportInProgress) return;
-                m_clipStartSec = std::round(markerSec * 10.0) / 10.0;
+                m_clipStartSec = std::clamp(std::round(markerSec * 10.0) / 10.0, 0.0, m_clipSourceDurationSec);
                 m_suppressClipEvents = true;
                 ClipStartSlider().Value(m_clipStartSec);
                 m_suppressClipEvents = false;
@@ -1958,7 +2171,7 @@ namespace winrt::MortalSC::implementation
             setEndBtn.Click([this, markerSec](IInspectable const&, RoutedEventArgs const&)
             {
                 if (m_clipExportInProgress) return;
-                m_clipEndSec = std::round(markerSec * 10.0) / 10.0;
+                m_clipEndSec = std::clamp(std::round(markerSec * 10.0) / 10.0, 0.0, m_clipSourceDurationSec);
                 m_suppressClipEvents = true;
                 ClipEndSlider().Value(m_clipEndSec);
                 m_suppressClipEvents = false;
@@ -2035,6 +2248,7 @@ namespace winrt::MortalSC::implementation
         ExportCompletedVideoButton().IsEnabled(enabled);
         StartNewRecordingButton().IsEnabled(enabled);
         DeleteCompletedVideoButton().IsEnabled(enabled);
+        NavLibraryButton().IsEnabled(enabled);
         NavSettingsButton().IsEnabled(enabled);
     }
 
@@ -2079,12 +2293,18 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::CancelAndJoinClipExport()
     {
+        ++m_clipExportGeneration;
         m_clipExportCancel.store(true);
         if (m_clipExportThread.joinable())
         {
             m_clipExportThread.join();
         }
         m_clipExportInProgress = false;
+        if (!m_windowClosing.load())
+        {
+            ClipExportProgressPanel().Visibility(Visibility::Collapsed);
+            SetClipControlsEnabled(true);
+        }
     }
 
     void MainWindow::ReleasePreviewMedia()
@@ -2190,22 +2410,30 @@ namespace winrt::MortalSC::implementation
                 CancelAndJoinClipExport();
                 // Release media player lock before deleting file
                 ReleasePreviewMedia();
-                const std::wstring mp4W = mortalsc::Utf8ToWide(m_lastCompletedMp4Path);
-                bool ok = mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mp4W);
-                if (!m_lastCompletedMarkersPath.empty() &&
-                    std::filesystem::exists(mortalsc::PathFromUtf8(m_lastCompletedMarkersPath)))
+                const auto targets = mortalsc::CollectRecordingDeleteTargets(m_lastCompletedMp4Path);
+                bool ok = false;
+                if (!targets.empty())
                 {
-                    mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(m_lastCompletedMarkersPath));
+                    ok = mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(targets[0]));
+                    for (size_t i = 1; i < targets.size(); ++i)
+                    {
+                        mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(targets[i]));
+                    }
                 }
                 if (ok)
                 {
                     m_lastCompletedMp4Path.clear();
                     m_lastCompletedMarkersPath.clear();
-                    SwitchView(ActiveView::Studio);
+                    m_libraryDirty = true;
+                    SwitchView(m_completeSource == CompleteSource::Library ? ActiveView::Library : ActiveView::Studio);
                 }
                 else
                 {
                     ShowWarningBanner(L"删除文件失败，文件可能正被其他程序占用。");
+                    if (m_completeSource == CompleteSource::Library)
+                    {
+                        ShowMessageDialogAsync(L"删除失败", L"无法将该视频移至回收站，文件可能正被其他程序占用。");
+                    }
                 }
             }
         };
@@ -2339,6 +2567,7 @@ namespace winrt::MortalSC::implementation
         req.startSeconds = validation.startSeconds;
         req.endSeconds = validation.endSeconds;
 
+        const uint64_t exportGen = ++m_clipExportGeneration;
         m_clipExportInProgress = true;
         m_clipExportCancel.store(false);
         SetClipControlsEnabled(false);
@@ -2354,31 +2583,31 @@ namespace winrt::MortalSC::implementation
                           " [" + std::to_string(req.startSeconds) + "s, " + std::to_string(req.endSeconds) + "s]");
 
         auto dq = DispatcherQueue();
-        m_clipExportThread = std::thread([this, dq, req = std::move(req)]()
+        m_clipExportThread = std::thread([this, dq, exportGen, req = std::move(req)]()
         {
             auto result = mortalsc::ExportClip(
                 req,
-                [this, dq](double p01)
+                [this, dq, exportGen](double p01)
                 {
-                    if (m_windowClosing.load()) return;
+                    if (m_windowClosing.load() || m_clipExportGeneration.load() != exportGen) return;
                     const double pct = std::clamp(p01 * 100.0, 0.0, 100.0);
-                    dq.TryEnqueue([this, pct]()
+                    dq.TryEnqueue([this, exportGen, pct]()
                     {
-                        if (m_windowClosing.load() || !m_clipExportInProgress) return;
+                        if (m_windowClosing.load() || !m_clipExportInProgress || m_clipExportGeneration.load() != exportGen) return;
                         ClipExportProgressBar().Value(pct);
                         ClipExportPercentText().Text(std::to_wstring(static_cast<int>(std::lround(pct))) + L"%");
                     });
                 },
                 &m_clipExportCancel);
 
-            if (m_windowClosing.load())
+            if (m_windowClosing.load() || m_clipExportGeneration.load() != exportGen)
             {
                 return;
             }
 
-            dq.TryEnqueue([this, result = std::move(result)]()
+            dq.TryEnqueue([this, exportGen, result = std::move(result)]()
             {
-                if (m_windowClosing.load()) return;
+                if (m_windowClosing.load() || m_clipExportGeneration.load() != exportGen) return;
 
                 m_clipExportInProgress = false;
                 ClipExportProgressPanel().Visibility(Visibility::Collapsed);
@@ -2391,6 +2620,7 @@ namespace winrt::MortalSC::implementation
                 if (result.success)
                 {
                     m_lastClipExportedMp4Path = result.outputPath;
+                    m_libraryDirty = true;
                     const std::wstring pathW = mortalsc::Utf8ToWide(result.outputPath);
                     const std::wstring durW = mortalsc::Utf8ToWide(
                         mortalsc::FormatClipTimestampDisplay(result.exportedDurationSeconds, true));
@@ -2402,7 +2632,16 @@ namespace winrt::MortalSC::implementation
                     ClipExportResultIcon().Glyph(L"\uE73E");
                     ClipExportResultIcon().Foreground(SolidColorBrush(
                         isDark ? ColorHelper::FromArgb(255, 16, 185, 129) : ColorHelper::FromArgb(255, 5, 150, 105)));
-                    ClipExportResultTitle().Text(L"片段导出成功（时长 " + durW + L" · " + FormatFileSize(result.fileSizeBytes) + L"）");
+                    std::wstring titleText = L"片段导出成功（时长 " + durW + L" · " + FormatFileSize(result.fileSizeBytes) + L"）";
+                    if (!result.warnings.empty())
+                    {
+                        titleText += L" · " + mortalsc::Utf8ToWide(result.warnings.front());
+                        for (const auto& w : result.warnings)
+                        {
+                            mortalsc::LogWarn("Clip export warning: " + w);
+                        }
+                    }
+                    ClipExportResultTitle().Text(titleText);
                     ClipExportResultPathText().Text(pathW);
                     ToolTipService::SetToolTip(ClipExportResultPathText(), box_value(pathW));
                     OpenClipExportedFolderButton().Visibility(Visibility::Visible);
@@ -2515,6 +2754,61 @@ namespace winrt::MortalSC::implementation
         Close();
     }
 
+    void MainWindow::HandleSystemEndSession()
+    {
+        if (m_endSessionHandled.exchange(true))
+        {
+            return;
+        }
+
+        mortalsc::LogInfo("System end-session received; performing graceful shutdown.");
+        m_windowClosing.store(true);
+        m_allowTrueClose = true;
+
+        if (m_telemetryTimer) m_telemetryTimer.Stop();
+        if (m_previewPosTimer) m_previewPosTimer.Stop();
+        m_countdownOverlay.Cancel();
+        m_regionOverlay.Cancel();
+        m_floatingBar.Hide();
+
+        CancelAndJoinLibraryScan();
+        CancelAndJoinClipExport();
+        ReleasePreviewMedia();
+
+        if (m_stopRecordThread.joinable())
+        {
+            m_stopRecordThread.join();
+        }
+        else if (m_recorder.GetState() != mortalsc::RecorderState::Idle)
+        {
+            m_stoppingInProgress = true;
+            mortalsc::RecordingResult result = m_recorder.Stop();
+            if (result.success && m_markers.Count() > 0)
+            {
+                m_markers.SaveSidecar(result.outputPath, false);
+            }
+            mortalsc::LogInfo("Graceful end-session recording stop finished. success=" +
+                              std::string(result.success ? "true" : "false") +
+                              " path=" + result.outputPath);
+            m_stoppingInProgress = false;
+        }
+
+        m_tray.RemoveTrayIcon();
+        mortalsc::ui::TrayIconManager::ReleaseSingleInstance();
+
+        try
+        {
+            Close();
+        }
+        catch (...) {}
+
+        try
+        {
+            Application::Current().Exit();
+        }
+        catch (...) {}
+    }
+
     IAsyncAction MainWindow::ConfirmExitWhileRecordingAsync()
     {
         ContentDialog dlg;
@@ -2531,6 +2825,421 @@ namespace winrt::MortalSC::implementation
         {
             StopRecordingWorkflow(true);
         }
+    }
+
+    // ==================== Recording Library Workflow ====================
+
+    void MainWindow::CancelAndJoinLibraryScan()
+    {
+        ++m_libraryScanGeneration;
+        m_libraryScanCancel.store(true);
+        if (m_libraryScanThread.joinable())
+        {
+            m_libraryScanThread.join();
+        }
+        m_libraryScanInProgress = false;
+    }
+
+    void MainWindow::StartLibraryScan(bool force)
+    {
+        if (!force && !m_libraryDirty && !m_libraryScanInProgress)
+        {
+            RebuildLibraryListUi();
+            return;
+        }
+
+        CancelAndJoinLibraryScan();
+
+        const uint64_t scanGen = ++m_libraryScanGeneration;
+        m_libraryScanCancel.store(false);
+        m_libraryScanInProgress = true;
+        m_libraryDirty = false;
+
+        const std::string targetDir = m_libraryOverrideDir.empty() ? m_config.recordingDir : m_libraryOverrideDir;
+        std::string excludePath;
+        if (m_recorder.GetState() != mortalsc::RecorderState::Idle && !m_currentOutputPath.empty())
+        {
+            excludePath = m_currentOutputPath;
+        }
+
+        LibraryWarningBanner().Visibility(Visibility::Collapsed);
+        LibraryEmptyPanel().Visibility(Visibility::Collapsed);
+        LibraryItemsPanel().Visibility(Visibility::Collapsed);
+        LibraryLoadingPanel().Visibility(Visibility::Visible);
+        LibrarySummaryText().Text(L"正在扫描：" + mortalsc::Utf8ToWide(targetDir));
+        ToolTipService::SetToolTip(LibrarySummaryText(), box_value(mortalsc::Utf8ToWide(targetDir)));
+
+        auto dq = DispatcherQueue();
+        m_libraryScanThread = std::thread([this, dq, scanGen, targetDir, excludePath]()
+        {
+            struct ScopedMtaCom
+            {
+                bool initialized = false;
+                ScopedMtaCom()
+                {
+                    const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                    initialized = SUCCEEDED(hr);
+                }
+                ~ScopedMtaCom()
+                {
+                    if (initialized) CoUninitialize();
+                }
+            } comGuard;
+
+            mortalsc::RecordingLibraryScanOptions opts{};
+            opts.excludePathUtf8 = excludePath;
+            opts.probeMedia = true;
+            opts.cancelFlag = &m_libraryScanCancel;
+
+            auto scanRes = mortalsc::ScanRecordingLibrary(targetDir, opts);
+
+            if (m_windowClosing.load() || m_libraryScanGeneration.load() != scanGen)
+            {
+                return;
+            }
+
+            dq.TryEnqueue([this, scanGen, targetDir, scanRes = std::move(scanRes)]() mutable
+            {
+                if (m_windowClosing.load() || m_libraryScanGeneration.load() != scanGen)
+                {
+                    return;
+                }
+
+                m_libraryScanInProgress = false;
+                LibraryLoadingPanel().Visibility(Visibility::Collapsed);
+
+                if (!scanRes.Ok())
+                {
+                    m_libraryEntries.clear();
+                    m_libraryTotalBytes = 0;
+                    LibrarySummaryText().Text(L"无法扫描录制目录：" + mortalsc::Utf8ToWide(targetDir));
+                    ShowLibraryWarningBanner(L"读取录制库失败：" + mortalsc::Utf8ToWide(scanRes.error.message));
+                    LibraryEmptyPanel().Visibility(Visibility::Visible);
+                    LibraryItemsPanel().Visibility(Visibility::Collapsed);
+                }
+                else
+                {
+                    m_libraryEntries = std::move(scanRes.value.entries);
+                    m_libraryTotalBytes = scanRes.value.totalSizeBytes;
+                    RebuildLibraryListUi();
+                }
+
+                if (m_smokeLibraryMode)
+                {
+                    CompleteSmokeLibraryVerification();
+                }
+            });
+        });
+    }
+
+    void MainWindow::RebuildLibraryListUi()
+    {
+        LibraryItemsPanel().Children().Clear();
+
+        const std::string targetDir = m_libraryOverrideDir.empty() ? m_config.recordingDir : m_libraryOverrideDir;
+        const std::wstring dirW = mortalsc::Utf8ToWide(targetDir);
+        ToolTipService::SetToolTip(LibrarySummaryText(), box_value(dirW));
+
+        if (m_libraryEntries.empty())
+        {
+            LibrarySummaryText().Text(L"共 0 个录制 · 目录：" + dirW);
+            LibraryEmptyPanel().Visibility(Visibility::Visible);
+            LibraryItemsPanel().Visibility(Visibility::Collapsed);
+            return;
+        }
+
+        LibrarySummaryText().Text(
+            L"共 " + std::to_wstring(m_libraryEntries.size()) + L" 个录制 · 总大小 " +
+            FormatFileSize(m_libraryTotalBytes) + L" · " + dirW);
+        LibraryEmptyPanel().Visibility(Visibility::Collapsed);
+        LibraryItemsPanel().Visibility(Visibility::Visible);
+
+        const bool isDark = (m_config.theme == "dark") || (m_config.theme == "system" && IsSystemDarkTheme());
+        using winrt::Windows::UI::ColorHelper;
+        auto cardBg = SolidColorBrush(isDark ? ColorHelper::FromArgb(255, 27, 31, 40) : ColorHelper::FromArgb(255, 255, 255, 255));
+        auto cardBorder = SolidColorBrush(isDark ? ColorHelper::FromArgb(255, 42, 48, 62) : ColorHelper::FromArgb(255, 220, 225, 235));
+        auto iconBgValid = SolidColorBrush(isDark ? ColorHelper::FromArgb(36, 249, 115, 22) : ColorHelper::FromArgb(29, 249, 115, 22));
+        auto iconBgBad = SolidColorBrush(isDark ? ColorHelper::FromArgb(36, 245, 158, 11) : ColorHelper::FromArgb(32, 245, 158, 11));
+        auto accentBrush = SolidColorBrush(ColorHelper::FromArgb(255, 249, 115, 22));
+        auto amberBrush = SolidColorBrush(isDark ? ColorHelper::FromArgb(255, 245, 158, 11) : ColorHelper::FromArgb(255, 217, 119, 6));
+        auto cyanBrush = SolidColorBrush(isDark ? ColorHelper::FromArgb(255, 56, 189, 248) : ColorHelper::FromArgb(255, 2, 132, 199));
+        auto cyanBg = SolidColorBrush(isDark ? ColorHelper::FromArgb(34, 56, 189, 248) : ColorHelper::FromArgb(28, 2, 132, 199));
+        auto primaryTextBrush = SolidColorBrush(isDark ? ColorHelper::FromArgb(255, 243, 245, 248) : ColorHelper::FromArgb(255, 17, 24, 39));
+        auto secondaryTextBrush = SolidColorBrush(isDark ? ColorHelper::FromArgb(255, 156, 163, 178) : ColorHelper::FromArgb(255, 75, 85, 99));
+        auto mutedTextBrush = SolidColorBrush(isDark ? ColorHelper::FromArgb(255, 107, 114, 128) : ColorHelper::FromArgb(255, 124, 135, 152));
+
+        auto primaryBtnStyle = LookupStyle(L"PrimaryAccentButtonStyle");
+        auto secondaryBtnStyle = LookupStyle(L"SecondaryButtonStyle");
+        auto dangerBtnStyle = LookupStyle(L"DangerButtonStyle");
+        auto appFont = FontFamily(L"Segoe UI Variable, Segoe UI, Microsoft YaHei UI");
+        auto monoFont = FontFamily(L"Cascadia Mono, Consolas, Segoe UI Variable");
+        auto iconFont = FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets");
+
+        for (const auto& entry : m_libraryEntries)
+        {
+            Border card;
+            card.Background(cardBg);
+            card.BorderBrush(cardBorder);
+            card.BorderThickness(Thickness{ 1, 1, 1, 1 });
+            card.CornerRadius(CornerRadius{ 10, 10, 10, 10 });
+            card.Padding(Thickness{ 14, 12, 14, 12 });
+
+            Grid rowGrid;
+            ColumnDefinition cIcon;
+            cIcon.Width(GridLength{ 0.0, GridUnitType::Auto });
+            ColumnDefinition cInfo;
+            cInfo.Width(GridLength{ 1.0, GridUnitType::Star });
+            ColumnDefinition cActions;
+            cActions.Width(GridLength{ 0.0, GridUnitType::Auto });
+            rowGrid.ColumnDefinitions().Append(cIcon);
+            rowGrid.ColumnDefinitions().Append(cInfo);
+            rowGrid.ColumnDefinitions().Append(cActions);
+            rowGrid.ColumnSpacing(12);
+
+            // Leading icon badge
+            Border iconBox;
+            iconBox.Width(38);
+            iconBox.Height(38);
+            iconBox.CornerRadius(CornerRadius{ 9, 9, 9, 9 });
+            iconBox.Background(entry.mediaInfoValid ? iconBgValid : iconBgBad);
+            iconBox.VerticalAlignment(VerticalAlignment::Center);
+
+            FontIcon leadIcon;
+            leadIcon.FontFamily(iconFont);
+            leadIcon.Glyph(entry.mediaInfoValid ? L"\uE714" : L"\uE7BA");
+            leadIcon.FontSize(15);
+            leadIcon.Foreground(entry.mediaInfoValid ? accentBrush : amberBrush);
+            leadIcon.HorizontalAlignment(HorizontalAlignment::Center);
+            leadIcon.VerticalAlignment(VerticalAlignment::Center);
+            iconBox.Child(leadIcon);
+            Grid::SetColumn(iconBox, 0);
+
+            // Middle metadata column
+            StackPanel infoStack;
+            infoStack.Spacing(4);
+            infoStack.VerticalAlignment(VerticalAlignment::Center);
+
+            Grid titleRow;
+            ColumnDefinition tNameCol;
+            tNameCol.Width(GridLength{ 1.0, GridUnitType::Star });
+            ColumnDefinition tBadgeCol;
+            tBadgeCol.Width(GridLength{ 0.0, GridUnitType::Auto });
+            titleRow.ColumnDefinitions().Append(tNameCol);
+            titleRow.ColumnDefinitions().Append(tBadgeCol);
+            titleRow.ColumnSpacing(8);
+
+            const std::wstring fileNameW = mortalsc::Utf8ToWide(entry.fileName);
+            const std::wstring fullPathW = mortalsc::Utf8ToWide(entry.filePath);
+
+            TextBlock nameTb;
+            nameTb.Text(fileNameW);
+            nameTb.FontFamily(appFont);
+            nameTb.FontSize(13.5);
+            nameTb.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+            nameTb.Foreground(primaryTextBrush);
+            nameTb.TextTrimming(TextTrimming::CharacterEllipsis);
+            nameTb.VerticalAlignment(VerticalAlignment::Center);
+            ToolTipService::SetToolTip(nameTb, box_value(fileNameW + L"\n" + fullPathW));
+            Grid::SetColumn(nameTb, 0);
+            titleRow.Children().Append(nameTb);
+
+            if (entry.markerCount > 0)
+            {
+                Border badge;
+                badge.Background(cyanBg);
+                badge.CornerRadius(CornerRadius{ 999, 999, 999, 999 });
+                badge.Padding(Thickness{ 8, 2, 8, 2 });
+                badge.VerticalAlignment(VerticalAlignment::Center);
+
+                TextBlock badgeTb;
+                badgeTb.Text(std::to_wstring(entry.markerCount) + L" 个标记");
+                badgeTb.FontFamily(appFont);
+                badgeTb.FontSize(11);
+                badgeTb.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+                badgeTb.Foreground(cyanBrush);
+                badge.Child(badgeTb);
+                Grid::SetColumn(badge, 1);
+                titleRow.Children().Append(badge);
+            }
+
+            StackPanel metaRow;
+            metaRow.Orientation(Orientation::Horizontal);
+            metaRow.Spacing(8);
+
+            TextBlock timeTb;
+            timeTb.Text(mortalsc::Utf8ToWide(mortalsc::FormatLibraryTimestamp(entry.modifiedTimeUnixSec)));
+            timeTb.FontFamily(monoFont);
+            timeTb.FontSize(11.5);
+            timeTb.Foreground(secondaryTextBrush);
+
+            TextBlock sep1;
+            sep1.Text(L"·");
+            sep1.FontSize(11.5);
+            sep1.Foreground(mutedTextBrush);
+
+            TextBlock durTb;
+            durTb.Text(mortalsc::Utf8ToWide(mortalsc::FormatLibraryDuration(entry.durationSeconds, entry.mediaInfoValid)));
+            durTb.FontFamily(monoFont);
+            durTb.FontSize(11.5);
+            durTb.Foreground(primaryTextBrush);
+
+            TextBlock sep2;
+            sep2.Text(L"·");
+            sep2.FontSize(11.5);
+            sep2.Foreground(mutedTextBrush);
+
+            TextBlock specTb;
+            specTb.Text(mortalsc::Utf8ToWide(mortalsc::FormatLibraryVideoSpec(entry)));
+            specTb.FontFamily(appFont);
+            specTb.FontSize(11.5);
+            specTb.Foreground(entry.mediaInfoValid ? secondaryTextBrush : amberBrush);
+            specTb.TextTrimming(TextTrimming::CharacterEllipsis);
+
+            TextBlock sep3;
+            sep3.Text(L"·");
+            sep3.FontSize(11.5);
+            sep3.Foreground(mutedTextBrush);
+
+            TextBlock sizeTb;
+            sizeTb.Text(FormatFileSize(entry.fileSizeBytes));
+            sizeTb.FontFamily(monoFont);
+            sizeTb.FontSize(11.5);
+            sizeTb.Foreground(secondaryTextBrush);
+
+            metaRow.Children().Append(timeTb);
+            metaRow.Children().Append(sep1);
+            metaRow.Children().Append(durTb);
+            metaRow.Children().Append(sep2);
+            metaRow.Children().Append(specTb);
+            metaRow.Children().Append(sep3);
+            metaRow.Children().Append(sizeTb);
+
+            infoStack.Children().Append(titleRow);
+            infoStack.Children().Append(metaRow);
+            Grid::SetColumn(infoStack, 1);
+
+            // Trailing action buttons
+            StackPanel actions;
+            actions.Orientation(Orientation::Horizontal);
+            actions.Spacing(6);
+            actions.VerticalAlignment(VerticalAlignment::Center);
+
+            Button openBtn;
+            if (primaryBtnStyle) openBtn.Style(primaryBtnStyle);
+            openBtn.Padding(Thickness{ 12, 6, 12, 6 });
+            openBtn.FontSize(12);
+            openBtn.Content(box_value(L"预览 / 剪辑"));
+            openBtn.IsEnabled(entry.mediaInfoValid);
+            if (!entry.mediaInfoValid)
+            {
+                ToolTipService::SetToolTip(openBtn, box_value(L"该视频媒体信息不可用，无法预览或剪辑"));
+            }
+            openBtn.Click([this, entry](IInspectable const&, RoutedEventArgs const&)
+            {
+                OpenLibraryEntryInCompleteView(entry);
+            });
+
+            Button revealBtn;
+            if (secondaryBtnStyle) revealBtn.Style(secondaryBtnStyle);
+            revealBtn.Padding(Thickness{ 10, 6, 10, 6 });
+            revealBtn.FontSize(12);
+            revealBtn.Content(box_value(L"打开位置"));
+            ToolTipService::SetToolTip(revealBtn, box_value(L"在资源管理器中定位此视频文件"));
+            revealBtn.Click([filePath = entry.filePath](IInspectable const&, RoutedEventArgs const&)
+            {
+                mortalsc::ui::RevealFileInExplorer(mortalsc::Utf8ToWide(filePath));
+            });
+
+            Button deleteBtn;
+            if (dangerBtnStyle) deleteBtn.Style(dangerBtnStyle);
+            deleteBtn.Padding(Thickness{ 10, 6, 10, 6 });
+            deleteBtn.FontSize(12);
+            deleteBtn.Content(box_value(L"移至回收站"));
+            ToolTipService::SetToolTip(deleteBtn, box_value(L"将视频及关联的 .markers.json 移至回收站"));
+            deleteBtn.Click([this, filePath = entry.filePath, fileName = entry.fileName](IInspectable const&, RoutedEventArgs const&)
+            {
+                ConfirmDeleteLibraryEntry(filePath, fileName);
+            });
+
+            actions.Children().Append(openBtn);
+            actions.Children().Append(revealBtn);
+            actions.Children().Append(deleteBtn);
+            Grid::SetColumn(actions, 2);
+
+            rowGrid.Children().Append(iconBox);
+            rowGrid.Children().Append(infoStack);
+            rowGrid.Children().Append(actions);
+            card.Child(rowGrid);
+            LibraryItemsPanel().Children().Append(card);
+        }
+    }
+
+    void MainWindow::OpenLibraryEntryInCompleteView(const mortalsc::RecordingLibraryEntry& entry)
+    {
+        if (entry.filePath.empty()) return;
+        PopulateCompleteViewFromFile(
+            entry.filePath,
+            CompleteSource::Library,
+            entry.durationSeconds,
+            entry.fileSizeBytes,
+            entry.videoWidth,
+            entry.videoHeight,
+            entry.fps,
+            entry.videoCodec);
+        SwitchView(ActiveView::Complete);
+    }
+
+    void MainWindow::ConfirmDeleteLibraryEntry(std::string mp4Path, std::string fileName)
+    {
+        if (mp4Path.empty()) return;
+
+        auto doConfirm = [this, mp4Path = std::move(mp4Path), fileName = std::move(fileName)]() -> fire_and_forget
+        {
+            ContentDialog dlg;
+            dlg.XamlRoot(RootGrid().XamlRoot());
+            dlg.RequestedTheme(RootGrid().RequestedTheme());
+            dlg.Title(box_value(L"移至回收站？"));
+            dlg.Content(box_value(
+                L"确定将「" + mortalsc::Utf8ToWide(fileName) +
+                L"」移至系统回收站吗？若包含关联的 .markers.json 标记文件也将一并移入回收站。"));
+            dlg.PrimaryButtonText(L"移至回收站");
+            dlg.CloseButtonText(L"取消");
+            dlg.DefaultButton(ContentDialogButton::Close);
+
+            auto res = co_await dlg.ShowAsync();
+            if (res == ContentDialogResult::Primary)
+            {
+                if (mortalsc::AreSameFilePath(m_lastCompletedMp4Path, mp4Path))
+                {
+                    CancelAndJoinClipExport();
+                    ReleasePreviewMedia();
+                    m_lastCompletedMp4Path.clear();
+                    m_lastCompletedMarkersPath.clear();
+                }
+
+                const auto targets = mortalsc::CollectRecordingDeleteTargets(mp4Path);
+                bool ok = false;
+                if (!targets.empty())
+                {
+                    ok = mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(targets[0]));
+                    for (size_t i = 1; i < targets.size(); ++i)
+                    {
+                        mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(targets[i]));
+                    }
+                }
+
+                if (ok)
+                {
+                    m_libraryDirty = true;
+                    StartLibraryScan(true);
+                }
+                else
+                {
+                    ShowLibraryWarningBanner(L"删除文件失败，文件可能正被其他程序占用：" + mortalsc::Utf8ToWide(fileName));
+                }
+            }
+        };
+        doConfirm();
     }
 
     // ==================== Automation Smoke Modes ====================
@@ -2622,5 +3331,100 @@ namespace winrt::MortalSC::implementation
             m_smokeStopTimer.Start();
         });
         m_smokeTimer.Start();
+    }
+
+    void MainWindow::StartSmokeLibraryMode(const std::wstring& cmdLine)
+    {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        m_smokeLibraryLogPath = std::filesystem::path(exePath).parent_path() / L"mortalsc_smoke_library.log";
+
+        std::wstring argW = ExtractCommandLineOptionValue(cmdLine, L"--smoke-library");
+        std::string targetDir = m_config.recordingDir;
+        if (!argW.empty())
+        {
+            std::filesystem::path p(argW);
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(p, ec) && !ec)
+            {
+                p = p.parent_path();
+            }
+            targetDir = mortalsc::PathToUtf8(p);
+        }
+        m_libraryOverrideDir = targetDir;
+
+        {
+            std::ofstream log(m_smokeLibraryLogPath, std::ios::trunc);
+            log << "SMOKE_LIBRARY_START dir=" << m_libraryOverrideDir << "\n";
+        }
+
+        m_smokeTimer = DispatcherQueue().CreateTimer();
+        m_smokeTimer.Interval(std::chrono::milliseconds(400));
+        m_smokeTimer.IsRepeating(false);
+        m_smokeTimer.Tick([this](auto&&, auto&&)
+        {
+            SwitchView(ActiveView::Library);
+        });
+        m_smokeTimer.Start();
+    }
+
+    void MainWindow::CompleteSmokeLibraryVerification()
+    {
+        size_t validCount = 0;
+        size_t invalidCount = 0;
+        size_t totalMarkers = 0;
+        const mortalsc::RecordingLibraryEntry* entryToOpen = nullptr;
+
+        {
+            std::ofstream log(m_smokeLibraryLogPath, std::ios::app);
+            for (const auto& e : m_libraryEntries)
+            {
+                if (e.mediaInfoValid)
+                {
+                    ++validCount;
+                    if (!entryToOpen || (entryToOpen->markerCount == 0 && e.markerCount > 0))
+                    {
+                        entryToOpen = &e;
+                    }
+                }
+                else
+                {
+                    ++invalidCount;
+                }
+                totalMarkers += e.markerCount;
+                log << "SMOKE_LIBRARY_ENTRY name=" << e.fileName
+                    << " valid=" << (e.mediaInfoValid ? "true" : "false")
+                    << " markers=" << e.markerCount
+                    << " spec=" << mortalsc::FormatLibraryVideoSpec(e) << "\n";
+            }
+            log << "SMOKE_LIBRARY_SCANNED count=" << m_libraryEntries.size()
+                << " valid=" << validCount
+                << " invalid=" << invalidCount
+                << " total_markers=" << totalMarkers << "\n";
+        }
+
+        if (entryToOpen != nullptr)
+        {
+            OpenLibraryEntryInCompleteView(*entryToOpen);
+            std::ofstream log(m_smokeLibraryLogPath, std::ios::app);
+            log << "SMOKE_LIBRARY_OPENED file=" << m_lastCompletedMp4Path
+                << " view=" << (m_activeView == ActiveView::Complete ? "Complete" : "Other")
+                << " duration=" << std::fixed << std::setprecision(2) << m_clipSourceDurationSec
+                << " markers=" << m_completedMarkers.size()
+                << " clip_start=" << m_clipStartSec
+                << " clip_end=" << m_clipEndSec << "\n";
+        }
+
+        m_smokeExitTimer = DispatcherQueue().CreateTimer();
+        m_smokeExitTimer.Interval(std::chrono::milliseconds(450));
+        m_smokeExitTimer.IsRepeating(false);
+        m_smokeExitTimer.Tick([this](auto&&, auto&&)
+        {
+            std::ofstream log(m_smokeLibraryLogPath, std::ios::app);
+            log << "SMOKE_LIBRARY_DONE\n";
+            m_allowTrueClose = true;
+            Close();
+        });
+        m_smokeExitTimer.Start();
     }
 }

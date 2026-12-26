@@ -11,9 +11,12 @@
 #include "mortalsc/device_enumerator.h"
 #include "mortalsc/markers.h"
 #include "mortalsc/recorder.h"
+#include "mortalsc/recording_library.h"
 #include "mortalsc/types.h"
 
 #include <atomic>
+#include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <thread>
@@ -28,9 +31,16 @@ namespace winrt::MortalSC::implementation
 
         // Header & Navigation
         void ThemeToggleButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void NavLibraryButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void NavSettingsButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void BackToStudioButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompleteBackButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void DismissWarningButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void DismissLibraryWarningButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+
+        // Library View Actions
+        void LibraryRefreshButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void LibraryOpenFolderButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
 
         // Source Mode & Refresh
         void ModeScreenCard_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -117,7 +127,8 @@ namespace winrt::MortalSC::implementation
         void OpenClipExportedFolderButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
 
     private:
-        enum class ActiveView { Studio, Settings, Complete };
+        enum class ActiveView { Studio, Library, Settings, Complete };
+        enum class CompleteSource { Recording, Library };
 
         void ConfigureWindowChrome();
         void ApplyTheme(const std::string& themeKey);
@@ -139,7 +150,15 @@ namespace winrt::MortalSC::implementation
         void UpdateHeaderStatus(mortalsc::RecorderState state, const std::wstring& customText = L"");
 
         void ShowWarningBanner(const std::wstring& message);
+        void ShowLibraryWarningBanner(const std::wstring& message);
         winrt::Windows::Foundation::IAsyncAction ShowMessageDialogAsync(std::wstring title, std::wstring message);
+
+        // Recording library workflow
+        void StartLibraryScan(bool force = false);
+        void CancelAndJoinLibraryScan();
+        void RebuildLibraryListUi();
+        void OpenLibraryEntryInCompleteView(const mortalsc::RecordingLibraryEntry& entry);
+        void ConfirmDeleteLibraryEntry(std::string mp4Path, std::string fileName);
 
         // Recording lifecycle
         void BeginRecordingWorkflow();
@@ -148,10 +167,22 @@ namespace winrt::MortalSC::implementation
         void AddTimelineMarker();
         void StopRecordingWorkflow(bool exitAfterStop = false);
         void PopulateCompleteView(const mortalsc::RecordingResult& result, size_t markerCount, const std::string& markersPath);
+        void PopulateCompleteViewFromFile(
+            const std::string& mp4Path,
+            CompleteSource source,
+            double fallbackDurationSec = 0.0,
+            uint64_t fallbackSizeBytes = 0,
+            uint32_t fallbackWidth = 0,
+            uint32_t fallbackHeight = 0,
+            double fallbackFps = 0.0,
+            const std::string& fallbackCodec = {});
         void ReleasePreviewMedia();
 
         // Lightweight clip trimming helpers
-        void InitializeClipEditorState(const std::string& mp4Path, double fallbackDurationSec);
+        void InitializeClipEditorState(
+            const std::string& mp4Path,
+            double fallbackDurationSec,
+            const mortalsc::MediaProbeInfo* existingProbe = nullptr);
         void RebuildClipMarkersListUi();
         void UpdateClipRangeUi();
         void SetClipControlsEnabled(bool enabled);
@@ -163,11 +194,16 @@ namespace winrt::MortalSC::implementation
         void ShowAndActivateMainWindow();
         void HideMainWindowToTray();
         void RequestApplicationExit();
+        void HandleSystemEndSession();
         winrt::Windows::Foundation::IAsyncAction ConfirmExitWhileRecordingAsync();
 
         // Automation smoke modes
         void StartSmokeTestMode(const std::wstring& cmdLine);
         void StartSmokeRecordMode(const std::wstring& cmdLine);
+        void StartSmokeLibraryMode(const std::wstring& cmdLine);
+        void CompleteSmokeLibraryVerification();
+
+        static LRESULT CALLBACK WindowSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR subclassId, DWORD_PTR refData);
 
         HWND m_hwnd{ nullptr };
         HICON m_windowIconBig{ nullptr };
@@ -176,8 +212,10 @@ namespace winrt::MortalSC::implementation
         bool m_allowTrueClose{ false };
         bool m_smokeMode{ false };
         bool m_smokeRecordMode{ false };
+        bool m_smokeLibraryMode{ false };
         bool m_stoppingInProgress{ false };
         ActiveView m_activeView{ ActiveView::Studio };
+        CompleteSource m_completeSource{ CompleteSource::Recording };
 
         mortalsc::AppConfig m_config{};
         mortalsc::CaptureMode m_captureMode{ mortalsc::CaptureMode::Screen };
@@ -197,6 +235,18 @@ namespace winrt::MortalSC::implementation
         std::string m_lastCompletedMarkersPath;
         std::string m_lastExportedMp4Path;
         std::string m_lastClipExportedMp4Path;
+        std::thread m_stopRecordThread;
+
+        // Recording library state
+        std::string m_libraryOverrideDir;
+        std::filesystem::path m_smokeLibraryLogPath;
+        std::vector<mortalsc::RecordingLibraryEntry> m_libraryEntries;
+        uint64_t m_libraryTotalBytes{ 0 };
+        bool m_libraryScanInProgress{ false };
+        bool m_libraryDirty{ true };
+        std::atomic<uint64_t> m_libraryScanGeneration{ 0 };
+        std::atomic<bool> m_libraryScanCancel{ false };
+        std::thread m_libraryScanThread;
 
         // Lightweight clip trimming state
         double m_clipSourceDurationSec{ 0.0 };
@@ -204,8 +254,10 @@ namespace winrt::MortalSC::implementation
         double m_clipEndSec{ 0.0 };
         bool m_suppressClipEvents{ true };
         bool m_clipExportInProgress{ false };
+        std::atomic<uint64_t> m_clipExportGeneration{ 0 };
         std::atomic<bool> m_clipExportCancel{ false };
         std::atomic<bool> m_windowClosing{ false };
+        std::atomic<bool> m_endSessionHandled{ false };
         std::thread m_clipExportThread;
         std::vector<mortalsc::RecordingMarker> m_completedMarkers;
 

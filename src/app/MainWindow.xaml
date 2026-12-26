@@ -22,7 +22,7 @@
             <!-- Draggable title bar zone -->
             <Grid x:Name="AppTitleBar"
                   Background="Transparent"
-                  Margin="0,0,260,0"
+                  Margin="0,0,348,0"
                   Padding="16,0,0,0">
                 <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                     <!-- Custom geometric MortalSC brand emblem (no external images) -->
@@ -79,6 +79,18 @@
                         HorizontalAlignment="Right"
                         VerticalAlignment="Center"
                         Margin="0,0,144,0">
+                <Button x:Name="NavLibraryButton"
+                        Style="{StaticResource GhostButtonStyle}"
+                        Click="NavLibraryButton_Click"
+                        ToolTipService.ToolTip="浏览已录制的视频库">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon x:Name="NavLibraryIcon"
+                                  FontFamily="{StaticResource IconFontFamily}"
+                                  Glyph="&#xE8F1;"
+                                  FontSize="13" />
+                        <TextBlock x:Name="NavLibraryLabel" Text="录制库" FontSize="12" />
+                    </StackPanel>
+                </Button>
                 <Button x:Name="ThemeToggleButton"
                         Style="{StaticResource GhostButtonStyle}"
                         Click="ThemeToggleButton_Click"
@@ -1031,7 +1043,179 @@
             </StackPanel>
         </ScrollViewer>
 
-        <!-- ==================== VIEW 3: RECORDING COMPLETE (录制完成) ==================== -->
+        <!-- ==================== VIEW 3: RECORDING LIBRARY (录制库) ==================== -->
+        <ScrollViewer x:Name="LibraryView"
+                      Grid.Row="1"
+                      Visibility="Collapsed"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Padding="22,16,22,22" Spacing="14" MaxWidth="960">
+                <!-- Header -->
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" Spacing="9">
+                            <FontIcon FontFamily="{StaticResource IconFontFamily}"
+                                      Glyph="&#xE8F1;"
+                                      FontSize="18"
+                                      Foreground="{ThemeResource AccentPrimaryBrush}"
+                                      VerticalAlignment="Center" />
+                            <TextBlock Text="录制库"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="20"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource TextPrimaryBrush}" />
+                        </StackPanel>
+                        <TextBlock x:Name="LibrarySummaryText"
+                                   Text="正在准备录制列表..."
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="12"
+                                   Foreground="{ThemeResource TextSecondaryBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <Button x:Name="LibraryRefreshButton"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Click="LibraryRefreshButton_Click"
+                                ToolTipService.ToolTip="重新扫描录制目录">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72C;" FontSize="12.5" />
+                                <TextBlock Text="刷新" />
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="LibraryOpenFolderButton"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Click="LibraryOpenFolderButton_Click"
+                                ToolTipService.ToolTip="在资源管理器中打开录制目录">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE8B7;" FontSize="12.5" />
+                                <TextBlock Text="打开录制文件夹" />
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="LibraryBackToStudioButton"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Click="BackToStudioButton_Click">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72B;" FontSize="12" />
+                                <TextBlock Text="返回录制台" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+
+                <!-- Library Warning Banner -->
+                <Border x:Name="LibraryWarningBanner"
+                        Visibility="Collapsed"
+                        Background="{ThemeResource WarningBannerBgBrush}"
+                        BorderBrush="{ThemeResource WarningBannerBorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="14,10">
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon Grid.Column="0"
+                                  FontFamily="{StaticResource IconFontFamily}"
+                                  Glyph="&#xE7BA;"
+                                  FontSize="14"
+                                  Foreground="{ThemeResource PausedAmberBrush}"
+                                  VerticalAlignment="Center" />
+                        <TextBlock x:Name="LibraryWarningBannerText"
+                                   Grid.Column="1"
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="12.5"
+                                   Foreground="{ThemeResource TextPrimaryBrush}"
+                                   TextWrapping="Wrap"
+                                   VerticalAlignment="Center" />
+                        <Button Grid.Column="2"
+                                Style="{StaticResource GhostButtonStyle}"
+                                Padding="6,2"
+                                Click="DismissLibraryWarningButton_Click">
+                            <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE711;" FontSize="11" />
+                        </Button>
+                    </Grid>
+                </Border>
+
+                <!-- Loading Panel -->
+                <Border x:Name="LibraryLoadingPanel"
+                        Visibility="Collapsed"
+                        Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="24,28">
+                    <StackPanel Orientation="Horizontal" Spacing="12" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <ProgressRing IsActive="True"
+                                      Width="22" Height="22"
+                                      Foreground="{ThemeResource AccentPrimaryBrush}" />
+                        <TextBlock Text="正在扫描录制目录并读取媒体信息..."
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="13"
+                                   Foreground="{ThemeResource TextSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Empty State Panel -->
+                <Border x:Name="LibraryEmptyPanel"
+                        Visibility="Collapsed"
+                        Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="28,34">
+                    <StackPanel Spacing="12" HorizontalAlignment="Center" MaxWidth="420">
+                        <Border Width="52" Height="52" CornerRadius="14"
+                                Background="{ThemeResource AccentSubtleBrush}"
+                                BorderBrush="{ThemeResource AccentBorderBrush}"
+                                BorderThickness="1"
+                                HorizontalAlignment="Center">
+                            <FontIcon FontFamily="{StaticResource IconFontFamily}"
+                                      Glyph="&#xE8F1;"
+                                      FontSize="22"
+                                      Foreground="{ThemeResource AccentPrimaryBrush}"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                        </Border>
+                        <TextBlock Text="录制库暂无视频"
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="16"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource TextPrimaryBrush}"
+                                   HorizontalAlignment="Center" />
+                        <TextBlock Text="当前录制目录中还没有 MP4 文件。您可以立即开始一段新录制，或在设置中更换录制保存目录。"
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="12.5"
+                                   Foreground="{ThemeResource TextSecondaryBrush}"
+                                   TextWrapping="Wrap"
+                                   TextAlignment="Center" />
+                        <Button Style="{StaticResource PrimaryAccentButtonStyle}"
+                                HorizontalAlignment="Center"
+                                Margin="0,4,0,0"
+                                Padding="18,9"
+                                Click="StartNewRecordingButton_Click">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE7C8;" FontSize="13" />
+                                <TextBlock Text="开始新录制" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </Border>
+
+                <!-- Entries List -->
+                <StackPanel x:Name="LibraryItemsPanel"
+                            Visibility="Collapsed"
+                            Spacing="10" />
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- ==================== VIEW 4: RECORDING COMPLETE / PREVIEW & CLIP ==================== -->
         <ScrollViewer x:Name="CompleteView"
                       Grid.Row="1"
                       Visibility="Collapsed"
@@ -1053,7 +1237,8 @@
                                       VerticalAlignment="Center" />
                         </Border>
                         <StackPanel Spacing="2">
-                            <TextBlock Text="录制完成"
+                            <TextBlock x:Name="CompleteHeaderTitleText"
+                                       Text="录制完成"
                                        FontFamily="{StaticResource AppFontFamily}"
                                        FontSize="19"
                                        FontWeight="SemiBold"
@@ -1069,10 +1254,10 @@
                             Style="{StaticResource SecondaryButtonStyle}"
                             HorizontalAlignment="Right"
                             VerticalAlignment="Center"
-                            Click="StartNewRecordingButton_Click">
+                            Click="CompleteBackButton_Click">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72B;" FontSize="12" />
-                            <TextBlock Text="返回录制台" />
+                            <TextBlock x:Name="CompleteBackButtonLabel" Text="返回录制台" />
                         </StackPanel>
                     </Button>
                 </Grid>
