@@ -1341,6 +1341,46 @@ void TestSelectionGeometryPureLogic() {
     EXPECT_EQ(dragEdgeAspect.y + dragEdgeAspect.height / 2, 380);
     EXPECT_TRUE(dragEdgeAspect.width * 9 == dragEdgeAspect.height * 16);
 
+    // Multi-monitor work-area union: single monitor keeps taskbar avoidance,
+    // while cross-monitor selections span all intersecting work areas.
+    const std::vector<RegionRect> dualWork = {
+        RegionRect{0, 0, 1920, 1040},
+        RegionRect{1920, 0, 1920, 1040}
+    };
+    const RegionRect virtBounds{0, 0, 3840, 1080};
+    const RegionRect singleSel{100, 100, 480, 270};
+    const RegionRect singleBounds = UnionIntersectingWorkAreas(singleSel, dualWork, virtBounds);
+    EXPECT_EQ(singleBounds.x, 0);
+    EXPECT_EQ(singleBounds.y, 0);
+    EXPECT_EQ(singleBounds.width, 1920);
+    EXPECT_EQ(singleBounds.height, 1040);
+    const RegionRect crossSel{1700, 100, 500, 300};
+    const RegionRect crossBounds = UnionIntersectingWorkAreas(crossSel, dualWork, virtBounds);
+    EXPECT_EQ(crossBounds.x, 0);
+    EXPECT_EQ(crossBounds.y, 0);
+    EXPECT_EQ(crossBounds.width, 3840);
+    EXPECT_EQ(crossBounds.height, 1040);
+    const RegionRect crossFit = FitSelectionToAspect(
+        crossSel, SelectionAspectRatio::Ratio16x9, crossBounds);
+    EXPECT_EQ(crossFit.x, 1710);
+    EXPECT_EQ(crossFit.width, 480);
+    EXPECT_EQ(crossFit.height, 270);
+    EXPECT_TRUE(crossFit.width * 9 == crossFit.height * 16);
+    const RegionRect crossMovedLeft = MoveSelection(crossSel, -5000, 0, crossBounds);
+    EXPECT_EQ(crossMovedLeft.x, 0);
+    EXPECT_TRUE(crossMovedLeft.x < 1920);
+    const RegionRect fallbackEmpty = UnionIntersectingWorkAreas(RegionRect{0, 0, 0, 0}, dualWork, virtBounds);
+    EXPECT_EQ(fallbackEmpty.width, virtBounds.width);
+    EXPECT_EQ(fallbackEmpty.height, virtBounds.height);
+    const RegionRect fallbackNone = UnionIntersectingWorkAreas(
+        RegionRect{5000, 5000, 100, 100}, dualWork, virtBounds);
+    EXPECT_EQ(fallbackNone.width, virtBounds.width);
+    const RegionRect clampedWorkAreas = UnionIntersectingWorkAreas(
+        RegionRect{1800, 150, 400, 300},
+        {RegionRect{0, 0, 1920, 1040}, RegionRect{1920, 0, 1920, 1200}},
+        virtBounds);
+    EXPECT_EQ(clampedWorkAreas.height, 1080);
+
     // Hit testing for all 8 handles, interior move, and outside.
     EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 100, 100)), static_cast<int>(SelectionHandle::TopLeft));
     EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 500, 100)), static_cast<int>(SelectionHandle::TopRight));
@@ -1554,6 +1594,55 @@ void TestCameraTiersPureLogic() {
     EXPECT_TRUE(!selEmpty.found);
     EXPECT_EQ(static_cast<int>(selEmpty.requestedTier), static_cast<int>(CameraResolutionTier::P1080));
     EXPECT_EQ(static_cast<int>(selEmpty.actualTier), static_cast<int>(CameraResolutionTier::P1080));
+
+    // Non-standard resolutions must not be listed or claimed as an exact standard tier.
+    const std::vector<CameraFormatCandidate> nonStandard = {
+        {1600, 1200, 30.0, 0, 0},
+        {1600, 900, 30.0, 0, 0},
+        {1280, 800, 30.0, 0, 0},
+        {1920, 1080, 0.0, 0, 0},
+    };
+    EXPECT_TRUE(ListSupportedCameraTiers(nonStandard).empty());
+
+    const std::vector<CameraFormatCandidate> nonStandardPlusExact = {
+        {1600, 1200, 30.0, 0, 0},
+        {1280, 720, 30.0, 0, 0},
+    };
+    const auto supportedFallback = ListSupportedCameraTiers(nonStandardPlusExact);
+    EXPECT_EQ(supportedFallback.size(), 1u);
+    EXPECT_EQ(static_cast<int>(supportedFallback[0]), static_cast<int>(CameraResolutionTier::P720));
+
+    const auto selNonStandardAlone =
+        SelectCameraFormatForTier(nonStandard, CameraResolutionTier::P1080, 30.0);
+    EXPECT_TRUE(selNonStandardAlone.found);
+    EXPECT_EQ(selNonStandardAlone.format.width, 1600u);
+    EXPECT_EQ(selNonStandardAlone.format.height, 1200u);
+    EXPECT_TRUE(!selNonStandardAlone.exactTierMatch);
+    EXPECT_TRUE(selNonStandardAlone.usedFallback);
+
+    const auto selPrefersExactFallback =
+        SelectCameraFormatForTier(nonStandardPlusExact, CameraResolutionTier::P1080, 30.0);
+    EXPECT_TRUE(selPrefersExactFallback.found);
+    EXPECT_EQ(static_cast<int>(selPrefersExactFallback.actualTier),
+              static_cast<int>(CameraResolutionTier::P720));
+    EXPECT_EQ(selPrefersExactFallback.format.width, 1280u);
+    EXPECT_EQ(selPrefersExactFallback.format.height, 720u);
+    EXPECT_TRUE(selPrefersExactFallback.usedFallback);
+    EXPECT_TRUE(!selPrefersExactFallback.exactTierMatch);
+
+    // Fallback warning always shows actual resolution and never mislabels non-exact formats.
+    const std::string nonExactWarning = FormatCameraTierFallbackWarning(
+        CameraResolutionTier::P1080, CameraResolutionTier::P1080, 1600, 1200, false);
+    EXPECT_TRUE(nonExactWarning.find("1600x1200") != std::string::npos);
+    EXPECT_TRUE(nonExactWarning.find("native 1080p") == std::string::npos);
+    const std::string nonExactPipWarning = FormatCameraTierFallbackWarning(
+        CameraResolutionTier::P1080, CameraResolutionTier::P1080, 1600, 1200, true);
+    EXPECT_TRUE(nonExactPipWarning.find("for PiP") != std::string::npos);
+    EXPECT_TRUE(nonExactPipWarning.find("1600x1200") != std::string::npos);
+    EXPECT_TRUE(nonExactPipWarning.find("native 1080p") == std::string::npos);
+    const std::string exactWarning = FormatCameraTierFallbackWarning(
+        CameraResolutionTier::P2160, CameraResolutionTier::P720, 1280, 720, false);
+    EXPECT_TRUE(exactWarning.find("native 720p (1280x720)") != std::string::npos);
 }
 
 void TestV040ConfigValidationAndAppConfig() {

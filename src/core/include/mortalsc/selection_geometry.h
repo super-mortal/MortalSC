@@ -3,6 +3,7 @@
 #include "mortalsc/types.h"
 
 #include <cstdint>
+#include <vector>
 
 namespace mortalsc {
 
@@ -51,6 +52,15 @@ RegionRect NudgeSelection(
     int32_t dx,
     int32_t dy,
     const RegionRect& bounds) noexcept;
+
+// Computes effective bounds for resizing/moving an existing selection from monitor
+// work areas that intersect it (union bounding box, clamped to fallbackBounds).
+// Single-monitor selections keep that monitor's work area (taskbar excluded), while
+// cross-monitor selections span all intersecting work areas instead of only the center monitor.
+RegionRect UnionIntersectingWorkAreas(
+    const RegionRect& selection,
+    const std::vector<RegionRect>& monitorWorkAreas,
+    const RegionRect& fallbackBounds) noexcept;
 
 // Drags one of the 8 resize handles (or Move) by pointer delta (dx, dy) relative to drag start.
 // Respects aspect ratio lock, monitor/work-area bounds, minimum size and even width/height alignment.

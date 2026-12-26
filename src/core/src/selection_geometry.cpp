@@ -319,6 +319,64 @@ RegionRect NudgeSelection(
     return MoveSelection(current, dx, dy, bounds);
 }
 
+RegionRect UnionIntersectingWorkAreas(
+    const RegionRect& selection,
+    const std::vector<RegionRect>& monitorWorkAreas,
+    const RegionRect& fallbackBounds) noexcept
+{
+    if (selection.width <= 0 || selection.height <= 0) {
+        return fallbackBounds;
+    }
+    const int32_t selLeft = selection.x;
+    const int32_t selTop = selection.y;
+    const int32_t selRight = selection.x + selection.width;
+    const int32_t selBottom = selection.y + selection.height;
+
+    bool any = false;
+    int32_t left = 0;
+    int32_t top = 0;
+    int32_t right = 0;
+    int32_t bottom = 0;
+    for (const auto& area : monitorWorkAreas) {
+        if (area.width <= 0 || area.height <= 0) {
+            continue;
+        }
+        const int32_t areaLeft = area.x;
+        const int32_t areaTop = area.y;
+        const int32_t areaRight = area.x + area.width;
+        const int32_t areaBottom = area.y + area.height;
+        if (selRight <= areaLeft || selLeft >= areaRight ||
+            selBottom <= areaTop || selTop >= areaBottom) {
+            continue;
+        }
+        if (!any) {
+            left = areaLeft;
+            top = areaTop;
+            right = areaRight;
+            bottom = areaBottom;
+            any = true;
+        } else {
+            left = std::min(left, areaLeft);
+            top = std::min(top, areaTop);
+            right = std::max(right, areaRight);
+            bottom = std::max(bottom, areaBottom);
+        }
+    }
+    if (!any) {
+        return fallbackBounds;
+    }
+    if (fallbackBounds.width > 0 && fallbackBounds.height > 0) {
+        left = std::max(left, fallbackBounds.x);
+        top = std::max(top, fallbackBounds.y);
+        right = std::min(right, fallbackBounds.x + fallbackBounds.width);
+        bottom = std::min(bottom, fallbackBounds.y + fallbackBounds.height);
+    }
+    if (right - left < 2 || bottom - top < 2) {
+        return fallbackBounds;
+    }
+    return RegionRect{left, top, right - left, bottom - top};
+}
+
 RegionRect DragSelectionHandle(
     const RegionRect& original,
     SelectionHandle handle,

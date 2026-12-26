@@ -166,9 +166,15 @@ std::vector<CameraResolutionTier> ListSupportedCameraTiers(const std::vector<Cam
         if (!IsEligibleTierResolution(candidate.width, candidate.height) || candidate.fps <= 0.0) {
             continue;
         }
-        const uint32_t shortSide = std::min(candidate.width, candidate.height);
-        const int32_t idx = std::clamp(TierFromShortSide(shortSide), 0, 3);
-        supported[idx] = true;
+        // Only list a tier when the native format actually matches that tier's
+        // standard resolution (allowing minor sensor rounding tolerance). Non-standard
+        // formats such as 1600x1200 must not masquerade as 1080p.
+        for (int i = 0; i < 4; ++i) {
+            const auto tier = static_cast<CameraResolutionTier>(i);
+            if (IsExactTierResolution(tier, candidate.width, candidate.height)) {
+                supported[i] = true;
+            }
+        }
     }
     std::vector<CameraResolutionTier> tiers;
     for (int i = 0; i < 4; ++i) {
@@ -214,8 +220,16 @@ CameraFormatSelection SelectCameraFormatForTier(
         if (!IsEligibleTierResolution(candidate.width, candidate.height)) {
             continue;
         }
-        const uint32_t shortSide = std::min(candidate.width, candidate.height);
-        const int32_t idx = std::clamp(TierFromShortSide(shortSide), 0, 3);
+        int32_t idx = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (IsExactTierResolution(static_cast<CameraResolutionTier>(i), candidate.width, candidate.height)) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) {
+            continue; // Non-standard native format; kept only as bestOverall fallback.
+        }
         const CameraResolutionTier candidateTier = static_cast<CameraResolutionTier>(idx);
         if (!tierBestFound[idx] || CandidateBetter(candidate, tierBest[idx], candidateTier, fpsTarget)) {
             tierBest[idx] = candidate;
@@ -262,6 +276,28 @@ CameraFormatSelection SelectCameraFormatForTier(
         result.usedFallback = true;
     }
     return result;
+}
+
+std::string FormatCameraTierFallbackWarning(
+    CameraResolutionTier requestedTier,
+    CameraResolutionTier actualTier,
+    uint32_t width,
+    uint32_t height,
+    bool pictureInPicture)
+{
+    std::string message = "Requested camera resolution " + std::string(ToString(requestedTier)) +
+                          " is not available";
+    if (pictureInPicture) {
+        message += " for PiP";
+    }
+    if (IsExactTierResolution(actualTier, width, height)) {
+        message += "; using native " + std::string(ToString(actualTier)) + " (" +
+                   std::to_string(width) + "x" + std::to_string(height) + ").";
+    } else {
+        message += "; using native camera resolution " +
+                   std::to_string(width) + "x" + std::to_string(height) + ".";
+    }
+    return message;
 }
 
 } // namespace mortalsc

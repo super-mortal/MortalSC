@@ -1131,10 +1131,8 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
                 "摄像头未返回有效的画面尺寸，请检查设备是否被占用或断开。"));
         }
         if (cs.tierFallback) {
-            impl_->EmitWarning(
-                std::string("Requested camera resolution ") + ToString(config.cameraTier) +
-                " is not available; using native " + ToString(cs.actualTier) + " (" +
-                std::to_string(cs.width) + "x" + std::to_string(cs.height) + ").");
+            impl_->EmitWarning(FormatCameraTierFallbackWarning(
+                config.cameraTier, cs.actualTier, cs.width, cs.height, false));
         }
         const Dimensions outDims = ResolveOutputDimensions(
             cs.width, cs.height,
@@ -1211,10 +1209,8 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
             }
             const CameraCaptureStats cs = impl_->cameraCapture.GetStats();
             if (cs.tierFallback) {
-                impl_->EmitWarning(
-                    std::string("Requested camera resolution ") + ToString(config.cameraTier) +
-                    " is not available for PiP; using native " + ToString(cs.actualTier) + " (" +
-                    std::to_string(cs.width) + "x" + std::to_string(cs.height) + ").");
+                impl_->EmitWarning(FormatCameraTierFallbackWarning(
+                    config.cameraTier, cs.actualTier, cs.width, cs.height, true));
             }
             if (!impl_->SetupD2DCompositorLocked()) {
                 return failAndRollback(ErrorInfo::Make(

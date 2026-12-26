@@ -184,6 +184,9 @@ namespace winrt::MortalSC::implementation
         void BeginHotkeyCapture(mortalsc::HotkeyAction action);
         void CancelHotkeyCapture();
         void HandleHotkeyCaptureKey(WPARAM vk);
+        void HandleHotkeyCaptureBinding(mortalsc::HotkeyBinding binding);
+        void ResetHotkeysToDefaults();
+        void LogSmokeHotkeyExitCleanup();
         void HandleGlobalHotkey(int hotkeyId);
         void TriggerGlobalHotkeyAction(mortalsc::HotkeyAction action);
         bool IsMainWindowShown() const;
@@ -281,6 +284,7 @@ namespace winrt::MortalSC::implementation
         bool m_smokeMode{ false };
         bool m_smokeRecordMode{ false };
         bool m_smokeLibraryMode{ false };
+        bool m_smokeHotkeyExitCleanupLogged{ false };
         bool m_stoppingInProgress{ false };
         ActiveView m_activeView{ ActiveView::Studio };
         CompleteSource m_completeSource{ CompleteSource::Recording };

@@ -106,6 +106,7 @@ namespace winrt::MortalSC::implementation
         }
 
         constexpr int kHotkeyBaseId = 0x4D50;
+        constexpr int kHotkeyProbeId = 0x4D5F;
 
         const wchar_t* HotkeyActionLabel(mortalsc::HotkeyAction action)
         {
@@ -195,7 +196,12 @@ namespace winrt::MortalSC::implementation
             auto* self = reinterpret_cast<MainWindow*>(refData);
             if (self)
             {
-                self->HandleGlobalHotkey(static_cast<int>(wp));
+                // Ignore any stale queued WM_HOTKEY while capturing a new shortcut;
+                // hotkeys are unregistered on capture entry (and restored on exit).
+                if (self->m_hotkeyCaptureAction < 0)
+                {
+                    self->HandleGlobalHotkey(static_cast<int>(wp));
+                }
                 return 0;
             }
         }
@@ -437,6 +443,7 @@ namespace winrt::MortalSC::implementation
                 CancelActiveDialogForShutdown();
                 CancelHotkeyCapture();
                 UnregisterGlobalHotkeys();
+                LogSmokeHotkeyExitCleanup();
                 if (m_previewPosTimer) m_previewPosTimer.Stop();
                 if (m_cameraPreviewTimer) m_cameraPreviewTimer.Stop();
                 StopPreviewCameraCapture();
@@ -488,9 +495,11 @@ namespace winrt::MortalSC::implementation
     {
         m_windowClosing.store(true);
         CancelActiveDialogForShutdown();
+        CancelHotkeyCapture();
         if (m_previewPosTimer) m_previewPosTimer.Stop();
         if (m_cameraPreviewTimer) m_cameraPreviewTimer.Stop();
         UnregisterGlobalHotkeys();
+        LogSmokeHotkeyExitCleanup();
         StopPreviewCameraCapture();
         m_cameraPreview.Hide();
         CancelLibraryScan();
@@ -1348,6 +1357,9 @@ namespace winrt::MortalSC::implementation
     {
         UnregisterGlobalHotkeys();
         if (!m_hwnd) return;
+        // Never register OS hotkeys while a capture is active; capture entry
+        // suspends them and cancel/commit explicitly restores registration.
+        if (m_hotkeyCaptureAction >= 0) return;
         m_hotkeys = mortalsc::ResolveHotkeySettings(m_config);
 
         for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i)
@@ -1415,10 +1427,29 @@ namespace winrt::MortalSC::implementation
 
             std::wstring text;
             winrt::Windows::UI::Color color = ColorHelper::FromArgb(255, 156, 163, 178);
+            const bool capturing = m_hotkeyCaptureAction >= 0;
             if (static_cast<int>(idx) == m_hotkeyCaptureAction)
             {
                 text = L"请按下新的组合键…（Esc 取消）";
                 color = ColorHelper::FromArgb(255, 249, 115, 22);
+            }
+            else if (capturing)
+            {
+                if (hasConflict)
+                {
+                    text = std::wstring(L"冲突：与「") + HotkeyActionLabel(other) + L"」重复";
+                    color = ColorHelper::FromArgb(255, 239, 68, 68);
+                }
+                else if (m_hotkeyOsFailed[idx])
+                {
+                    text = L"注册失败：可能被其他程序占用";
+                    color = ColorHelper::FromArgb(255, 245, 158, 11);
+                }
+                else
+                {
+                    text = L"捕获中暂挂，结束后恢复";
+                    color = ColorHelper::FromArgb(255, 245, 158, 11);
+                }
             }
             else if (hasConflict && !m_hotkeyRegistered[idx])
             {
@@ -1458,18 +1489,26 @@ namespace winrt::MortalSC::implementation
             if (m_hotkeyRegistered[i]) ++registeredCount;
         }
         const bool anyConflict = !mortalsc::FindHotkeyConflicts(m_hotkeys).empty();
-        std::wstring summary = L"已注册 " + std::to_wstring(registeredCount) + L" / 4 个全局快捷键";
-        if (anyConflict)
+        std::wstring summary;
+        if (m_hotkeyCaptureAction >= 0)
         {
-            summary += L"；存在重复绑定冲突，请在下方更换组合键或点击「恢复默认」。";
-        }
-        else if (registeredCount < static_cast<int>(mortalsc::kHotkeyActionCount))
-        {
-            summary += L"；未注册的快捷键可能被其他程序占用，仍可使用悬浮录制条或界面按钮操作，也可在下方更换组合键。";
+            summary = L"正在捕获快捷键，原全局快捷键已暂时挂起；按 Esc 取消并恢复。";
         }
         else
         {
-            summary += L"；在任意应用（包括全屏程序）中均可触发。";
+            summary = L"已注册 " + std::to_wstring(registeredCount) + L" / 4 个全局快捷键";
+            if (anyConflict)
+            {
+                summary += L"；存在重复绑定冲突，请在下方更换组合键或点击「恢复默认」。";
+            }
+            else if (registeredCount < static_cast<int>(mortalsc::kHotkeyActionCount))
+            {
+                summary += L"；未注册的快捷键可能被其他程序占用，仍可使用悬浮录制条或界面按钮操作，也可在下方更换组合键。";
+            }
+            else
+            {
+                summary += L"；在任意应用（包括全屏程序）中均可触发。";
+            }
         }
         HotkeyRegistrationSummary().Text(summary);
 
@@ -1502,6 +1541,16 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::BeginHotkeyCapture(mortalsc::HotkeyAction action)
     {
+        if (m_windowClosing.load())
+        {
+            return;
+        }
+        // Suspend registered global hotkeys so pressing any current combination
+        // reaches WM_KEYDOWN/capture instead of firing its real action.
+        if (m_hotkeyCaptureAction < 0)
+        {
+            UnregisterGlobalHotkeys();
+        }
         m_hotkeyCaptureAction = static_cast<int>(action);
         m_hotkeyCaptureMessage.clear();
         UpdateHotkeyStatusUi();
@@ -1514,12 +1563,18 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::CancelHotkeyCapture()
     {
-        if (m_hotkeyCaptureAction < 0 && m_hotkeyCaptureMessage.empty())
+        const bool wasCapturing = m_hotkeyCaptureAction >= 0;
+        if (!wasCapturing && m_hotkeyCaptureMessage.empty())
         {
             return;
         }
         m_hotkeyCaptureAction = -1;
         m_hotkeyCaptureMessage.clear();
+        if (wasCapturing && !m_windowClosing.load())
+        {
+            // Restore previous persisted bindings and report any OS registration failures.
+            RegisterGlobalHotkeys();
+        }
         UpdateHotkeyStatusUi();
     }
 
@@ -1542,6 +1597,16 @@ namespace winrt::MortalSC::implementation
 
         const uint32_t mods = CurrentHotkeyModifiers();
         const mortalsc::HotkeyBinding binding{mods, static_cast<uint32_t>(vk)};
+        HandleHotkeyCaptureBinding(binding);
+    }
+
+    void MainWindow::HandleHotkeyCaptureBinding(mortalsc::HotkeyBinding binding)
+    {
+        const int idx = m_hotkeyCaptureAction;
+        if (idx < 0 || idx >= static_cast<int>(mortalsc::kHotkeyActionCount))
+        {
+            return;
+        }
         const std::string serialized = mortalsc::SerializeHotkey(binding);
         if (serialized.empty())
         {
@@ -1562,6 +1627,27 @@ namespace winrt::MortalSC::implementation
             return;
         }
 
+        // Probe OS registration before persisting: a chord occupied by another program
+        // must keep the previous binding intact and stay in capture for retry/cancel.
+        if (!m_hwnd)
+        {
+            m_hotkeyCaptureMessage = L"无法验证快捷键：主窗口当前不可用，请稍后重试。";
+            UpdateHotkeyStatusUi();
+            return;
+        }
+        if (!RegisterHotKey(m_hwnd, kHotkeyProbeId, binding.EffectiveModifiers(), binding.virtualKey))
+        {
+            const DWORD err = GetLastError();
+            m_hotkeyCaptureMessage = std::wstring(L"冲突：") + mortalsc::Utf8ToWide(serialized) +
+                L" 已被其他程序占用，请换一个组合键（Esc 取消）。";
+            mortalsc::LogWarn(
+                "Hotkey capture tentative RegisterHotKey failed for " + serialized +
+                " error=" + std::to_string(err));
+            UpdateHotkeyStatusUi();
+            return;
+        }
+        UnregisterHotKey(m_hwnd, kHotkeyProbeId);
+
         m_hotkeyCaptureAction = -1;
         m_hotkeyCaptureMessage.clear();
         m_hotkeys = candidate;
@@ -1571,8 +1657,44 @@ namespace winrt::MortalSC::implementation
         UpdateHotkeyStatusUi();
     }
 
+    void MainWindow::ResetHotkeysToDefaults()
+    {
+        m_hotkeyCaptureAction = -1;
+        m_hotkeyCaptureMessage.clear();
+        m_hotkeys = mortalsc::DefaultHotkeySettings();
+        mortalsc::ApplyHotkeySettingsToAppConfig(m_config, m_hotkeys);
+        PersistConfig();
+        RegisterGlobalHotkeys();
+        UpdateHotkeyStatusUi();
+    }
+
+    void MainWindow::LogSmokeHotkeyExitCleanup()
+    {
+        if (!m_smokeMode || m_smokeHotkeyExitCleanupLogged)
+        {
+            return;
+        }
+        m_smokeHotkeyExitCleanupLogged = true;
+        wchar_t smokeExePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, smokeExePath, MAX_PATH);
+        const auto smokeLogPath =
+            std::filesystem::path(smokeExePath).parent_path() / L"mortalsc_smoke.log";
+        int registeredAtExit = 0;
+        for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i)
+        {
+            if (m_hotkeyRegistered[i]) ++registeredAtExit;
+        }
+        std::ofstream log(smokeLogPath, std::ios::app);
+        log << "SMOKE_HOTKEY_EXIT_CLEANUP registered=" << registeredAtExit
+            << " capture_active=" << (m_hotkeyCaptureAction >= 0 ? "true" : "false") << "\n";
+    }
+
     void MainWindow::HandleGlobalHotkey(int hotkeyId)
     {
+        if (m_hotkeyCaptureAction >= 0 || m_windowClosing.load())
+        {
+            return;
+        }
         const int idx = hotkeyId - kHotkeyBaseId;
         if (idx < 0 || idx >= static_cast<int>(mortalsc::kHotkeyActionCount))
         {
@@ -1952,13 +2074,7 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::ResetHotkeysButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
-        m_hotkeyCaptureAction = -1;
-        m_hotkeyCaptureMessage.clear();
-        m_hotkeys = mortalsc::DefaultHotkeySettings();
-        mortalsc::ApplyHotkeySettingsToAppConfig(m_config, m_hotkeys);
-        PersistConfig();
-        RegisterGlobalHotkeys();
-        UpdateHotkeyStatusUi();
+        ResetHotkeysToDefaults();
     }
 
     void MainWindow::UpdateHeaderStatus(mortalsc::RecorderState state, const std::wstring& customText)
@@ -4866,6 +4982,190 @@ namespace winrt::MortalSC::implementation
                     winrt::unbox_value_or<winrt::hstring>(HotkeyStartStopButton().Content(), L"").c_str())
                 << "\n";
 
+            // v0.4.0 review-fix regression smoke: shortcut capture, conflict, occupied chord,
+            // remap, restore defaults, cancel and exit cleanup.
+            auto serializeAction = [](const mortalsc::HotkeySettings& settings, mortalsc::HotkeyAction action) {
+                return mortalsc::SerializeHotkey(settings[action]);
+            };
+            auto settingsEqual = [&](const mortalsc::HotkeySettings& a, const mortalsc::HotkeySettings& b) {
+                for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i) {
+                    const auto act = static_cast<mortalsc::HotkeyAction>(i);
+                    if (serializeAction(a, act) != serializeAction(b, act)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            auto countRegistered = [&]() {
+                int count = 0;
+                for (bool registered : m_hotkeyRegistered) {
+                    if (registered) ++count;
+                }
+                return count;
+            };
+            auto wasRestored = [&](const std::array<bool, mortalsc::kHotkeyActionCount>& beforeMask) {
+                for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i) {
+                    if (beforeMask[i] && !m_hotkeyRegistered[i]) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            const auto originalSettings = m_hotkeys;
+            const auto initialRegisteredMask = m_hotkeyRegistered;
+            const int startIdx = static_cast<int>(mortalsc::HotkeyAction::StartStopRecording);
+            const int pauseIdx = static_cast<int>(mortalsc::HotkeyAction::PauseResume);
+            const int markerIdx = static_cast<int>(mortalsc::HotkeyAction::AddMarker);
+            const int toggleIdx = static_cast<int>(mortalsc::HotkeyAction::ToggleMainWindow);
+
+            // P2: capture entry suspends all hotkeys and ignores stale WM_HOTKEY messages.
+            BeginHotkeyCapture(mortalsc::HotkeyAction::PauseResume);
+            const bool captureActive = (m_hotkeyCaptureAction == pauseIdx);
+            const bool captureSuspended = (countRegistered() == 0);
+            const bool savedStartRegistered = m_hotkeyRegistered[static_cast<size_t>(startIdx)];
+            m_hotkeyRegistered[static_cast<size_t>(startIdx)] = true;
+            const auto stateBeforeIgnoredHotkey = m_recorder.GetState();
+            HandleGlobalHotkey(kHotkeyBaseId + startIdx);
+            const bool wmHotkeyIgnored =
+                (m_recorder.GetState() == stateBeforeIgnoredHotkey) &&
+                !m_countdownOverlay.IsActive() &&
+                (m_recorder.GetState() == mortalsc::RecorderState::Idle);
+            m_hotkeyRegistered[static_cast<size_t>(startIdx)] = savedStartRegistered;
+            log << "SMOKE_HOTKEY_CAPTURE active=" << (captureActive ? "true" : "false")
+                << " suspended=" << (captureSuspended ? "true" : "false")
+                << " wm_hotkey_ignored=" << (wmHotkeyIgnored ? "true" : "false") << "\n";
+
+            // Pressing a currently registered combination while capturing must not fire its action.
+            int conflictIdx = -1;
+            for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i) {
+                if (static_cast<int>(i) != pauseIdx && initialRegisteredMask[i]) {
+                    conflictIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (conflictIdx < 0) {
+                for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i) {
+                    if (static_cast<int>(i) != pauseIdx) {
+                        conflictIdx = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+            const auto conflictAction = static_cast<mortalsc::HotkeyAction>(conflictIdx);
+            const auto conflictBinding = originalSettings[conflictAction];
+            HandleHotkeyCaptureBinding(conflictBinding);
+            const bool conflictHandled =
+                (m_hotkeyCaptureAction == pauseIdx) &&
+                (m_hotkeyCaptureMessage.find(L"冲突：") != std::wstring::npos) &&
+                settingsEqual(m_hotkeys, originalSettings) &&
+                (m_recorder.GetState() == mortalsc::RecorderState::Idle);
+            log << "SMOKE_HOTKEY_CONFLICT handled=" << (conflictHandled ? "true" : "false")
+                << " capture_active=" << (m_hotkeyCaptureAction == pauseIdx ? "true" : "false")
+                << " binding=" << serializeAction(originalSettings, conflictAction) << "\n";
+
+            CancelHotkeyCapture();
+            const bool cancelRestored =
+                (m_hotkeyCaptureAction == -1) &&
+                m_hotkeyCaptureMessage.empty() &&
+                settingsEqual(m_hotkeys, originalSettings) &&
+                wasRestored(initialRegisteredMask);
+            log << "SMOKE_HOTKEY_CANCEL restored=" << (cancelRestored ? "true" : "false")
+                << " active=" << (m_hotkeyCaptureAction >= 0 ? "true" : "false")
+                << " registered=" << countRegistered() << "\n";
+
+            // P3: an OS-occupied chord must be rejected before persisting, keeping the old binding.
+            const auto occupiedParsed = mortalsc::ParseHotkey("Ctrl+Alt+Shift+F7");
+            const mortalsc::HotkeyBinding occupiedBinding =
+                occupiedParsed.Ok() ? occupiedParsed.value : mortalsc::HotkeyBinding{};
+            const int occupiedTempId = kHotkeyBaseId + 0x20;
+            const bool occupiedTempOwned = m_hwnd && occupiedBinding.IsValid() &&
+                RegisterHotKey(m_hwnd, occupiedTempId, occupiedBinding.EffectiveModifiers(),
+                    occupiedBinding.virtualKey) != FALSE;
+            BeginHotkeyCapture(mortalsc::HotkeyAction::AddMarker);
+            if (occupiedBinding.IsValid()) {
+                HandleHotkeyCaptureBinding(occupiedBinding);
+            }
+            const bool occupiedRejected =
+                (m_hotkeyCaptureAction == markerIdx) &&
+                !m_hotkeyRegistered[static_cast<size_t>(markerIdx)];
+            const bool occupiedPreviousPreserved =
+                settingsEqual(m_hotkeys, originalSettings) &&
+                (m_config.hotkeyAddMarker ==
+                    serializeAction(originalSettings, mortalsc::HotkeyAction::AddMarker));
+            const bool occupiedPrompt =
+                (m_hotkeyCaptureMessage.find(L"冲突：") != std::wstring::npos) &&
+                (m_hotkeyCaptureMessage.find(L"占用") != std::wstring::npos);
+            if (occupiedTempOwned) {
+                UnregisterHotKey(m_hwnd, occupiedTempId);
+            }
+            CancelHotkeyCapture();
+            const bool occupiedCancelRestored =
+                (m_hotkeyCaptureAction == -1) &&
+                settingsEqual(m_hotkeys, originalSettings) &&
+                wasRestored(initialRegisteredMask);
+            log << "SMOKE_HOTKEY_OCCUPIED rejected=" << (occupiedRejected ? "true" : "false")
+                << " previous_preserved=" << (occupiedPreviousPreserved ? "true" : "false")
+                << " conflict_prompt=" << (occupiedPrompt ? "true" : "false")
+                << " cancel_restored=" << (occupiedCancelRestored ? "true" : "false") << "\n";
+
+            // Remap to an available chord, persist it, and verify reload.
+            const char* remapCandidateTexts[] = {
+                "Ctrl+Alt+Shift+F12", "Ctrl+Alt+Shift+F11", "Ctrl+Alt+Shift+F10",
+                "Ctrl+Alt+Shift+F9", "Ctrl+Alt+Shift+0", "Ctrl+Alt+Shift+9"
+            };
+            bool remapApplied = false;
+            bool remapRegistered = false;
+            bool remapPersisted = false;
+            std::string remappedBindingText;
+            BeginHotkeyCapture(mortalsc::HotkeyAction::AddMarker);
+            for (const char* candidateText : remapCandidateTexts) {
+                const auto parsed = mortalsc::ParseHotkey(candidateText);
+                if (!parsed.Ok()) continue;
+                HandleHotkeyCaptureBinding(parsed.value);
+                if (m_hotkeyCaptureAction < 0) {
+                    const std::string expected = mortalsc::SerializeHotkey(parsed.value);
+                    remappedBindingText = serializeAction(m_hotkeys, mortalsc::HotkeyAction::AddMarker);
+                    remapApplied = (remappedBindingText == expected);
+                    remapRegistered = m_hotkeyRegistered[static_cast<size_t>(markerIdx)];
+                    const auto reloaded = mortalsc::LoadAppConfig();
+                    remapPersisted = (m_config.hotkeyAddMarker == expected) &&
+                                     reloaded.Ok() &&
+                                     (reloaded.value.hotkeyAddMarker == expected);
+                    break;
+                }
+            }
+            if (m_hotkeyCaptureAction >= 0) {
+                CancelHotkeyCapture();
+            }
+            log << "SMOKE_HOTKEY_REMAP applied=" << (remapApplied ? "true" : "false")
+                << " registered=" << (remapRegistered ? "true" : "false")
+                << " persisted=" << (remapPersisted ? "true" : "false")
+                << " binding=" << remappedBindingText << "\n";
+
+            // Restore defaults (even from an active capture) and verify persistence/conflicts.
+            BeginHotkeyCapture(mortalsc::HotkeyAction::ToggleMainWindow);
+            ResetHotkeysToDefaults();
+            const auto defaults = mortalsc::DefaultHotkeySettings();
+            const auto reloadedDefaults = mortalsc::LoadAppConfig();
+            const bool restoreSettings = settingsEqual(m_hotkeys, defaults) &&
+                (m_config.hotkeyStartStop == "Ctrl+Alt+R") &&
+                (m_config.hotkeyPauseResume == "Ctrl+Alt+P") &&
+                (m_config.hotkeyAddMarker == "Ctrl+Alt+M") &&
+                (m_config.hotkeyToggleMainWindow == "Ctrl+Alt+H");
+            const bool restorePersisted = reloadedDefaults.Ok() &&
+                (reloadedDefaults.value.hotkeyStartStop == "Ctrl+Alt+R") &&
+                (reloadedDefaults.value.hotkeyPauseResume == "Ctrl+Alt+P") &&
+                (reloadedDefaults.value.hotkeyAddMarker == "Ctrl+Alt+M") &&
+                (reloadedDefaults.value.hotkeyToggleMainWindow == "Ctrl+Alt+H");
+            const bool restoreNoCapture = (m_hotkeyCaptureAction == -1) &&
+                (m_hotkeyCaptureAction != toggleIdx);
+            log << "SMOKE_HOTKEY_RESTORE defaults=" << (restoreSettings ? "true" : "false")
+                << " persisted=" << (restorePersisted ? "true" : "false")
+                << " capture_active=" << (restoreNoCapture ? "false" : "true")
+                << " conflicts=" << mortalsc::FindHotkeyConflicts(m_hotkeys).size()
+                << " registered=" << countRegistered() << "\n";
+
             const auto savedMode = m_captureMode;
             m_captureMode = mortalsc::CaptureMode::Camera;
             UpdateSourceModeVisuals();
@@ -4883,6 +5183,7 @@ namespace winrt::MortalSC::implementation
             log << "SMOKE_SPACE_ESTIMATE=" << mortalsc::WideToUtf8(SpaceEstimateText().Text()) << "\n";
 
             log << "MORTALSC_CLOSING_CLEANLY\n";
+            log.flush();
             m_allowTrueClose = true;
             Close();
         });

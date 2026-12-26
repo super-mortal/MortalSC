@@ -35,6 +35,31 @@ inline bool RectEmpty(const RECT& r) {
 const wchar_t* const kRatioLabels[5] = {L"自由", L"16:9", L"9:16", L"4:3", L"1:1"};
 const int kRatioWidthsDip[5] = {46, 52, 52, 44, 42};
 
+struct MonitorWorkAreaEnumContext {
+    int virtLeft = 0;
+    int virtTop = 0;
+    std::vector<mortalsc::RegionRect>* areas = nullptr;
+};
+
+BOOL CALLBACK EnumMonitorWorkAreaProc(HMONITOR monitor, HDC, LPRECT, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<MonitorWorkAreaEnumContext*>(lParam);
+    if (!ctx || !ctx->areas || !monitor) {
+        return TRUE;
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(monitor, &mi)) {
+        const int left = mi.rcWork.left - ctx->virtLeft;
+        const int top = mi.rcWork.top - ctx->virtTop;
+        const int right = mi.rcWork.right - ctx->virtLeft;
+        const int bottom = mi.rcWork.bottom - ctx->virtTop;
+        if (right > left && bottom > top) {
+            ctx->areas->push_back(mortalsc::RegionRect{left, top, right - left, bottom - top});
+        }
+    }
+    return TRUE;
+}
+
 mortalsc::RegionRect NormalizeRawRect(POINT a, POINT b, const mortalsc::RegionRect& bounds) {
     const int left = std::clamp<int>(std::min(a.x, b.x), bounds.x, bounds.x + bounds.width);
     const int right = std::clamp<int>(std::max(a.x, b.x), bounds.x, bounds.x + bounds.width);
@@ -165,9 +190,14 @@ bool RegionSelectorOverlay::Show(CompletedCallback onCompleted, const mortalsc::
     if (screenDc) ReleaseDC(nullptr, screenDc);
     dpiScale_ = std::max(1.0f, static_cast<float>(logDpi) / 96.0f);
 
+    workAreasLocal_.clear();
+    MonitorWorkAreaEnumContext enumCtx{virtLeft_, virtTop_, &workAreasLocal_};
+    EnumDisplayMonitors(nullptr, nullptr, EnumMonitorWorkAreaProc, reinterpret_cast<LPARAM>(&enumCtx));
+
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS; // Required so WM_LBUTTONDBLCLK confirms the selection.
     wc.lpfnWndProc = &RegionSelectorOverlay::WndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
@@ -277,29 +307,10 @@ mortalsc::RegionRect RegionSelectorOverlay::AspectBoundsLocal() const {
     if (!hasSelection_) {
         return virt;
     }
-    const POINT centerPhysical{
-        virtLeft_ + selection_.x + selection_.width / 2,
-        virtTop_ + selection_.y + selection_.height / 2};
-    HMONITOR mon = MonitorFromPoint(centerPhysical, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!mon || !GetMonitorInfoW(mon, &mi)) {
-        return virt;
-    }
-    const mortalsc::RegionRect work{
-        mi.rcWork.left - virtLeft_,
-        mi.rcWork.top - virtTop_,
-        mi.rcWork.right - mi.rcWork.left,
-        mi.rcWork.bottom - mi.rcWork.top};
-    // Clamp to virtual desktop (handles exotic monitor layouts).
-    const int x0 = std::max(work.x, virt.x);
-    const int y0 = std::max(work.y, virt.y);
-    const int x1 = std::min(work.x + work.width, virt.x + virt.width);
-    const int y1 = std::min(work.y + work.height, virt.y + virt.height);
-    if (x1 - x0 < 2 || y1 - y0 < 2) {
-        return virt;
-    }
-    return mortalsc::RegionRect{x0, y0, x1 - x0, y1 - y0};
+    // Use the union of all monitor work areas intersecting the selection so
+    // cross-monitor selections keep their size when aspect-locking or dragging.
+    // Single-monitor selections still respect that monitor's work area (taskbar excluded).
+    return mortalsc::UnionIntersectingWorkAreas(selection_, workAreasLocal_, virt);
 }
 
 bool RegionSelectorOverlay::HasValidSelection() const {

@@ -10,6 +10,7 @@
 
 #include <array>
 #include <functional>
+#include <vector>
 
 namespace mortalsc::ui {
 
@@ -52,6 +53,7 @@ private:
     int virtWidth_ = 0;
     int virtHeight_ = 0;
     float dpiScale_ = 1.0f;
+    std::vector<mortalsc::RegionRect> workAreasLocal_; // Monitor work areas in overlay-local coords
 
     bool hasSelection_ = false;
     mortalsc::RegionRect selection_{}; // Overlay-local physical pixels

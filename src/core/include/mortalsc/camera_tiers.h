@@ -4,6 +4,7 @@
 #include "mortalsc/types.h"
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -45,5 +46,14 @@ CameraFormatSelection SelectCameraFormatForTier(
     const std::vector<CameraFormatCandidate>& available,
     CameraResolutionTier requestedTier,
     double targetFps = 30.0);
+
+// Formats a fallback warning that always reports the actual native resolution and
+// only prints a tier label when the format exactly matches that tier.
+std::string FormatCameraTierFallbackWarning(
+    CameraResolutionTier requestedTier,
+    CameraResolutionTier actualTier,
+    uint32_t width,
+    uint32_t height,
+    bool pictureInPicture = false);
 
 } // namespace mortalsc
