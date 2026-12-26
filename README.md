@@ -22,11 +22,11 @@ MortalSC 是一款面向 Windows 11 的原生高性能录屏工具，采用 C++2
   - 系统托盘图标与动态菜单、关闭最小化至托盘与单实例唤醒；响应 `WM_QUERYENDSESSION` / `WM_ENDSESSION` 优雅退出（若正在录制则同步停止并封口保存 MP4）
   - 偏好设置面板：独立配置录制保存目录与导出目录、快捷打开配置/日志文件夹、改动即时写入 `%USERPROFILE%\.mortalsc\config.json`
 - **自包含分发与 Windows 安装程序（v0.3.0）**：
-  - 发布打包流程一键构建 Release、收集 Windows App SDK 1.8 与 Microsoft Visual C++ CRT 运行库并校验依赖完整度，调用 Inno Setup 6 生成 `dist/MortalSC-Setup-0.3.0.exe`（本地打包脚本不随仓库分发）
-  - 支持标准安装向导（默认 `Program Files\MortalSC`，可选目录、开始菜单与可选桌面快捷方式）、升级前检测运行中实例并引导安全关闭、静默安装/卸载，安装与卸载均不删除 `%USERPROFILE%\.mortalsc` 用户配置
+  - 发布打包流程一键构建 Release、收集 Windows App SDK 1.8 与 Microsoft Visual C++ CRT 运行库并校验依赖完整度，调用 Inno Setup 6 生成 `dist/MortalSC-Setup-0.3.0.exe`（本地打包脚本不随仓库分发；Inno Setup 商业分发许可与代码签名状态见「第三方依赖与发布合规」）
+  - 支持标准安装向导（默认 `Program Files\MortalSC`，可选目录、开始菜单与可选桌面快捷方式）、升级前仅匹配当前安装目录下的 `MortalSC.exe` 进程并先尝试优雅关闭（等待其保存并封口当前录制，超时后经用户确认才按精确 PID 强制结束，不误杀其他路径的同名进程）、静默安装仅尝试优雅关闭且失败即安全中止、卸载不删除 `%USERPROFILE%\.mortalsc` 用户配置
 - **命令行工具与自动化校验**：
   - `mortalsc-cli.exe`（无界面录制、摄像头画中画参数、设备/编码器探测、使用 `IMFSourceReader` 的原生 MP4 校验与媒体探测、原生 WIC 抽帧 PNG、以及 `--clip` 片段裁剪导出）
-  - `mortal_core_tests.exe` 核心单元测试（332 项断言）
+  - `mortal_core_tests.exe` 核心单元测试（386 项断言）
 
 ## 技术栈
 
@@ -36,7 +36,10 @@ MortalSC 是一款面向 Windows 11 的原生高性能录屏工具，采用 C++2
 - **编码与封装**：Windows Media Foundation（`IMFSinkWriter` / 硬件 H.264 & HEVC MFT / AAC 编码 / MP4 封装）
 - **桌面界面与浮层**：WinUI 3（Windows App SDK 1.8，unpackaged self-contained）+ Win32 / Direct2D / DirectWrite
 - **字体与图标**：Windows 系统字体（Segoe UI Variable / Segoe UI / Microsoft YaHei UI / Consolas）与系统矢量图标字体（Segoe Fluent Icons）+ 代码自绘几何图形，不引入外部素材
-- **第三方依赖约束**：仅使用 Windows 系统 API 与微软官方可商用 NuGet 包（`Microsoft.WindowsAppSDK`、`Microsoft.Windows.CppWinRT`），无 GPL/未知许可依赖
+- **第三方依赖与发布合规**：
+  - 运行时仅使用 Windows 系统 API/系统组件（Windows App SDK 1.8 与 Microsoft Visual C++ 运行库随安装包自包含分发）及微软官方可商用 NuGet 包（`Microsoft.WindowsAppSDK`、`Microsoft.Windows.CppWinRT`），无 GPL 或其他未知许可的运行时依赖
+  - 安装包构建工具为 Inno Setup 6（`ISCC.exe`）；本机 6.7.3 编译器可能输出 “Non-commercial use only” 提示，商业分发前需单独确认并购买适用的 Inno Setup 商业授权，或改用符合分发场景的授权/构建方式
+  - 本地构建产物（应用与安装包）默认未进行 Authenticode 代码签名；正式对外发布前应为可执行文件与安装包配置代码签名
 
 ## 配置与默认路径
 
@@ -85,7 +88,7 @@ MortalSC/
 - Windows 11（已在 Build 26200 验证）
 - Visual Studio 2022/2026（或 Build Tools）含 C++ 桌面开发工具链、Windows 11 SDK 26100、CMake 与 Ninja 组件
 - NuGet 包（`Microsoft.WindowsAppSDK`、`Microsoft.Windows.CppWinRT`）从 nuget.org 还原；可通过环境变量 `NUGET_PACKAGES` 指定自定义缓存目录，未设置时使用默认全局缓存 `%USERPROFILE%\.nuget\packages`
-- 安装包生成需要 Inno Setup 6；打包所需的本地打包脚本不随仓库分发
+- 安装包生成需要 Inno Setup 6（商业分发前请确认其适用许可，详见「第三方依赖与发布合规」）；打包所需的本地打包脚本不随仓库分发
 
 ## 构建与运行
 
@@ -124,7 +127,7 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
 
 ### 4. 本地发布与安装包
 
-发布打包与端到端集成验证由本地开发脚本完成（不随仓库分发）；安装包通过 Inno Setup 6 读取 `installer\MortalSC.iss` 生成 `dist\MortalSC-Setup-0.3.0.exe`（默认安装至 `Program Files\MortalSC`，升级安装前检测运行中实例并提示关闭，卸载不删除 `%USERPROFILE%\.mortalsc` 用户配置）。
+发布打包与端到端集成验证由本地开发脚本完成（不随仓库分发）；安装包通过 Inno Setup 6 读取 `installer\MortalSC.iss` 生成 `dist\MortalSC-Setup-0.3.0.exe`（默认安装至 `Program Files\MortalSC`；升级安装前仅匹配当前安装目录下的 `MortalSC.exe` 进程，先尝试优雅关闭并等待录制封口，交互模式超时经确认后只按精确 PID 强制结束，静默模式仅优雅关闭并在失败时安全中止；卸载不删除 `%USERPROFILE%\.mortalsc` 用户配置）。
 
 ### 启动桌面客户端
 

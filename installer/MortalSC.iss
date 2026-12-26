@@ -57,11 +57,11 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 const
   TH32CS_SNAPPROCESS = $00000002;
   INVALID_HANDLE_VALUE = $FFFFFFFF;
+  PROCESS_QUERY_LIMITED_INFORMATION = $1000;
   WM_QUERYENDSESSION = $0011;
   WM_ENDSESSION = $0016;
   SMTO_ABORTIFHUNG = $0002;
   MORTALSC_TRAY_CLASS = 'MortalSC_TrayHost_Window_v1';
-  MORTALSC_MUTEX_NAME = 'Local\MortalSC_SingleInstance_Mutex_v1';
   MORTALSC_EXE_NAME = 'MortalSC.exe';
 
 type
@@ -78,6 +78,11 @@ type
     szExeFile: array[0..259] of WideChar;
   end;
 
+  TProcessIdList = record
+    Count: Integer;
+    Pids: array[0..255] of DWORD;
+  end;
+
 function CreateToolhelp32Snapshot(dwFlags, th32ProcessID: DWORD): THandle;
   external 'CreateToolhelp32Snapshot@kernel32.dll stdcall';
 
@@ -90,6 +95,19 @@ function Process32NextW(hSnapshot: THandle; var lppe: TProcessEntry32W): BOOL;
 function CloseHandle(hObject: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
 
+function OpenProcess(dwDesiredAccess: DWORD; bInheritHandle: BOOL; dwProcessId: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+
+function QueryFullProcessImageNameW(
+  hProcess: THandle;
+  dwFlags: DWORD;
+  lpExeName: String;
+  var lpdwSize: DWORD): BOOL;
+  external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
+
+function GetWindowThreadProcessId(hWnd: HWND; var lpdwProcessId: DWORD): DWORD;
+  external 'GetWindowThreadProcessId@user32.dll stdcall';
+
 function SendMessageTimeoutW(
   hWnd: HWND;
   Msg: UINT;
@@ -100,25 +118,47 @@ function SendMessageTimeoutW(
   var lpdwResult: DWORD): Longint;
   external 'SendMessageTimeoutW@user32.dll stdcall';
 
-function ExtractWideCharArrayString(const Arr: array of WideChar): string;
+function GetTargetExePath(): string;
+begin
+  // Only processes whose full image path equals this exact target count as
+  // "the installed app"; other MortalSC.exe copies in other directories are left alone.
+  Result := AddBackslash(ExpandConstant('{app}')) + MORTALSC_EXE_NAME;
+end;
+
+function QueryProcessImagePath(ProcessId: DWORD): string;
 var
-  I: Integer;
+  ProcessHandle: THandle;
+  Buffer: String;
+  Size: DWORD;
 begin
   Result := '';
-  for I := 0 to GetArrayLength(Arr) - 1 do
-  begin
-    if Ord(Arr[I]) = 0 then
-      Break;
-    Result := Result + Arr[I];
+  ProcessHandle := OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, ProcessId);
+  if ProcessHandle = 0 then
+    Exit;
+  try
+    SetLength(Buffer, 1024);
+    Size := Length(Buffer);
+    if QueryFullProcessImageNameW(ProcessHandle, 0, Buffer, Size) then
+    begin
+      if Size > 0 then
+      begin
+        SetLength(Buffer, Size);
+        Result := Buffer;
+      end;
+    end;
+  finally
+    CloseHandle(ProcessHandle);
   end;
 end;
 
-function IsProcessRunningByName(const TargetExeName: string): Boolean;
+function CollectTargetProcesses(const TargetExePath: string; var PidList: TProcessIdList): Boolean;
 var
   Snapshot: THandle;
   Entry: TProcessEntry32W;
-  ExeName: string;
+  ProcessId: DWORD;
+  ImagePath: string;
 begin
+  PidList.Count := 0;
   Result := False;
   Snapshot := CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   if Snapshot = INVALID_HANDLE_VALUE then
@@ -128,11 +168,16 @@ begin
     if Process32FirstW(Snapshot, Entry) then
     begin
       repeat
-        ExeName := ExtractWideCharArrayString(Entry.szExeFile);
-        if CompareText(ExeName, TargetExeName) = 0 then
+        ProcessId := Entry.th32ProcessID;
+        if (ProcessId <> 0) and (PidList.Count < 256) then
         begin
-          Result := True;
-          Break;
+          ImagePath := QueryProcessImagePath(ProcessId);
+          if (ImagePath <> '') and (CompareText(ImagePath, TargetExePath) = 0) then
+          begin
+            PidList.Pids[PidList.Count] := ProcessId;
+            PidList.Count := PidList.Count + 1;
+            Result := True;
+          end;
         end;
       until not Process32NextW(Snapshot, Entry);
     end;
@@ -141,12 +186,26 @@ begin
   end;
 end;
 
-function IsMortalSCRunning(): Boolean;
+function IsPidInList(const PidList: TProcessIdList; ProcessId: DWORD): Boolean;
+var
+  I: Integer;
 begin
-  Result :=
-    IsProcessRunningByName(MORTALSC_EXE_NAME) or
-    (FindWindowByClassName(MORTALSC_TRAY_CLASS) <> 0) or
-    CheckForMutexes(MORTALSC_MUTEX_NAME);
+  Result := False;
+  for I := 0 to PidList.Count - 1 do
+  begin
+    if PidList.Pids[I] = ProcessId then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function IsMortalSCRunning(): Boolean;
+var
+  PidList: TProcessIdList;
+begin
+  Result := CollectTargetProcesses(GetTargetExePath(), PidList);
 end;
 
 function WaitForMortalSCExit(TimeoutMs, StepMs: Integer): Boolean;
@@ -167,12 +226,30 @@ begin
   Result := not IsMortalSCRunning();
 end;
 
-function TryGracefulCloseMortalSC(TimeoutMs: Integer): Boolean;
+function FindTargetTrayWindow(const PidList: TProcessIdList): HWND;
 var
+  TrayHwnd: HWND;
+  TrayPid: DWORD;
+begin
+  Result := 0;
+  TrayHwnd := FindWindowByClassName(MORTALSC_TRAY_CLASS);
+  if TrayHwnd = 0 then
+    Exit;
+  TrayPid := 0;
+  GetWindowThreadProcessId(TrayHwnd, TrayPid);
+  // Only message the tray window when its owning process is the exact target exe.
+  if IsPidInList(PidList, TrayPid) then
+    Result := TrayHwnd;
+end;
+
+function TryGracefulCloseMortalSC(EndSessionTimeoutMs, WaitTimeoutMs: Integer): Boolean;
+var
+  PidList: TProcessIdList;
   TrayHwnd: HWND;
   MsgResult: DWORD;
 begin
-  TrayHwnd := FindWindowByClassName(MORTALSC_TRAY_CLASS);
+  CollectTargetProcesses(GetTargetExePath(), PidList);
+  TrayHwnd := FindTargetTrayWindow(PidList);
   if TrayHwnd <> 0 then
   begin
     MsgResult := 0;
@@ -180,20 +257,35 @@ begin
     begin
       if MsgResult <> 0 then
       begin
-        SendMessageTimeoutW(TrayHwnd, WM_ENDSESSION, 1, 0, SMTO_ABORTIFHUNG, 4000, MsgResult);
+        SendMessageTimeoutW(TrayHwnd, WM_ENDSESSION, 1, 0, SMTO_ABORTIFHUNG, EndSessionTimeoutMs, MsgResult);
       end;
     end;
   end;
-  Result := WaitForMortalSCExit(TimeoutMs, 150);
+  Result := WaitForMortalSCExit(WaitTimeoutMs, 150);
 end;
 
-function ForceTerminateMortalSC(TimeoutMs: Integer): Boolean;
+function ForceTerminateMortalSC(WaitTimeoutMs: Integer): Boolean;
 var
+  PidList: TProcessIdList;
+  I: Integer;
   ResultCode: Integer;
+  TaskKillPath: string;
 begin
-  // Only terminates processes matching exact image name MortalSC.exe.
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ' + MORTALSC_EXE_NAME, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Result := WaitForMortalSCExit(TimeoutMs, 200);
+  CollectTargetProcesses(GetTargetExePath(), PidList);
+  if PidList.Count = 0 then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  // Force only the PIDs that matched the target image path. Never use /IM,
+  // which would terminate same-named processes from other install locations.
+  TaskKillPath := ExpandConstant('{sys}\taskkill.exe');
+  for I := 0 to PidList.Count - 1 do
+  begin
+    Exec(TaskKillPath, '/F /PID ' + IntToStr(PidList.Pids[I]), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+  Result := WaitForMortalSCExit(WaitTimeoutMs, 200);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -204,11 +296,11 @@ begin
   if not IsMortalSCRunning() then
     Exit;
 
-  // In silent installations, attempt graceful shutdown only; never hang on dialogs
-  // or forcefully discard unsaved recordings without user confirmation.
+  // Silent installations only attempt graceful shutdown; never force-kill or
+  // show dialogs in silent mode, because an active recording could lose data.
   if WizardSilent() then
   begin
-    if TryGracefulCloseMortalSC(4000) then
+    if TryGracefulCloseMortalSC(5000, 4000) then
       Exit;
     Result :=
       'MortalSC is currently running and could not be closed automatically in silent mode. ' +
@@ -217,9 +309,10 @@ begin
   end;
 
   PromptText :=
-    '检测到 MortalSC 正在运行，需要先关闭程序才能继续安装。' + #13#10 + #13#10 +
-    '如果当前正在录制，请先手动停止并保存视频。点击「是」将立即关闭 MortalSC 并继续安装' +
-    '（未保存的录制内容可能丢失）；点击「否」取消安装。';
+    '检测到 MortalSC 正在运行（仅匹配当前安装目录下的 MortalSC.exe），需要先关闭程序才能继续安装。' + #13#10 + #13#10 +
+    '如果当前正在录制，请先手动停止并保存视频。点击「是」将先请求 MortalSC 保存并正常退出并等待其完成；' +
+    '若在等待时间内未能退出，安装程序将强制结束该进程，正在录制但尚未封口保存的内容可能丢失。' + #13#10 +
+    '点击「否」取消安装。';
 
   if MsgBox(PromptText, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
   begin
@@ -227,7 +320,7 @@ begin
     Exit;
   end;
 
-  if TryGracefulCloseMortalSC(3500) then
+  if TryGracefulCloseMortalSC(8000, 5000) then
     Exit;
 
   if ForceTerminateMortalSC(5000) then
@@ -235,5 +328,5 @@ begin
 
   Result :=
     '无法关闭正在运行的 MortalSC 进程（等待退出超时）。' +
-    '请手动从系统托盘或任务管理器结束 MortalSC.exe 后重新运行安装程序。';
+    '请手动从系统托盘或任务管理器结束当前安装目录下的 MortalSC.exe 后重新运行安装程序。';
 end;

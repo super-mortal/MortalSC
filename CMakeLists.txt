@@ -26,6 +26,7 @@ add_library(mortal_core STATIC
     src/core/src/mp4_verifier.cpp
     src/core/src/clip_exporter.cpp
     src/core/src/recording_library.cpp
+    src/core/src/file_uri.cpp
 )
 
 target_include_directories(mortal_core

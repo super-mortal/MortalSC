@@ -3,6 +3,7 @@
 #include "mortalsc/clip_exporter.h"
 #include "mortalsc/config.h"
 #include "mortalsc/device_enumerator.h"
+#include "mortalsc/file_uri.h"
 #include "mortalsc/logger.h"
 #include "mortalsc/markers.h"
 #include "mortalsc/recording_library.h"
@@ -732,13 +733,15 @@ void TestRecordingLibraryScanAndSorting() {
     auto missingRes = ScanRecordingLibrary(missingDir);
     EXPECT_TRUE(missingRes.Ok());
     EXPECT_TRUE(missingRes.value.entries.empty());
+    EXPECT_EQ(missingRes.value.directoryMissing, true);
     EXPECT_TRUE(!std::filesystem::exists(PathFromUtf8(missingDir)));
 
-    // Empty directory -> succeeds with empty list
+    // Empty directory -> succeeds with empty list and is not reported as missing
     EnsureDirectoryExists(PathToUtf8(tempRoot));
     auto emptyRes = ScanRecordingLibrary(PathToUtf8(tempRoot));
     EXPECT_TRUE(emptyRes.Ok());
     EXPECT_TRUE(emptyRes.value.entries.empty());
+    EXPECT_EQ(emptyRes.value.directoryMissing, false);
     EXPECT_EQ(emptyRes.value.totalSizeBytes, 0u);
 
     // Populate top-level MP4 files (mixed case, Chinese + space) + non-MP4 + subdirectory MP4
@@ -796,6 +799,7 @@ void TestRecordingLibraryScanAndSorting() {
     auto scanRes = ScanRecordingLibrary(PathToUtf8(tempRoot), opts);
     EXPECT_TRUE(scanRes.Ok());
     EXPECT_TRUE(!scanRes.value.cancelled);
+    EXPECT_EQ(scanRes.value.directoryMissing, false);
     EXPECT_EQ(scanRes.value.entries.size(), 4u);
 
     // Verify deterministic sort order (mtime desc, path asc on tie)
@@ -819,18 +823,59 @@ void TestRecordingLibraryScanAndSorting() {
     EXPECT_EQ(FormatLibraryVideoSpec(scanRes.value.entries[0]), std::string("媒体信息不可用"));
     EXPECT_TRUE(scanRes.value.totalSizeBytes > 0u);
 
-    // Pre-cancelled scan returns cancelled=true cleanly
+    // Pre-cancelled scan returns cancelled=true cleanly without probing entries
     std::atomic<bool> cancelFlag{true};
     opts.cancelFlag = &cancelFlag;
     auto cancelRes = ScanRecordingLibrary(PathToUtf8(tempRoot), opts);
     EXPECT_TRUE(cancelRes.Ok());
     EXPECT_EQ(cancelRes.value.cancelled, true);
+    EXPECT_TRUE(cancelRes.value.entries.empty());
+
+    // A pre-cancelled media probe returns immediately without opening the file
+    auto cancelledProbe = ProbeMp4MediaInfo(PathToUtf8(fAlpha), &cancelFlag);
+    EXPECT_EQ(cancelledProbe.valid, false);
+    EXPECT_EQ(cancelledProbe.error.code, ErrorCode::Cancelled);
 
     // Delete target collection (with sidecar vs without sidecar)
     auto targetsWithMk = CollectRecordingDeleteTargets(PathToUtf8(fBeta));
     EXPECT_EQ(targetsWithMk.size(), 2u);
     auto targetsNoMk = CollectRecordingDeleteTargets(PathToUtf8(fAlpha));
     EXPECT_EQ(targetsNoMk.size(), 1u);
+
+    // Delete outcome evaluation: complete, partial sidecar failure, mp4 failure, single target
+    auto completeOutcome = EvaluateRecordingDeleteOutcome(targetsWithMk, { true, true });
+    EXPECT_EQ(completeOutcome.mp4Moved, true);
+    EXPECT_EQ(completeOutcome.sidecarPresent, true);
+    EXPECT_EQ(completeOutcome.sidecarMoved, true);
+    EXPECT_EQ(completeOutcome.sidecarPath, targetsWithMk[1]);
+    EXPECT_EQ(completeOutcome.Complete(), true);
+    EXPECT_EQ(completeOutcome.PartialFailure(), false);
+
+    auto partialOutcome = EvaluateRecordingDeleteOutcome(targetsWithMk, { true, false });
+    EXPECT_EQ(partialOutcome.mp4Moved, true);
+    EXPECT_EQ(partialOutcome.sidecarPresent, true);
+    EXPECT_EQ(partialOutcome.sidecarMoved, false);
+    EXPECT_EQ(partialOutcome.Complete(), false);
+    EXPECT_EQ(partialOutcome.PartialFailure(), true);
+
+    auto mp4FailOutcome = EvaluateRecordingDeleteOutcome(targetsWithMk, { false, false });
+    EXPECT_EQ(mp4FailOutcome.mp4Moved, false);
+    EXPECT_EQ(mp4FailOutcome.Complete(), false);
+    EXPECT_EQ(mp4FailOutcome.PartialFailure(), false);
+
+    auto singleOutcome = EvaluateRecordingDeleteOutcome(targetsNoMk, { true });
+    EXPECT_EQ(singleOutcome.mp4Moved, true);
+    EXPECT_EQ(singleOutcome.sidecarPresent, false);
+    EXPECT_EQ(singleOutcome.Complete(), true);
+    EXPECT_EQ(singleOutcome.PartialFailure(), false);
+
+    auto emptyOutcome = EvaluateRecordingDeleteOutcome({}, {});
+    EXPECT_EQ(emptyOutcome.mp4Moved, false);
+    EXPECT_EQ(emptyOutcome.Complete(), false);
+    EXPECT_EQ(emptyOutcome.PartialFailure(), false);
+
+    auto shortResultsOutcome = EvaluateRecordingDeleteOutcome(targetsWithMk, { true });
+    EXPECT_EQ(shortResultsOutcome.PartialFailure(), true);
 
     std::filesystem::remove_all(tempRoot, ec);
 }
@@ -873,9 +918,49 @@ void TestRecordingLibraryFormattingAndHelpers() {
     validEntry.videoCodec = "H.264 (AVC)";
     EXPECT_EQ(FormatLibraryVideoSpec(validEntry), std::string("1920×1080 · 60 FPS · H.264"));
 
+    // Quarter-turn rotation metadata reports visually oriented dimensions.
+    validEntry.rotationDegrees = 90;
+    EXPECT_EQ(FormatLibraryVideoSpec(validEntry), std::string("1080×1920 · 60 FPS · H.264"));
+    validEntry.rotationDegrees = 270;
+    EXPECT_EQ(FormatLibraryVideoSpec(validEntry), std::string("1080×1920 · 60 FPS · H.264"));
+    validEntry.rotationDegrees = 180;
+    EXPECT_EQ(FormatLibraryVideoSpec(validEntry), std::string("1920×1080 · 60 FPS · H.264"));
+    validEntry.rotationDegrees = 0;
+
     RecordingLibraryEntry badEntry{};
     badEntry.mediaInfoValid = false;
     EXPECT_EQ(FormatLibraryVideoSpec(badEntry), std::string("媒体信息不可用"));
+}
+
+void TestFileUriEncoding() {
+    EXPECT_EQ(BuildFileUriFromWindowsPath(L""), std::string());
+    EXPECT_EQ(BuildFileUriFromUtf8Path(""), std::string());
+
+    // Plain local path keeps slashes, drive colon and unreserved characters.
+    EXPECT_EQ(
+        BuildFileUriFromWindowsPath(L"C:\\Videos\\clip_01.mp4"),
+        std::string("file:///C:/Videos/clip_01.mp4"));
+
+    // Spaces, '#', '%', '?', '&', '+' and Chinese characters are percent-encoded as UTF-8 bytes.
+    EXPECT_EQ(
+        BuildFileUriFromWindowsPath(L"C:\\Videos\\100% #1?v=2&x=1+小.mp4"),
+        std::string("file:///C:/Videos/100%25%20%231%3Fv%3D2%26x%3D1%2B%E5%B0%8F.mp4"));
+
+    // UTF-8 input overload matches the wide overload.
+    EXPECT_EQ(
+        BuildFileUriFromUtf8Path("C:\\Users\\测试用户\\a #b.mp4"),
+        std::string("file:///C:/Users/%E6%B5%8B%E8%AF%95%E7%94%A8%E6%88%B7/a%20%23b.mp4"));
+
+    // UNC and extended-length prefixes produce well-formed file URIs.
+    EXPECT_EQ(
+        BuildFileUriFromWindowsPath(L"\\\\server\\share\\my video.mp4"),
+        std::string("file://server/share/my%20video.mp4"));
+    EXPECT_EQ(
+        BuildFileUriFromWindowsPath(L"\\\\?\\C:\\Videos\\a%b.mp4"),
+        std::string("file:///C:/Videos/a%25b.mp4"));
+    EXPECT_EQ(
+        BuildFileUriFromWindowsPath(L"\\\\?\\UNC\\server\\share\\a#b.mp4"),
+        std::string("file://server/share/a%23b.mp4"));
 }
 
 void TestClipRotationAndAudioResampleHelpers() {
@@ -930,6 +1015,100 @@ void TestClipRotationAndAudioResampleHelpers() {
     // 5. Invalid parameters return empty cleanly
     EXPECT_TRUE(ConvertPcmToStereoInt16(nullptr, 16, 48000, 2, 16, false, 48000).empty());
     EXPECT_TRUE(ConvertPcmToStereoInt16(reinterpret_cast<const uint8_t*>(monoIn), sizeof(monoIn), 48000, 0, 16, false, 48000).empty());
+
+    // 6. Full-scale float endpoints map -1.0 to -32768 and +1.0 to 32767.
+    const float extremes[4] = { -1.0f, 1.0f, -1.0f, 1.0f };
+    auto outExtremes = ConvertPcmToStereoInt16(
+        reinterpret_cast<const uint8_t*>(extremes), sizeof(extremes), 48000, 2, 32, true, 48000);
+    EXPECT_EQ(outExtremes.size(), 4u);
+    EXPECT_EQ(outExtremes[0], static_cast<int16_t>(-32768));
+    EXPECT_EQ(outExtremes[1], static_cast<int16_t>(32767));
+    EXPECT_EQ(outExtremes[2], static_cast<int16_t>(-32768));
+    EXPECT_EQ(outExtremes[3], static_cast<int16_t>(32767));
+}
+
+void TestClipStreamingResamplerContinuity() {
+    // 44.1 kHz stereo PCM16 across irregular buffer boundaries must match the single-pass result.
+    constexpr size_t totalFrames = 44100;
+    std::vector<int16_t> input(totalFrames * 2u);
+    for (size_t i = 0; i < totalFrames; ++i) {
+        const double angle = 2.0 * 3.141592653589793 * 440.0 * static_cast<double>(i) / 44100.0;
+        const int16_t sample = static_cast<int16_t>(std::lround(std::sin(angle) * 20000.0));
+        input[i * 2u] = sample;
+        input[i * 2u + 1u] = static_cast<int16_t>(-sample);
+    }
+
+    const auto oneShot = ConvertPcmToStereoInt16(
+        reinterpret_cast<const uint8_t*>(input.data()),
+        input.size() * sizeof(int16_t),
+        44100, 2, 16, false, 48000);
+    const size_t expectedFrames = static_cast<size_t>(std::llround(
+        static_cast<double>(totalFrames) * 48000.0 / 44100.0));
+    EXPECT_EQ(expectedFrames, 48000u);
+    EXPECT_EQ(oneShot.size(), expectedFrames * 2u);
+
+    PcmStereoResampler resampler;
+    resampler.Reset(44100, 2, 16, false, 48000);
+    EXPECT_TRUE(resampler.Configured());
+
+    const size_t chunkPattern[] = { 317, 640, 1, 1000, 147, 4410, 23, 7919 };
+    std::vector<int16_t> streamed;
+    size_t pos = 0;
+    size_t chunkIndex = 0;
+    while (pos < totalFrames) {
+        const size_t take = std::min(chunkPattern[chunkIndex % 8u], totalFrames - pos);
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(input.data() + pos * 2u);
+        auto chunk = resampler.Process(ptr, take * 2u * sizeof(int16_t));
+        streamed.insert(streamed.end(), chunk.begin(), chunk.end());
+        pos += take;
+        ++chunkIndex;
+    }
+    auto tail = resampler.Flush();
+    streamed.insert(streamed.end(), tail.begin(), tail.end());
+
+    EXPECT_EQ(streamed.size(), oneShot.size());
+    EXPECT_TRUE(streamed == oneShot);
+    EXPECT_EQ(resampler.OutputFramesEmitted(), static_cast<uint64_t>(expectedFrames));
+
+    // 32 kHz mono float across small buffers must also stay identical to single-pass output.
+    constexpr size_t floatFrames = 1000;
+    std::vector<float> floatMono(floatFrames);
+    for (size_t i = 0; i < floatFrames; ++i) {
+        floatMono[i] = static_cast<float>(std::sin(0.05 * static_cast<double>(i)));
+    }
+    const auto floatOneShot = ConvertPcmToStereoInt16(
+        reinterpret_cast<const uint8_t*>(floatMono.data()),
+        floatMono.size() * sizeof(float),
+        32000, 1, 32, true, 48000);
+    const size_t expectedFloatFrames = static_cast<size_t>(std::llround(
+        static_cast<double>(floatFrames) * 48000.0 / 32000.0));
+    EXPECT_EQ(floatOneShot.size(), expectedFloatFrames * 2u);
+
+    PcmStereoResampler floatResampler;
+    floatResampler.Reset(32000, 1, 32, true, 48000);
+    const size_t floatChunks[] = { 1, 17, 64, 250, 3, 111 };
+    std::vector<int16_t> floatStreamed;
+    size_t fpos = 0;
+    size_t fchunk = 0;
+    while (fpos < floatFrames) {
+        const size_t take = std::min(floatChunks[fchunk % 6u], floatFrames - fpos);
+        auto chunk = floatResampler.Process(
+            reinterpret_cast<const uint8_t*>(floatMono.data() + fpos),
+            take * sizeof(float));
+        floatStreamed.insert(floatStreamed.end(), chunk.begin(), chunk.end());
+        fpos += take;
+        ++fchunk;
+    }
+    auto floatTail = floatResampler.Flush();
+    floatStreamed.insert(floatStreamed.end(), floatTail.begin(), floatTail.end());
+    EXPECT_EQ(floatStreamed.size(), floatOneShot.size());
+    EXPECT_TRUE(floatStreamed == floatOneShot);
+
+    // Resetting onto a new format clears retained resampling state and output counters.
+    floatResampler.Reset(44100, 2, 16, false, 48000);
+    EXPECT_EQ(floatResampler.OutputFramesEmitted(), 0u);
+    EXPECT_TRUE(floatResampler.Flush().empty());
+    EXPECT_TRUE(floatResampler.Process(nullptr, 32).empty());
 }
 
 } // namespace
@@ -955,7 +1134,9 @@ int main() {
     TestClipProgressAndCancelContract();
     TestRecordingLibraryScanAndSorting();
     TestRecordingLibraryFormattingAndHelpers();
+    TestFileUriEncoding();
     TestClipRotationAndAudioResampleHelpers();
+    TestClipStreamingResamplerContinuity();
 
     std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
     return (g_failed == 0) ? 0 : 1;

@@ -16,7 +16,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -151,11 +153,34 @@ namespace winrt::MortalSC::implementation
 
         void ShowWarningBanner(const std::wstring& message);
         void ShowLibraryWarningBanner(const std::wstring& message);
-        winrt::Windows::Foundation::IAsyncAction ShowMessageDialogAsync(std::wstring title, std::wstring message);
+        void ShowMessageDialogAsync(std::wstring title, std::wstring message);
+
+        // Exclusive dialog scheduling (one ContentDialog at a time, lifetime-safe callbacks)
+        struct DialogRequest {
+            std::wstring title;
+            std::wstring message;
+            std::wstring primaryButtonText;
+            std::wstring closeButtonText;
+            std::function<void()> onPrimary;
+            std::function<void()> onDismissed;
+            std::function<void()> onFailed;
+        };
+        void EnqueueDialog(DialogRequest request);
+        void ShowNextQueuedDialog();
+        void OnDialogCompleted(
+            uint64_t dialogId,
+            winrt::Microsoft::UI::Xaml::Controls::ContentDialogResult result,
+            bool succeeded,
+            const std::wstring& error,
+            DialogRequest request);
+        void CancelActiveDialogForShutdown();
+        bool HasPendingDialog() const { return m_dialogOpen || !m_dialogQueue.empty() || m_exitConfirmPending; }
+        void ApplyClipExportBannerTheme();
+        mortalsc::RecordingDeleteOutcome DeleteRecordingFilesToRecycleBin(const std::string& mp4Path);
 
         // Recording library workflow
         void StartLibraryScan(bool force = false);
-        void CancelAndJoinLibraryScan();
+        void CancelLibraryScan();
         void RebuildLibraryListUi();
         void OpenLibraryEntryInCompleteView(const mortalsc::RecordingLibraryEntry& entry);
         void ConfirmDeleteLibraryEntry(std::string mp4Path, std::string fileName);
@@ -195,7 +220,7 @@ namespace winrt::MortalSC::implementation
         void HideMainWindowToTray();
         void RequestApplicationExit();
         void HandleSystemEndSession();
-        winrt::Windows::Foundation::IAsyncAction ConfirmExitWhileRecordingAsync();
+        void RequestExitConfirmDialog();
 
         // Automation smoke modes
         void StartSmokeTestMode(const std::wstring& cmdLine);
@@ -244,9 +269,21 @@ namespace winrt::MortalSC::implementation
         uint64_t m_libraryTotalBytes{ 0 };
         bool m_libraryScanInProgress{ false };
         bool m_libraryDirty{ true };
+        bool m_libraryHasScanned{ false };
+        bool m_libraryDirectoryMissing{ false };
         std::atomic<uint64_t> m_libraryScanGeneration{ 0 };
-        std::atomic<bool> m_libraryScanCancel{ false };
-        std::thread m_libraryScanThread;
+        std::shared_ptr<std::atomic<bool>> m_activeLibraryScanCancel;
+
+        // Clip export result banner state (recolored on theme changes)
+        enum class ClipExportBannerVisual { Hidden, Success, Cancelled };
+        ClipExportBannerVisual m_clipExportBannerVisual{ ClipExportBannerVisual::Hidden };
+
+        // Exclusive ContentDialog state (UI thread only)
+        bool m_dialogOpen{ false };
+        uint64_t m_dialogSequence{ 0 };
+        winrt::Microsoft::UI::Xaml::Controls::ContentDialog m_activeDialog{ nullptr };
+        std::deque<DialogRequest> m_dialogQueue;
+        bool m_exitConfirmPending{ false };
 
         // Lightweight clip trimming state
         double m_clipSourceDurationSec{ 0.0 };

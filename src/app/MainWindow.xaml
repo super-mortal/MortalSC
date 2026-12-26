@@ -1183,13 +1183,15 @@
                                       HorizontalAlignment="Center"
                                       VerticalAlignment="Center" />
                         </Border>
-                        <TextBlock Text="录制库暂无视频"
+                        <TextBlock x:Name="LibraryEmptyTitleText"
+                                   Text="录制库暂无视频"
                                    FontFamily="{StaticResource AppFontFamily}"
                                    FontSize="16"
                                    FontWeight="SemiBold"
                                    Foreground="{ThemeResource TextPrimaryBrush}"
                                    HorizontalAlignment="Center" />
-                        <TextBlock Text="当前录制目录中还没有 MP4 文件。您可以立即开始一段新录制，或在设置中更换录制保存目录。"
+                        <TextBlock x:Name="LibraryEmptyDescriptionText"
+                                   Text="当前录制目录中还没有 MP4 文件。您可以立即开始一段新录制，或在设置中更换录制保存目录。"
                                    FontFamily="{StaticResource AppFontFamily}"
                                    FontSize="12.5"
                                    Foreground="{ThemeResource TextSecondaryBrush}"

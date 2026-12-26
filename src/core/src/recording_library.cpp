@@ -13,10 +13,14 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <memory>
+#include <thread>
 
 namespace mortalsc {
 
@@ -24,6 +28,53 @@ namespace {
 
 constexpr uint64_t kWindowsEpochToUnixEpochSec = 11644473600ULL;
 constexpr uint64_t kTicksPerSecond = 10'000'000ULL;
+constexpr int kMaxSingleFileProbeMs = 5000;
+
+// Bounds the time a single slow or unresponsive media file can occupy the scan thread.
+// The detached probe checks its own abort flag once the underlying reader returns.
+MediaProbeInfo ProbeMp4MediaInfoBounded(
+    const std::string& mp4PathUtf8,
+    const std::atomic<bool>* cancelFlag)
+{
+    struct ProbeState {
+        std::atomic<bool> abort{ false };
+        std::atomic<bool> done{ false };
+        MediaProbeInfo info;
+    };
+    auto state = std::make_shared<ProbeState>();
+    std::thread([state, mp4PathUtf8, cancelFlag]() {
+        try {
+            state->info = ProbeMp4MediaInfo(mp4PathUtf8, &state->abort);
+        } catch (...) {
+            state->info.filePath = mp4PathUtf8;
+            state->info.error = ErrorInfo::Make(ErrorCode::RuntimeError, "媒体信息探测异常。");
+        }
+        state->done.store(true, std::memory_order_release);
+    }).detach();
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(kMaxSingleFileProbeMs);
+    while (!state->done.load(std::memory_order_acquire)) {
+        if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_relaxed)) {
+            state->abort.store(true, std::memory_order_relaxed);
+            MediaProbeInfo cancelled;
+            cancelled.filePath = mp4PathUtf8;
+            cancelled.error = ErrorInfo::Make(ErrorCode::Cancelled, "媒体信息探测已取消。");
+            return cancelled;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            state->abort.store(true, std::memory_order_relaxed);
+            MediaProbeInfo timedOut;
+            timedOut.filePath = mp4PathUtf8;
+            timedOut.error = ErrorInfo::Make(
+                ErrorCode::RuntimeError,
+                "单文件媒体信息探测超时，已继续扫描后续文件。");
+            return timedOut;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return state->info;
+}
 
 int64_t FileTimeToUnixSeconds(const FILETIME& ft) noexcept {
     ULARGE_INTEGER uli{};
@@ -88,7 +139,14 @@ Result<RecordingLibraryScanResult> ScanRecordingLibrary(
     try {
         const std::filesystem::path dirPath = PathFromUtf8(directoryUtf8);
         std::error_code ec;
-        if (!std::filesystem::exists(dirPath, ec)) {
+        const bool dirExists = std::filesystem::exists(dirPath, ec);
+        if (ec) {
+            return Result<RecordingLibraryScanResult>::Failure(
+                ErrorCode::IoError,
+                "无法访问录制目录：" + directoryUtf8 + " (" + ec.message() + ")");
+        }
+        if (!dirExists) {
+            result.directoryMissing = true;
             return Result<RecordingLibraryScanResult>::Success(std::move(result));
         }
         if (!std::filesystem::is_directory(dirPath, ec)) {
@@ -149,10 +207,20 @@ Result<RecordingLibraryScanResult> ScanRecordingLibrary(
                 }
             }
 
-            // Probe media metadata (corrupt/in-use files degrade gracefully with mediaInfoValid = false)
+            // Probe media metadata (corrupt/in-use files degrade gracefully with mediaInfoValid = false).
+            // Cancellation is checked both before and after the potentially blocking probe.
             if (options.probeMedia) {
+                if (isCancelled()) {
+                    result.cancelled = true;
+                    return Result<RecordingLibraryScanResult>::Success(std::move(result));
+                }
                 try {
-                    const MediaProbeInfo probe = ProbeMp4MediaInfo(item.filePath);
+                    const MediaProbeInfo probe = ProbeMp4MediaInfoBounded(
+                        item.filePath, options.cancelFlag);
+                    if (isCancelled()) {
+                        result.cancelled = true;
+                        return Result<RecordingLibraryScanResult>::Success(std::move(result));
+                    }
                     if (probe.valid) {
                         item.mediaInfoValid = true;
                         item.durationSeconds = probe.durationSeconds;
@@ -164,14 +232,23 @@ Result<RecordingLibraryScanResult> ScanRecordingLibrary(
                         item.audioCodec = probe.audioCodec;
                         item.audioSampleRate = probe.audioSampleRate;
                         item.audioChannels = probe.audioChannels;
+                        item.rotationDegrees = probe.rotationDegrees;
                     } else {
                         item.mediaInfoValid = false;
                         item.probeError = probe.error.message;
                     }
                 } catch (...) {
+                    if (isCancelled()) {
+                        result.cancelled = true;
+                        return Result<RecordingLibraryScanResult>::Success(std::move(result));
+                    }
                     item.mediaInfoValid = false;
                     item.probeError = "媒体信息探测异常。";
                 }
+            }
+            if (isCancelled()) {
+                result.cancelled = true;
+                return Result<RecordingLibraryScanResult>::Success(std::move(result));
             }
 
             // Count associated .markers.json markers (missing or malformed returns 0 without throwing)
@@ -236,6 +313,23 @@ std::vector<std::string> CollectRecordingDeleteTargets(const std::string& mp4Pat
     return targets;
 }
 
+RecordingDeleteOutcome EvaluateRecordingDeleteOutcome(
+    const std::vector<std::string>& targets,
+    const std::vector<bool>& targetResults) noexcept
+{
+    RecordingDeleteOutcome outcome{};
+    if (targets.empty()) {
+        return outcome;
+    }
+    outcome.mp4Moved = !targetResults.empty() && targetResults[0];
+    if (targets.size() > 1u) {
+        outcome.sidecarPresent = true;
+        outcome.sidecarPath = targets[1];
+        outcome.sidecarMoved = targetResults.size() > 1u && targetResults[1];
+    }
+    return outcome;
+}
+
 std::string FormatLibraryTimestamp(int64_t unixTimeSeconds) {
     if (unixTimeSeconds <= 0) {
         return "--";
@@ -293,6 +387,11 @@ std::string FormatLibraryVideoSpec(const RecordingLibraryEntry& entry) {
     if (!entry.mediaInfoValid || entry.videoWidth == 0 || entry.videoHeight == 0) {
         return "媒体信息不可用";
     }
+    // Quarter-turn rotation metadata swaps visual width and height for display.
+    const uint32_t rotation = entry.rotationDegrees % 360u;
+    const bool swapDimensions = (rotation == 90u || rotation == 270u);
+    const uint32_t displayWidth = swapDimensions ? entry.videoHeight : entry.videoWidth;
+    const uint32_t displayHeight = swapDimensions ? entry.videoWidth : entry.videoHeight;
     char buf[128];
     const int roundedFps = static_cast<int>(std::lround(entry.fps));
     const std::string codec = CompactVideoCodecLabel(entry.videoCodec);
@@ -301,8 +400,8 @@ std::string FormatLibraryVideoSpec(const RecordingLibraryEntry& entry) {
             buf,
             sizeof(buf),
             "%u×%u · %d FPS · %s",
-            entry.videoWidth,
-            entry.videoHeight,
+            displayWidth,
+            displayHeight,
             roundedFps,
             codec.c_str());
     } else {
@@ -310,8 +409,8 @@ std::string FormatLibraryVideoSpec(const RecordingLibraryEntry& entry) {
             buf,
             sizeof(buf),
             "%u×%u · %s",
-            entry.videoWidth,
-            entry.videoHeight,
+            displayWidth,
+            displayHeight,
             codec.c_str());
     }
     return std::string(buf);

@@ -7,6 +7,7 @@
 #include "AppIcon.h"
 #include "mortalsc/app_paths.h"
 #include "mortalsc/config.h"
+#include "mortalsc/file_uri.h"
 #include "mortalsc/logger.h"
 #include "mortalsc/recording_library.h"
 
@@ -79,14 +80,6 @@ namespace winrt::MortalSC::implementation
                 return res.Lookup(box_value(key)).try_as<Style>();
             }
             return nullptr;
-        }
-
-        std::wstring BuildFileUriFromPath(const std::wstring& winPath)
-        {
-            // Convert "C:\dir\file name.mp4" to "file:///C:/dir/file%20name.mp4" via Windows Uri helper
-            std::wstring normalized = winPath;
-            std::replace(normalized.begin(), normalized.end(), L'\\', L'/');
-            return L"file:///" + normalized;
         }
 
         std::wstring ExtractCommandLineOptionValue(const std::wstring& cmdLine, const std::wstring& flag)
@@ -342,8 +335,9 @@ namespace winrt::MortalSC::implementation
                     return;
                 }
                 m_windowClosing.store(true);
+                CancelActiveDialogForShutdown();
                 if (m_previewPosTimer) m_previewPosTimer.Stop();
-                CancelAndJoinLibraryScan();
+                CancelLibraryScan();
                 CancelAndJoinClipExport();
                 ReleasePreviewMedia();
                 m_countdownOverlay.Cancel();
@@ -384,7 +378,8 @@ namespace winrt::MortalSC::implementation
     MainWindow::~MainWindow()
     {
         m_windowClosing.store(true);
-        CancelAndJoinLibraryScan();
+        CancelActiveDialogForShutdown();
+        CancelLibraryScan();
         CancelAndJoinClipExport();
         if (m_stopRecordThread.joinable())
         {
@@ -475,10 +470,11 @@ namespace winrt::MortalSC::implementation
         {
             RebuildClipMarkersListUi();
         }
-        else if (m_activeView == ActiveView::Library && !m_libraryEntries.empty())
+        else if (m_activeView == ActiveView::Library && !m_libraryScanInProgress && !m_libraryEntries.empty())
         {
             RebuildLibraryListUi();
         }
+        ApplyClipExportBannerTheme();
     }
 
     void MainWindow::SyncTitleBarCaptionColors(bool darkTheme)
@@ -532,7 +528,7 @@ namespace winrt::MortalSC::implementation
         }
         if (m_activeView == ActiveView::Library && view != ActiveView::Library)
         {
-            CancelAndJoinLibraryScan();
+            CancelLibraryScan();
         }
         m_activeView = view;
 
@@ -551,7 +547,7 @@ namespace winrt::MortalSC::implementation
         {
             NavLibraryIcon().Glyph(L"\uE72B");
             NavLibraryLabel().Text(L"返回");
-            StartLibraryScan(true);
+            StartLibraryScan(!m_libraryHasScanned);
         }
         else
         {
@@ -970,21 +966,375 @@ namespace winrt::MortalSC::implementation
         LibraryWarningBanner().Visibility(Visibility::Visible);
     }
 
-    IAsyncAction MainWindow::ShowMessageDialogAsync(std::wstring title, std::wstring message)
+    void MainWindow::ApplyClipExportBannerTheme()
     {
+        using winrt::Windows::UI::ColorHelper;
+        const bool isDark = (m_config.theme == "dark") || (m_config.theme == "system" && IsSystemDarkTheme());
+
+        switch (m_clipExportBannerVisual)
+        {
+        case ClipExportBannerVisual::Success:
+            ClipExportResultBanner().Background(SolidColorBrush(
+                isDark ? ColorHelper::FromArgb(34, 16, 185, 129) : ColorHelper::FromArgb(29, 5, 150, 105)));
+            ClipExportResultBanner().BorderBrush(SolidColorBrush(
+                isDark ? ColorHelper::FromArgb(255, 16, 185, 129) : ColorHelper::FromArgb(255, 5, 150, 105)));
+            ClipExportResultIcon().Glyph(L"\uE73E");
+            ClipExportResultIcon().Foreground(SolidColorBrush(
+                isDark ? ColorHelper::FromArgb(255, 16, 185, 129) : ColorHelper::FromArgb(255, 5, 150, 105)));
+            break;
+        case ClipExportBannerVisual::Cancelled:
+            ClipExportResultBanner().Background(SolidColorBrush(
+                isDark ? ColorHelper::FromArgb(36, 245, 158, 11) : ColorHelper::FromArgb(32, 245, 158, 11)));
+            ClipExportResultBanner().BorderBrush(SolidColorBrush(
+                isDark ? ColorHelper::FromArgb(102, 245, 158, 11) : ColorHelper::FromArgb(102, 217, 119, 6)));
+            ClipExportResultIcon().Glyph(L"\uE7BA");
+            ClipExportResultIcon().Foreground(SolidColorBrush(
+                isDark ? ColorHelper::FromArgb(255, 245, 158, 11) : ColorHelper::FromArgb(255, 217, 119, 6)));
+            break;
+        case ClipExportBannerVisual::Hidden:
+        default:
+            break;
+        }
+
+        // Keep the full-video export banner accent in sync even if its theme resources
+        // are not re-resolved while the root theme changes.
+        if (CompleteExportBanner().Visibility() == Visibility::Visible)
+        {
+            CompleteExportBanner().Background(SolidColorBrush(
+                isDark ? ColorHelper::FromArgb(34, 16, 185, 129) : ColorHelper::FromArgb(29, 5, 150, 105)));
+            CompleteExportBanner().BorderBrush(SolidColorBrush(
+                isDark ? ColorHelper::FromArgb(255, 16, 185, 129) : ColorHelper::FromArgb(255, 5, 150, 105)));
+        }
+    }
+
+    mortalsc::RecordingDeleteOutcome MainWindow::DeleteRecordingFilesToRecycleBin(const std::string& mp4Path)
+    {
+        mortalsc::RecordingDeleteOutcome outcome{};
+        if (mp4Path.empty())
+        {
+            return outcome;
+        }
+
+        const auto targets = mortalsc::CollectRecordingDeleteTargets(mp4Path);
+        if (targets.empty())
+        {
+            return outcome;
+        }
+
+        std::vector<bool> results(targets.size(), false);
+        // Try the video first; only touch the sidecar once the video itself moved.
+        results[0] = mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(targets[0]));
+        if (!results[0])
+        {
+            mortalsc::LogError("Failed to move recording to recycle bin: " + targets[0]);
+        }
+        else
+        {
+            for (size_t i = 1; i < targets.size(); ++i)
+            {
+                results[i] = mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(targets[i]));
+                if (!results[i])
+                {
+                    mortalsc::LogError("Failed to move markers sidecar to recycle bin: " + targets[i]);
+                }
+            }
+        }
+        return mortalsc::EvaluateRecordingDeleteOutcome(targets, results);
+    }
+
+    void MainWindow::ShowMessageDialogAsync(std::wstring title, std::wstring message)
+    {
+        DialogRequest req;
+        req.title = std::move(title);
+        req.message = std::move(message);
+        req.closeButtonText = L"知道了";
+        EnqueueDialog(std::move(req));
+    }
+
+    void MainWindow::EnqueueDialog(DialogRequest request)
+    {
+        if (m_windowClosing.load())
+        {
+            return;
+        }
+        m_dialogQueue.push_back(std::move(request));
+        ShowNextQueuedDialog();
+    }
+
+    void MainWindow::CancelActiveDialogForShutdown()
+    {
+        ++m_dialogSequence;
+        m_dialogQueue.clear();
+        m_dialogOpen = false;
+        m_exitConfirmPending = false;
+        ContentDialog dlg = m_activeDialog;
+        m_activeDialog = nullptr;
+        if (dlg)
+        {
+            try
+            {
+                dlg.Hide();
+            }
+            catch (const hresult_error& e)
+            {
+                mortalsc::LogWarn("Failed to hide active dialog during shutdown: " +
+                                  mortalsc::WideToUtf8(e.message()));
+            }
+            catch (...)
+            {
+                mortalsc::LogWarn("Failed to hide active dialog during shutdown.");
+            }
+        }
+    }
+
+    void MainWindow::ShowNextQueuedDialog()
+    {
+        if (m_windowClosing.load() || m_dialogOpen || m_dialogQueue.empty())
+        {
+            return;
+        }
+
         if (m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode)
         {
-            mortalsc::LogWarn("Dialog suppressed in smoke mode: " + mortalsc::WideToUtf8(title) + " - " + mortalsc::WideToUtf8(message));
-            co_return;
+            while (!m_dialogQueue.empty())
+            {
+                DialogRequest req = std::move(m_dialogQueue.front());
+                m_dialogQueue.pop_front();
+                mortalsc::LogWarn("Dialog suppressed in smoke mode: " +
+                                  mortalsc::WideToUtf8(req.title) + " - " +
+                                  mortalsc::WideToUtf8(req.message));
+                if (req.onDismissed)
+                {
+                    try
+                    {
+                        req.onDismissed();
+                    }
+                    catch (...)
+                    {
+                        mortalsc::LogError("Dialog dismissal callback threw in smoke mode.");
+                    }
+                }
+            }
+            return;
         }
+
+        auto req = std::make_shared<DialogRequest>(std::move(m_dialogQueue.front()));
+        m_dialogQueue.pop_front();
+
+        const auto runFailure = [](DialogRequest& r) noexcept
+        {
+            try
+            {
+                if (r.onFailed) r.onFailed();
+                else if (r.onDismissed) r.onDismissed();
+            }
+            catch (...)
+            {
+                mortalsc::LogError("Dialog failure callback threw.");
+            }
+        };
+
+        if (!RootGrid().XamlRoot())
+        {
+            mortalsc::LogError("Cannot show dialog without XamlRoot: " +
+                               mortalsc::WideToUtf8(req->title));
+            runFailure(*req);
+            ShowNextQueuedDialog();
+            return;
+        }
+
         ContentDialog dlg;
-        dlg.XamlRoot(RootGrid().XamlRoot());
-        dlg.RequestedTheme(RootGrid().RequestedTheme());
-        dlg.Title(box_value(title));
-        dlg.Content(box_value(message));
-        dlg.CloseButtonText(L"知道了");
-        dlg.DefaultButton(ContentDialogButton::Close);
-        co_await dlg.ShowAsync();
+        try
+        {
+            dlg.XamlRoot(RootGrid().XamlRoot());
+            dlg.RequestedTheme(RootGrid().RequestedTheme());
+            dlg.Title(box_value(req->title));
+            dlg.Content(box_value(req->message));
+            if (!req->primaryButtonText.empty())
+            {
+                dlg.PrimaryButtonText(req->primaryButtonText);
+            }
+            dlg.CloseButtonText(req->closeButtonText.empty() ? L"取消" : req->closeButtonText);
+            dlg.DefaultButton(ContentDialogButton::Close);
+        }
+        catch (const hresult_error& e)
+        {
+            mortalsc::LogError("Failed to prepare dialog '" + mortalsc::WideToUtf8(req->title) +
+                               "': " + mortalsc::WideToUtf8(e.message()));
+            runFailure(*req);
+            ShowNextQueuedDialog();
+            return;
+        }
+        catch (...)
+        {
+            mortalsc::LogError("Failed to prepare dialog '" + mortalsc::WideToUtf8(req->title) +
+                               "' due to unknown error.");
+            runFailure(*req);
+            ShowNextQueuedDialog();
+            return;
+        }
+
+        const uint64_t dialogId = ++m_dialogSequence;
+        m_dialogOpen = true;
+        m_activeDialog = dlg;
+
+        auto weakSelf = get_weak();
+        auto dq = DispatcherQueue();
+        try
+        {
+            auto op = dlg.ShowAsync();
+            op.Completed(
+                [weakSelf, dq, dialogId, req](
+                    IAsyncOperation<ContentDialogResult> const& sender,
+                    AsyncStatus status) mutable
+                {
+                    ContentDialogResult result = ContentDialogResult::None;
+                    bool succeeded = false;
+                    std::wstring error;
+                    try
+                    {
+                        if (status == AsyncStatus::Completed)
+                        {
+                            result = sender.GetResults();
+                            succeeded = true;
+                        }
+                        else if (status == AsyncStatus::Canceled)
+                        {
+                            error = L"对话框已取消";
+                        }
+                        else
+                        {
+                            error = L"对话框显示异常";
+                        }
+                    }
+                    catch (const hresult_error& e)
+                    {
+                        error = std::wstring(e.message());
+                        mortalsc::LogError("Dialog ShowAsync failed: " +
+                                           mortalsc::WideToUtf8(error));
+                    }
+                    catch (...)
+                    {
+                        error = L"未知错误";
+                        mortalsc::LogError("Dialog ShowAsync failed with unknown exception.");
+                    }
+
+                    if (dq)
+                    {
+                        const bool enqueued = dq.TryEnqueue(
+                            [weakSelf, dialogId, result, succeeded, error, req]() mutable
+                            {
+                                auto self = weakSelf.get();
+                                if (!self)
+                                {
+                                    return;
+                                }
+                                self->OnDialogCompleted(
+                                    dialogId, result, succeeded, error, *req);
+                            });
+                        if (!enqueued)
+                        {
+                            mortalsc::LogWarn("Failed to dispatch dialog completion to UI thread.");
+                        }
+                    }
+                });
+        }
+        catch (const hresult_error& e)
+        {
+            ++m_dialogSequence;
+            m_activeDialog = nullptr;
+            m_dialogOpen = false;
+            mortalsc::LogError("Dialog ShowAsync threw synchronously: " +
+                               mortalsc::WideToUtf8(e.message()));
+            runFailure(*req);
+            ShowNextQueuedDialog();
+        }
+        catch (...)
+        {
+            ++m_dialogSequence;
+            m_activeDialog = nullptr;
+            m_dialogOpen = false;
+            mortalsc::LogError("Dialog ShowAsync threw synchronously (unknown error).");
+            runFailure(*req);
+            ShowNextQueuedDialog();
+        }
+    }
+
+    void MainWindow::OnDialogCompleted(
+        uint64_t dialogId,
+        ContentDialogResult result,
+        bool succeeded,
+        const std::wstring& error,
+        DialogRequest request)
+    {
+        if (dialogId != m_dialogSequence)
+        {
+            return;
+        }
+        m_activeDialog = nullptr;
+
+        if (m_windowClosing.load())
+        {
+            m_dialogOpen = false;
+            return;
+        }
+
+        // Keep m_dialogOpen true while completion callbacks run so any dialog they
+        // enqueue is deferred until this ContentDialog has fully closed.
+        try
+        {
+            if (succeeded)
+            {
+                if (result == ContentDialogResult::Primary && request.onPrimary)
+                {
+                    request.onPrimary();
+                }
+                else if (result != ContentDialogResult::Primary && request.onDismissed)
+                {
+                    request.onDismissed();
+                }
+            }
+            else
+            {
+                mortalsc::LogError("Dialog '" + mortalsc::WideToUtf8(request.title) +
+                                   "' did not complete: " + mortalsc::WideToUtf8(error));
+                if (request.onFailed)
+                {
+                    request.onFailed();
+                }
+                else if (request.onDismissed)
+                {
+                    request.onDismissed();
+                }
+            }
+        }
+        catch (const hresult_error& e)
+        {
+            mortalsc::LogError("Dialog completion callback threw: " +
+                               mortalsc::WideToUtf8(e.message()));
+        }
+        catch (...)
+        {
+            mortalsc::LogError("Dialog completion callback threw an unknown exception.");
+        }
+        m_dialogOpen = false;
+
+        // Defer opening the next queued dialog so the previous ContentDialog has fully
+        // closed before ShowAsync is called again.
+        auto weakSelf = get_weak();
+        auto dq = DispatcherQueue();
+        if (dq && dq.TryEnqueue([weakSelf]()
+            {
+                auto self = weakSelf.get();
+                if (self && !self->m_windowClosing.load())
+                {
+                    self->ShowNextQueuedDialog();
+                }
+            }))
+        {
+            return;
+        }
+        ShowNextQueuedDialog();
     }
 
     // ==================== Event Handlers ====================
@@ -1895,6 +2245,7 @@ namespace winrt::MortalSC::implementation
         CompleteExportBanner().Visibility(Visibility::Collapsed);
         ClipExportProgressPanel().Visibility(Visibility::Collapsed);
         ClipExportResultBanner().Visibility(Visibility::Collapsed);
+        m_clipExportBannerVisual = ClipExportBannerVisual::Hidden;
 
         if (source == CompleteSource::Library)
         {
@@ -1971,7 +2322,7 @@ namespace winrt::MortalSC::implementation
             {
                 PreviewFallbackPanel().Visibility(Visibility::Collapsed);
                 PreviewPlayer().Visibility(Visibility::Visible);
-                Uri uri(BuildFileUriFromPath(fullPathW));
+                Uri uri(mortalsc::Utf8ToWide(mortalsc::BuildFileUriFromWindowsPath(fullPathW)));
                 auto sourceMedia = winrt::Windows::Media::Core::MediaSource::CreateFromUri(uri);
                 PreviewPlayer().Source(sourceMedia);
             }
@@ -2361,6 +2712,7 @@ namespace winrt::MortalSC::implementation
         CompleteExportPathText().Text(expPathW);
         ToolTipService::SetToolTip(CompleteExportPathText(), box_value(expPathW));
         CompleteExportBanner().Visibility(Visibility::Visible);
+        ApplyClipExportBannerTheme();
     }
 
     void MainWindow::OpenExportedFolderButton_Click(IInspectable const&, RoutedEventArgs const&)
@@ -2392,52 +2744,66 @@ namespace winrt::MortalSC::implementation
     void MainWindow::DeleteCompletedVideoButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
         if (m_clipExportInProgress || m_lastCompletedMp4Path.empty()) return;
+        // Ignore repeated clicks while any dialog (including this confirmation) is open/queued.
+        if (HasPendingDialog()) return;
 
-        auto doConfirm = [this]() -> fire_and_forget
+        const std::string mp4Path = m_lastCompletedMp4Path;
+        DialogRequest req;
+        req.title = L"移至回收站？";
+        req.message = L"确定将此录制视频移至系统回收站吗？若包含关联的 .markers.json 标记文件也将一并移入回收站。";
+        req.primaryButtonText = L"移至回收站";
+        req.closeButtonText = L"取消";
+        auto weakSelf = get_weak();
+        req.onPrimary = [weakSelf, mp4Path]()
         {
-            ContentDialog dlg;
-            dlg.XamlRoot(RootGrid().XamlRoot());
-            dlg.RequestedTheme(RootGrid().RequestedTheme());
-            dlg.Title(box_value(L"移至回收站？"));
-            dlg.Content(box_value(L"确定将此录制视频移至系统回收站吗？若包含关联的 .markers.json 标记文件也将一并移入回收站。"));
-            dlg.PrimaryButtonText(L"移至回收站");
-            dlg.CloseButtonText(L"取消");
-            dlg.DefaultButton(ContentDialogButton::Close);
+            auto self = weakSelf.get();
+            if (!self || self->m_windowClosing.load()) return;
 
-            auto res = co_await dlg.ShowAsync();
-            if (res == ContentDialogResult::Primary)
+            self->CancelAndJoinClipExport();
+            // Release media player lock before deleting file
+            self->ReleasePreviewMedia();
+            const auto outcome = self->DeleteRecordingFilesToRecycleBin(mp4Path);
+
+            if (outcome.mp4Moved)
             {
-                CancelAndJoinClipExport();
-                // Release media player lock before deleting file
-                ReleasePreviewMedia();
-                const auto targets = mortalsc::CollectRecordingDeleteTargets(m_lastCompletedMp4Path);
-                bool ok = false;
-                if (!targets.empty())
+                if (mortalsc::AreSameFilePath(self->m_lastCompletedMp4Path, mp4Path))
                 {
-                    ok = mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(targets[0]));
-                    for (size_t i = 1; i < targets.size(); ++i)
-                    {
-                        mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(targets[i]));
-                    }
+                    self->m_lastCompletedMp4Path.clear();
+                    self->m_lastCompletedMarkersPath.clear();
                 }
-                if (ok)
+                self->m_libraryDirty = true;
+                const auto source = self->m_completeSource;
+                self->SwitchView(source == CompleteSource::Library ? ActiveView::Library : ActiveView::Studio);
+                if (outcome.PartialFailure())
                 {
-                    m_lastCompletedMp4Path.clear();
-                    m_lastCompletedMarkersPath.clear();
-                    m_libraryDirty = true;
-                    SwitchView(m_completeSource == CompleteSource::Library ? ActiveView::Library : ActiveView::Studio);
-                }
-                else
-                {
-                    ShowWarningBanner(L"删除文件失败，文件可能正被其他程序占用。");
-                    if (m_completeSource == CompleteSource::Library)
+                    const std::wstring sidecarW = mortalsc::Utf8ToWide(outcome.sidecarPath);
+                    const std::wstring partialMsg =
+                        L"视频已移至回收站，但关联的 .markers.json 标记文件未能移入回收站：" + sidecarW +
+                        L"。请手动删除该文件或检查是否被占用。";
+                    if (source == CompleteSource::Library)
                     {
-                        ShowMessageDialogAsync(L"删除失败", L"无法将该视频移至回收站，文件可能正被其他程序占用。");
+                        self->ShowLibraryWarningBanner(partialMsg);
                     }
+                    else
+                    {
+                        self->ShowWarningBanner(partialMsg);
+                    }
+                    self->ShowMessageDialogAsync(
+                        L"部分文件未能删除",
+                        L"视频已移至回收站，但关联的 .markers.json 标记文件未能移入回收站：\n" + sidecarW +
+                        L"\n\n请手动删除该文件或检查是否被其他程序占用。");
+                }
+            }
+            else
+            {
+                self->ShowWarningBanner(L"删除文件失败，文件可能正被其他程序占用。");
+                if (self->m_completeSource == CompleteSource::Library)
+                {
+                    self->ShowMessageDialogAsync(L"删除失败", L"无法将该视频移至回收站，文件可能正被其他程序占用。");
                 }
             }
         };
-        doConfirm();
+        EnqueueDialog(std::move(req));
     }
 
     // ==================== Lightweight Clip Trimming Actions ====================
@@ -2573,6 +2939,7 @@ namespace winrt::MortalSC::implementation
         SetClipControlsEnabled(false);
         ExportClipButton().IsEnabled(false);
         ClipExportResultBanner().Visibility(Visibility::Collapsed);
+        m_clipExportBannerVisual = ClipExportBannerVisual::Hidden;
         ClipExportProgressPanel().Visibility(Visibility::Visible);
         ClipExportProgressBar().Value(0.0);
         ClipExportPercentText().Text(L"0%");
@@ -2614,9 +2981,6 @@ namespace winrt::MortalSC::implementation
                 SetClipControlsEnabled(true);
                 UpdateClipRangeUi();
 
-                using winrt::Windows::UI::ColorHelper;
-                const bool isDark = (m_config.theme == "dark") || (m_config.theme == "system" && IsSystemDarkTheme());
-
                 if (result.success)
                 {
                     m_lastClipExportedMp4Path = result.outputPath;
@@ -2625,13 +2989,8 @@ namespace winrt::MortalSC::implementation
                     const std::wstring durW = mortalsc::Utf8ToWide(
                         mortalsc::FormatClipTimestampDisplay(result.exportedDurationSeconds, true));
 
-                    ClipExportResultBanner().Background(SolidColorBrush(
-                        isDark ? ColorHelper::FromArgb(34, 16, 185, 129) : ColorHelper::FromArgb(29, 5, 150, 105)));
-                    ClipExportResultBanner().BorderBrush(SolidColorBrush(
-                        isDark ? ColorHelper::FromArgb(255, 16, 185, 129) : ColorHelper::FromArgb(255, 5, 150, 105)));
-                    ClipExportResultIcon().Glyph(L"\uE73E");
-                    ClipExportResultIcon().Foreground(SolidColorBrush(
-                        isDark ? ColorHelper::FromArgb(255, 16, 185, 129) : ColorHelper::FromArgb(255, 5, 150, 105)));
+                    m_clipExportBannerVisual = ClipExportBannerVisual::Success;
+                    ApplyClipExportBannerTheme();
                     std::wstring titleText = L"片段导出成功（时长 " + durW + L" · " + FormatFileSize(result.fileSizeBytes) + L"）";
                     if (!result.warnings.empty())
                     {
@@ -2653,13 +3012,8 @@ namespace winrt::MortalSC::implementation
                 }
                 else if (result.cancelled)
                 {
-                    ClipExportResultBanner().Background(SolidColorBrush(
-                        isDark ? ColorHelper::FromArgb(36, 245, 158, 11) : ColorHelper::FromArgb(32, 245, 158, 11)));
-                    ClipExportResultBanner().BorderBrush(SolidColorBrush(
-                        isDark ? ColorHelper::FromArgb(102, 245, 158, 11) : ColorHelper::FromArgb(102, 217, 119, 6)));
-                    ClipExportResultIcon().Glyph(L"\uE7BA");
-                    ClipExportResultIcon().Foreground(SolidColorBrush(
-                        isDark ? ColorHelper::FromArgb(255, 245, 158, 11) : ColorHelper::FromArgb(255, 217, 119, 6)));
+                    m_clipExportBannerVisual = ClipExportBannerVisual::Cancelled;
+                    ApplyClipExportBannerTheme();
                     ClipExportResultTitle().Text(L"已取消片段导出");
                     ClipExportResultPathText().Text(L"已自动清理未完成的临时文件，不会留下损坏视频。");
                     OpenClipExportedFolderButton().Visibility(Visibility::Collapsed);
@@ -2733,6 +3087,7 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::RequestApplicationExit()
     {
+        if (m_windowClosing.load()) return;
         if (m_countdownOverlay.IsActive())
         {
             m_countdownOverlay.Cancel();
@@ -2746,12 +3101,47 @@ namespace winrt::MortalSC::implementation
         if (st == mortalsc::RecorderState::Recording || st == mortalsc::RecorderState::Paused)
         {
             ShowAndActivateMainWindow();
-            ConfirmExitWhileRecordingAsync();
+            RequestExitConfirmDialog();
             return;
         }
 
         m_allowTrueClose = true;
         Close();
+    }
+
+    void MainWindow::RequestExitConfirmDialog()
+    {
+        if (m_windowClosing.load() || m_exitConfirmPending)
+        {
+            return;
+        }
+        m_exitConfirmPending = true;
+
+        auto weakSelf = get_weak();
+        DialogRequest req;
+        req.title = L"正在录制中";
+        req.message = L"当前仍有录制任务在进行。退出将自动停止录制并安全封口保存已录制的 MP4 文件，确定退出吗？";
+        req.primaryButtonText = L"停止并退出";
+        req.closeButtonText = L"继续录制";
+        req.onPrimary = [weakSelf]()
+        {
+            auto self = weakSelf.get();
+            if (!self || self->m_windowClosing.load()) return;
+            self->StopRecordingWorkflow(true);
+        };
+        req.onDismissed = [weakSelf]()
+        {
+            auto self = weakSelf.get();
+            if (self) self->m_exitConfirmPending = false;
+        };
+        req.onFailed = [weakSelf]()
+        {
+            auto self = weakSelf.get();
+            if (!self) return;
+            self->m_exitConfirmPending = false;
+            self->ShowWarningBanner(L"无法显示退出确认框，请重试。");
+        };
+        EnqueueDialog(std::move(req));
     }
 
     void MainWindow::HandleSystemEndSession()
@@ -2763,6 +3153,7 @@ namespace winrt::MortalSC::implementation
 
         mortalsc::LogInfo("System end-session received; performing graceful shutdown.");
         m_windowClosing.store(true);
+        CancelActiveDialogForShutdown();
         m_allowTrueClose = true;
 
         if (m_telemetryTimer) m_telemetryTimer.Stop();
@@ -2771,7 +3162,7 @@ namespace winrt::MortalSC::implementation
         m_regionOverlay.Cancel();
         m_floatingBar.Hide();
 
-        CancelAndJoinLibraryScan();
+        CancelLibraryScan();
         CancelAndJoinClipExport();
         ReleasePreviewMedia();
 
@@ -2809,49 +3200,57 @@ namespace winrt::MortalSC::implementation
         catch (...) {}
     }
 
-    IAsyncAction MainWindow::ConfirmExitWhileRecordingAsync()
-    {
-        ContentDialog dlg;
-        dlg.XamlRoot(RootGrid().XamlRoot());
-        dlg.RequestedTheme(RootGrid().RequestedTheme());
-        dlg.Title(box_value(L"正在录制中"));
-        dlg.Content(box_value(L"当前仍有录制任务在进行。退出将自动停止录制并安全封口保存已录制的 MP4 文件，确定退出吗？"));
-        dlg.PrimaryButtonText(L"停止并退出");
-        dlg.CloseButtonText(L"继续录制");
-        dlg.DefaultButton(ContentDialogButton::Close);
-
-        auto res = co_await dlg.ShowAsync();
-        if (res == ContentDialogResult::Primary)
-        {
-            StopRecordingWorkflow(true);
-        }
-    }
-
     // ==================== Recording Library Workflow ====================
 
-    void MainWindow::CancelAndJoinLibraryScan()
+    void MainWindow::CancelLibraryScan()
     {
+        const bool wasScanning = m_libraryScanInProgress || (m_activeLibraryScanCancel != nullptr);
         ++m_libraryScanGeneration;
-        m_libraryScanCancel.store(true);
-        if (m_libraryScanThread.joinable())
+        if (m_activeLibraryScanCancel)
         {
-            m_libraryScanThread.join();
+            m_activeLibraryScanCancel->store(true);
+            m_activeLibraryScanCancel.reset();
         }
         m_libraryScanInProgress = false;
+        // A cancelled scan did not deliver a complete result; keep the library dirty so
+        // the next visit to the Library view rescans instead of showing stale entries.
+        if (wasScanning)
+        {
+            m_libraryDirty = true;
+        }
     }
 
     void MainWindow::StartLibraryScan(bool force)
     {
-        if (!force && !m_libraryDirty && !m_libraryScanInProgress)
+        if (m_windowClosing.load())
         {
-            RebuildLibraryListUi();
             return;
         }
 
-        CancelAndJoinLibraryScan();
+        if (!force)
+        {
+            if (m_libraryScanInProgress)
+            {
+                return;
+            }
+            if (m_libraryHasScanned && !m_libraryDirty)
+            {
+                RebuildLibraryListUi();
+                return;
+            }
+        }
 
-        const uint64_t scanGen = ++m_libraryScanGeneration;
-        m_libraryScanCancel.store(false);
+        // Invalidate any earlier scan and request cancellation through its shared flag.
+        // The scan thread is detached and checks the flag before/after each probe, so the
+        // UI thread never blocks joining a slow network/large-directory scan.
+        ++m_libraryScanGeneration;
+        if (m_activeLibraryScanCancel)
+        {
+            m_activeLibraryScanCancel->store(true);
+        }
+        const uint64_t scanGen = m_libraryScanGeneration.load();
+        auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+        m_activeLibraryScanCancel = cancelFlag;
         m_libraryScanInProgress = true;
         m_libraryDirty = false;
 
@@ -2870,7 +3269,8 @@ namespace winrt::MortalSC::implementation
         ToolTipService::SetToolTip(LibrarySummaryText(), box_value(mortalsc::Utf8ToWide(targetDir)));
 
         auto dq = DispatcherQueue();
-        m_libraryScanThread = std::thread([this, dq, scanGen, targetDir, excludePath]()
+        auto weakSelf = get_weak();
+        std::thread([dq, weakSelf, scanGen, targetDir, excludePath, cancelFlag]()
         {
             struct ScopedMtaCom
             {
@@ -2889,47 +3289,72 @@ namespace winrt::MortalSC::implementation
             mortalsc::RecordingLibraryScanOptions opts{};
             opts.excludePathUtf8 = excludePath;
             opts.probeMedia = true;
-            opts.cancelFlag = &m_libraryScanCancel;
+            opts.cancelFlag = cancelFlag.get();
 
             auto scanRes = mortalsc::ScanRecordingLibrary(targetDir, opts);
-
-            if (m_windowClosing.load() || m_libraryScanGeneration.load() != scanGen)
+            if (cancelFlag->load())
+            {
+                return;
+            }
+            if (!dq)
             {
                 return;
             }
 
-            dq.TryEnqueue([this, scanGen, targetDir, scanRes = std::move(scanRes)]() mutable
+            dq.TryEnqueue([weakSelf, scanGen, targetDir, cancelFlag,
+                           scanRes = std::move(scanRes)]() mutable
             {
-                if (m_windowClosing.load() || m_libraryScanGeneration.load() != scanGen)
+                auto self = weakSelf.get();
+                if (!self || self->m_windowClosing.load() ||
+                    self->m_libraryScanGeneration.load() != scanGen)
                 {
                     return;
                 }
 
-                m_libraryScanInProgress = false;
-                LibraryLoadingPanel().Visibility(Visibility::Collapsed);
+                self->m_libraryScanInProgress = false;
+                if (self->m_activeLibraryScanCancel == cancelFlag)
+                {
+                    self->m_activeLibraryScanCancel.reset();
+                }
+                self->LibraryLoadingPanel().Visibility(Visibility::Collapsed);
 
                 if (!scanRes.Ok())
                 {
-                    m_libraryEntries.clear();
-                    m_libraryTotalBytes = 0;
-                    LibrarySummaryText().Text(L"无法扫描录制目录：" + mortalsc::Utf8ToWide(targetDir));
-                    ShowLibraryWarningBanner(L"读取录制库失败：" + mortalsc::Utf8ToWide(scanRes.error.message));
-                    LibraryEmptyPanel().Visibility(Visibility::Visible);
-                    LibraryItemsPanel().Visibility(Visibility::Collapsed);
+                    self->m_libraryEntries.clear();
+                    self->m_libraryTotalBytes = 0;
+                    self->m_libraryDirectoryMissing = false;
+                    self->m_libraryDirty = true;
+                    self->m_libraryHasScanned = true;
+                    const std::wstring dirW = mortalsc::Utf8ToWide(targetDir);
+                    self->LibrarySummaryText().Text(L"无法扫描录制目录：" + dirW);
+                    self->ShowLibraryWarningBanner(
+                        L"读取录制库失败：" + mortalsc::Utf8ToWide(scanRes.error.message));
+                    self->LibraryEmptyTitleText().Text(L"无法读取录制目录");
+                    self->LibraryEmptyDescriptionText().Text(
+                        L"无法访问当前录制目录，请检查目录权限或前往设置更换保存目录：\n" + dirW);
+                    self->LibraryEmptyPanel().Visibility(Visibility::Visible);
+                    self->LibraryItemsPanel().Visibility(Visibility::Collapsed);
+                }
+                else if (scanRes.value.cancelled)
+                {
+                    self->m_libraryDirty = true;
                 }
                 else
                 {
-                    m_libraryEntries = std::move(scanRes.value.entries);
-                    m_libraryTotalBytes = scanRes.value.totalSizeBytes;
-                    RebuildLibraryListUi();
+                    self->m_libraryEntries = std::move(scanRes.value.entries);
+                    self->m_libraryTotalBytes = scanRes.value.totalSizeBytes;
+                    self->m_libraryDirectoryMissing = scanRes.value.directoryMissing;
+                    self->m_libraryHasScanned = true;
+                    self->m_libraryDirty = false;
+                    self->RebuildLibraryListUi();
                 }
 
-                if (m_smokeLibraryMode)
+                if (self->m_smokeLibraryMode)
                 {
-                    CompleteSmokeLibraryVerification();
+                    self->CompleteSmokeLibraryVerification();
                 }
             });
-        });
+        }).detach();
     }
 
     void MainWindow::RebuildLibraryListUi()
@@ -2942,12 +3367,29 @@ namespace winrt::MortalSC::implementation
 
         if (m_libraryEntries.empty())
         {
-            LibrarySummaryText().Text(L"共 0 个录制 · 目录：" + dirW);
+            if (m_libraryDirectoryMissing)
+            {
+                LibrarySummaryText().Text(L"录制目录不存在 · 目录：" + dirW);
+                LibraryEmptyTitleText().Text(L"录制目录不存在");
+                LibraryEmptyDescriptionText().Text(
+                    L"当前录制保存目录不存在或已被移除：\n" + dirW +
+                    L"\n开始新录制时会自动创建该目录，或在设置中更换录制保存目录。");
+            }
+            else
+            {
+                LibrarySummaryText().Text(L"共 0 个录制 · 目录：" + dirW);
+                LibraryEmptyTitleText().Text(L"录制库暂无视频");
+                LibraryEmptyDescriptionText().Text(
+                    L"当前录制目录中还没有 MP4 文件。您可以立即开始一段新录制，或在设置中更换录制保存目录。");
+            }
             LibraryEmptyPanel().Visibility(Visibility::Visible);
             LibraryItemsPanel().Visibility(Visibility::Collapsed);
             return;
         }
 
+        LibraryEmptyTitleText().Text(L"录制库暂无视频");
+        LibraryEmptyDescriptionText().Text(
+            L"当前录制目录中还没有 MP4 文件。您可以立即开始一段新录制，或在设置中更换录制保存目录。");
         LibrarySummaryText().Text(
             L"共 " + std::to_wstring(m_libraryEntries.size()) + L" 个录制 · 总大小 " +
             FormatFileSize(m_libraryTotalBytes) + L" · " + dirW);
@@ -3191,55 +3633,54 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::ConfirmDeleteLibraryEntry(std::string mp4Path, std::string fileName)
     {
-        if (mp4Path.empty()) return;
+        if (mp4Path.empty() || HasPendingDialog()) return;
 
-        auto doConfirm = [this, mp4Path = std::move(mp4Path), fileName = std::move(fileName)]() -> fire_and_forget
+        DialogRequest req;
+        req.title = L"移至回收站？";
+        req.message = L"确定将「" + mortalsc::Utf8ToWide(fileName) +
+                      L"」移至系统回收站吗？若包含关联的 .markers.json 标记文件也将一并移入回收站。";
+        req.primaryButtonText = L"移至回收站";
+        req.closeButtonText = L"取消";
+        req.onPrimary = [weakSelf = get_weak(), mp4Path = std::move(mp4Path),
+                         fileName = std::move(fileName)]()
         {
-            ContentDialog dlg;
-            dlg.XamlRoot(RootGrid().XamlRoot());
-            dlg.RequestedTheme(RootGrid().RequestedTheme());
-            dlg.Title(box_value(L"移至回收站？"));
-            dlg.Content(box_value(
-                L"确定将「" + mortalsc::Utf8ToWide(fileName) +
-                L"」移至系统回收站吗？若包含关联的 .markers.json 标记文件也将一并移入回收站。"));
-            dlg.PrimaryButtonText(L"移至回收站");
-            dlg.CloseButtonText(L"取消");
-            dlg.DefaultButton(ContentDialogButton::Close);
+            auto self = weakSelf.get();
+            if (!self || self->m_windowClosing.load()) return;
 
-            auto res = co_await dlg.ShowAsync();
-            if (res == ContentDialogResult::Primary)
+            const bool isCurrentCompleted =
+                mortalsc::AreSameFilePath(self->m_lastCompletedMp4Path, mp4Path);
+            if (isCurrentCompleted)
             {
-                if (mortalsc::AreSameFilePath(m_lastCompletedMp4Path, mp4Path))
-                {
-                    CancelAndJoinClipExport();
-                    ReleasePreviewMedia();
-                    m_lastCompletedMp4Path.clear();
-                    m_lastCompletedMarkersPath.clear();
-                }
+                self->CancelAndJoinClipExport();
+                self->ReleasePreviewMedia();
+            }
 
-                const auto targets = mortalsc::CollectRecordingDeleteTargets(mp4Path);
-                bool ok = false;
-                if (!targets.empty())
+            const auto outcome = self->DeleteRecordingFilesToRecycleBin(mp4Path);
+            if (outcome.mp4Moved)
+            {
+                if (isCurrentCompleted)
                 {
-                    ok = mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(targets[0]));
-                    for (size_t i = 1; i < targets.size(); ++i)
-                    {
-                        mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(targets[i]));
-                    }
+                    self->m_lastCompletedMp4Path.clear();
+                    self->m_lastCompletedMarkersPath.clear();
+                    self->m_lastExportedMp4Path.clear();
+                    self->m_lastClipExportedMp4Path.clear();
                 }
-
-                if (ok)
+                self->m_libraryDirty = true;
+                self->StartLibraryScan(false);
+                if (outcome.PartialFailure())
                 {
-                    m_libraryDirty = true;
-                    StartLibraryScan(true);
-                }
-                else
-                {
-                    ShowLibraryWarningBanner(L"删除文件失败，文件可能正被其他程序占用：" + mortalsc::Utf8ToWide(fileName));
+                    self->ShowLibraryWarningBanner(
+                        L"视频已移至回收站，但标记文件未能移入回收站（可能正被其他程序占用）：" +
+                        mortalsc::Utf8ToWide(outcome.sidecarPath));
                 }
             }
+            else
+            {
+                self->ShowLibraryWarningBanner(
+                    L"删除文件失败，文件可能正被其他程序占用：" + mortalsc::Utf8ToWide(fileName));
+            }
         };
-        doConfirm();
+        EnqueueDialog(std::move(req));
     }
 
     // ==================== Automation Smoke Modes ====================
@@ -3401,6 +3842,12 @@ namespace winrt::MortalSC::implementation
                 << " valid=" << validCount
                 << " invalid=" << invalidCount
                 << " total_markers=" << totalMarkers << "\n";
+            if (m_libraryEntries.empty())
+            {
+                log << "SMOKE_LIBRARY_DIRECTORY_MISSING="
+                    << (m_libraryDirectoryMissing ? "true" : "false")
+                    << " empty_title=" << mortalsc::WideToUtf8(LibraryEmptyTitleText().Text()) << "\n";
+            }
         }
 
         if (entryToOpen != nullptr)

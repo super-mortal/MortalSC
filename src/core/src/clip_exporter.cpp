@@ -188,6 +188,12 @@ inline void DownmixFrameToStereo(
 
 inline int16_t FloatToInt16Pcm(float v) noexcept {
     const float clamped = std::clamp(v, -1.0f, 1.0f);
+    if (clamped <= -1.0f) {
+        return -32768;
+    }
+    if (clamped >= 1.0f) {
+        return 32767;
+    }
     const int32_t scaled = static_cast<int32_t>(std::lround(clamped * 32767.0f));
     return static_cast<int16_t>(std::clamp(scaled, -32768, 32767));
 }
@@ -766,30 +772,50 @@ uint32_t ResolveOutputVideoRotation(
     return normNative;
 }
 
-std::vector<int16_t> ConvertPcmToStereoInt16(
-    const uint8_t* inputData,
-    size_t inputBytes,
+void PcmStereoResampler::Reset(
     uint32_t inSampleRate,
     uint32_t inChannels,
     uint32_t inBitsPerSample,
     bool isFloat,
     uint32_t outSampleRate)
 {
-    std::vector<int16_t> output;
-    if (!inputData || inputBytes == 0 || inSampleRate == 0 || outSampleRate == 0) {
-        return output;
-    }
-    if (inChannels < 1u || inChannels > 8u) {
-        return output;
-    }
+    m_inSampleRate = inSampleRate;
+    m_inChannels = inChannels;
+    m_inBitsPerSample = inBitsPerSample;
+    m_isFloat = isFloat;
+    m_outSampleRate = outSampleRate;
+    m_baseInFrame = 0;
+    m_nextOutFrameIndex = 0;
+    m_hasPrev = false;
+    m_prevL = 0.0f;
+    m_prevR = 0.0f;
+
+    bool bitsValid = false;
     if (isFloat) {
-        if (inBitsPerSample != 32u) return output;
-    } else if (inBitsPerSample != 8u && inBitsPerSample != 16u && inBitsPerSample != 24u && inBitsPerSample != 32u) {
+        bitsValid = (inBitsPerSample == 32u);
+    } else {
+        bitsValid = (inBitsPerSample == 8u || inBitsPerSample == 16u ||
+                     inBitsPerSample == 24u || inBitsPerSample == 32u);
+    }
+    m_configured = inSampleRate != 0 && outSampleRate != 0 &&
+                   inChannels >= 1u && inChannels <= 8u && bitsValid;
+    if (!m_configured) {
+        m_inSampleRate = 0;
+        m_outSampleRate = 0;
+        m_inChannels = 0;
+        m_inBitsPerSample = 0;
+        m_isFloat = false;
+    }
+}
+
+std::vector<int16_t> PcmStereoResampler::Process(const uint8_t* inputData, size_t inputBytes) {
+    std::vector<int16_t> output;
+    if (!m_configured || !inputData || inputBytes == 0) {
         return output;
     }
 
-    const uint32_t bytesPerSample = inBitsPerSample / 8u;
-    const size_t blockAlign = static_cast<size_t>(inChannels) * bytesPerSample;
+    const uint32_t bytesPerSample = m_inBitsPerSample / 8u;
+    const size_t blockAlign = static_cast<size_t>(m_inChannels) * bytesPerSample;
     if (blockAlign == 0 || inputBytes < blockAlign) {
         return output;
     }
@@ -799,43 +825,117 @@ std::vector<int16_t> ConvertPcmToStereoInt16(
     for (size_t i = 0; i < inFrames; ++i) {
         const uint8_t* framePtr = inputData + i * blockAlign;
         DownmixFrameToStereo(
-            framePtr, inChannels, bytesPerSample, inBitsPerSample, isFloat,
+            framePtr, m_inChannels, bytesPerSample, m_inBitsPerSample, m_isFloat,
             stereoIn[i * 2u], stereoIn[i * 2u + 1u]);
     }
 
-    if (inSampleRate == outSampleRate) {
-        output.resize(inFrames * 2u);
-        for (size_t i = 0; i < inFrames * 2u; ++i) {
-            output[i] = FloatToInt16Pcm(stereoIn[i]);
+    const uint64_t blockStart = m_baseInFrame;
+    const uint64_t blockEnd = blockStart + static_cast<uint64_t>(inFrames) - 1u;
+    const double step = static_cast<double>(m_inSampleRate) / static_cast<double>(m_outSampleRate);
+
+    while (true) {
+        const double globalPos = static_cast<double>(m_nextOutFrameIndex) * step;
+        const double floored = std::floor(globalPos);
+        const int64_t idx0Global = static_cast<int64_t>(floored);
+        const float frac = static_cast<float>(globalPos - floored);
+
+        if (idx0Global < 0) {
+            break;
         }
+        if (static_cast<uint64_t>(idx0Global) > blockEnd) {
+            break;
+        }
+        if (static_cast<uint64_t>(idx0Global) == blockEnd && frac > 0.0f) {
+            // Interpolation needs the first frame of the next buffer.
+            break;
+        }
+
+        float l = 0.0f;
+        float r = 0.0f;
+        if (static_cast<uint64_t>(idx0Global) < blockStart) {
+            // Interpolate between the previous block's last frame and this block's first frame.
+            if (!m_hasPrev || inFrames == 0) {
+                break;
+            }
+            const float prevL = m_prevL;
+            const float prevR = m_prevR;
+            l = prevL * (1.0f - frac) + stereoIn[0] * frac;
+            r = prevR * (1.0f - frac) + stereoIn[1] * frac;
+        } else {
+            const size_t local0 = static_cast<size_t>(static_cast<uint64_t>(idx0Global) - blockStart);
+            const size_t local1 = std::min<size_t>(local0 + 1u, inFrames - 1u);
+            l = stereoIn[local0 * 2u] * (1.0f - frac) + stereoIn[local1 * 2u] * frac;
+            r = stereoIn[local0 * 2u + 1u] * (1.0f - frac) + stereoIn[local1 * 2u + 1u] * frac;
+        }
+
+        output.push_back(FloatToInt16Pcm(l));
+        output.push_back(FloatToInt16Pcm(r));
+        ++m_nextOutFrameIndex;
+    }
+
+    m_baseInFrame += static_cast<uint64_t>(inFrames);
+    m_prevL = stereoIn[(inFrames - 1u) * 2u];
+    m_prevR = stereoIn[(inFrames - 1u) * 2u + 1u];
+    m_hasPrev = true;
+    return output;
+}
+
+std::vector<int16_t> PcmStereoResampler::Flush() {
+    std::vector<int16_t> output;
+    if (!m_configured || m_baseInFrame == 0 || !m_hasPrev) {
         return output;
     }
 
-    const size_t outFrames = std::max<size_t>(
-        1u,
-        static_cast<size_t>(std::llround(
-            static_cast<double>(inFrames) * static_cast<double>(outSampleRate) / static_cast<double>(inSampleRate))));
-    output.resize(outFrames * 2u);
-
-    const double step = static_cast<double>(inSampleRate) / static_cast<double>(outSampleRate);
-    for (size_t i = 0; i < outFrames; ++i) {
-        const double srcPos = static_cast<double>(i) * step;
-        const size_t idx0 = std::min<size_t>(static_cast<size_t>(srcPos), inFrames - 1u);
-        const size_t idx1 = std::min<size_t>(idx0 + 1u, inFrames - 1u);
-        const float frac = static_cast<float>(srcPos - static_cast<double>(idx0));
-
-        const float l = stereoIn[idx0 * 2u] * (1.0f - frac) + stereoIn[idx1 * 2u] * frac;
-        const float r = stereoIn[idx0 * 2u + 1u] * (1.0f - frac) + stereoIn[idx1 * 2u + 1u] * frac;
-        output[i * 2u] = FloatToInt16Pcm(l);
-        output[i * 2u + 1u] = FloatToInt16Pcm(r);
+    const uint64_t totalOutFrames = static_cast<uint64_t>(std::llround(
+        static_cast<double>(m_baseInFrame) * static_cast<double>(m_outSampleRate) /
+        static_cast<double>(m_inSampleRate)));
+    while (m_nextOutFrameIndex < totalOutFrames) {
+        // Remaining frames only depend on the final input frame; hold it to keep the tail continuous.
+        output.push_back(FloatToInt16Pcm(m_prevL));
+        output.push_back(FloatToInt16Pcm(m_prevR));
+        ++m_nextOutFrameIndex;
     }
     return output;
 }
 
+std::vector<int16_t> ConvertPcmToStereoInt16(
+    const uint8_t* inputData,
+    size_t inputBytes,
+    uint32_t inSampleRate,
+    uint32_t inChannels,
+    uint32_t inBitsPerSample,
+    bool isFloat,
+    uint32_t outSampleRate)
+{
+    PcmStereoResampler resampler;
+    resampler.Reset(inSampleRate, inChannels, inBitsPerSample, isFloat, outSampleRate);
+    std::vector<int16_t> output = resampler.Process(inputData, inputBytes);
+    std::vector<int16_t> tail = resampler.Flush();
+    output.insert(output.end(), tail.begin(), tail.end());
+    return output;
+}
+
 MediaProbeInfo ProbeMp4MediaInfo(const std::string& mp4PathUtf8) {
+    return ProbeMp4MediaInfo(mp4PathUtf8, nullptr);
+}
+
+MediaProbeInfo ProbeMp4MediaInfo(
+    const std::string& mp4PathUtf8,
+    const std::atomic<bool>* cancelFlag)
+{
     MediaProbeInfo info{};
     info.filePath = mp4PathUtf8;
+    auto isCancelled = [cancelFlag]() noexcept -> bool {
+        return cancelFlag != nullptr && cancelFlag->load(std::memory_order_relaxed);
+    };
+    auto cancelledInfo = [&]() {
+        info.error = ErrorInfo::Make(ErrorCode::Cancelled, "媒体信息探测已取消。");
+        return info;
+    };
 
+    if (isCancelled()) {
+        return cancelledInfo();
+    }
     if (mp4PathUtf8.empty()) {
         info.error = ErrorInfo::Make(ErrorCode::InvalidArgument, "视频文件路径为空。");
         return info;
@@ -869,6 +969,10 @@ MediaProbeInfo ProbeMp4MediaInfo(const std::string& mp4PathUtf8) {
             hr);
         return info;
     }
+    if (isCancelled()) {
+        reader.Reset();
+        return cancelledInfo();
+    }
 
     PROPVARIANT pv;
     PropVariantInit(&pv);
@@ -878,6 +982,10 @@ MediaProbeInfo ProbeMp4MediaInfo(const std::string& mp4PathUtf8) {
         }
     }
     PropVariantClear(&pv);
+    if (isCancelled()) {
+        reader.Reset();
+        return cancelledInfo();
+    }
 
     {
         ComPtr<IMFMediaType> nativeVid;
@@ -915,6 +1023,9 @@ MediaProbeInfo ProbeMp4MediaInfo(const std::string& mp4PathUtf8) {
     }
 
     reader.Reset();
+    if (isCancelled()) {
+        return cancelledInfo();
+    }
 
     if (!info.hasVideo || info.videoWidth == 0 || info.videoHeight == 0 || info.durationSeconds <= 0.0) {
         info.error = ErrorInfo::Make(ErrorCode::RuntimeError, "无法读取有效的视频流或时长信息。");
@@ -1274,6 +1385,7 @@ ClipExportResult ExportClip(
     uint64_t videoFramesWritten = 0;
     uint64_t audioFramesWritten = 0;
     double lastReportedProgress = 0.0;
+    PcmStereoResampler softwareAudioResampler;
 
     while (!videoDone || !audioDone) {
         if (isCancelled()) {
@@ -1422,14 +1534,22 @@ ClipExportResult ExportClip(
             const BYTE* pcmData = ptr;
             size_t pcmBytes = static_cast<size_t>(curLen);
             if (audioFmt.NeedsConversion()) {
-                convertedStorage = ConvertPcmToStereoInt16(
-                    ptr,
-                    static_cast<size_t>(curLen),
-                    audioFmt.sampleRate,
-                    audioFmt.channels,
-                    audioFmt.bitsPerSample,
-                    audioFmt.isFloat,
-                    kOutAudioSampleRate);
+                const bool formatChanged =
+                    !softwareAudioResampler.Configured() ||
+                    softwareAudioResampler.InputSampleRate() != audioFmt.sampleRate ||
+                    softwareAudioResampler.InputChannels() != audioFmt.channels ||
+                    softwareAudioResampler.InputBitsPerSample() != audioFmt.bitsPerSample ||
+                    softwareAudioResampler.InputIsFloat() != audioFmt.isFloat ||
+                    softwareAudioResampler.OutputSampleRate() != kOutAudioSampleRate;
+                if (formatChanged) {
+                    softwareAudioResampler.Reset(
+                        audioFmt.sampleRate,
+                        audioFmt.channels,
+                        audioFmt.bitsPerSample,
+                        audioFmt.isFloat,
+                        kOutAudioSampleRate);
+                }
+                convertedStorage = softwareAudioResampler.Process(ptr, static_cast<size_t>(curLen));
                 buf->Unlock();
                 ptr = nullptr;
                 if (convertedStorage.empty()) {
@@ -1520,6 +1640,50 @@ ClipExportResult ExportClip(
         res.cancelled = true;
         res.error = ErrorInfo::Make(ErrorCode::Cancelled, "片段导出已取消。");
         return res;
+    }
+
+    // Emit any trailing converted frames retained for interpolation across buffer boundaries.
+    if (hasAudio && softwareAudioResampler.Configured() &&
+        nextAudioOutTs < targetClipDur100ns)
+    {
+        const std::vector<int16_t> tailPcm = softwareAudioResampler.Flush();
+        if (!tailPcm.empty()) {
+            const int64_t tailFrames = static_cast<int64_t>(tailPcm.size() / kOutAudioChannels);
+            const int64_t remainingDur100ns = targetClipDur100ns - nextAudioOutTs;
+            const int64_t maxTailFrames = std::max<int64_t>(
+                0, (remainingDur100ns * kOutAudioSampleRate) / kHnsPerSecond);
+            const int64_t writeFrames = std::min(tailFrames, maxTailFrames);
+            if (writeFrames > 0) {
+                const int64_t outTs = nextAudioOutTs;
+                const int64_t outDur = (writeFrames * kHnsPerSecond) / kOutAudioSampleRate;
+                ComPtr<IMFSample> tailSample;
+                hr = BuildCleanPcmSample(
+                    reinterpret_cast<const BYTE*>(tailPcm.data()),
+                    static_cast<size_t>(writeFrames) * kOutAudioBlockAlign,
+                    outTs,
+                    outDur,
+                    tailSample);
+                if (FAILED(hr) || !tailSample) {
+                    removePartialOutput();
+                    res.error = ErrorInfo::Make(
+                        ErrorCode::MediaFoundationError,
+                        "准备音频编码数据失败：" + FormatHResult(hr),
+                        hr);
+                    return res;
+                }
+                hr = sink.writer->WriteSample(sink.audioStreamIdx, tailSample.Get());
+                if (FAILED(hr)) {
+                    removePartialOutput();
+                    res.error = ErrorInfo::Make(
+                        ErrorCode::MediaFoundationError,
+                        "写入音频编码数据失败：" + FormatHResult(hr),
+                        hr);
+                    return res;
+                }
+                nextAudioOutTs = outTs + outDur;
+                audioFramesWritten += static_cast<uint64_t>(writeFrames);
+            }
+        }
     }
 
     if (videoFramesWritten == 0) {
