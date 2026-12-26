@@ -1,0 +1,31 @@
+# Normalize line endings for text files; keep binary assets untouched.
+* text=auto
+
+# Binary assets and generated binaries
+*.ico binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.bmp binary
+*.mp4 binary
+*.exe binary
+*.dll binary
+*.lib binary
+
+# Windows scripts, project files and UI/resource sources keep CRLF
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.iss text eol=crlf
+*.rc text eol=crlf
+*.vcxproj text eol=crlf
+*.props text eol=crlf
+*.targets text eol=crlf
+*.xaml text eol=crlf
+*.idl text eol=crlf
+*.cpp text eol=crlf
+*.h text eol=crlf
+*.hpp text eol=crlf
+*.manifest text eol=crlf
+*.config text eol=crlf

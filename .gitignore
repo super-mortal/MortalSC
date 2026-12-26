@@ -1,0 +1,105 @@
+# =============================================================================
+# MortalSC .gitignore
+# Windows / C++20 / CMake / Visual Studio / WinUI 3 (Windows App SDK)
+# =============================================================================
+
+# --- 本地临时工作目录（不入库） ---
+drafts/
+spike/
+
+# --- 本地开发文档与开发脚本（仅本机保留，不随仓库分发） ---
+docs/
+scripts/
+
+# --- 构建、打包与测试输出目录 ---
+build/
+dist/
+out/
+bin/
+obj/
+Output/
+installer/Output/
+tests/output/
+build-*/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+CMakeUserPresets.json
+.ninja_deps
+.ninja_log
+*.ninja
+
+# --- Visual Studio / IDE / 编辑器状态 ---
+.vs/
+.idea/
+.vscode/
+.cache/
+*.user
+*.suo
+*.sdf
+*.ncb
+*.opensdf
+*.ipch
+*.vcxproj.user
+ipch/
+*.swp
+*.swo
+*~
+Thumbs.db
+
+# --- 编译器与链接器中间产物、调试符号 ---
+*.exe
+*.dll
+*.lib
+*.obj
+*.pch
+*.exp
+*.ilk
+*.pdb
+*.ipdb
+*.iobj
+*.tlog
+*.lastbuildstate
+*.binlog
+*.idb
+*.cache
+*.log
+*.tmp
+*.bak
+
+# --- WinUI 3 / C++/WinRT / MSIX 生成物 ---
+XamlMetaDataProvider.*
+Generated Files/
+*.pri
+*.xbf
+*.appx
+*.msix
+*.appxbundle
+*.msixbundle
+AppPackages/
+resources.pri
+
+# --- 生成的媒体文件 ---
+*.bmp
+*.mp4
+
+# --- 各平台/配置的输出目录 ---
+x64/
+x86/
+ARM64/
+Release/
+Debug/
+RelWithDebInfo/
+MinSizeRel/
+
+# --- NuGet 还原产物 ---
+packages/
+project.assets.json
+project.nuget.cache
+*.nuget.props
+*.nuget.targets
+*.nuget.g.props
+*.nuget.g.targets
+*.nupkg

@@ -1,0 +1,47 @@
+#pragma once
+
+#include "mortalsc/types.h"
+
+#include <functional>
+#include <memory>
+#include <string>
+
+namespace mortalsc {
+
+struct RecorderCallbacks {
+    std::function<void(RecorderState newState)> onStateChanged;
+    std::function<void(const RecordingStats& stats)> onStatsUpdated;
+    std::function<void(const std::string& warningMessage)> onWarning;
+    std::function<void(const ErrorInfo& error)> onError;
+    // Called if capture target (e.g. recorded window) closes unexpectedly.
+    std::function<void(const std::string& reason)> onSourceClosed;
+};
+
+// RAII screen/window/region recording controller.
+// Pure native Win32/WGC/D3D11/WASAPI/Media Foundation implementation with zero UI framework dependency.
+class ScreenRecorder {
+public:
+    ScreenRecorder();
+    ~ScreenRecorder();
+
+    ScreenRecorder(const ScreenRecorder&) = delete;
+    ScreenRecorder& operator=(const ScreenRecorder&) = delete;
+
+    void SetCallbacks(RecorderCallbacks callbacks);
+
+    ErrorInfo Start(const RecordingConfig& config);
+    ErrorInfo Pause();
+    ErrorInfo Resume();
+    RecordingResult Stop();
+
+    RecorderState GetState() const noexcept;
+    RecordingStats GetStats() const;
+    AudioLevels GetAudioLevels() const noexcept;
+    double GetCurrentDurationSeconds() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace mortalsc

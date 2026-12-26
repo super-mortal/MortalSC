@@ -1,0 +1,30 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = crlf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.md]
+trim_trailing_whitespace = false
+
+[*.{cpp,h,hpp,c,cc,xaml,idl}]
+indent_style = space
+indent_size = 4
+
+[CMakeLists.txt]
+indent_style = space
+indent_size = 4
+
+[*.ps1]
+indent_style = space
+indent_size = 4
+
+[*.rc]
+indent_style = space
+indent_size = 4
+
+[*.{vcxproj,props,targets,xml,json,iss,manifest}]
+indent_style = space
+indent_size = 2

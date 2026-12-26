@@ -1,0 +1,1683 @@
+#include "mortalsc/recorder.h"
+#include "mortalsc/audio_mixer.h"
+#include "mortalsc/camera_capture.h"
+#include "mortalsc/config.h"
+#include "mortalsc/device_enumerator.h"
+#include "mortalsc/state_machine.h"
+#include "mortalsc/timeline.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <codecapi.h>
+#include <d2d1_1.h>
+#include <d3d11.h>
+#include <d3d11_4.h>
+#include <dxgi1_6.h>
+#include <icodecapi.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <wrl/client.h>
+
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Metadata.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+namespace wgc = winrt::Windows::Graphics::Capture;
+namespace wgdx = winrt::Windows::Graphics::DirectX;
+namespace wgd3d = winrt::Windows::Graphics::DirectX::Direct3D11;
+
+namespace mortalsc {
+
+namespace {
+
+struct __declspec(uuid("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1")) IDirect3DDxgiInterfaceAccess : ::IUnknown {
+    virtual HRESULT __stdcall GetInterface(REFIID iid, void** object) = 0;
+};
+
+class Nv12SurfacePool {
+public:
+    void Initialize(ID3D11Device* dev, uint32_t w, uint32_t h) {
+        device_ = dev;
+        width_ = w;
+        height_ = h;
+        pool_.clear();
+    }
+
+    void Clear() {
+        pool_.clear();
+        device_ = nullptr;
+    }
+
+    ComPtr<ID3D11Texture2D> Acquire() {
+        if (!device_) return nullptr;
+        for (auto& tex : pool_) {
+            tex->AddRef();
+            ULONG rc = tex->Release();
+            if (rc == 1) {
+                return tex;
+            }
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width_;
+        desc.Height = height_;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_NV12;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> tex;
+        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &tex))) {
+            return nullptr;
+        }
+        if (pool_.size() < 24) {
+            pool_.push_back(tex);
+        }
+        return tex;
+    }
+
+private:
+    ID3D11Device* device_ = nullptr;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    std::vector<ComPtr<ID3D11Texture2D>> pool_;
+};
+
+struct QueuedVideoFrame {
+    ComPtr<ID3D11Texture2D> nv12Tex;
+    int64_t timestamp100ns = 0;
+};
+
+struct SinkWriterBundle {
+    ComPtr<IMFSinkWriter> sinkWriter;
+    DWORD videoStreamIdx = 0;
+    DWORD audioStreamIdx = 0;
+    bool hasAudioStream = false;
+    std::string encoderName;
+    bool d3d11Aware = false;
+    bool asyncMft = false;
+};
+
+ErrorInfo CreateSinkWriterPipeline(
+    const std::wstring& wideOutputPath,
+    IMFDXGIDeviceManager* dxgiMgr,
+    uint32_t outW,
+    uint32_t outH,
+    uint32_t fps,
+    VideoCodec codec,
+    uint32_t bitrateMbps,
+    bool enableAudioStream,
+    SinkWriterBundle& outBundle)
+{
+    outBundle = SinkWriterBundle{};
+
+    ComPtr<IMFAttributes> swAttrs;
+    MFCreateAttributes(&swAttrs, 6);
+    swAttrs->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgiMgr);
+    swAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    swAttrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+    swAttrs->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
+
+    HRESULT hr = MFCreateSinkWriterFromURL(wideOutputPath.c_str(), nullptr, swAttrs.Get(), &outBundle.sinkWriter);
+    if (FAILED(hr)) {
+        return ErrorInfo::Make(
+            ErrorCode::MediaFoundationError,
+            "MFCreateSinkWriterFromURL failed: " + FormatHResult(hr),
+            hr);
+    }
+
+    const GUID videoSubtype = (codec == VideoCodec::Hevc) ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+    ComPtr<IMFMediaType> videoOutType;
+    MFCreateMediaType(&videoOutType);
+    videoOutType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    videoOutType->SetGUID(MF_MT_SUBTYPE, videoSubtype);
+    videoOutType->SetUINT32(MF_MT_AVG_BITRATE, bitrateMbps * 1'000'000u);
+    videoOutType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    MFSetAttributeSize(videoOutType.Get(), MF_MT_FRAME_SIZE, outW, outH);
+    MFSetAttributeRatio(videoOutType.Get(), MF_MT_FRAME_RATE, fps, 1);
+    MFSetAttributeRatio(videoOutType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    if (codec == VideoCodec::H264) {
+        videoOutType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+    }
+    videoOutType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    videoOutType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    videoOutType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+    videoOutType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+
+    hr = outBundle.sinkWriter->AddStream(videoOutType.Get(), &outBundle.videoStreamIdx);
+    if (FAILED(hr)) {
+        return ErrorInfo::Make(
+            ErrorCode::EncoderUnavailable,
+            "AddStream(video) failed for " + std::string(ToString(codec)) + ": " + FormatHResult(hr),
+            hr);
+    }
+
+    ComPtr<IMFMediaType> videoInType;
+    MFCreateMediaType(&videoInType);
+    videoInType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    videoInType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+    videoInType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    MFSetAttributeSize(videoInType.Get(), MF_MT_FRAME_SIZE, outW, outH);
+    MFSetAttributeRatio(videoInType.Get(), MF_MT_FRAME_RATE, fps, 1);
+    MFSetAttributeRatio(videoInType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    videoInType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    videoInType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    videoInType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+    videoInType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+
+    hr = outBundle.sinkWriter->SetInputMediaType(outBundle.videoStreamIdx, videoInType.Get(), nullptr);
+    if (FAILED(hr)) {
+        return ErrorInfo::Make(
+            ErrorCode::EncoderUnavailable,
+            "SetInputMediaType(NV12) failed: " + FormatHResult(hr),
+            hr);
+    }
+
+    if (enableAudioStream) {
+        ComPtr<IMFMediaType> audioOutType;
+        MFCreateMediaType(&audioOutType);
+        audioOutType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        audioOutType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        audioOutType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        audioOutType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, AudioCaptureMixer::kOutSampleRate);
+        audioOutType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, AudioCaptureMixer::kOutChannels);
+        audioOutType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000); // 192 kbps
+        audioOutType->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+        audioOutType->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
+
+        hr = outBundle.sinkWriter->AddStream(audioOutType.Get(), &outBundle.audioStreamIdx);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(
+                ErrorCode::MediaFoundationError,
+                "AddStream(audio AAC) failed: " + FormatHResult(hr),
+                hr);
+        }
+
+        ComPtr<IMFMediaType> audioInType;
+        MFCreateMediaType(&audioInType);
+        audioInType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        audioInType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        audioInType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        audioInType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, AudioCaptureMixer::kOutSampleRate);
+        audioInType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, AudioCaptureMixer::kOutChannels);
+        audioInType->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+        audioInType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AudioCaptureMixer::kOutSampleRate * 4);
+
+        hr = outBundle.sinkWriter->SetInputMediaType(outBundle.audioStreamIdx, audioInType.Get(), nullptr);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(
+                ErrorCode::MediaFoundationError,
+                "SetInputMediaType(audio PCM) failed: " + FormatHResult(hr),
+                hr);
+        }
+        outBundle.hasAudioStream = true;
+    }
+
+    // Configure VBR / GOP via ICodecAPI if exposed by MFT
+    {
+        ComPtr<ICodecAPI> codecApi;
+        if (SUCCEEDED(outBundle.sinkWriter->GetServiceForStream(outBundle.videoStreamIdx, GUID_NULL, IID_PPV_ARGS(&codecApi)))) {
+            VARIANT v{};
+            v.vt = VT_UI4;
+            v.ulVal = eAVEncCommonRateControlMode_UnconstrainedVBR;
+            codecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+            v.ulVal = bitrateMbps * 1'000'000u;
+            codecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+            v.ulVal = fps * 2; // 2-second GOP
+            codecApi->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+        }
+    }
+
+    // Inspect instantiated video encoder MFT attributes
+    {
+        ComPtr<IMFTransform> mft;
+        if (SUCCEEDED(outBundle.sinkWriter->GetServiceForStream(outBundle.videoStreamIdx, GUID_NULL, IID_PPV_ARGS(&mft)))) {
+            ComPtr<IMFAttributes> mftAttrs;
+            if (SUCCEEDED(mft->GetAttributes(&mftAttrs))) {
+                UINT32 d3dAware = 0;
+                UINT32 asyncMft = 0;
+                mftAttrs->GetUINT32(MF_SA_D3D11_AWARE, &d3dAware);
+                mftAttrs->GetUINT32(MF_TRANSFORM_ASYNC, &asyncMft);
+                outBundle.d3d11Aware = (d3dAware != 0);
+                outBundle.asyncMft = (asyncMft != 0);
+
+                WCHAR* friendly = nullptr;
+                UINT32 len = 0;
+                if (SUCCEEDED(mftAttrs->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &friendly, &len)) && friendly) {
+                    outBundle.encoderName = WideToUtf8(friendly);
+                    CoTaskMemFree(friendly);
+                } else {
+                    WCHAR* hwUrl = nullptr;
+                    if (SUCCEEDED(mftAttrs->GetAllocatedString(MFT_ENUM_HARDWARE_URL_Attribute, &hwUrl, &len)) && hwUrl) {
+                        outBundle.encoderName = "Hardware MFT (" + WideToUtf8(hwUrl) + ")";
+                        CoTaskMemFree(hwUrl);
+                    } else {
+                        outBundle.encoderName = outBundle.d3d11Aware ? "Hardware D3D11 MFT" : "Software/Fallback MFT";
+                    }
+                }
+            }
+        }
+    }
+
+    return ErrorInfo::Success();
+}
+
+} // namespace
+
+struct ScreenRecorder::Impl {
+    RecorderStateMachine stateMachine;
+    RecordingTimeline timeline;
+
+    mutable std::mutex callbackMutex;
+    RecorderCallbacks callbacks;
+
+    mutable std::mutex warningsMutex;
+    std::vector<std::string> warnings;
+
+    // Active recording metadata
+    RecordingConfig activeConfig{};
+    std::string resolvedOutputPath;
+    uint32_t outW = 0;
+    uint32_t outH = 0;
+    uint32_t targetBitrateMbps = 0;
+    VideoCodec activeCodec = VideoCodec::H264;
+    std::string encoderName;
+    bool hardwareAccelerated = false;
+    int32_t adapterIndex = 0;
+    std::string adapterName;
+
+    // D3D11 / VideoProcessor / MF resources
+    bool mfStarted = false;
+    bool comInitialized = false;
+    ComPtr<ID3D11Device> d3dDevice;
+    ComPtr<ID3D11DeviceContext> d3dContext;
+    ComPtr<ID3D11VideoDevice> videoDevice;
+    ComPtr<ID3D11VideoContext> videoContext;
+    ComPtr<ID3D11VideoProcessorEnumerator> vpEnum;
+    ComPtr<ID3D11VideoProcessor> vp;
+    ComPtr<IMFDXGIDeviceManager> dxgiMgr;
+    ComPtr<IMFSinkWriter> sinkWriter;
+    DWORD videoStreamIdx = 0;
+    DWORD audioStreamIdx = 0;
+    bool hasAudioStream = false;
+
+    // WGC resources
+    wgd3d::IDirect3DDevice winrtDevice{nullptr};
+    wgc::GraphicsCaptureItem captureItem{nullptr};
+    wgc::Direct3D11CaptureFramePool framePool{nullptr};
+    wgc::GraphicsCaptureSession captureSession{nullptr};
+    winrt::event_token frameArrivedToken{};
+    winrt::event_token itemClosedToken{};
+    bool hasFrameToken = false;
+    bool hasClosedToken = false;
+    winrt::Windows::Graphics::SizeInt32 lastContentSize{0, 0};
+    bool isRegionMode = false;
+    RegionRect localCropRect{};
+
+    // Threading & synchronization
+    std::mutex vpMutex;
+    std::mutex sinkMutex;
+    std::mutex queueMutex;
+    std::condition_variable queueCv;
+    std::deque<QueuedVideoFrame> videoQueue;
+    static constexpr size_t kMaxQueue = 8;
+
+    Nv12SurfacePool nv12Pool;
+    AudioCaptureMixer audioMixer;
+    CameraCapture cameraCapture;
+    bool cameraEnabled = false;
+    std::thread videoWriterThread;
+
+    // Direct2D GPU compositor resources (only allocated when cameraEnabled == true)
+    ComPtr<ID2D1Factory1> d2dFactory;
+    ComPtr<ID2D1Device> d2dDevice;
+    ComPtr<ID2D1DeviceContext> d2dContext;
+    ComPtr<ID3D11Texture2D> compositeBgraTex;
+    ComPtr<ID2D1Bitmap1> compositeTargetBitmap;
+    ComPtr<ID3D11Texture2D> lastScreenCopyTex;
+    ComPtr<ID2D1Bitmap1> lastScreenBitmap;
+    uint32_t lastScreenW = 0;
+    uint32_t lastScreenH = 0;
+    ComPtr<ID2D1Bitmap1> cameraBitmap;
+    ComPtr<ID2D1BitmapBrush1> cameraBrush;
+    ComPtr<ID2D1SolidColorBrush> pipShadowBrush;
+    ComPtr<ID2D1SolidColorBrush> pipOuterRimBrush;
+    ComPtr<ID2D1SolidColorBrush> pipInnerRimBrush;
+    CameraFrameSnapshot camScratch;
+    uint64_t lastCompositedCamSeq = 0;
+    uint32_t camBitmapW = 0;
+    uint32_t camBitmapH = 0;
+
+    std::atomic<bool> capturing{false};
+    std::atomic<bool> checkedEpoch{false};
+    std::atomic<bool> useSysRelTime{true};
+    std::atomic<uint64_t> framesArrived{0};
+    std::atomic<uint64_t> framesEncoded{0};
+    std::atomic<uint64_t> framesDuplicated{0};
+    std::atomic<uint64_t> framesDropped{0};
+    std::atomic<uint64_t> framesSkippedPaused{0};
+    std::atomic<uint64_t> writeErrors{0};
+    std::atomic<uint64_t> audioChunksWritten{0};
+    std::atomic<uint64_t> audioFramesWritten{0};
+
+    void EmitState(RecorderState s) {
+        std::function<void(RecorderState)> cb;
+        {
+            std::lock_guard<std::mutex> lk(callbackMutex);
+            cb = callbacks.onStateChanged;
+        }
+        if (cb) cb(s);
+    }
+
+    void EmitWarning(const std::string& msg) {
+        {
+            std::lock_guard<std::mutex> lk(warningsMutex);
+            warnings.push_back(msg);
+        }
+        std::function<void(const std::string&)> cb;
+        {
+            std::lock_guard<std::mutex> lk(callbackMutex);
+            cb = callbacks.onWarning;
+        }
+        if (cb) cb(msg);
+    }
+
+    void EmitError(const ErrorInfo& err) {
+        std::function<void(const ErrorInfo&)> cb;
+        {
+            std::lock_guard<std::mutex> lk(callbackMutex);
+            cb = callbacks.onError;
+        }
+        if (cb) cb(err);
+    }
+
+    void EmitSourceClosed(const std::string& reason) {
+        std::function<void(const std::string&)> cb;
+        {
+            std::lock_guard<std::mutex> lk(callbackMutex);
+            cb = callbacks.onSourceClosed;
+        }
+        if (cb) cb(reason);
+    }
+
+    bool SetupVideoProcessorLocked(uint32_t inputW, uint32_t inputH) {
+        vp.Reset();
+        vpEnum.Reset();
+
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC vpDesc{};
+        vpDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        vpDesc.InputFrameRate = {activeConfig.fps, 1};
+        vpDesc.InputWidth = inputW;
+        vpDesc.InputHeight = inputH;
+        vpDesc.OutputFrameRate = {activeConfig.fps, 1};
+        vpDesc.OutputWidth = outW;
+        vpDesc.OutputHeight = outH;
+        vpDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+
+        HRESULT hr = videoDevice->CreateVideoProcessorEnumerator(&vpDesc, &vpEnum);
+        if (SUCCEEDED(hr)) {
+            hr = videoDevice->CreateVideoProcessor(vpEnum.Get(), 0, &vp);
+        }
+        if (FAILED(hr)) {
+            return false;
+        }
+
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCS{};
+        inCS.Usage = 0;
+        inCS.RGB_Range = 0; // Full range 0-255 RGB
+        inCS.YCbCr_Matrix = 1; // BT.709
+        inCS.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+        videoContext->VideoProcessorSetStreamColorSpace(vp.Get(), 0, &inCS);
+
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCS{};
+        outCS.Usage = 0;
+        outCS.RGB_Range = 1; // Studio 16-235
+        outCS.YCbCr_Matrix = 1; // BT.709
+        outCS.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+        videoContext->VideoProcessorSetOutputColorSpace(vp.Get(), &outCS);
+
+        D3D11_VIDEO_COLOR bgColor{};
+        bgColor.RGBA.R = 0.0f;
+        bgColor.RGBA.G = 0.0f;
+        bgColor.RGBA.B = 0.0f;
+        bgColor.RGBA.A = 1.0f;
+        videoContext->VideoProcessorSetOutputBackgroundColor(vp.Get(), FALSE, &bgColor);
+
+        RECT srcRect{0, 0, static_cast<LONG>(inputW), static_cast<LONG>(inputH)};
+        RECT streamDstRect{0, 0, static_cast<LONG>(outW), static_cast<LONG>(outH)};
+        if (!cameraEnabled) {
+            uint32_t effectiveSrcW = inputW;
+            uint32_t effectiveSrcH = inputH;
+            if (isRegionMode) {
+                RegionRect clamped = ClampRegionToBounds(localCropRect, static_cast<int32_t>(inputW), static_cast<int32_t>(inputH));
+                srcRect.left = clamped.x;
+                srcRect.top = clamped.y;
+                srcRect.right = clamped.x + clamped.width;
+                srcRect.bottom = clamped.y + clamped.height;
+                effectiveSrcW = static_cast<uint32_t>(clamped.width);
+                effectiveSrcH = static_cast<uint32_t>(clamped.height);
+            }
+
+            const FittedRect fit = ComputeVideoDestRect(
+                effectiveSrcW, effectiveSrcH, outW, outH, activeConfig.preserveAspectRatio);
+            streamDstRect = RECT{fit.left, fit.top, fit.right, fit.bottom};
+        }
+        RECT targetRect{0, 0, static_cast<LONG>(outW), static_cast<LONG>(outH)};
+
+        videoContext->VideoProcessorSetStreamSourceRect(vp.Get(), 0, TRUE, &srcRect);
+        videoContext->VideoProcessorSetStreamDestRect(vp.Get(), 0, TRUE, &streamDstRect);
+        videoContext->VideoProcessorSetOutputTargetRect(vp.Get(), TRUE, &targetRect);
+        return true;
+    }
+
+    bool SetupD2DCompositorLocked() {
+        D2D1_FACTORY_OPTIONS opts{};
+        HRESULT hr = D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_MULTI_THREADED,
+            __uuidof(ID2D1Factory1),
+            &opts,
+            &d2dFactory);
+        if (FAILED(hr)) return false;
+
+        ComPtr<IDXGIDevice> dxgiDev;
+        hr = d3dDevice.As(&dxgiDev);
+        if (FAILED(hr)) return false;
+
+        hr = d2dFactory->CreateDevice(dxgiDev.Get(), &d2dDevice);
+        if (FAILED(hr)) return false;
+
+        hr = d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2dContext);
+        if (FAILED(hr)) return false;
+
+        d2dContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        D3D11_TEXTURE2D_DESC cDesc{};
+        cDesc.Width = outW;
+        cDesc.Height = outH;
+        cDesc.MipLevels = 1;
+        cDesc.ArraySize = 1;
+        cDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        cDesc.SampleDesc.Count = 1;
+        cDesc.Usage = D3D11_USAGE_DEFAULT;
+        cDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        hr = d3dDevice->CreateTexture2D(&cDesc, nullptr, &compositeBgraTex);
+        if (FAILED(hr)) return false;
+
+        ComPtr<IDXGISurface> compSurface;
+        hr = compositeBgraTex.As(&compSurface);
+        if (FAILED(hr)) return false;
+
+        D2D1_BITMAP_PROPERTIES1 targetProps = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        hr = d2dContext->CreateBitmapFromDxgiSurface(compSurface.Get(), &targetProps, &compositeTargetBitmap);
+        if (FAILED(hr)) return false;
+
+        d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.22f), &pipShadowBrush);
+        d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.05f, 0.06f, 0.09f, 0.45f), &pipOuterRimBrush);
+        d2dContext->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.90f), &pipInnerRimBrush);
+        return true;
+    }
+
+    bool UpdateScreenCopyLocked(ID3D11Texture2D* srcTex) {
+        if (!srcTex || !d2dContext) return false;
+        D3D11_TEXTURE2D_DESC sd{};
+        srcTex->GetDesc(&sd);
+        if (sd.Width < 2 || sd.Height < 2) return false;
+
+        if (!lastScreenCopyTex || lastScreenW != sd.Width || lastScreenH != sd.Height) {
+            lastScreenBitmap.Reset();
+            lastScreenCopyTex.Reset();
+
+            D3D11_TEXTURE2D_DESC copyDesc{};
+            copyDesc.Width = sd.Width;
+            copyDesc.Height = sd.Height;
+            copyDesc.MipLevels = 1;
+            copyDesc.ArraySize = 1;
+            copyDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            copyDesc.SampleDesc.Count = 1;
+            copyDesc.Usage = D3D11_USAGE_DEFAULT;
+            copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(d3dDevice->CreateTexture2D(&copyDesc, nullptr, &lastScreenCopyTex))) {
+                return false;
+            }
+
+            ComPtr<IDXGISurface> surf;
+            if (FAILED(lastScreenCopyTex.As(&surf))) {
+                lastScreenCopyTex.Reset();
+                return false;
+            }
+            D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+            if (FAILED(d2dContext->CreateBitmapFromDxgiSurface(surf.Get(), &bp, &lastScreenBitmap))) {
+                lastScreenCopyTex.Reset();
+                return false;
+            }
+            lastScreenW = sd.Width;
+            lastScreenH = sd.Height;
+        }
+
+        d3dContext->CopyResource(lastScreenCopyTex.Get(), srcTex);
+        return true;
+    }
+
+    ComPtr<ID3D11Texture2D> RenderCompositeToNv12Locked() {
+        if (!lastScreenBitmap || !compositeTargetBitmap || !d2dContext || !vp || !vpEnum || !compositeBgraTex) {
+            return nullptr;
+        }
+
+        if (cameraCapture.CopyLatestFrameIfNewer(lastCompositedCamSeq, camScratch)) {
+            if (camScratch.width > 0 && camScratch.height > 0 && !camScratch.bgra.empty()) {
+                if (!cameraBitmap || camBitmapW != camScratch.width || camBitmapH != camScratch.height) {
+                    cameraBitmap.Reset();
+                    cameraBrush.Reset();
+                    D2D1_BITMAP_PROPERTIES1 cbp = D2D1::BitmapProperties1(
+                        D2D1_BITMAP_OPTIONS_NONE,
+                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+                    if (SUCCEEDED(d2dContext->CreateBitmap(
+                            D2D1::SizeU(camScratch.width, camScratch.height),
+                            camScratch.bgra.data(),
+                            camScratch.width * 4,
+                            &cbp,
+                            &cameraBitmap))) {
+                        camBitmapW = camScratch.width;
+                        camBitmapH = camScratch.height;
+                        D2D1_BITMAP_BRUSH_PROPERTIES1 bbp{};
+                        bbp.extendModeX = D2D1_EXTEND_MODE_CLAMP;
+                        bbp.extendModeY = D2D1_EXTEND_MODE_CLAMP;
+                        bbp.interpolationMode = D2D1_INTERPOLATION_MODE_LINEAR;
+                        d2dContext->CreateBitmapBrush(cameraBitmap.Get(), &bbp, nullptr, &cameraBrush);
+                    }
+                } else {
+                    D2D1_RECT_U dstRect = D2D1::RectU(0, 0, camScratch.width, camScratch.height);
+                    cameraBitmap->CopyFromMemory(&dstRect, camScratch.bgra.data(), camScratch.width * 4);
+                }
+                lastCompositedCamSeq = camScratch.seq;
+            }
+        }
+
+        d2dContext->SetTarget(compositeTargetBitmap.Get());
+        d2dContext->BeginDraw();
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
+
+        D2D1_RECT_F srcRect = D2D1::RectF(0.0f, 0.0f, static_cast<float>(lastScreenW), static_cast<float>(lastScreenH));
+        uint32_t effSrcW = lastScreenW;
+        uint32_t effSrcH = lastScreenH;
+        if (isRegionMode) {
+            RegionRect clamped = ClampRegionToBounds(localCropRect, static_cast<int32_t>(lastScreenW), static_cast<int32_t>(lastScreenH));
+            srcRect = D2D1::RectF(
+                static_cast<float>(clamped.x),
+                static_cast<float>(clamped.y),
+                static_cast<float>(clamped.x + clamped.width),
+                static_cast<float>(clamped.y + clamped.height));
+            effSrcW = static_cast<uint32_t>(clamped.width);
+            effSrcH = static_cast<uint32_t>(clamped.height);
+        }
+
+        const FittedRect fit = ComputeVideoDestRect(effSrcW, effSrcH, outW, outH, activeConfig.preserveAspectRatio);
+        D2D1_RECT_F dstRect = D2D1::RectF(
+            static_cast<float>(fit.left),
+            static_cast<float>(fit.top),
+            static_cast<float>(fit.right),
+            static_cast<float>(fit.bottom));
+        d2dContext->DrawBitmap(
+            lastScreenBitmap.Get(),
+            dstRect,
+            1.0f,
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            srcRect);
+
+        // Composite circular camera PiP in selected corner
+        if (cameraBitmap && cameraBrush && camBitmapW > 0 && camBitmapH > 0) {
+            const PipLayout pip = ComputePipLayout(outW, outH, activeConfig.cameraPosition, activeConfig.cameraSize);
+            if (pip.width >= 16 && pip.height >= 16) {
+                const float cx = static_cast<float>(pip.x) + static_cast<float>(pip.width) * 0.5f;
+                const float cy = static_cast<float>(pip.y) + static_cast<float>(pip.height) * 0.5f;
+                const float r = pip.cornerRadius;
+
+                if (pipShadowBrush) {
+                    const float shadowY = std::max(2.0f, r * 0.045f);
+                    pipShadowBrush->SetOpacity(0.10f);
+                    d2dContext->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + shadowY * 1.4f), r + 7.0f, r + 7.0f), pipShadowBrush.Get());
+                    pipShadowBrush->SetOpacity(0.16f);
+                    d2dContext->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + shadowY), r + 4.0f, r + 4.0f), pipShadowBrush.Get());
+                    pipShadowBrush->SetOpacity(0.24f);
+                    d2dContext->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + shadowY * 0.5f), r + 1.5f, r + 1.5f), pipShadowBrush.Get());
+                }
+
+                const CropRectF cover = ComputeCoverCropRect(
+                    camBitmapW, camBitmapH,
+                    static_cast<uint32_t>(pip.width), static_cast<uint32_t>(pip.height));
+                const float sx = static_cast<float>(pip.width) / std::max(1.0f, cover.width);
+                const float sy = static_cast<float>(pip.height) / std::max(1.0f, cover.height);
+
+                D2D1::Matrix3x2F xform = activeConfig.cameraMirror
+                    ? (D2D1::Matrix3x2F::Translation(-cover.x, -cover.y) *
+                       D2D1::Matrix3x2F::Scale(-sx, sy) *
+                       D2D1::Matrix3x2F::Translation(static_cast<float>(pip.x + pip.width), static_cast<float>(pip.y)))
+                    : (D2D1::Matrix3x2F::Translation(-cover.x, -cover.y) *
+                       D2D1::Matrix3x2F::Scale(sx, sy) *
+                       D2D1::Matrix3x2F::Translation(static_cast<float>(pip.x), static_cast<float>(pip.y)));
+                cameraBrush->SetTransform(xform);
+
+                const D2D1_ELLIPSE pipEllipse = D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r);
+                d2dContext->FillEllipse(pipEllipse, cameraBrush.Get());
+
+                if (pipOuterRimBrush) {
+                    d2dContext->DrawEllipse(
+                        D2D1::Ellipse(D2D1::Point2F(cx, cy), r + 0.5f, r + 0.5f),
+                        pipOuterRimBrush.Get(),
+                        pip.borderWidth + 1.5f);
+                }
+                if (pipInnerRimBrush) {
+                    d2dContext->DrawEllipse(
+                        D2D1::Ellipse(D2D1::Point2F(cx, cy), r - pip.borderWidth * 0.5f, r - pip.borderWidth * 0.5f),
+                        pipInnerRimBrush.Get(),
+                        pip.borderWidth);
+                }
+            }
+        }
+
+        HRESULT d2dHr = d2dContext->EndDraw();
+        d2dContext->SetTarget(nullptr);
+        if (FAILED(d2dHr)) {
+            return nullptr;
+        }
+
+        ComPtr<ID3D11Texture2D> nv12Tex = nv12Pool.Acquire();
+        if (!nv12Tex) return nullptr;
+
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
+        ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11VideoProcessorInputView> inView;
+        HRESULT vhr = videoDevice->CreateVideoProcessorInputView(
+            compositeBgraTex.Get(), vpEnum.Get(), &ivDesc, &inView);
+
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovDesc{};
+        ovDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11VideoProcessorOutputView> outView;
+        if (SUCCEEDED(vhr)) {
+            vhr = videoDevice->CreateVideoProcessorOutputView(
+                nv12Tex.Get(), vpEnum.Get(), &ovDesc, &outView);
+        }
+        if (SUCCEEDED(vhr)) {
+            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+            stream.Enable = TRUE;
+            stream.pInputSurface = inView.Get();
+            vhr = videoContext->VideoProcessorBlt(vp.Get(), outView.Get(), 0, 1, &stream);
+            d3dContext->Flush();
+        }
+        if (FAILED(vhr)) {
+            return nullptr;
+        }
+        return nv12Tex;
+    }
+
+    void CleanupResources(bool finalizeWriter, HRESULT* outFinalizeHr = nullptr) {
+        capturing.store(false);
+
+        if (framePool && hasFrameToken) {
+            try { framePool.FrameArrived(frameArrivedToken); } catch (...) {}
+            hasFrameToken = false;
+        }
+        if (captureItem && hasClosedToken) {
+            try { captureItem.Closed(itemClosedToken); } catch (...) {}
+            hasClosedToken = false;
+        }
+        if (captureSession) {
+            try { captureSession.Close(); } catch (...) {}
+            captureSession = nullptr;
+        }
+        if (framePool) {
+            try { framePool.Close(); } catch (...) {}
+            framePool = nullptr;
+        }
+        captureItem = nullptr;
+        winrtDevice = nullptr;
+
+        audioMixer.Stop();
+
+        queueCv.notify_all();
+        if (videoWriterThread.joinable()) {
+            videoWriterThread.join();
+        }
+        {
+            std::lock_guard<std::mutex> lk(queueMutex);
+            videoQueue.clear();
+        }
+
+        cameraCapture.Stop();
+
+        if (sinkWriter) {
+            if (finalizeWriter) {
+                std::lock_guard<std::mutex> slk(sinkMutex);
+                HRESULT fhr = sinkWriter->Finalize();
+                if (outFinalizeHr) *outFinalizeHr = fhr;
+            }
+            sinkWriter.Reset();
+        }
+
+        {
+            std::lock_guard<std::mutex> vlk(vpMutex);
+            pipInnerRimBrush.Reset();
+            pipOuterRimBrush.Reset();
+            pipShadowBrush.Reset();
+            cameraBrush.Reset();
+            cameraBitmap.Reset();
+            lastScreenBitmap.Reset();
+            lastScreenCopyTex.Reset();
+            compositeTargetBitmap.Reset();
+            compositeBgraTex.Reset();
+            d2dContext.Reset();
+            d2dDevice.Reset();
+            d2dFactory.Reset();
+            lastScreenW = 0;
+            lastScreenH = 0;
+            camBitmapW = 0;
+            camBitmapH = 0;
+            lastCompositedCamSeq = 0;
+            camScratch = CameraFrameSnapshot{};
+            cameraEnabled = false;
+        }
+
+        nv12Pool.Clear();
+        vp.Reset();
+        vpEnum.Reset();
+        videoContext.Reset();
+        videoDevice.Reset();
+        dxgiMgr.Reset();
+        d3dContext.Reset();
+        d3dDevice.Reset();
+
+        if (mfStarted) {
+            MFShutdown();
+            mfStarted = false;
+        }
+        if (comInitialized) {
+            CoUninitialize();
+            comInitialized = false;
+        }
+    }
+
+    RecordingStats BuildStatsSnapshot() const {
+        RecordingStats s{};
+        s.state = stateMachine.Current();
+        const int64_t nowQpc = NowQpc100ns();
+        s.activeDurationSec = static_cast<double>(timeline.ActiveDuration100ns(nowQpc)) / 1e7;
+        s.wallDurationSec = static_cast<double>(timeline.WallDuration100ns(nowQpc)) / 1e7;
+
+        s.framesArrived = framesArrived.load();
+        s.framesEncoded = framesEncoded.load();
+        s.framesDuplicated = framesDuplicated.load();
+        s.framesDropped = framesDropped.load();
+        s.framesSkippedPaused = framesSkippedPaused.load();
+        s.writeErrors = writeErrors.load();
+        s.audioChunksWritten = audioChunksWritten.load();
+        s.audioFramesWritten = audioFramesWritten.load();
+
+        const AudioMixerStats as = audioMixer.GetStats();
+        s.loopbackActive = as.loopbackOk;
+        s.loopbackDevice = as.loopbackDevice;
+        s.loopbackStatus = as.loopbackStatus;
+        s.micActive = as.micOk;
+        s.micDevice = as.micDevice;
+        s.micStatus = as.micStatus;
+
+        const CameraCaptureStats cs = cameraCapture.GetStats();
+        s.cameraActive = cs.active;
+        s.cameraDevice = cs.deviceName;
+        s.cameraStatus = activeConfig.enableCamera ? cs.status : "disabled";
+        s.cameraFramesCaptured = cs.framesCaptured;
+        s.cameraFramesDropped = cs.framesDropped;
+        s.cameraFps = cs.actualFps;
+
+        s.outputWidth = outW;
+        s.outputHeight = outH;
+        s.fps = activeConfig.fps;
+        s.targetBitrateMbps = targetBitrateMbps;
+        s.activeCodec = activeCodec;
+        s.encoderName = encoderName;
+        s.hardwareAccelerated = hardwareAccelerated;
+        s.adapterIndex = adapterIndex;
+        s.adapterName = adapterName;
+        return s;
+    }
+};
+
+ScreenRecorder::ScreenRecorder() : impl_(std::make_unique<Impl>()) {}
+
+ScreenRecorder::~ScreenRecorder() {
+    const RecorderState st = impl_->stateMachine.Current();
+    if (st != RecorderState::Idle) {
+        Stop();
+    }
+}
+
+void ScreenRecorder::SetCallbacks(RecorderCallbacks callbacks) {
+    std::lock_guard<std::mutex> lk(impl_->callbackMutex);
+    impl_->callbacks = std::move(callbacks);
+}
+
+ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
+    ErrorInfo validErr = ValidateRecordingConfig(config);
+    if (!validErr.Ok()) {
+        return validErr;
+    }
+
+    ErrorInfo transErr = impl_->stateMachine.TransitionTo(RecorderState::Starting);
+    if (!transErr.Ok()) {
+        return transErr;
+    }
+    impl_->EmitState(RecorderState::Starting);
+
+    auto failAndRollback = [&](ErrorInfo err) -> ErrorInfo {
+        impl_->CleanupResources(false);
+        impl_->timeline.Reset();
+        impl_->stateMachine.Reset();
+        impl_->EmitState(RecorderState::Idle);
+        impl_->EmitError(err);
+        return err;
+    };
+
+    // Reset per-session counters and warnings
+    {
+        std::lock_guard<std::mutex> lk(impl_->warningsMutex);
+        impl_->warnings.clear();
+    }
+    impl_->activeConfig = config;
+    impl_->framesArrived.store(0);
+    impl_->framesEncoded.store(0);
+    impl_->framesDuplicated.store(0);
+    impl_->framesDropped.store(0);
+    impl_->framesSkippedPaused.store(0);
+    impl_->writeErrors.store(0);
+    impl_->audioChunksWritten.store(0);
+    impl_->audioFramesWritten.store(0);
+    impl_->checkedEpoch.store(false);
+    impl_->useSysRelTime.store(true);
+    impl_->isRegionMode = (config.mode == CaptureMode::Region);
+    impl_->localCropRect = RegionRect{};
+    impl_->cameraEnabled = config.enableCamera;
+
+    // Initialize COM (tolerate existing STA on UI thread) & Media Foundation
+    HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    impl_->comInitialized = SUCCEEDED(comHr);
+
+    HRESULT hr = MFStartup(MF_VERSION);
+    if (FAILED(hr)) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::MediaFoundationError,
+            "MFStartup failed: " + FormatHResult(hr),
+            hr));
+    }
+    impl_->mfStarted = true;
+
+    if (!wgc::GraphicsCaptureSession::IsSupported()) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::CaptureUnsupported,
+            "Windows Graphics Capture is not supported on this system."));
+    }
+
+    // 1. Resolve capture target & owning monitor for same-adapter GPU affinity
+    HMONITOR targetMonitor = nullptr;
+    HWND targetWindow = nullptr;
+    DisplayInfo targetDisplay{};
+
+    if (config.mode == CaptureMode::Screen) {
+        auto dispRes = ResolveTargetDisplay(config.displayIndex, config.displayName);
+        if (!dispRes.Ok()) {
+            return failAndRollback(dispRes.error);
+        }
+        targetDisplay = dispRes.value;
+        targetMonitor = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(targetDisplay.monitorHandle));
+    } else if (config.mode == CaptureMode::Region) {
+        auto dispRes = ResolveDisplayForRegion(config.region);
+        if (!dispRes.Ok()) {
+            return failAndRollback(dispRes.error);
+        }
+        targetDisplay = dispRes.value;
+        targetMonitor = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(targetDisplay.monitorHandle));
+
+        RegionRect physRegion = config.regionInLogicalDips
+            ? ScaleRegionByDpi(config.region, targetDisplay.scaleFactor)
+            : config.region;
+        RegionRect local{
+            physRegion.x - targetDisplay.left,
+            physRegion.y - targetDisplay.top,
+            physRegion.width,
+            physRegion.height
+        };
+        impl_->localCropRect = ClampRegionToBounds(local, targetDisplay.width, targetDisplay.height);
+        if (!impl_->localCropRect.IsValid()) {
+            return failAndRollback(ErrorInfo::Make(
+                ErrorCode::InvalidArgument,
+                "Specified region lies outside the target display bounds."));
+        }
+    } else if (config.mode == CaptureMode::Window) {
+        auto winRes = ResolveTargetWindow(config.windowHandle, config.windowTitleQuery);
+        if (!winRes.Ok()) {
+            return failAndRollback(winRes.error);
+        }
+        targetWindow = reinterpret_cast<HWND>(static_cast<uintptr_t>(winRes.value.hwnd));
+        targetMonitor = MonitorFromWindow(targetWindow, MONITOR_DEFAULTTONEAREST);
+    }
+
+    // 2. Select DXGI adapter (same-adapter affinity unless explicitly overridden)
+    impl_->adapterIndex = (config.adapterIndexOverride >= 0)
+        ? config.adapterIndexOverride
+        : FindDxgiAdapterForMonitor(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(targetMonitor)), &impl_->adapterName);
+
+    ComPtr<IDXGIFactory6> dxgiFactory;
+    hr = CreateDXGIFactory1(IID_PPV_ARGS(&dxgiFactory));
+    if (FAILED(hr)) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::Direct3DError, "CreateDXGIFactory1 failed: " + FormatHResult(hr), hr));
+    }
+
+    ComPtr<IDXGIAdapter1> adapter;
+    hr = dxgiFactory->EnumAdapters1(static_cast<UINT>(impl_->adapterIndex), &adapter);
+    if (FAILED(hr)) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::DeviceNotFound,
+            "DXGI adapter index " + std::to_string(impl_->adapterIndex) + " not found: " + FormatHResult(hr),
+            hr));
+    }
+    DXGI_ADAPTER_DESC1 adDesc{};
+    adapter->GetDesc1(&adDesc);
+    impl_->adapterName = WideToUtf8(adDesc.Description);
+
+    UINT devFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    D3D_FEATURE_LEVEL flOut{};
+    const D3D_FEATURE_LEVEL fls[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    hr = D3D11CreateDevice(
+        adapter.Get(),
+        D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr,
+        devFlags,
+        fls,
+        ARRAYSIZE(fls),
+        D3D11_SDK_VERSION,
+        &impl_->d3dDevice,
+        &flOut,
+        &impl_->d3dContext);
+    if (FAILED(hr)) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::Direct3DError, "D3D11CreateDevice failed: " + FormatHResult(hr), hr));
+    }
+
+    ComPtr<ID3D11Multithread> mt;
+    if (SUCCEEDED(impl_->d3dDevice.As(&mt))) {
+        mt->SetMultithreadProtected(TRUE);
+    }
+
+    hr = impl_->d3dDevice.As(&impl_->videoDevice);
+    if (SUCCEEDED(hr)) hr = impl_->d3dContext.As(&impl_->videoContext);
+    if (FAILED(hr)) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::Direct3DError,
+            "ID3D11VideoDevice/Context unavailable on selected adapter: " + FormatHResult(hr),
+            hr));
+    }
+
+    // 3. Create WGC GraphicsCaptureItem
+    try {
+        auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        if (config.mode == CaptureMode::Window) {
+            hr = interop->CreateForWindow(
+                targetWindow,
+                winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
+                winrt::put_abi(impl_->captureItem));
+        } else {
+            hr = interop->CreateForMonitor(
+                targetMonitor,
+                winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
+                winrt::put_abi(impl_->captureItem));
+        }
+        if (FAILED(hr) || !impl_->captureItem) {
+            return failAndRollback(ErrorInfo::Make(
+                ErrorCode::CaptureUnsupported,
+                "Failed to create WGC capture item: " + FormatHResult(hr),
+                hr));
+        }
+    } catch (const winrt::hresult_error& ex) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::CaptureUnsupported,
+            "WGC capture item exception: " + WideToUtf8(ex.message().c_str()),
+            static_cast<int32_t>(ex.code())));
+    }
+
+    const auto srcSize = impl_->captureItem.Size();
+    if (srcSize.Width < 2 || srcSize.Height < 2) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::RuntimeError,
+            "Capture source reported empty dimensions (window may be minimized or hidden)."));
+    }
+    impl_->lastContentSize = srcSize;
+
+    // Determine effective source dimensions (crop size for region mode, item size otherwise)
+    uint32_t effectiveSrcW = static_cast<uint32_t>(srcSize.Width);
+    uint32_t effectiveSrcH = static_cast<uint32_t>(srcSize.Height);
+    if (impl_->isRegionMode) {
+        impl_->localCropRect = ClampRegionToBounds(impl_->localCropRect, srcSize.Width, srcSize.Height);
+        effectiveSrcW = static_cast<uint32_t>(impl_->localCropRect.width);
+        effectiveSrcH = static_cast<uint32_t>(impl_->localCropRect.height);
+    }
+
+    const Dimensions outDims = ResolveOutputDimensions(
+        effectiveSrcW, effectiveSrcH,
+        config.resolutionPreset,
+        config.customWidth,
+        config.customHeight);
+    impl_->outW = outDims.width;
+    impl_->outH = outDims.height;
+
+    if (impl_->cameraEnabled) {
+        ErrorInfo camErr = impl_->cameraCapture.Start(config.cameraDeviceId);
+        if (!camErr.Ok()) {
+            return failAndRollback(camErr);
+        }
+        if (!impl_->SetupD2DCompositorLocked()) {
+            return failAndRollback(ErrorInfo::Make(
+                ErrorCode::Direct3DError, "初始化摄像头画中画合成器（Direct2D）失败。"));
+        }
+        if (!impl_->SetupVideoProcessorLocked(impl_->outW, impl_->outH)) {
+            return failAndRollback(ErrorInfo::Make(
+                ErrorCode::Direct3DError, "Failed to initialize D3D11 VideoProcessor for PiP output."));
+        }
+    } else {
+        if (!impl_->SetupVideoProcessorLocked(static_cast<uint32_t>(srcSize.Width), static_cast<uint32_t>(srcSize.Height))) {
+            return failAndRollback(ErrorInfo::Make(
+                ErrorCode::Direct3DError, "Failed to initialize D3D11 VideoProcessor."));
+        }
+    }
+
+    // 4. Resolve output MP4 path & ensure parent directory exists (UTF-8 / Unicode safe)
+    impl_->resolvedOutputPath = ResolveOutputFilePath(config.outputPath, "");
+    const std::filesystem::path outFsPath = PathFromUtf8(impl_->resolvedOutputPath);
+    std::error_code fsEc;
+    if (outFsPath.has_parent_path()) {
+        std::filesystem::create_directories(outFsPath.parent_path(), fsEc);
+        if (fsEc) {
+            return failAndRollback(ErrorInfo::Make(
+                ErrorCode::IoError,
+                "Failed to create output directory: " + PathToUtf8(outFsPath.parent_path())));
+        }
+    }
+
+    // 5. Setup MF DXGI Device Manager & SinkWriter with HEVC D3D11_AWARE policy
+    UINT resetToken = 0;
+    hr = MFCreateDXGIDeviceManager(&resetToken, &impl_->dxgiMgr);
+    if (SUCCEEDED(hr)) {
+        hr = impl_->dxgiMgr->ResetDevice(impl_->d3dDevice.Get(), resetToken);
+    }
+    if (FAILED(hr)) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::MediaFoundationError,
+            "MFCreateDXGIDeviceManager failed: " + FormatHResult(hr),
+            hr));
+    }
+
+    const bool wantAudio = config.enableSystemAudio || config.enableMicrophone;
+    impl_->activeCodec = config.codec;
+    impl_->targetBitrateMbps = ComputeTargetBitrateMbps(
+        impl_->outW, impl_->outH, config.fps, config.quality, impl_->activeCodec, config.bitrateMbpsOverride);
+
+    SinkWriterBundle swBundle;
+    ErrorInfo swErr = CreateSinkWriterPipeline(
+        outFsPath.wstring(),
+        impl_->dxgiMgr.Get(),
+        impl_->outW,
+        impl_->outH,
+        config.fps,
+        impl_->activeCodec,
+        impl_->targetBitrateMbps,
+        wantAudio,
+        swBundle);
+
+    if (!swErr.Ok() && impl_->activeCodec == VideoCodec::Hevc && config.allowHevcFallbackToH264) {
+        impl_->EmitWarning("HEVC encoder init failed; falling back to H.264: " + swErr.message);
+        impl_->activeCodec = VideoCodec::H264;
+        impl_->targetBitrateMbps = ComputeTargetBitrateMbps(
+            impl_->outW, impl_->outH, config.fps, config.quality, impl_->activeCodec, config.bitrateMbpsOverride);
+        swErr = CreateSinkWriterPipeline(
+            outFsPath.wstring(),
+            impl_->dxgiMgr.Get(),
+            impl_->outW,
+            impl_->outH,
+            config.fps,
+            impl_->activeCodec,
+            impl_->targetBitrateMbps,
+            wantAudio,
+            swBundle);
+    }
+    if (!swErr.Ok()) {
+        return failAndRollback(swErr);
+    }
+
+    // Enforce HEVC hardware D3D11_AWARE policy
+    if (impl_->activeCodec == VideoCodec::Hevc && !swBundle.d3d11Aware) {
+        if (config.allowHevcFallbackToH264) {
+            impl_->EmitWarning(
+                "HEVC hardware D3D11-aware encoder unavailable on adapter '" + impl_->adapterName +
+                "'; falling back to H.264.");
+            swBundle.sinkWriter.Reset();
+            impl_->activeCodec = VideoCodec::H264;
+            impl_->targetBitrateMbps = ComputeTargetBitrateMbps(
+                impl_->outW, impl_->outH, config.fps, config.quality, impl_->activeCodec, config.bitrateMbpsOverride);
+            swErr = CreateSinkWriterPipeline(
+                outFsPath.wstring(),
+                impl_->dxgiMgr.Get(),
+                impl_->outW,
+                impl_->outH,
+                config.fps,
+                impl_->activeCodec,
+                impl_->targetBitrateMbps,
+                wantAudio,
+                swBundle);
+            if (!swErr.Ok()) {
+                return failAndRollback(swErr);
+            }
+        } else {
+            swBundle.sinkWriter.Reset();
+            std::filesystem::remove(outFsPath, fsEc);
+            return failAndRollback(ErrorInfo::Make(
+                ErrorCode::EncoderUnavailable,
+                "HEVC hardware D3D11-aware encoder is not available on GPU '" + impl_->adapterName +
+                "'. Use H.264 or enable allowHevcFallbackToH264."));
+        }
+    }
+
+    impl_->sinkWriter = std::move(swBundle.sinkWriter);
+    impl_->videoStreamIdx = swBundle.videoStreamIdx;
+    impl_->audioStreamIdx = swBundle.audioStreamIdx;
+    impl_->hasAudioStream = swBundle.hasAudioStream;
+    impl_->encoderName = swBundle.encoderName;
+    impl_->hardwareAccelerated = swBundle.d3d11Aware;
+
+    if (!impl_->hardwareAccelerated) {
+        impl_->EmitWarning("Hardware D3D11-aware video encoder was not engaged; encoding may use higher CPU.");
+    }
+
+    hr = impl_->sinkWriter->BeginWriting();
+    if (FAILED(hr)) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::MediaFoundationError,
+            "IMFSinkWriter::BeginWriting failed: " + FormatHResult(hr),
+            hr));
+    }
+
+    // 6. Setup WGC Direct3D11CaptureFramePool & Session
+    ComPtr<IDXGIDevice> dxgiDevice;
+    impl_->d3dDevice.As(&dxgiDevice);
+    winrt::com_ptr<IInspectable> inspectableDevice;
+    hr = CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.Get(), inspectableDevice.put());
+    if (FAILED(hr)) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::Direct3DError,
+            "CreateDirect3D11DeviceFromDXGIDevice failed: " + FormatHResult(hr),
+            hr));
+    }
+    impl_->winrtDevice = inspectableDevice.as<wgd3d::IDirect3DDevice>();
+
+    try {
+        impl_->framePool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
+            impl_->winrtDevice,
+            wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            srcSize);
+        impl_->captureSession = impl_->framePool.CreateCaptureSession(impl_->captureItem);
+
+        try {
+            impl_->captureSession.IsCursorCaptureEnabled(config.captureCursor);
+        } catch (...) {
+            impl_->EmitWarning("Unable to configure WGC cursor capture property on this Windows build.");
+        }
+
+        if (config.disableCaptureBorder) {
+            try {
+                if (winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+                        L"Windows.Graphics.Capture.GraphicsCaptureSession", L"IsBorderRequired")) {
+                    impl_->captureSession.IsBorderRequired(false);
+                }
+            } catch (...) {
+                // Optional on older builds or restricted sessions
+            }
+        }
+    } catch (const winrt::hresult_error& ex) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::CaptureUnsupported,
+            "Failed to initialize WGC capture session: " + WideToUtf8(ex.message().c_str()),
+            static_cast<int32_t>(ex.code())));
+    }
+
+    impl_->nv12Pool.Initialize(impl_->d3dDevice.Get(), impl_->outW, impl_->outH);
+
+    // 7. Start timeline, video writer thread, WGC callbacks, and WASAPI audio mixer
+    const int64_t frameDur100ns = 10'000'000LL / static_cast<int64_t>(config.fps);
+    impl_->timeline.Start(NowQpc100ns(), config.audioOffsetMs);
+    impl_->capturing.store(true);
+
+    Impl* self = impl_.get();
+    impl_->videoWriterThread = std::thread([self, frameDur100ns]() {
+        HRESULT tCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool tComInit = SUCCEEDED(tCom);
+
+        ComPtr<ID3D11Texture2D> lastTex;
+        int64_t lastEmittedTs = -1;
+        const int64_t idleThreshold100ns = frameDur100ns + (frameDur100ns / 2);
+        const auto waitInterval = std::chrono::microseconds(std::max<int64_t>(2000, frameDur100ns / 20));
+
+        auto submitTexture = [&](ID3D11Texture2D* tex, int64_t ts100ns, bool isDup) {
+            if (ts100ns < 0) ts100ns = 0;
+            if (lastEmittedTs >= 0 && ts100ns <= lastEmittedTs) {
+                ts100ns = lastEmittedTs + 10'000LL;
+            }
+            ComPtr<IMFMediaBuffer> buf;
+            HRESULT whr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), tex, 0, FALSE, &buf);
+            if (SUCCEEDED(whr)) {
+                ComPtr<IMF2DBuffer> buf2d;
+                if (SUCCEEDED(buf.As(&buf2d))) {
+                    DWORD len = 0;
+                    if (SUCCEEDED(buf2d->GetContiguousLength(&len))) {
+                        buf->SetCurrentLength(len);
+                    }
+                }
+                ComPtr<IMFSample> sample;
+                MFCreateSample(&sample);
+                sample->AddBuffer(buf.Get());
+                sample->SetSampleTime(ts100ns);
+                sample->SetSampleDuration(frameDur100ns);
+
+                std::lock_guard<std::mutex> slk(self->sinkMutex);
+                if (self->sinkWriter) {
+                    whr = self->sinkWriter->WriteSample(self->videoStreamIdx, sample.Get());
+                } else {
+                    whr = E_ABORT;
+                }
+            }
+            if (SUCCEEDED(whr)) {
+                lastEmittedTs = ts100ns;
+                self->framesEncoded.fetch_add(1);
+                if (isDup) {
+                    self->framesDuplicated.fetch_add(1);
+                }
+            } else {
+                const uint64_t errs = self->writeErrors.fetch_add(1) + 1;
+                if (errs == 1) {
+                    self->EmitError(ErrorInfo::Make(
+                        ErrorCode::MediaFoundationError,
+                        "Video WriteSample failed: " + FormatHResult(whr),
+                        whr));
+                }
+            }
+        };
+
+        while (true) {
+            QueuedVideoFrame qf;
+            bool hasFresh = false;
+            {
+                std::unique_lock<std::mutex> lk(self->queueMutex);
+                self->queueCv.wait_for(lk, waitInterval, [&]() {
+                    return !self->videoQueue.empty() || !self->capturing.load();
+                });
+                if (!self->videoQueue.empty()) {
+                    qf = std::move(self->videoQueue.front());
+                    self->videoQueue.pop_front();
+                    hasFresh = true;
+                } else if (!self->capturing.load()) {
+                    break;
+                }
+            }
+
+            if (hasFresh) {
+                lastTex = qf.nv12Tex;
+                submitTexture(qf.nv12Tex.Get(), qf.timestamp100ns, false);
+                continue;
+            }
+
+            // Static-screen CFR keepalive: when WGC emits no dirty frames on an idle screen,
+            // refresh PiP if a newer camera frame arrived, otherwise repeat last NV12 surface.
+            if (lastTex && self->capturing.load() && !self->timeline.IsPaused() && lastEmittedTs >= 0) {
+                const int64_t activeNow = self->timeline.ActiveDuration100ns(NowQpc100ns());
+                const bool hasNewCameraFrame = self->cameraEnabled &&
+                    (self->cameraCapture.LatestFrameSeq() > self->lastCompositedCamSeq);
+
+                if (hasNewCameraFrame && (activeNow - lastEmittedTs >= frameDur100ns)) {
+                    ComPtr<ID3D11Texture2D> refreshedNv12;
+                    {
+                        std::lock_guard<std::mutex> vlk(self->vpMutex);
+                        refreshedNv12 = self->RenderCompositeToNv12Locked();
+                    }
+                    if (refreshedNv12) {
+                        lastTex = refreshedNv12;
+                        const int64_t nextTs = lastEmittedTs + frameDur100ns;
+                        submitTexture(lastTex.Get(), nextTs <= activeNow ? nextTs : activeNow, false);
+                        continue;
+                    }
+                }
+
+                if (activeNow - lastEmittedTs >= idleThreshold100ns) {
+                    const int64_t nextTs = lastEmittedTs + frameDur100ns;
+                    if (nextTs <= activeNow) {
+                        submitTexture(lastTex.Get(), nextTs, true);
+                    }
+                }
+            }
+        }
+        lastTex.Reset();
+        if (tComInit) CoUninitialize();
+    });
+
+    impl_->itemClosedToken = impl_->captureItem.Closed([self](wgc::GraphicsCaptureItem const&, winrt::Windows::Foundation::IInspectable const&) {
+        self->EmitWarning("Capture target closed while recording.");
+        self->EmitSourceClosed("Capture target closed.");
+    });
+    impl_->hasClosedToken = true;
+
+    impl_->frameArrivedToken = impl_->framePool.FrameArrived([self](wgc::Direct3D11CaptureFramePool const& sender, winrt::Windows::Foundation::IInspectable const&) {
+        auto frame = sender.TryGetNextFrame();
+        if (!frame) return;
+        if (!self->capturing.load()) {
+            frame.Close();
+            return;
+        }
+
+        self->framesArrived.fetch_add(1);
+
+        if (self->timeline.IsPaused()) {
+            self->framesSkippedPaused.fetch_add(1);
+            frame.Close();
+            return;
+        }
+
+        const int64_t nowQpc = NowQpc100ns();
+        const int64_t sysRel = frame.SystemRelativeTime().count();
+        if (!self->checkedEpoch.exchange(true)) {
+            if (std::llabs(sysRel - nowQpc) > 10'000'000LL) {
+                self->useSysRelTime.store(false);
+            }
+        }
+        const int64_t sampleQpc = self->useSysRelTime.load() ? sysRel : nowQpc;
+        const int64_t ts100ns = self->timeline.MapVideoTimestamp100ns(sampleQpc);
+        if (ts100ns < 0) {
+            self->framesSkippedPaused.fetch_add(1);
+            frame.Close();
+            return;
+        }
+
+        const auto contentSize = frame.ContentSize();
+        auto access = frame.Surface().as<IDirect3DDxgiInterfaceAccess>();
+        ComPtr<ID3D11Texture2D> srcTex;
+        if (FAILED(access->GetInterface(IID_PPV_ARGS(&srcTex))) || !srcTex) {
+            frame.Close();
+            return;
+        }
+
+        ComPtr<ID3D11Texture2D> nv12Tex;
+        bool needRecreatePool = false;
+        {
+            std::lock_guard<std::mutex> vlk(self->vpMutex);
+            if (contentSize.Width > 1 && contentSize.Height > 1 &&
+                (contentSize.Width != self->lastContentSize.Width || contentSize.Height != self->lastContentSize.Height)) {
+                self->lastContentSize = contentSize;
+                needRecreatePool = true;
+            }
+
+            if (self->cameraEnabled) {
+                if (self->UpdateScreenCopyLocked(srcTex.Get())) {
+                    nv12Tex = self->RenderCompositeToNv12Locked();
+                }
+            } else {
+                D3D11_TEXTURE2D_DESC srcDesc{};
+                srcTex->GetDesc(&srcDesc);
+                if (srcDesc.Width >= 2 && srcDesc.Height >= 2) {
+                    D3D11_VIDEO_PROCESSOR_CONTENT_DESC curVpDesc{};
+                    if (self->vpEnum) {
+                        self->vpEnum->GetVideoProcessorContentDesc(&curVpDesc);
+                    }
+                    if (!self->vp || curVpDesc.InputWidth != srcDesc.Width || curVpDesc.InputHeight != srcDesc.Height) {
+                        self->SetupVideoProcessorLocked(srcDesc.Width, srcDesc.Height);
+                    }
+                }
+
+                nv12Tex = self->nv12Pool.Acquire();
+                if (nv12Tex && self->vp && self->vpEnum) {
+                    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
+                    ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                    ComPtr<ID3D11VideoProcessorInputView> inView;
+                    HRESULT vhr = self->videoDevice->CreateVideoProcessorInputView(
+                        srcTex.Get(), self->vpEnum.Get(), &ivDesc, &inView);
+
+                    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovDesc{};
+                    ovDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                    ComPtr<ID3D11VideoProcessorOutputView> outView;
+                    if (SUCCEEDED(vhr)) {
+                        vhr = self->videoDevice->CreateVideoProcessorOutputView(
+                            nv12Tex.Get(), self->vpEnum.Get(), &ovDesc, &outView);
+                    }
+                    if (SUCCEEDED(vhr)) {
+                        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+                        stream.Enable = TRUE;
+                        stream.pInputSurface = inView.Get();
+                        vhr = self->videoContext->VideoProcessorBlt(self->vp.Get(), outView.Get(), 0, 1, &stream);
+                        self->d3dContext->Flush();
+                    }
+                    if (FAILED(vhr)) {
+                        nv12Tex.Reset();
+                    }
+                }
+            }
+        }
+        frame.Close();
+
+        if (needRecreatePool && self->capturing.load()) {
+            try {
+                self->framePool.Recreate(
+                    self->winrtDevice,
+                    wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    self->lastContentSize);
+            } catch (...) {}
+        }
+
+        if (!nv12Tex) return;
+
+        {
+            std::lock_guard<std::mutex> lk(self->queueMutex);
+            if (self->videoQueue.size() >= Impl::kMaxQueue) {
+                self->framesDropped.fetch_add(1);
+                return;
+            }
+            self->videoQueue.push_back(QueuedVideoFrame{std::move(nv12Tex), ts100ns});
+        }
+        self->queueCv.notify_one();
+    });
+    impl_->hasFrameToken = true;
+
+    if (impl_->hasAudioStream) {
+        AudioMixerConfig acfg{};
+        acfg.enableLoopback = config.enableSystemAudio;
+        acfg.enableMic = config.enableMicrophone;
+        acfg.micDeviceId = config.microphoneDeviceId;
+        acfg.micDeviceNameQuery = config.microphoneDeviceNameQuery;
+        acfg.loopbackGain = config.systemAudioGain;
+        acfg.micGain = config.microphoneGain;
+
+        impl_->audioMixer.Start(
+            &impl_->timeline,
+            acfg,
+            [self](const int16_t* pcm, uint32_t frameCount, int64_t ts100ns, int64_t dur100ns) {
+                if (!self->capturing.load()) return;
+                const DWORD byteLen = frameCount * AudioCaptureMixer::kOutChannels * sizeof(int16_t);
+                ComPtr<IMFMediaBuffer> buf;
+                if (FAILED(MFCreateMemoryBuffer(byteLen, &buf))) return;
+                BYTE* dst = nullptr;
+                if (SUCCEEDED(buf->Lock(&dst, nullptr, nullptr))) {
+                    std::memcpy(dst, pcm, byteLen);
+                    buf->Unlock();
+                    buf->SetCurrentLength(byteLen);
+                }
+                ComPtr<IMFSample> sample;
+                MFCreateSample(&sample);
+                sample->AddBuffer(buf.Get());
+                sample->SetSampleTime(ts100ns);
+                sample->SetSampleDuration(dur100ns);
+
+                std::lock_guard<std::mutex> slk(self->sinkMutex);
+                if (self->sinkWriter && SUCCEEDED(self->sinkWriter->WriteSample(self->audioStreamIdx, sample.Get()))) {
+                    self->audioChunksWritten.fetch_add(1);
+                    self->audioFramesWritten.fetch_add(frameCount);
+                }
+            },
+            [self](const std::string& warn) {
+                self->EmitWarning(warn);
+            });
+    }
+
+    try {
+        impl_->captureSession.StartCapture();
+    } catch (const winrt::hresult_error& ex) {
+        return failAndRollback(ErrorInfo::Make(
+            ErrorCode::CaptureUnsupported,
+            "GraphicsCaptureSession::StartCapture failed: " + WideToUtf8(ex.message().c_str()),
+            static_cast<int32_t>(ex.code())));
+    }
+
+    impl_->stateMachine.TransitionTo(RecorderState::Recording);
+    impl_->EmitState(RecorderState::Recording);
+    return ErrorInfo::Success();
+}
+
+ErrorInfo ScreenRecorder::Pause() {
+    ErrorInfo err = impl_->stateMachine.TransitionTo(RecorderState::Paused);
+    if (!err.Ok()) {
+        return err;
+    }
+    impl_->timeline.Pause(NowQpc100ns());
+    impl_->EmitState(RecorderState::Paused);
+    return ErrorInfo::Success();
+}
+
+ErrorInfo ScreenRecorder::Resume() {
+    ErrorInfo err = impl_->stateMachine.TransitionTo(RecorderState::Recording);
+    if (!err.Ok()) {
+        return err;
+    }
+    impl_->timeline.Resume(NowQpc100ns());
+    impl_->EmitState(RecorderState::Recording);
+    return ErrorInfo::Success();
+}
+
+RecordingResult ScreenRecorder::Stop() {
+    RecordingResult result{};
+    const RecorderState cur = impl_->stateMachine.Current();
+    if (cur == RecorderState::Idle) {
+        result.error = ErrorInfo::Make(ErrorCode::InvalidState, "Recorder is not running.");
+        return result;
+    }
+
+    if (cur != RecorderState::Stopping) {
+        impl_->stateMachine.TransitionTo(RecorderState::Stopping);
+        impl_->EmitState(RecorderState::Stopping);
+    }
+
+    // Snapshot duration, audio & camera stats before stopping threads/devices
+    const int64_t stopQpc = NowQpc100ns();
+    const double finalActiveSec = static_cast<double>(impl_->timeline.ActiveDuration100ns(stopQpc)) / 1e7;
+    const double finalWallSec = static_cast<double>(impl_->timeline.WallDuration100ns(stopQpc)) / 1e7;
+    const CameraCaptureStats finalCamStats = impl_->cameraCapture.GetStats();
+    const bool wasCamEnabled = impl_->activeConfig.enableCamera;
+
+    HRESULT finalizeHr = S_OK;
+    impl_->CleanupResources(true, &finalizeHr);
+
+    result.outputPath = impl_->resolvedOutputPath;
+    result.stats = impl_->BuildStatsSnapshot();
+    result.stats.state = RecorderState::Idle;
+    result.stats.activeDurationSec = finalActiveSec;
+    result.stats.wallDurationSec = finalWallSec;
+    result.stats.cameraActive = wasCamEnabled && finalCamStats.framesCaptured > 0;
+    result.stats.cameraDevice = finalCamStats.deviceName;
+    result.stats.cameraStatus = wasCamEnabled ? finalCamStats.status : "disabled";
+    result.stats.cameraFramesCaptured = finalCamStats.framesCaptured;
+    result.stats.cameraFramesDropped = finalCamStats.framesDropped;
+    result.stats.cameraFps = finalCamStats.actualFps;
+
+    {
+        std::lock_guard<std::mutex> lk(impl_->warningsMutex);
+        result.warnings = impl_->warnings;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path outPath = PathFromUtf8(impl_->resolvedOutputPath);
+    if (std::filesystem::exists(outPath, ec)) {
+        result.fileSizeBytes = std::filesystem::file_size(outPath, ec);
+    }
+
+    if (FAILED(finalizeHr)) {
+        result.success = false;
+        result.error = ErrorInfo::Make(
+            ErrorCode::MediaFoundationError,
+            "IMFSinkWriter::Finalize failed: " + FormatHResult(finalizeHr),
+            finalizeHr);
+    } else if (result.stats.framesEncoded == 0) {
+        result.success = false;
+        result.error = ErrorInfo::Make(
+            ErrorCode::RuntimeError,
+            "Recording completed with 0 encoded video frames.");
+    } else {
+        result.success = true;
+        result.error = ErrorInfo::Success();
+    }
+
+    impl_->timeline.Reset();
+    impl_->stateMachine.TransitionTo(RecorderState::Idle);
+    impl_->EmitState(RecorderState::Idle);
+    return result;
+}
+
+RecorderState ScreenRecorder::GetState() const noexcept {
+    return impl_->stateMachine.Current();
+}
+
+RecordingStats ScreenRecorder::GetStats() const {
+    return impl_->BuildStatsSnapshot();
+}
+
+AudioLevels ScreenRecorder::GetAudioLevels() const noexcept {
+    return impl_->audioMixer.GetLevels();
+}
+
+double ScreenRecorder::GetCurrentDurationSeconds() const noexcept {
+    if (!impl_->timeline.IsStarted()) {
+        return 0.0;
+    }
+    return static_cast<double>(impl_->timeline.ActiveDuration100ns(NowQpc100ns())) / 1e7;
+}
+
+} // namespace mortalsc

@@ -1,0 +1,496 @@
+#include "mortalsc/app_config.h"
+#include "mortalsc/app_paths.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <unordered_map>
+
+namespace mortalsc {
+
+namespace {
+
+std::string EscapeJsonString(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+void AppendUtf8Codepoint(std::string& out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+bool ParseHex4(const std::string& src, size_t pos, uint32_t& outVal) {
+    if (pos + 4 > src.size()) return false;
+    uint32_t val = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        char ch = src[pos + i];
+        val <<= 4;
+        if (ch >= '0' && ch <= '9') val |= static_cast<uint32_t>(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') val |= static_cast<uint32_t>(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') val |= static_cast<uint32_t>(ch - 'A' + 10);
+        else return false;
+    }
+    outVal = val;
+    return true;
+}
+
+void SkipWs(const std::string& s, size_t& i) {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) {
+        ++i;
+    }
+}
+
+bool ParseJsonString(const std::string& s, size_t& i, std::string& out) {
+    SkipWs(s, i);
+    if (i >= s.size() || s[i] != '\"') return false;
+    ++i;
+    out.clear();
+    while (i < s.size()) {
+        char c = s[i++];
+        if (c == '\"') {
+            return true;
+        }
+        if (c == '\\') {
+            if (i >= s.size()) return false;
+            char esc = s[i++];
+            switch (esc) {
+                case '\"': out.push_back('\"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!ParseHex4(s, i, cp)) return false;
+                    i += 4;
+                    AppendUtf8Codepoint(out, cp);
+                    break;
+                }
+                default:
+                    out.push_back(esc);
+                    break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+struct JsonFlatValue {
+    enum class Kind { String, Number, Bool, Null } kind = Kind::Null;
+    std::string strVal;
+    int64_t intVal = 0;
+    bool boolVal = false;
+};
+
+void SkipJsonComposite(const std::string& s, size_t& i) {
+    if (i >= s.size()) return;
+    char open = s[i];
+    char close = (open == '{') ? '}' : ']';
+    int depth = 0;
+    bool inStr = false;
+    while (i < s.size()) {
+        char c = s[i++];
+        if (inStr) {
+            if (c == '\\' && i < s.size()) {
+                ++i;
+            } else if (c == '\"') {
+                inStr = false;
+            }
+        } else {
+            if (c == '\"') inStr = true;
+            else if (c == open) ++depth;
+            else if (c == close) {
+                --depth;
+                if (depth <= 0) return;
+            }
+        }
+    }
+}
+
+std::unordered_map<std::string, JsonFlatValue> ParseTopLevelObject(const std::string& json) {
+    std::unordered_map<std::string, JsonFlatValue> map;
+    size_t i = 0;
+    // Strip UTF-8 BOM if present
+    if (json.size() >= 3 &&
+        static_cast<unsigned char>(json[0]) == 0xEF &&
+        static_cast<unsigned char>(json[1]) == 0xBB &&
+        static_cast<unsigned char>(json[2]) == 0xBF) {
+        i = 3;
+    }
+
+    SkipWs(json, i);
+    if (i >= json.size() || json[i] != '{') return map;
+    ++i;
+
+    while (i < json.size()) {
+        SkipWs(json, i);
+        if (i >= json.size() || json[i] == '}') break;
+
+        std::string key;
+        if (!ParseJsonString(json, i, key)) break;
+
+        SkipWs(json, i);
+        if (i >= json.size() || json[i] != ':') break;
+        ++i;
+
+        SkipWs(json, i);
+        if (i >= json.size()) break;
+
+        JsonFlatValue val{};
+        if (json[i] == '\"') {
+            val.kind = JsonFlatValue::Kind::String;
+            if (!ParseJsonString(json, i, val.strVal)) break;
+            map[key] = std::move(val);
+        } else if (json[i] == '{' || json[i] == '[') {
+            SkipJsonComposite(json, i);
+        } else if (json.compare(i, 4, "true") == 0) {
+            val.kind = JsonFlatValue::Kind::Bool;
+            val.boolVal = true;
+            i += 4;
+            map[key] = std::move(val);
+        } else if (json.compare(i, 5, "false") == 0) {
+            val.kind = JsonFlatValue::Kind::Bool;
+            val.boolVal = false;
+            i += 5;
+            map[key] = std::move(val);
+        } else if (json.compare(i, 4, "null") == 0) {
+            val.kind = JsonFlatValue::Kind::Null;
+            i += 4;
+            map[key] = std::move(val);
+        } else if (json[i] == '-' || std::isdigit(static_cast<unsigned char>(json[i]))) {
+            size_t start = i;
+            if (json[i] == '-') ++i;
+            while (i < json.size() && (std::isdigit(static_cast<unsigned char>(json[i])) || json[i] == '.' ||
+                                       json[i] == 'e' || json[i] == 'E' || json[i] == '+' || json[i] == '-')) {
+                ++i;
+            }
+            val.kind = JsonFlatValue::Kind::Number;
+            val.strVal = json.substr(start, i - start);
+            try {
+                val.intVal = std::stoll(val.strVal);
+            } catch (...) {
+                val.intVal = 0;
+            }
+            map[key] = std::move(val);
+        } else {
+            break;
+        }
+
+        SkipWs(json, i);
+        if (i < json.size() && json[i] == ',') {
+            ++i;
+        } else if (i < json.size() && json[i] == '}') {
+            break;
+        }
+    }
+    return map;
+}
+
+std::string QualityToString(QualityPreset q) {
+    switch (q) {
+        case QualityPreset::Low: return "low";
+        case QualityPreset::Medium: return "medium";
+        case QualityPreset::High: return "high";
+    }
+    return "high";
+}
+
+QualityPreset QualityFromString(const std::string& s, QualityPreset fallback) {
+    if (s == "low") return QualityPreset::Low;
+    if (s == "medium") return QualityPreset::Medium;
+    if (s == "high") return QualityPreset::High;
+    return fallback;
+}
+
+std::string CodecToString(VideoCodec c) {
+    return (c == VideoCodec::Hevc) ? "hevc" : "h264";
+}
+
+VideoCodec CodecFromString(const std::string& s, VideoCodec fallback) {
+    if (s == "h264") return VideoCodec::H264;
+    if (s == "hevc") return VideoCodec::Hevc;
+    return fallback;
+}
+
+std::string ResolutionToString(ResolutionPreset r) {
+    switch (r) {
+        case ResolutionPreset::Original: return "original";
+        case ResolutionPreset::P1080: return "1080p";
+        case ResolutionPreset::P1440: return "1440p";
+        case ResolutionPreset::P2160: return "4k";
+        case ResolutionPreset::Custom: return "custom";
+    }
+    return "original";
+}
+
+ResolutionPreset ResolutionFromString(const std::string& s, ResolutionPreset fallback) {
+    if (s == "original") return ResolutionPreset::Original;
+    if (s == "1080p") return ResolutionPreset::P1080;
+    if (s == "1440p") return ResolutionPreset::P1440;
+    if (s == "4k") return ResolutionPreset::P2160;
+    return fallback;
+}
+
+CameraPosition CameraPositionFromString(const std::string& s, CameraPosition fallback) {
+    if (s == "br" || s == "bottom-right") return CameraPosition::BottomRight;
+    if (s == "bl" || s == "bottom-left") return CameraPosition::BottomLeft;
+    if (s == "tr" || s == "top-right") return CameraPosition::TopRight;
+    if (s == "tl" || s == "top-left") return CameraPosition::TopLeft;
+    return fallback;
+}
+
+CameraSizePreset CameraSizeFromString(const std::string& s, CameraSizePreset fallback) {
+    if (s == "small") return CameraSizePreset::Small;
+    if (s == "medium") return CameraSizePreset::Medium;
+    if (s == "large") return CameraSizePreset::Large;
+    return fallback;
+}
+
+} // namespace
+
+AppConfig MakeDefaultAppConfig() {
+    AppConfig cfg{};
+    const std::string defaultVideos = GetDefaultVideosDirUtf8();
+    cfg.recordingDir = defaultVideos;
+    cfg.exportDir = defaultVideos;
+    cfg.theme = "dark";
+    cfg.fps = 60;
+    cfg.quality = QualityPreset::High;
+    cfg.codec = VideoCodec::H264;
+    cfg.resolutionPreset = ResolutionPreset::Original;
+    cfg.enableSystemAudio = true;
+    cfg.enableMicrophone = false;
+    cfg.microphoneDeviceId.clear();
+    cfg.enableCamera = false;
+    cfg.cameraDeviceId.clear();
+    cfg.cameraPosition = CameraPosition::BottomRight;
+    cfg.cameraSize = CameraSizePreset::Medium;
+    cfg.cameraMirror = true;
+    cfg.countdownSeconds = 3;
+    cfg.captureCursor = true;
+    cfg.floatingBarX = -1;
+    cfg.floatingBarY = -1;
+    cfg.minimizeToTrayHintShown = false;
+    return cfg;
+}
+
+std::string SerializeAppConfigToJson(const AppConfig& config) {
+    std::ostringstream oss;
+    oss << "{\n";
+    oss << "  \"version\": 1,\n";
+    oss << "  \"recordingDir\": \"" << EscapeJsonString(config.recordingDir) << "\",\n";
+    oss << "  \"exportDir\": \"" << EscapeJsonString(config.exportDir) << "\",\n";
+    oss << "  \"theme\": \"" << EscapeJsonString(config.theme) << "\",\n";
+    oss << "  \"fps\": " << config.fps << ",\n";
+    oss << "  \"quality\": \"" << QualityToString(config.quality) << "\",\n";
+    oss << "  \"codec\": \"" << CodecToString(config.codec) << "\",\n";
+    oss << "  \"resolutionPreset\": \"" << ResolutionToString(config.resolutionPreset) << "\",\n";
+    oss << "  \"enableSystemAudio\": " << (config.enableSystemAudio ? "true" : "false") << ",\n";
+    oss << "  \"enableMicrophone\": " << (config.enableMicrophone ? "true" : "false") << ",\n";
+    oss << "  \"microphoneDeviceId\": \"" << EscapeJsonString(config.microphoneDeviceId) << "\",\n";
+    oss << "  \"enableCamera\": " << (config.enableCamera ? "true" : "false") << ",\n";
+    oss << "  \"cameraDeviceId\": \"" << EscapeJsonString(config.cameraDeviceId) << "\",\n";
+    oss << "  \"cameraPosition\": \"" << ToString(config.cameraPosition) << "\",\n";
+    oss << "  \"cameraSize\": \"" << ToString(config.cameraSize) << "\",\n";
+    oss << "  \"cameraMirror\": " << (config.cameraMirror ? "true" : "false") << ",\n";
+    oss << "  \"countdownSeconds\": " << config.countdownSeconds << ",\n";
+    oss << "  \"captureCursor\": " << (config.captureCursor ? "true" : "false") << ",\n";
+    oss << "  \"floatingBarX\": " << config.floatingBarX << ",\n";
+    oss << "  \"floatingBarY\": " << config.floatingBarY << ",\n";
+    oss << "  \"minimizeToTrayHintShown\": " << (config.minimizeToTrayHintShown ? "true" : "false") << "\n";
+    oss << "}\n";
+    return oss.str();
+}
+
+AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& defaults) {
+    AppConfig cfg = defaults;
+    auto kv = ParseTopLevelObject(jsonText);
+
+    auto getStr = [&](const char* key, std::string& target, bool allowEmpty) {
+        auto it = kv.find(key);
+        if (it != kv.end() && it->second.kind == JsonFlatValue::Kind::String) {
+            if (allowEmpty || !it->second.strVal.empty()) {
+                target = it->second.strVal;
+            }
+        }
+    };
+    auto getBool = [&](const char* key, bool& target) {
+        auto it = kv.find(key);
+        if (it != kv.end() && it->second.kind == JsonFlatValue::Kind::Bool) {
+            target = it->second.boolVal;
+        }
+    };
+    auto getInt = [&](const char* key, int64_t& out) -> bool {
+        auto it = kv.find(key);
+        if (it != kv.end() && it->second.kind == JsonFlatValue::Kind::Number) {
+            out = it->second.intVal;
+            return true;
+        }
+        return false;
+    };
+
+    getStr("recordingDir", cfg.recordingDir, false);
+    getStr("exportDir", cfg.exportDir, false);
+
+    std::string theme = cfg.theme;
+    getStr("theme", theme, false);
+    if (theme == "dark" || theme == "light" || theme == "system") {
+        cfg.theme = theme;
+    }
+
+    int64_t num = 0;
+    if (getInt("fps", num) && (num == 30 || num == 60)) {
+        cfg.fps = static_cast<uint32_t>(num);
+    }
+
+    std::string qualityStr;
+    getStr("quality", qualityStr, false);
+    cfg.quality = QualityFromString(qualityStr, cfg.quality);
+
+    std::string codecStr;
+    getStr("codec", codecStr, false);
+    cfg.codec = CodecFromString(codecStr, cfg.codec);
+
+    std::string resStr;
+    getStr("resolutionPreset", resStr, false);
+    cfg.resolutionPreset = ResolutionFromString(resStr, cfg.resolutionPreset);
+
+    getBool("enableSystemAudio", cfg.enableSystemAudio);
+    getBool("enableMicrophone", cfg.enableMicrophone);
+    getStr("microphoneDeviceId", cfg.microphoneDeviceId, true);
+
+    getBool("enableCamera", cfg.enableCamera);
+    getStr("cameraDeviceId", cfg.cameraDeviceId, true);
+    std::string camPosStr;
+    getStr("cameraPosition", camPosStr, false);
+    cfg.cameraPosition = CameraPositionFromString(camPosStr, cfg.cameraPosition);
+    std::string camSizeStr;
+    getStr("cameraSize", camSizeStr, false);
+    cfg.cameraSize = CameraSizeFromString(camSizeStr, cfg.cameraSize);
+    getBool("cameraMirror", cfg.cameraMirror);
+
+    if (getInt("countdownSeconds", num) && (num == 0 || num == 3)) {
+        cfg.countdownSeconds = static_cast<int32_t>(num);
+    }
+
+    getBool("captureCursor", cfg.captureCursor);
+
+    if (getInt("floatingBarX", num)) {
+        cfg.floatingBarX = static_cast<int32_t>(num);
+    }
+    if (getInt("floatingBarY", num)) {
+        cfg.floatingBarY = static_cast<int32_t>(num);
+    }
+    getBool("minimizeToTrayHintShown", cfg.minimizeToTrayHintShown);
+
+    return cfg;
+}
+
+Result<AppConfig> LoadAppConfig(const std::string& configFilePathUtf8) {
+    const AppConfig defaults = MakeDefaultAppConfig();
+    const std::string pathUtf8 = configFilePathUtf8.empty() ? GetConfigFilePathUtf8() : configFilePathUtf8;
+    const std::filesystem::path filePath = PathFromUtf8(pathUtf8);
+
+    std::error_code ec;
+    if (!std::filesystem::exists(filePath, ec)) {
+        return Result<AppConfig>::Success(defaults);
+    }
+
+    std::ifstream ifs(filePath, std::ios::binary);
+    if (!ifs.is_open()) {
+        return Result<AppConfig>::Success(defaults);
+    }
+
+    std::ostringstream buffer;
+    buffer << ifs.rdbuf();
+    AppConfig parsed = ParseAppConfigFromJson(buffer.str(), defaults);
+    return Result<AppConfig>::Success(std::move(parsed));
+}
+
+ErrorInfo SaveAppConfig(const AppConfig& config, const std::string& configFilePathUtf8) {
+    const std::string pathUtf8 = configFilePathUtf8.empty() ? GetConfigFilePathUtf8() : configFilePathUtf8;
+    const std::filesystem::path filePath = PathFromUtf8(pathUtf8);
+    const std::filesystem::path parentDir = filePath.parent_path();
+
+    if (!parentDir.empty()) {
+        ErrorInfo dirErr = EnsureDirectoryExists(PathToUtf8(parentDir));
+        if (!dirErr.Ok()) {
+            return dirErr;
+        }
+    }
+
+    const std::string jsonText = SerializeAppConfigToJson(config);
+    const std::filesystem::path tmpPath = filePath.wstring() + L".tmp";
+
+    {
+        std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return ErrorInfo::Make(ErrorCode::IoError, "Failed to open temporary config file for writing: " + pathUtf8);
+        }
+        ofs.write(jsonText.data(), static_cast<std::streamsize>(jsonText.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            return ErrorInfo::Make(ErrorCode::IoError, "Failed while writing config file: " + pathUtf8);
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::rename(tmpPath, filePath, ec);
+    if (ec) {
+        // Fallback overwrite on Windows if rename onto existing file fails
+        std::filesystem::copy_file(tmpPath, filePath, std::filesystem::copy_options::overwrite_existing, ec);
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+        if (ec) {
+            return ErrorInfo::Make(ErrorCode::IoError, "Failed to replace config file: " + pathUtf8 + " (" + ec.message() + ")");
+        }
+    }
+
+    return ErrorInfo::Success();
+}
+
+} // namespace mortalsc

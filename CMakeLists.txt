@@ -1,0 +1,127 @@
+cmake_minimum_required(VERSION 3.24)
+project(MortalSC VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+enable_testing()
+
+# ---------------------------------------------------------------------------
+# mortal_core: Native Windows recording static library (no UI dependencies)
+# ---------------------------------------------------------------------------
+add_library(mortal_core STATIC
+    src/core/src/utf8_util.cpp
+    src/core/src/state_machine.cpp
+    src/core/src/timeline.cpp
+    src/core/src/config.cpp
+    src/core/src/app_paths.cpp
+    src/core/src/app_config.cpp
+    src/core/src/markers.cpp
+    src/core/src/logger.cpp
+    src/core/src/device_enumerator.cpp
+    src/core/src/audio_mixer.cpp
+    src/core/src/camera_capture.cpp
+    src/core/src/recorder.cpp
+    src/core/src/mp4_verifier.cpp
+)
+
+target_include_directories(mortal_core
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core/include
+)
+
+target_compile_definitions(mortal_core
+    PRIVATE
+        UNICODE
+        _UNICODE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(mortal_core PRIVATE
+        /W3
+        /EHsc
+        /utf-8
+        /permissive-
+        /Zc:__cplusplus
+    )
+endif()
+
+target_link_libraries(mortal_core
+    PUBLIC
+        d3d11
+        d2d1
+        dxgi
+        windowscodecs
+        mfplat
+        mfreadwrite
+        mfuuid
+        mf
+        ole32
+        avrt
+        mmdevapi
+        windowsapp
+        user32
+        gdi32
+        dwmapi
+        shcore
+        shell32
+        propsys
+        strmiids
+)
+
+# ---------------------------------------------------------------------------
+# mortalsc-cli: Headless CLI recorder & native MP4 verifier
+# ---------------------------------------------------------------------------
+add_executable(mortalsc-cli
+    src/cli/main.cpp
+)
+
+target_compile_definitions(mortalsc-cli PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(mortalsc-cli PRIVATE
+        /W3
+        /EHsc
+        /utf-8
+        /permissive-
+        /Zc:__cplusplus
+    )
+endif()
+
+target_link_libraries(mortalsc-cli PRIVATE mortal_core)
+
+# ---------------------------------------------------------------------------
+# mortal_core_tests: Core logic unit tests
+# ---------------------------------------------------------------------------
+add_executable(mortal_core_tests
+    tests/core_tests.cpp
+)
+
+target_compile_definitions(mortal_core_tests PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(mortal_core_tests PRIVATE
+        /W3
+        /EHsc
+        /utf-8
+        /permissive-
+        /Zc:__cplusplus
+    )
+endif()
+
+target_link_libraries(mortal_core_tests PRIVATE mortal_core)
+
+add_test(NAME mortal_core_tests COMMAND mortal_core_tests)

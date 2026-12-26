@@ -1,0 +1,555 @@
+#include "mortalsc/config.h"
+#include "mortalsc/device_enumerator.h"
+#include "mortalsc/mp4_verifier.h"
+#include "mortalsc/recorder.h"
+#include "mortalsc/types.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace mortalsc;
+
+namespace {
+
+std::atomic<bool> g_stopRequested{false};
+
+BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
+    if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT || ctrlType == CTRL_CLOSE_EVENT) {
+        g_stopRequested.store(true);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void PrintUsage() {
+    std::cout
+        << "MortalSC Native Windows Recorder CLI\n\n"
+        << "Inspection & Verification Commands:\n"
+        << "  mortalsc-cli --list-displays\n"
+        << "  mortalsc-cli --list-windows\n"
+        << "  mortalsc-cli --list-audio\n"
+        << "  mortalsc-cli --list-cameras\n"
+        << "  mortalsc-cli --check-encoders [--adapter <idx>]\n"
+        << "  mortalsc-cli --verify <path.mp4>\n"
+        << "  mortalsc-cli --extract-frame <path.mp4> <out.png> [--at-sec <sec>]\n\n"
+        << "Recording Options:\n"
+        << "  --mode <screen|window|region>   Capture source mode (default: screen)\n"
+        << "  --display <idx|name>            Target display index or device name\n"
+        << "  --window-title <substr>         Target window title substring (UTF-8)\n"
+        << "  --window-id <hwnd>              Target window HWND (hex 0x... or decimal)\n"
+        << "  --region <x,y,w,h>              Region capture rect in screen pixels\n"
+        << "  --region-dip                    Treat --region coordinates as logical DIPs\n"
+        << "  --fps <n>                       Target FPS, e.g. 30 or 60 (default: 60)\n"
+        << "  --resolution <preset|WxH>       original | 1080p | 1440p | 4k | WxH (default: original)\n"
+        << "  --codec <h264|hevc>             Video codec (default: h264)\n"
+        << "  --allow-hevc-fallback           Fallback to H.264 if HEVC D3D11 HW MFT unavailable\n"
+        << "  --quality <high|medium|low>     Bitrate quality preset (default: high)\n"
+        << "  --bitrate <mbps>                Optional explicit target bitrate in Mbps\n"
+        << "  --system-audio <0|1>            Capture system loopback audio (default: 1)\n"
+        << "  --mic <0|1>                     Capture microphone audio (default: 0)\n"
+        << "  --mic-device <query>            Optional mic device name substring or ID\n"
+        << "  --camera <0|idx|device-id>      Enable camera PiP (off|none disables; 0 or ID enables)\n"
+        << "  --camera-position <br|bl|tr|tl> Camera PiP corner position (default: br)\n"
+        << "  --camera-size <small|medium|large> Camera PiP size preset (default: medium)\n"
+        << "  --camera-mirror <0|1>           Mirror camera horizontally (default: 1)\n"
+        << "  --cursor <0|1>                  Capture mouse cursor (default: 1)\n"
+        << "  --audio-offset-ms <int>         Audio sync offset in ms (default: -21)\n"
+        << "  --adapter <idx>                 Override DXGI GPU adapter index (-1 = auto)\n"
+        << "  --duration <sec>                Recording duration in seconds (default: 10)\n"
+        << "  --pause-at <sec>                Optional pause start time for automated testing\n"
+        << "  --pause-duration <sec>          Optional pause duration in seconds (default: 2)\n"
+        << "  --output <path.mp4>             Output MP4 file or directory path\n"
+        << "  --help                          Print this help message\n";
+}
+
+bool ParseBoolFlag(const std::string& val, bool& out) {
+    if (val == "1" || val == "true" || val == "on" || val == "yes") {
+        out = true;
+        return true;
+    }
+    if (val == "0" || val == "false" || val == "off" || val == "no") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+int PrintDisplays() {
+    auto displays = EnumerateDisplays();
+    std::cout << "=== Displays (" << displays.size() << ") ===\n";
+    for (const auto& d : displays) {
+        std::cout << "  [" << d.index << "] " << d.deviceName
+                  << (d.isPrimary ? " *PRIMARY*" : "")
+                  << " | " << d.width << "x" << d.height << "@" << d.refreshRateHz << "Hz"
+                  << " | Pos=(" << d.left << "," << d.top << ")"
+                  << " | DPI=" << d.dpiX << " (" << std::fixed << std::setprecision(0) << (d.scaleFactor * 100.0f) << "%)"
+                  << " | GPU[" << d.dxgiAdapterIndex << "]=" << d.dxgiAdapterName << "\n";
+    }
+    return 0;
+}
+
+int PrintWindows() {
+    auto windows = EnumerateWindows();
+    std::cout << "=== Capturable Windows (" << windows.size() << ") ===\n";
+    for (const auto& w : windows) {
+        std::cout << "  0x" << std::hex << w.hwnd << std::dec
+                  << " | PID=" << w.processId
+                  << " | " << w.width << "x" << w.height
+                  << (w.isMinimized ? " [MINIMIZED]" : "")
+                  << " | " << w.title << "\n";
+    }
+    return 0;
+}
+
+int PrintAudioDevices() {
+    auto renders = EnumerateAudioDevices(AudioDeviceRole::RenderLoopback);
+    std::cout << "=== System Audio Output / Loopback (" << renders.size() << ") ===\n";
+    for (size_t i = 0; i < renders.size(); ++i) {
+        const auto& d = renders[i];
+        std::cout << "  [" << i << "] " << (d.isDefault ? "*DEFAULT* " : "")
+                  << d.name << " (" << d.sampleRate << "Hz " << d.channels << "ch " << d.bitsPerSample << "bit)\n";
+    }
+
+    auto mics = EnumerateAudioDevices(AudioDeviceRole::CaptureMic);
+    std::cout << "\n=== Microphone / Capture (" << mics.size() << ") ===\n";
+    for (size_t i = 0; i < mics.size(); ++i) {
+        const auto& d = mics[i];
+        std::cout << "  [" << i << "] " << (d.isDefault ? "*DEFAULT* " : "")
+                  << d.name << " (" << d.sampleRate << "Hz " << d.channels << "ch " << d.bitsPerSample << "bit)\n";
+    }
+    return 0;
+}
+
+int PrintCameras() {
+    auto cameras = EnumerateCameras();
+    std::cout << "=== Cameras (" << cameras.size() << ") ===\n";
+    for (size_t i = 0; i < cameras.size(); ++i) {
+        const auto& c = cameras[i];
+        std::cout << "  [" << i << "] " << (c.isDefault ? "*DEFAULT* " : "")
+                  << c.name << " | ID=" << c.id << "\n";
+    }
+    return 0;
+}
+
+int PrintEncoders(int32_t adapterIndex) {
+    auto caps = QueryEncoderCapabilities(adapterIndex);
+    std::cout << "=== Hardware Video Encoder Capabilities ===\n";
+    std::cout << "Target GPU Adapter [" << caps.adapterIndex << "]: " << caps.adapterName << "\n";
+    std::cout << "H.264 Hardware Available: " << (caps.h264HardwareAvailable ? "YES" : "NO") << "\n";
+    for (const auto& name : caps.h264HardwareEncoders) {
+        std::cout << "  - " << name << "\n";
+    }
+    std::cout << "HEVC Hardware Available:  " << (caps.hevcHardwareAvailable ? "YES" : "NO")
+              << " | D3D11-Aware on Adapter [" << caps.adapterIndex << "]: "
+              << (caps.hevcD3d11AwareOnAdapter ? "YES" : "NO") << "\n";
+    for (const auto& name : caps.hevcHardwareEncoders) {
+        std::cout << "  - " << name << "\n";
+    }
+    return 0;
+}
+
+int RunVerifyCommand(const std::string& mp4Path) {
+    MediaVerificationResult v = VerifyMp4File(mp4Path);
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "=== MortalSC Native Media Foundation MP4 Verifier ===\n";
+    std::cout << "File:               " << v.filePath << "\n";
+    if (!v.error.Ok() && v.fileSizeBytes == 0) {
+        std::cerr << "Error: " << v.error.message << "\n";
+        return 1;
+    }
+    std::cout << "File Size:          " << v.fileSizeBytes << " bytes ("
+              << (static_cast<double>(v.fileSizeBytes) / (1024.0 * 1024.0)) << " MB)\n";
+    std::cout << "Container Duration: " << v.containerDurationSec << " s | Overall Bitrate: "
+              << v.overallBitrateMbps << " Mbps\n";
+
+    if (v.hasVideo) {
+        std::cout << "Video Stream:       " << v.videoCodec << " | " << v.videoWidth << "x" << v.videoHeight
+                  << " | NominalFPS=" << v.nominalFps << "\n";
+        std::cout << "Decoded Video:      " << v.decodedVideoFrames << " frames | Span="
+                  << v.decodedVideoSpanSec << " s | EffectiveFPS=" << v.effectiveFps << "\n";
+        std::cout << "Frame Delta (ms):   min=" << v.minFrameDeltaMs
+                  << " avg=" << v.avgFrameDeltaMs
+                  << " max=" << v.maxFrameDeltaMs
+                  << " | Gaps >25ms=" << v.frameGapsOver25ms
+                  << " >50ms=" << v.frameGapsOver50ms << "\n";
+    } else {
+        std::cout << "Video Stream:       NONE\n";
+    }
+
+    if (v.hasAudio) {
+        std::cout << "Audio Stream:       " << v.audioCodec << " | " << v.audioSampleRate
+                  << "Hz " << v.audioChannels << "ch | Bitrate=" << v.audioBitrateKbps << " kbps\n";
+        std::cout << "Decoded Audio:      " << v.decodedAudioFrames << " frames ("
+                  << v.decodedAudioDurationSec << " s) | Peak=" << v.audioPeakAmplitude << "\n";
+    } else {
+        std::cout << "Audio Stream:       NONE\n";
+    }
+
+    std::cout << "Verification:       " << (v.valid ? "PASS" : "FAIL") << "\n";
+    if (!v.valid && !v.error.Ok()) {
+        std::cerr << "Reason: " << v.error.message << "\n";
+    }
+    return v.valid ? 0 : 1;
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t* argv[]) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+
+    if (argc < 2) {
+        PrintUsage();
+        return 1;
+    }
+
+    std::vector<std::string> args;
+    args.reserve(static_cast<size_t>(argc - 1));
+    for (int i = 1; i < argc; ++i) {
+        args.push_back(WideToUtf8(argv[i]));
+    }
+
+    bool listDisplays = false;
+    bool listWindows = false;
+    bool listAudio = false;
+    bool listCameras = false;
+    bool checkEncoders = false;
+    std::string verifyPath;
+    std::string extractMp4Path;
+    std::string extractPngPath;
+    double extractAtSec = 1.5;
+
+    RecordingConfig cfg{};
+    double durationSec = 10.0;
+    double pauseAtSec = -1.0;
+    double pauseDurSec = 2.0;
+
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        auto needVal = [&](std::string& out) -> bool {
+            if (i + 1 >= args.size()) {
+                std::cerr << "Missing value for option: " << a << "\n";
+                return false;
+            }
+            out = args[++i];
+            return true;
+        };
+
+        std::string val;
+        if (a == "--help" || a == "-h") {
+            PrintUsage();
+            return 0;
+        } else if (a == "--list-displays") {
+            listDisplays = true;
+        } else if (a == "--list-windows") {
+            listWindows = true;
+        } else if (a == "--list-audio") {
+            listAudio = true;
+        } else if (a == "--list-cameras") {
+            listCameras = true;
+        } else if (a == "--check-encoders") {
+            checkEncoders = true;
+        } else if (a == "--verify") {
+            if (!needVal(verifyPath)) return 1;
+        } else if (a == "--extract-frame") {
+            if (!needVal(extractMp4Path) || !needVal(extractPngPath)) return 1;
+        } else if (a == "--at-sec") {
+            if (!needVal(val)) return 1;
+            extractAtSec = std::strtod(val.c_str(), nullptr);
+        } else if (a == "--mode") {
+            if (!needVal(val)) return 1;
+            if (val == "screen") cfg.mode = CaptureMode::Screen;
+            else if (val == "window") cfg.mode = CaptureMode::Window;
+            else if (val == "region") cfg.mode = CaptureMode::Region;
+            else {
+                std::cerr << "Invalid --mode: " << val << " (expected screen|window|region)\n";
+                return 1;
+            }
+        } else if (a == "--display") {
+            if (!needVal(val)) return 1;
+            char* endp = nullptr;
+            long idx = std::strtol(val.c_str(), &endp, 10);
+            if (endp && *endp == '\0') {
+                cfg.displayIndex = static_cast<int32_t>(idx);
+            } else {
+                cfg.displayName = val;
+            }
+        } else if (a == "--window-title") {
+            if (!needVal(cfg.windowTitleQuery)) return 1;
+        } else if (a == "--window-id") {
+            if (!needVal(val)) return 1;
+            cfg.windowHandle = std::strtoull(val.c_str(), nullptr, 0);
+        } else if (a == "--region") {
+            if (!needVal(val)) return 1;
+            int x = 0, y = 0, w = 0, h = 0;
+            if (std::sscanf(val.c_str(), "%d,%d,%d,%d", &x, &y, &w, &h) != 4) {
+                std::cerr << "Invalid --region format (expected x,y,w,h): " << val << "\n";
+                return 1;
+            }
+            cfg.region = RegionRect{x, y, w, h};
+        } else if (a == "--region-dip") {
+            cfg.regionInLogicalDips = true;
+        } else if (a == "--fps") {
+            if (!needVal(val)) return 1;
+            cfg.fps = static_cast<uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (a == "--resolution") {
+            if (!needVal(val)) return 1;
+            if (val == "original" || val == "native") cfg.resolutionPreset = ResolutionPreset::Original;
+            else if (val == "1080p") cfg.resolutionPreset = ResolutionPreset::P1080;
+            else if (val == "1440p") cfg.resolutionPreset = ResolutionPreset::P1440;
+            else if (val == "4k" || val == "2160p") cfg.resolutionPreset = ResolutionPreset::P2160;
+            else {
+                unsigned w = 0, h = 0;
+                if (std::sscanf(val.c_str(), "%ux%u", &w, &h) == 2 ||
+                    std::sscanf(val.c_str(), "%uX%u", &w, &h) == 2) {
+                    cfg.resolutionPreset = ResolutionPreset::Custom;
+                    cfg.customWidth = w;
+                    cfg.customHeight = h;
+                } else {
+                    std::cerr << "Invalid --resolution: " << val << "\n";
+                    return 1;
+                }
+            }
+        } else if (a == "--codec") {
+            if (!needVal(val)) return 1;
+            if (val == "h264") cfg.codec = VideoCodec::H264;
+            else if (val == "hevc" || val == "h265") cfg.codec = VideoCodec::Hevc;
+            else {
+                std::cerr << "Invalid --codec: " << val << " (expected h264|hevc)\n";
+                return 1;
+            }
+        } else if (a == "--allow-hevc-fallback") {
+            cfg.allowHevcFallbackToH264 = true;
+        } else if (a == "--quality") {
+            if (!needVal(val)) return 1;
+            if (val == "low") cfg.quality = QualityPreset::Low;
+            else if (val == "medium") cfg.quality = QualityPreset::Medium;
+            else if (val == "high") cfg.quality = QualityPreset::High;
+            else {
+                std::cerr << "Invalid --quality: " << val << " (expected low|medium|high)\n";
+                return 1;
+            }
+        } else if (a == "--bitrate") {
+            if (!needVal(val)) return 1;
+            cfg.bitrateMbpsOverride = static_cast<uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (a == "--system-audio") {
+            if (!needVal(val) || !ParseBoolFlag(val, cfg.enableSystemAudio)) {
+                std::cerr << "Invalid --system-audio flag (expected 0|1)\n";
+                return 1;
+            }
+        } else if (a == "--mic") {
+            if (!needVal(val) || !ParseBoolFlag(val, cfg.enableMicrophone)) {
+                std::cerr << "Invalid --mic flag (expected 0|1)\n";
+                return 1;
+            }
+        } else if (a == "--mic-device") {
+            if (!needVal(cfg.microphoneDeviceNameQuery)) return 1;
+        } else if (a == "--camera") {
+            if (!needVal(val)) return 1;
+            if (val == "off" || val == "none" || val == "false") {
+                cfg.enableCamera = false;
+                cfg.cameraDeviceId.clear();
+            } else {
+                cfg.enableCamera = true;
+                cfg.cameraDeviceId = (val == "default" || val == "on" || val == "true") ? "" : val;
+            }
+        } else if (a == "--camera-position") {
+            if (!needVal(val)) return 1;
+            if (val == "br" || val == "bottom-right") cfg.cameraPosition = CameraPosition::BottomRight;
+            else if (val == "bl" || val == "bottom-left") cfg.cameraPosition = CameraPosition::BottomLeft;
+            else if (val == "tr" || val == "top-right") cfg.cameraPosition = CameraPosition::TopRight;
+            else if (val == "tl" || val == "top-left") cfg.cameraPosition = CameraPosition::TopLeft;
+            else {
+                std::cerr << "Invalid --camera-position: " << val << " (expected br|bl|tr|tl)\n";
+                return 1;
+            }
+        } else if (a == "--camera-size") {
+            if (!needVal(val)) return 1;
+            if (val == "small") cfg.cameraSize = CameraSizePreset::Small;
+            else if (val == "medium") cfg.cameraSize = CameraSizePreset::Medium;
+            else if (val == "large") cfg.cameraSize = CameraSizePreset::Large;
+            else {
+                std::cerr << "Invalid --camera-size: " << val << " (expected small|medium|large)\n";
+                return 1;
+            }
+        } else if (a == "--camera-mirror") {
+            if (!needVal(val) || !ParseBoolFlag(val, cfg.cameraMirror)) {
+                std::cerr << "Invalid --camera-mirror flag (expected 0|1)\n";
+                return 1;
+            }
+        } else if (a == "--cursor") {
+            if (!needVal(val) || !ParseBoolFlag(val, cfg.captureCursor)) {
+                std::cerr << "Invalid --cursor flag (expected 0|1)\n";
+                return 1;
+            }
+        } else if (a == "--audio-offset-ms") {
+            if (!needVal(val)) return 1;
+            cfg.audioOffsetMs = static_cast<int32_t>(std::strtol(val.c_str(), nullptr, 10));
+        } else if (a == "--adapter") {
+            if (!needVal(val)) return 1;
+            cfg.adapterIndexOverride = static_cast<int32_t>(std::strtol(val.c_str(), nullptr, 10));
+        } else if (a == "--duration") {
+            if (!needVal(val)) return 1;
+            durationSec = std::strtod(val.c_str(), nullptr);
+        } else if (a == "--pause-at") {
+            if (!needVal(val)) return 1;
+            pauseAtSec = std::strtod(val.c_str(), nullptr);
+        } else if (a == "--pause-duration") {
+            if (!needVal(val)) return 1;
+            pauseDurSec = std::strtod(val.c_str(), nullptr);
+        } else if (a == "--output") {
+            if (!needVal(cfg.outputPath)) return 1;
+        } else {
+            std::cerr << "Unknown option: " << a << "\n";
+            PrintUsage();
+            return 1;
+        }
+    }
+
+    if (listDisplays) return PrintDisplays();
+    if (listWindows) return PrintWindows();
+    if (listAudio) return PrintAudioDevices();
+    if (listCameras) return PrintCameras();
+    if (checkEncoders) return PrintEncoders(cfg.adapterIndexOverride);
+    if (!verifyPath.empty()) return RunVerifyCommand(verifyPath);
+    if (!extractMp4Path.empty()) {
+        ErrorInfo err = ExtractMp4FrameToPng(extractMp4Path, extractPngPath, extractAtSec);
+        if (!err.Ok()) {
+            std::cerr << "Extract frame failed: " << err.message << "\n";
+            return 1;
+        }
+        std::cout << "Extracted frame PNG: " << extractPngPath << "\n";
+        return 0;
+    }
+
+    if (durationSec <= 0.0) {
+        std::cerr << "Duration must be > 0 seconds.\n";
+        return 1;
+    }
+
+    ScreenRecorder recorder;
+    std::atomic<bool> sourceClosed{false};
+
+    RecorderCallbacks cbs{};
+    cbs.onStateChanged = [](RecorderState s) {
+        std::cout << "[State] -> " << ToString(s) << "\n";
+    };
+    cbs.onWarning = [](const std::string& w) {
+        std::cout << "[Warning] " << w << "\n";
+    };
+    cbs.onError = [](const ErrorInfo& e) {
+        std::cerr << "[Error] (" << ToString(e.code) << ") " << e.message << "\n";
+    };
+    cbs.onSourceClosed = [&](const std::string& reason) {
+        std::cout << "[SourceClosed] " << reason << "\n";
+        sourceClosed.store(true);
+    };
+    recorder.SetCallbacks(std::move(cbs));
+
+    std::cout << "=== Starting MortalSC Recording ===\n";
+    ErrorInfo startErr = recorder.Start(cfg);
+    if (!startErr.Ok()) {
+        std::cerr << "Start failed [" << ToString(startErr.code) << "]: " << startErr.message << "\n";
+        return 2;
+    }
+
+    const RecordingStats initStats = recorder.GetStats();
+    std::cout << "Mode=" << ToString(cfg.mode)
+              << " | Output=" << initStats.outputWidth << "x" << initStats.outputHeight << "@" << initStats.fps << "fps"
+              << " | Codec=" << ToString(initStats.activeCodec)
+              << " (" << initStats.encoderName << ", HW=" << (initStats.hardwareAccelerated ? "yes" : "no") << ")"
+              << " | GPU[" << initStats.adapterIndex << "]=" << initStats.adapterName
+              << " | Bitrate=" << initStats.targetBitrateMbps << "Mbps\n";
+    std::cout << "Audio: System=" << (initStats.loopbackActive ? initStats.loopbackDevice : initStats.loopbackStatus)
+              << " | Mic=" << (initStats.micActive ? initStats.micDevice : initStats.micStatus) << "\n";
+    if (cfg.enableCamera) {
+        std::cout << "Camera PiP: " << (initStats.cameraDevice.empty() ? "(default)" : initStats.cameraDevice)
+                  << " | pos=" << ToString(cfg.cameraPosition)
+                  << " size=" << ToString(cfg.cameraSize)
+                  << " mirror=" << (cfg.cameraMirror ? "on" : "off") << "\n";
+    }
+
+    bool didPause = false;
+    bool isPaused = false;
+    auto pauseStartWall = std::chrono::steady_clock::now();
+
+    while (!g_stopRequested.load() && !sourceClosed.load()) {
+        const RecordingStats cur = recorder.GetStats();
+        if (!isPaused && pauseAtSec > 0.0 && !didPause && cur.activeDurationSec >= pauseAtSec) {
+            if (recorder.Pause().Ok()) {
+                didPause = true;
+                isPaused = true;
+                pauseStartWall = std::chrono::steady_clock::now();
+                std::cout << "Paused at active=" << std::fixed << std::setprecision(2)
+                          << cur.activeDurationSec << "s for " << pauseDurSec << "s...\n";
+            }
+        }
+        if (isPaused) {
+            const double pausedElapsed =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - pauseStartWall).count();
+            if (pausedElapsed >= pauseDurSec) {
+                if (recorder.Resume().Ok()) {
+                    isPaused = false;
+                    std::cout << "Resumed recording.\n";
+                }
+            }
+        }
+        if (!isPaused && cur.activeDurationSec >= durationSec) {
+            break;
+        }
+        Sleep(40);
+    }
+
+    RecordingResult res = recorder.Stop();
+
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "\n=== Recording Summary ===\n";
+    std::cout << "Success:          " << (res.success ? "YES" : "NO") << "\n";
+    if (!res.error.Ok()) {
+        std::cout << "Error:            [" << ToString(res.error.code) << "] " << res.error.message << "\n";
+    }
+    std::cout << "Output File:      " << res.outputPath << "\n";
+    std::cout << "File Size:        " << res.fileSizeBytes << " bytes ("
+              << (static_cast<double>(res.fileSizeBytes) / (1024.0 * 1024.0)) << " MB)\n";
+    std::cout << "Active Duration:  " << res.stats.activeDurationSec << " s (Wall: " << res.stats.wallDurationSec << " s)\n";
+    std::cout << "Video Frames:     arrived=" << res.stats.framesArrived
+              << " encoded=" << res.stats.framesEncoded
+              << " duplicated=" << res.stats.framesDuplicated
+              << " dropped=" << res.stats.framesDropped
+              << " skippedPaused=" << res.stats.framesSkippedPaused
+              << " writeErrors=" << res.stats.writeErrors << "\n";
+    if (res.stats.activeDurationSec > 0.0) {
+        std::cout << "Encoded Avg FPS:  " << (static_cast<double>(res.stats.framesEncoded) / res.stats.activeDurationSec) << "\n";
+    }
+    std::cout << "Audio Written:    chunks=" << res.stats.audioChunksWritten
+              << " frames=" << res.stats.audioFramesWritten << "\n";
+    if (cfg.enableCamera) {
+        std::cout << "Camera PiP:       device=" << res.stats.cameraDevice
+                  << " captured=" << res.stats.cameraFramesCaptured
+                  << " dropped=" << res.stats.cameraFramesDropped
+                  << " fps=" << res.stats.cameraFps << "\n";
+    }
+    if (!res.warnings.empty()) {
+        std::cout << "Warnings (" << res.warnings.size() << "):\n";
+        for (const auto& w : res.warnings) {
+            std::cout << "  - " << w << "\n";
+        }
+    }
+
+    return res.success ? 0 : 3;
+}

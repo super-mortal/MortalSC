@@ -1,0 +1,1311 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="MortalSC.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="MortalSC">
+
+    <Grid x:Name="RootGrid"
+          Background="{ThemeResource AppCanvasBrush}"
+          RequestedTheme="Dark">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="46" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- ==================== Custom Title Bar ==================== -->
+        <Grid Grid.Row="0"
+              Background="{ThemeResource SurfaceElevatedBrush}"
+              BorderBrush="{ThemeResource BorderSubtleBrush}"
+              BorderThickness="0,0,0,1">
+            <!-- Draggable title bar zone -->
+            <Grid x:Name="AppTitleBar"
+                  Background="Transparent"
+                  Margin="0,0,260,0"
+                  Padding="16,0,0,0">
+                <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                    <!-- Custom geometric MortalSC brand emblem (no external images) -->
+                    <Border Width="24" Height="24" CornerRadius="7"
+                            Background="#161A24"
+                            BorderBrush="{ThemeResource AccentPrimaryBrush}"
+                            BorderThickness="1.5">
+                        <Grid>
+                            <Ellipse Width="12" Height="12"
+                                     Stroke="#F3F5F8"
+                                     StrokeThickness="1.5"
+                                     HorizontalAlignment="Center"
+                                     VerticalAlignment="Center" />
+                            <Ellipse Width="5.5" Height="5.5"
+                                     Fill="{ThemeResource AccentPrimaryBrush}"
+                                     HorizontalAlignment="Center"
+                                     VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+                    <TextBlock Text="MortalSC"
+                               FontFamily="{StaticResource AppFontFamily}"
+                               FontSize="15"
+                               FontWeight="SemiBold"
+                               Foreground="{ThemeResource TextPrimaryBrush}"
+                               VerticalAlignment="Center" />
+                    <Border x:Name="HeaderStatusPill"
+                            CornerRadius="999"
+                            Padding="9,2.5"
+                            Background="{ThemeResource ControlFillBrush}"
+                            BorderBrush="{ThemeResource BorderSubtleBrush}"
+                            BorderThickness="1"
+                            VerticalAlignment="Center"
+                            Margin="4,0,0,0">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <Ellipse x:Name="HeaderStatusDot"
+                                     Width="6.5" Height="6.5"
+                                     Fill="{ThemeResource SuccessEmeraldBrush}"
+                                     VerticalAlignment="Center" />
+                            <TextBlock x:Name="HeaderStatusText"
+                                       Text="就绪"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="11.5"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource TextSecondaryBrush}"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Grid>
+
+            <!-- Interactive header buttons placed left of the 138px Windows caption button region -->
+            <StackPanel Orientation="Horizontal"
+                        Spacing="4"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Center"
+                        Margin="0,0,144,0">
+                <Button x:Name="ThemeToggleButton"
+                        Style="{StaticResource GhostButtonStyle}"
+                        Click="ThemeToggleButton_Click"
+                        ToolTipService.ToolTip="切换深色 / 浅色外观">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon x:Name="ThemeToggleIcon"
+                                  FontFamily="{StaticResource IconFontFamily}"
+                                  Glyph="&#xE708;"
+                                  FontSize="13" />
+                        <TextBlock x:Name="ThemeToggleLabel" Text="深色" FontSize="12" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="NavSettingsButton"
+                        Style="{StaticResource GhostButtonStyle}"
+                        Click="NavSettingsButton_Click"
+                        ToolTipService.ToolTip="打开偏好设置">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon x:Name="NavSettingsIcon"
+                                  FontFamily="{StaticResource IconFontFamily}"
+                                  Glyph="&#xE713;"
+                                  FontSize="13" />
+                        <TextBlock x:Name="NavSettingsLabel" Text="设置" FontSize="12" />
+                    </StackPanel>
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <!-- ==================== VIEW 1: STUDIO (录制工作台) ==================== -->
+        <ScrollViewer x:Name="StudioView"
+                      Grid.Row="1"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Padding="22,12,22,12" Spacing="11" MaxWidth="960">
+
+                <!-- Warning / Info Banner (hidden unless needed) -->
+                <Border x:Name="WarningBanner"
+                        Visibility="Collapsed"
+                        Background="{ThemeResource WarningBannerBgBrush}"
+                        BorderBrush="{ThemeResource WarningBannerBorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="14,10">
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon Grid.Column="0"
+                                  FontFamily="{StaticResource IconFontFamily}"
+                                  Glyph="&#xE7BA;"
+                                  FontSize="14"
+                                  Foreground="{ThemeResource PausedAmberBrush}"
+                                  VerticalAlignment="Center" />
+                        <TextBlock x:Name="WarningBannerText"
+                                   Grid.Column="1"
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="12.5"
+                                   Foreground="{ThemeResource TextPrimaryBrush}"
+                                   TextWrapping="Wrap"
+                                   VerticalAlignment="Center" />
+                        <Button Grid.Column="2"
+                                Style="{StaticResource GhostButtonStyle}"
+                                Padding="6,2"
+                                Click="DismissWarningButton_Click">
+                            <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE711;" FontSize="11" />
+                        </Button>
+                    </Grid>
+                </Border>
+
+                <!-- Card 1: Capture Source Selection -->
+                <Border Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="16,14">
+                    <StackPanel Spacing="12">
+                        <Grid>
+                            <TextBlock Text="录制源"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="13"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource TextSecondaryBrush}"
+                                       VerticalAlignment="Center" />
+                            <TextBlock x:Name="GpuBadgeText"
+                                       Text="GPU 硬件加速就绪"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="11.5"
+                                       Foreground="{ThemeResource TextMutedBrush}"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center" />
+                        </Grid>
+
+                        <!-- 3 Source Mode Cards -->
+                        <Grid ColumnSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <Button x:Name="ModeScreenCard"
+                                    Grid.Column="0"
+                                    Style="{StaticResource SourceCardSelectedStyle}"
+                                    Click="ModeScreenCard_Click">
+                                <StackPanel Spacing="6">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon x:Name="ModeScreenIcon"
+                                                  FontFamily="{StaticResource IconFontFamily}"
+                                                  Glyph="&#xE7F4;"
+                                                  FontSize="16"
+                                                  Foreground="{ThemeResource AccentPrimaryBrush}" />
+                                        <TextBlock Text="整屏录制"
+                                                   FontFamily="{StaticResource AppFontFamily}"
+                                                   FontSize="14"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{ThemeResource TextPrimaryBrush}" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="ModeScreenSubtext"
+                                               Text="主显示器"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="11.5"
+                                               Foreground="{ThemeResource TextSecondaryBrush}"
+                                               TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="ModeWindowCard"
+                                    Grid.Column="1"
+                                    Style="{StaticResource SourceCardStyle}"
+                                    Click="ModeWindowCard_Click">
+                                <StackPanel Spacing="6">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon x:Name="ModeWindowIcon"
+                                                  FontFamily="{StaticResource IconFontFamily}"
+                                                  Glyph="&#xE737;"
+                                                  FontSize="16"
+                                                  Foreground="{ThemeResource TextSecondaryBrush}" />
+                                        <TextBlock Text="指定窗口"
+                                                   FontFamily="{StaticResource AppFontFamily}"
+                                                   FontSize="14"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{ThemeResource TextPrimaryBrush}" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="ModeWindowSubtext"
+                                               Text="捕获单个应用窗口"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="11.5"
+                                               Foreground="{ThemeResource TextSecondaryBrush}"
+                                               TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="ModeRegionCard"
+                                    Grid.Column="2"
+                                    Style="{StaticResource SourceCardStyle}"
+                                    Click="ModeRegionCard_Click">
+                                <StackPanel Spacing="6">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon x:Name="ModeRegionIcon"
+                                                  FontFamily="{StaticResource IconFontFamily}"
+                                                  Glyph="&#xE7A8;"
+                                                  FontSize="16"
+                                                  Foreground="{ThemeResource TextSecondaryBrush}" />
+                                        <TextBlock Text="自定义区域"
+                                                   FontFamily="{StaticResource AppFontFamily}"
+                                                   FontSize="14"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{ThemeResource TextPrimaryBrush}" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="ModeRegionSubtext"
+                                               Text="自由拖拽框选区域"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="11.5"
+                                               Foreground="{ThemeResource TextSecondaryBrush}"
+                                               TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+
+                        <!-- Sub-panel: Screen Source Options -->
+                        <Grid x:Name="ScreenSourcePanel" ColumnSpacing="10" RowSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <ComboBox x:Name="DisplayCombo"
+                                      Grid.Row="0" Grid.Column="0"
+                                      Style="{StaticResource StudioComboBoxStyle}"
+                                      SelectionChanged="DisplayCombo_SelectionChanged" />
+                            <Button Grid.Row="0" Grid.Column="1"
+                                    Style="{StaticResource SecondaryButtonStyle}"
+                                    Click="RefreshDisplaysButton_Click"
+                                    ToolTipService.ToolTip="刷新显示器列表">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72C;" FontSize="12.5" />
+                                    <TextBlock Text="刷新" />
+                                </StackPanel>
+                            </Button>
+
+                            <Grid Grid.Row="1" Grid.ColumnSpan="2" ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0"
+                                           Text="输出分辨率"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="12.5"
+                                           Foreground="{ThemeResource TextSecondaryBrush}"
+                                           VerticalAlignment="Center" />
+                                <Border Grid.Column="1"
+                                        Background="{ThemeResource SegmentTrackBrush}"
+                                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="9"
+                                        Padding="3">
+                                    <Grid ColumnSpacing="3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button x:Name="ResOrigBtn" Grid.Column="0" Content="原始" Style="{StaticResource SegmentOptionActiveStyle}" Click="ResOrigBtn_Click" />
+                                        <Button x:Name="Res1080Btn" Grid.Column="1" Content="1080p" Style="{StaticResource SegmentOptionStyle}" Click="Res1080Btn_Click" />
+                                        <Button x:Name="Res1440Btn" Grid.Column="2" Content="1440p" Style="{StaticResource SegmentOptionStyle}" Click="Res1440Btn_Click" />
+                                        <Button x:Name="Res4kBtn" Grid.Column="3" Content="4K" Style="{StaticResource SegmentOptionStyle}" Click="Res4kBtn_Click" />
+                                    </Grid>
+                                </Border>
+                            </Grid>
+                        </Grid>
+
+                        <!-- Sub-panel: Window Source Options -->
+                        <StackPanel x:Name="WindowSourcePanel" Visibility="Collapsed" Spacing="8">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ComboBox x:Name="WindowCombo"
+                                          Grid.Column="0"
+                                          Style="{StaticResource StudioComboBoxStyle}"
+                                          PlaceholderText="选择要录制的目标窗口"
+                                          SelectionChanged="WindowCombo_SelectionChanged" />
+                                <Button Grid.Column="1"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Click="RefreshWindowsButton_Click"
+                                        ToolTipService.ToolTip="重新扫描当前可见窗口">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72C;" FontSize="12.5" />
+                                        <TextBlock Text="刷新窗口" />
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+                            <TextBlock x:Name="WindowHintText"
+                                       Text="已自动排除 MortalSC 自身与不可见窗口；若目标窗口最小化请先还原后再录制。"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="11.5"
+                                       Foreground="{ThemeResource TextMutedBrush}" />
+                        </StackPanel>
+
+                        <!-- Sub-panel: Region Source Options -->
+                        <Border x:Name="RegionSourcePanel"
+                                Visibility="Collapsed"
+                                Background="{ThemeResource SurfaceElevatedBrush}"
+                                BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                Padding="14,12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
+                                    <TextBlock x:Name="RegionSummaryTitle"
+                                               Text="尚未框选录制区域"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="13.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource TextPrimaryBrush}" />
+                                    <TextBlock x:Name="RegionSummaryDetail"
+                                               Text="点击右侧按钮在屏幕上拖拽选择任意物理像素区域（支持多显示器）。"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="11.5"
+                                               Foreground="{ThemeResource TextSecondaryBrush}" />
+                                </StackPanel>
+                                <Button x:Name="SelectRegionButton"
+                                        Grid.Column="1"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Click="SelectRegionButton_Click"
+                                        VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="7">
+                                        <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE7A8;" FontSize="13" Foreground="{ThemeResource AccentPrimaryBrush}" />
+                                        <TextBlock x:Name="SelectRegionButtonLabel" Text="框选区域" />
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
+                <!-- Card 2 & Card 3: Audio + Encoding Parameters (2 columns) -->
+                <Grid ColumnSpacing="14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Left Card: Audio Settings -->
+                    <Border Grid.Column="0"
+                            Background="{ThemeResource CardSurfaceBrush}"
+                            BorderBrush="{ThemeResource BorderSubtleBrush}"
+                            BorderThickness="1"
+                            CornerRadius="12"
+                            Padding="16,14">
+                        <StackPanel Spacing="12">
+                            <TextBlock Text="音频采集"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="13"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource TextSecondaryBrush}" />
+
+                            <!-- System Audio Row -->
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="7">
+                                        <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE767;" FontSize="14" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                        <TextBlock Text="系统声音"
+                                                   FontFamily="{StaticResource AppFontFamily}"
+                                                   FontSize="13.5"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{ThemeResource TextPrimaryBrush}" />
+                                    </StackPanel>
+                                    <TextBlock Text="捕获桌面与应用播放音轨"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="11.5"
+                                               Foreground="{ThemeResource TextMutedBrush}" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="SystemAudioToggle"
+                                              Grid.Column="1"
+                                              Style="{StaticResource StudioToggleStyle}"
+                                              Toggled="SystemAudioToggle_Toggled"
+                                              VerticalAlignment="Center" />
+                            </Grid>
+
+                            <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
+
+                            <!-- Microphone Row -->
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="7">
+                                        <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE720;" FontSize="14" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                        <TextBlock Text="麦克风"
+                                                   FontFamily="{StaticResource AppFontFamily}"
+                                                   FontSize="13.5"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{ThemeResource TextPrimaryBrush}" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="MicStatusCaption"
+                                               Text="录制人声旁白并与系统声自动混音"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="11.5"
+                                               Foreground="{ThemeResource TextMutedBrush}" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="MicAudioToggle"
+                                              Grid.Column="1"
+                                              Style="{StaticResource StudioToggleStyle}"
+                                              Toggled="MicAudioToggle_Toggled"
+                                              VerticalAlignment="Center" />
+                            </Grid>
+
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ComboBox x:Name="MicDeviceCombo"
+                                          Grid.Column="0"
+                                          Style="{StaticResource StudioComboBoxStyle}"
+                                          PlaceholderText="选择麦克风设备"
+                                          SelectionChanged="MicDeviceCombo_SelectionChanged" />
+                                <Button Grid.Column="1"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Padding="10,7"
+                                        Click="RefreshAudioButton_Click"
+                                        ToolTipService.ToolTip="刷新音频输入设备">
+                                    <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72C;" FontSize="12.5" />
+                                </Button>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Right Card: Video Quality, Codec & Countdown -->
+                    <Border Grid.Column="1"
+                            Background="{ThemeResource CardSurfaceBrush}"
+                            BorderBrush="{ThemeResource BorderSubtleBrush}"
+                            BorderThickness="1"
+                            CornerRadius="12"
+                            Padding="16,14">
+                        <StackPanel Spacing="11">
+                            <TextBlock Text="视频与拍摄选项"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="13"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource TextSecondaryBrush}" />
+
+                            <!-- FPS -->
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="62" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="帧率" FontSize="13" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                <Border Grid.Column="1" Background="{ThemeResource SegmentTrackBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="9" Padding="3">
+                                    <Grid ColumnSpacing="3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button x:Name="Fps30Btn" Grid.Column="0" Content="30 FPS" Style="{StaticResource SegmentOptionStyle}" Click="Fps30Btn_Click" />
+                                        <Button x:Name="Fps60Btn" Grid.Column="1" Content="60 FPS" Style="{StaticResource SegmentOptionActiveStyle}" Click="Fps60Btn_Click" />
+                                    </Grid>
+                                </Border>
+                            </Grid>
+
+                            <!-- Quality -->
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="62" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="画质" FontSize="13" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                <Border Grid.Column="1" Background="{ThemeResource SegmentTrackBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="9" Padding="3">
+                                    <Grid ColumnSpacing="3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button x:Name="QualLowBtn" Grid.Column="0" Content="低" Style="{StaticResource SegmentOptionStyle}" Click="QualLowBtn_Click" />
+                                        <Button x:Name="QualMedBtn" Grid.Column="1" Content="中" Style="{StaticResource SegmentOptionStyle}" Click="QualMedBtn_Click" />
+                                        <Button x:Name="QualHighBtn" Grid.Column="2" Content="高" Style="{StaticResource SegmentOptionActiveStyle}" Click="QualHighBtn_Click" />
+                                    </Grid>
+                                </Border>
+                            </Grid>
+
+                            <!-- Codec -->
+                            <StackPanel Spacing="4">
+                                <Grid ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="62" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="编码" FontSize="13" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                    <Border Grid.Column="1" Background="{ThemeResource SegmentTrackBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="9" Padding="3">
+                                        <Grid ColumnSpacing="3">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Button x:Name="CodecH264Btn" Grid.Column="0" Content="H.264" Style="{StaticResource SegmentOptionActiveStyle}" Click="CodecH264Btn_Click" />
+                                            <Button x:Name="CodecHevcBtn" Grid.Column="1" Content="HEVC" Style="{StaticResource SegmentOptionStyle}" Click="CodecHevcBtn_Click" />
+                                        </Grid>
+                                    </Border>
+                                </Grid>
+                                <TextBlock x:Name="CodecHintText"
+                                           Visibility="Collapsed"
+                                           Margin="72,0,0,0"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="11"
+                                           Foreground="{ThemeResource PausedAmberBrush}"
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
+
+                            <!-- Countdown -->
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="62" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="倒计时" FontSize="13" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                <Border Grid.Column="1" Background="{ThemeResource SegmentTrackBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="9" Padding="3">
+                                    <Grid ColumnSpacing="3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button x:Name="CountdownOffBtn" Grid.Column="0" Content="关闭" Style="{StaticResource SegmentOptionStyle}" Click="CountdownOffBtn_Click" />
+                                        <Button x:Name="Countdown3Btn" Grid.Column="1" Content="3 秒" Style="{StaticResource SegmentOptionActiveStyle}" Click="Countdown3Btn_Click" />
+                                    </Grid>
+                                </Border>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- Card 4: Camera Picture-in-Picture -->
+                <Border Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="16,13">
+                    <StackPanel Spacing="11">
+                        <!-- Camera Header & Master Switch -->
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="7">
+                                    <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE714;" FontSize="14" Foreground="{ThemeResource AccentPrimaryBrush}" />
+                                    <TextBlock Text="摄像头画中画"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="13.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource TextPrimaryBrush}" />
+                                </StackPanel>
+                                <TextBlock x:Name="CameraStatusCaption"
+                                           Text="在录制画面角落叠加圆形人像小窗（整屏 / 窗口 / 区域均生效）"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="11.5"
+                                           Foreground="{ThemeResource TextMutedBrush}" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="CameraToggle"
+                                          Grid.Column="1"
+                                          Style="{StaticResource StudioToggleStyle}"
+                                          Toggled="CameraToggle_Toggled"
+                                          VerticalAlignment="Center" />
+                        </Grid>
+
+                        <!-- Device & Mirror Row -->
+                        <Grid ColumnSpacing="14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid Grid.Column="0" ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ComboBox x:Name="CameraDeviceCombo"
+                                          Grid.Column="0"
+                                          Style="{StaticResource StudioComboBoxStyle}"
+                                          PlaceholderText="选择摄像头设备"
+                                          SelectionChanged="CameraDeviceCombo_SelectionChanged" />
+                                <Button x:Name="RefreshCamerasButton"
+                                        Grid.Column="1"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Padding="10,7"
+                                        Click="RefreshCamerasButton_Click"
+                                        ToolTipService.ToolTip="刷新摄像头设备列表">
+                                    <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72C;" FontSize="12.5" />
+                                </Button>
+                            </Grid>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                <TextBlock Text="画面镜像"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="12.5"
+                                           Foreground="{ThemeResource TextSecondaryBrush}"
+                                           VerticalAlignment="Center" />
+                                <ToggleSwitch x:Name="CameraMirrorToggle"
+                                              Style="{StaticResource StudioToggleStyle}"
+                                              Toggled="CameraMirrorToggle_Toggled"
+                                              VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- Position & Size Row -->
+                        <Grid ColumnSpacing="14">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="1.25*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Position -->
+                            <Grid Grid.Column="0" ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="36" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="位置" FontSize="12.5" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                <Border Grid.Column="1" Background="{ThemeResource SegmentTrackBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="9" Padding="3">
+                                    <Grid ColumnSpacing="3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button x:Name="CamPosBrBtn" Grid.Column="0" Content="右下" Style="{StaticResource SegmentOptionActiveStyle}" Click="CamPosBrBtn_Click" />
+                                        <Button x:Name="CamPosBlBtn" Grid.Column="1" Content="左下" Style="{StaticResource SegmentOptionStyle}" Click="CamPosBlBtn_Click" />
+                                        <Button x:Name="CamPosTrBtn" Grid.Column="2" Content="右上" Style="{StaticResource SegmentOptionStyle}" Click="CamPosTrBtn_Click" />
+                                        <Button x:Name="CamPosTlBtn" Grid.Column="3" Content="左上" Style="{StaticResource SegmentOptionStyle}" Click="CamPosTlBtn_Click" />
+                                    </Grid>
+                                </Border>
+                            </Grid>
+
+                            <!-- Size -->
+                            <Grid Grid.Column="1" ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="36" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="尺寸" FontSize="12.5" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                <Border Grid.Column="1" Background="{ThemeResource SegmentTrackBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="9" Padding="3">
+                                    <Grid ColumnSpacing="3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button x:Name="CamSizeSmallBtn" Grid.Column="0" Content="小" Style="{StaticResource SegmentOptionStyle}" Click="CamSizeSmallBtn_Click" />
+                                        <Button x:Name="CamSizeMedBtn" Grid.Column="1" Content="中" Style="{StaticResource SegmentOptionActiveStyle}" Click="CamSizeMedBtn_Click" />
+                                        <Button x:Name="CamSizeLargeBtn" Grid.Column="2" Content="大" Style="{StaticResource SegmentOptionStyle}" Click="CamSizeLargeBtn_Click" />
+                                    </Grid>
+                                </Border>
+                            </Grid>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Subtle Shortcut & Tip Footer Strip -->
+                <Grid Padding="4,0">
+                    <StackPanel Orientation="Horizontal" Spacing="16">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE765;" FontSize="12" Foreground="{ThemeResource TextMutedBrush}" />
+                            <TextBlock Text="录制中打点快捷键：Ctrl+Alt+M"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="11.5"
+                                       Foreground="{ThemeResource TextMutedBrush}" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE890;" FontSize="12" Foreground="{ThemeResource TextMutedBrush}" />
+                            <TextBlock Text="悬浮录制条与倒计时已启用防自录保护"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="11.5"
+                                       Foreground="{ThemeResource TextMutedBrush}" />
+                        </StackPanel>
+                    </StackPanel>
+                </Grid>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- ==================== VIEW 2: SETTINGS (偏好设置) ==================== -->
+        <ScrollViewer x:Name="SettingsView"
+                      Grid.Row="1"
+                      Visibility="Collapsed"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Padding="22,16,22,22" Spacing="14" MaxWidth="960">
+                <Grid>
+                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                        <Button Style="{StaticResource SecondaryButtonStyle}"
+                                Padding="10,6"
+                                Click="BackToStudioButton_Click">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72B;" FontSize="12" />
+                                <TextBlock Text="返回录制" />
+                            </StackPanel>
+                        </Button>
+                        <TextBlock Text="偏好设置"
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="19"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource TextPrimaryBrush}"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock Text="修改即时自动保存"
+                               FontFamily="{StaticResource AppFontFamily}"
+                               FontSize="12"
+                               Foreground="{ThemeResource SuccessEmeraldBrush}"
+                               HorizontalAlignment="Right"
+                               VerticalAlignment="Center" />
+                </Grid>
+
+                <!-- Storage Directories Card -->
+                <Border Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="18,16">
+                    <StackPanel Spacing="14">
+                        <TextBlock Text="存储与目录"
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource TextSecondaryBrush}" />
+
+                        <!-- Recording Save Dir -->
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="录制保存目录"
+                                       FontSize="13.5"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource TextPrimaryBrush}" />
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0"
+                                        Background="{ThemeResource SurfaceElevatedBrush}"
+                                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="8"
+                                        Padding="12,8">
+                                    <TextBlock x:Name="SettingsRecDirText"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="12.5"
+                                               Foreground="{ThemeResource TextPrimaryBrush}"
+                                               TextTrimming="CharacterEllipsis" />
+                                </Border>
+                                <Button Grid.Column="1" Content="更改" Style="{StaticResource SecondaryButtonStyle}" Click="ChangeRecordingDirButton_Click" />
+                                <Button Grid.Column="2" Content="打开" Style="{StaticResource SecondaryButtonStyle}" Click="OpenRecordingDirButton_Click" />
+                            </Grid>
+                        </StackPanel>
+
+                        <!-- Export Dir -->
+                        <StackPanel Spacing="6">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock Text="导出目录"
+                                           FontSize="13.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{ThemeResource TextPrimaryBrush}" />
+                                <TextBlock Text="（录制完成后可一键导出成片至此目录，默认与录制目录一致）"
+                                           FontSize="11.5"
+                                           Foreground="{ThemeResource TextMutedBrush}"
+                                           VerticalAlignment="Center" />
+                            </StackPanel>
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0"
+                                        Background="{ThemeResource SurfaceElevatedBrush}"
+                                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="8"
+                                        Padding="12,8">
+                                    <TextBlock x:Name="SettingsExportDirText"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="12.5"
+                                               Foreground="{ThemeResource TextPrimaryBrush}"
+                                               TextTrimming="CharacterEllipsis" />
+                                </Border>
+                                <Button Grid.Column="1" Content="更改" Style="{StaticResource SecondaryButtonStyle}" Click="ChangeExportDirButton_Click" />
+                                <Button Grid.Column="2" Content="打开" Style="{StaticResource SecondaryButtonStyle}" Click="OpenExportDirButton_Click" />
+                            </Grid>
+                        </StackPanel>
+
+                        <!-- Config & Logs Shortcuts -->
+                        <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <Button Style="{StaticResource SecondaryButtonStyle}" Click="OpenConfigFolderButton_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="7">
+                                    <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE8B7;" FontSize="13" />
+                                    <TextBlock Text="打开配置文件夹" />
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource SecondaryButtonStyle}" Click="OpenLogsFolderButton_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="7">
+                                    <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE7C3;" FontSize="13" />
+                                    <TextBlock Text="打开日志文件夹" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Default Capture Preferences Card -->
+                <Border Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="18,16">
+                    <StackPanel Spacing="12">
+                        <TextBlock Text="默认录制参数"
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource TextSecondaryBrush}" />
+
+                        <!-- Default FPS -->
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="260" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="默认帧率" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                            <Border Grid.Column="1" Background="{ThemeResource SegmentTrackBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="9" Padding="3">
+                                <Grid ColumnSpacing="3">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name="SetFps30Btn" Grid.Column="0" Content="30 FPS" Style="{StaticResource SegmentOptionStyle}" Click="Fps30Btn_Click" />
+                                    <Button x:Name="SetFps60Btn" Grid.Column="1" Content="60 FPS" Style="{StaticResource SegmentOptionActiveStyle}" Click="Fps60Btn_Click" />
+                                </Grid>
+                            </Border>
+                        </Grid>
+
+                        <!-- Default Quality -->
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="260" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="默认画质" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                            <Border Grid.Column="1" Background="{ThemeResource SegmentTrackBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="9" Padding="3">
+                                <Grid ColumnSpacing="3">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name="SetQualLowBtn" Grid.Column="0" Content="低" Style="{StaticResource SegmentOptionStyle}" Click="QualLowBtn_Click" />
+                                    <Button x:Name="SetQualMedBtn" Grid.Column="1" Content="中" Style="{StaticResource SegmentOptionStyle}" Click="QualMedBtn_Click" />
+                                    <Button x:Name="SetQualHighBtn" Grid.Column="2" Content="高" Style="{StaticResource SegmentOptionActiveStyle}" Click="QualHighBtn_Click" />
+                                </Grid>
+                            </Border>
+                        </Grid>
+
+                        <!-- Default Codec -->
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="260" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="默认视频编码" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                            <Border Grid.Column="1" Background="{ThemeResource SegmentTrackBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="9" Padding="3">
+                                <Grid ColumnSpacing="3">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name="SetCodecH264Btn" Grid.Column="0" Content="H.264" Style="{StaticResource SegmentOptionActiveStyle}" Click="CodecH264Btn_Click" />
+                                    <Button x:Name="SetCodecHevcBtn" Grid.Column="1" Content="HEVC" Style="{StaticResource SegmentOptionStyle}" Click="CodecHevcBtn_Click" />
+                                </Grid>
+                            </Border>
+                        </Grid>
+
+                        <!-- Default Countdown -->
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="260" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="默认倒计时" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                            <Border Grid.Column="1" Background="{ThemeResource SegmentTrackBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="9" Padding="3">
+                                <Grid ColumnSpacing="3">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name="SetCountdownOffBtn" Grid.Column="0" Content="关闭" Style="{StaticResource SegmentOptionStyle}" Click="CountdownOffBtn_Click" />
+                                    <Button x:Name="SetCountdown3Btn" Grid.Column="1" Content="3 秒" Style="{StaticResource SegmentOptionActiveStyle}" Click="Countdown3Btn_Click" />
+                                </Grid>
+                            </Border>
+                        </Grid>
+
+                        <!-- Default Mic Device -->
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="260" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="默认麦克风设备" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                            <ComboBox x:Name="SettingsMicCombo"
+                                      Grid.Column="1"
+                                      Style="{StaticResource StudioComboBoxStyle}"
+                                      SelectionChanged="SettingsMicCombo_SelectionChanged" />
+                        </Grid>
+
+                        <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Spacing="2">
+                                <TextBlock Text="录制鼠标光标" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                <TextBlock Text="在成片画面中保留鼠标指针位置" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="SettingsCursorToggle"
+                                          Grid.Column="1"
+                                          Style="{StaticResource StudioToggleStyle}"
+                                          Toggled="SettingsCursorToggle_Toggled" />
+                        </Grid>
+
+                        <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
+
+                        <!-- Theme Selector -->
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="280" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="外观主题" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                <TextBlock Text="推荐使用深色工作台以降低长时间录制视觉干扰" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                            </StackPanel>
+                            <Border Grid.Column="1" Background="{ThemeResource SegmentTrackBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="9" Padding="3" VerticalAlignment="Center">
+                                <Grid ColumnSpacing="3">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name="ThemeDarkBtn" Grid.Column="0" Content="深色" Style="{StaticResource SegmentOptionActiveStyle}" Click="ThemeDarkBtn_Click" />
+                                    <Button x:Name="ThemeLightBtn" Grid.Column="1" Content="浅色" Style="{StaticResource SegmentOptionStyle}" Click="ThemeLightBtn_Click" />
+                                    <Button x:Name="ThemeSystemBtn" Grid.Column="2" Content="跟随系统" Style="{StaticResource SegmentOptionStyle}" Click="ThemeSystemBtn_Click" />
+                                </Grid>
+                            </Border>
+                        </Grid>
+
+                        <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
+
+                        <!-- Behavior Notes -->
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="窗口与托盘行为说明" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                            <TextBlock Text="• 点击主窗口关闭按钮（×）时将自动隐藏至系统托盘，录制不会被中断；从托盘右键菜单选择「退出 MortalSC」可彻底退出程序。"
+                                       FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                            <TextBlock Text="• 录制进行中支持全局快捷键 Ctrl+Alt+M 添加时间轴标记，成片同目录自动生成 .markers.json 元数据文件。"
+                                       FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="SettingsConfigPathCaption"
+                                       FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- ==================== VIEW 3: RECORDING COMPLETE (录制完成) ==================== -->
+        <ScrollViewer x:Name="CompleteView"
+                      Grid.Row="1"
+                      Visibility="Collapsed"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Padding="22,16,22,22" Spacing="14" MaxWidth="960">
+                <!-- Header -->
+                <Grid>
+                    <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                        <Border Width="38" Height="38" CornerRadius="19"
+                                Background="{ThemeResource SuccessSubtleBrush}"
+                                BorderBrush="{ThemeResource SuccessEmeraldBrush}"
+                                BorderThickness="1.5">
+                            <FontIcon FontFamily="{StaticResource IconFontFamily}"
+                                      Glyph="&#xE73E;"
+                                      FontSize="17"
+                                      Foreground="{ThemeResource SuccessEmeraldBrush}"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                        </Border>
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="录制完成"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="19"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource TextPrimaryBrush}" />
+                            <TextBlock x:Name="CompleteFileNameText"
+                                       Text="MortalSC_2026-12-26_18-00-00.mp4"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="12"
+                                       Foreground="{ThemeResource TextSecondaryBrush}" />
+                        </StackPanel>
+                    </StackPanel>
+                    <Button Style="{StaticResource SecondaryButtonStyle}"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Center"
+                            Click="StartNewRecordingButton_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72B;" FontSize="12" />
+                            <TextBlock Text="返回录制台" />
+                        </StackPanel>
+                    </Button>
+                </Grid>
+
+                <!-- Video Preview Stage -->
+                <Border Background="#090B0E"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Height="244">
+                    <Grid>
+                        <MediaPlayerElement x:Name="PreviewPlayer"
+                                            AreTransportControlsEnabled="True"
+                                            AutoPlay="False"
+                                            Stretch="Uniform" />
+                        <StackPanel x:Name="PreviewFallbackPanel"
+                                    Visibility="Collapsed"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    Spacing="8">
+                            <FontIcon FontFamily="{StaticResource IconFontFamily}"
+                                      Glyph="&#xE714;"
+                                      FontSize="42"
+                                      Foreground="{ThemeResource AccentPrimaryBrush}"
+                                      HorizontalAlignment="Center" />
+                            <TextBlock Text="视频已安全保存，点击下方「打开视频」使用系统播放器查看"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="12.5"
+                                       Foreground="{ThemeResource TextSecondaryBrush}"
+                                       HorizontalAlignment="Center" />
+                        </StackPanel>
+                    </Grid>
+                </Border>
+
+                <!-- Telemetry Metadata Chips -->
+                <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border Grid.Column="0" Background="{ThemeResource CardSurfaceBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="10" Padding="12,10">
+                        <StackPanel Spacing="3">
+                            <TextBlock Text="有效时长" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                            <TextBlock x:Name="CompleteDurationText" Text="00:00" FontFamily="{StaticResource MonoFontFamily}" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                        </StackPanel>
+                    </Border>
+                    <Border Grid.Column="1" Background="{ThemeResource CardSurfaceBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="10" Padding="12,10">
+                        <StackPanel Spacing="3">
+                            <TextBlock Text="文件大小" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                            <TextBlock x:Name="CompleteSizeText" Text="0.0 MB" FontFamily="{StaticResource MonoFontFamily}" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                        </StackPanel>
+                    </Border>
+                    <Border Grid.Column="2" Background="{ThemeResource CardSurfaceBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="10" Padding="12,10">
+                        <StackPanel Spacing="3">
+                            <TextBlock Text="视频规格" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                            <TextBlock x:Name="CompleteSpecText" Text="1080p · 60 FPS" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                        </StackPanel>
+                    </Border>
+                    <Border Grid.Column="3" Background="{ThemeResource CardSurfaceBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="10" Padding="12,10">
+                        <StackPanel Spacing="3">
+                            <TextBlock Text="时间轴标记" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                            <TextBlock x:Name="CompleteMarkersText" Text="无标记" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- Saved Path Box -->
+                <Border Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="14,10">
+                    <StackPanel Spacing="3">
+                        <TextBlock Text="保存路径" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                        <TextBlock x:Name="CompletePathText"
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="12.5"
+                                   Foreground="{ThemeResource TextSecondaryBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Export Result Banner (shown after exporting to exportDir) -->
+                <Border x:Name="CompleteExportBanner"
+                        Visibility="Collapsed"
+                        Background="{ThemeResource SuccessSubtleBrush}"
+                        BorderBrush="{ThemeResource SuccessEmeraldBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="14,10">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon Grid.Column="0"
+                                  FontFamily="{StaticResource IconFontFamily}"
+                                  Glyph="&#xE73E;"
+                                  FontSize="15"
+                                  Foreground="{ThemeResource SuccessEmeraldBrush}"
+                                  VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock x:Name="CompleteExportTitle"
+                                       Text="已导出到导出目录"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="12.5"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource TextPrimaryBrush}" />
+                            <TextBlock x:Name="CompleteExportPathText"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="12"
+                                       Foreground="{ThemeResource TextSecondaryBrush}"
+                                       TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <Button Grid.Column="2"
+                                Style="{StaticResource SecondaryButtonStyle}"
+                                Padding="12,6"
+                                Click="OpenExportedFolderButton_Click"
+                                VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE8B7;" FontSize="12.5" />
+                                <TextBlock Text="打开导出文件夹" />
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+                </Border>
+
+                <!-- Action Buttons -->
+                <Grid>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button Style="{StaticResource PrimaryAccentButtonStyle}" Padding="16,9" Click="OpenCompletedVideoButton_Click">
+                            <StackPanel Orientation="Horizontal" Spacing="7">
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE768;" FontSize="13" />
+                                <TextBlock Text="打开视频" />
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="ExportCompletedVideoButton" Style="{StaticResource SecondaryButtonStyle}" Padding="13,9" Click="ExportCompletedVideoButton_Click">
+                            <StackPanel Orientation="Horizontal" Spacing="7">
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xEDE1;" FontSize="13" Foreground="{ThemeResource AccentPrimaryBrush}" />
+                                <TextBlock Text="导出到导出目录" />
+                            </StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource SecondaryButtonStyle}" Padding="13,9" Click="RevealCompletedVideoButton_Click">
+                            <StackPanel Orientation="Horizontal" Spacing="7">
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE8B7;" FontSize="13" />
+                                <TextBlock Text="打开所在文件夹" />
+                            </StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource SecondaryButtonStyle}" Padding="13,9" Click="StartNewRecordingButton_Click">
+                            <StackPanel Orientation="Horizontal" Spacing="7">
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72C;" FontSize="13" />
+                                <TextBlock Text="开始新录制" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+
+                    <Button Style="{StaticResource DangerButtonStyle}"
+                            Padding="13,9"
+                            HorizontalAlignment="Right"
+                            Click="DeleteCompletedVideoButton_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="7">
+                            <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE74D;" FontSize="13" />
+                            <TextBlock Text="删除视频" />
+                        </StackPanel>
+                    </Button>
+                </Grid>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- ==================== Bottom Footer Action Bar (Studio) ==================== -->
+        <Border x:Name="StudioFooterBar"
+                Grid.Row="2"
+                Background="{ThemeResource SurfaceElevatedBrush}"
+                BorderBrush="{ThemeResource BorderSubtleBrush}"
+                BorderThickness="0,1,0,0"
+                Padding="22,13">
+            <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Output Directory Strip -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                    <Border Width="34" Height="34" CornerRadius="8"
+                            Background="{ThemeResource ControlFillBrush}"
+                            BorderBrush="{ThemeResource BorderSubtleBrush}"
+                            BorderThickness="1">
+                        <FontIcon FontFamily="{StaticResource IconFontFamily}"
+                                  Glyph="&#xE8B7;"
+                                  FontSize="14"
+                                  Foreground="{ThemeResource AccentPrimaryBrush}"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center" />
+                    </Border>
+                    <StackPanel Spacing="1" VerticalAlignment="Center" MaxWidth="370">
+                        <TextBlock Text="保存位置"
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="11"
+                                   Foreground="{ThemeResource TextMutedBrush}" />
+                        <TextBlock x:Name="FooterSaveDirText"
+                                   Text="Videos\MortalSC"
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="12.5"
+                                   FontWeight="Medium"
+                                   Foreground="{ThemeResource TextPrimaryBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <Button Style="{StaticResource SecondaryButtonStyle}"
+                            Content="更改"
+                            Padding="12,6"
+                            Click="ChangeRecordingDirButton_Click"
+                            VerticalAlignment="Center" />
+                </StackPanel>
+
+                <!-- Primary Start Recording CTA -->
+                <Button x:Name="StartRecordButton"
+                        Grid.Column="1"
+                        Style="{StaticResource PrimaryAccentButtonStyle}"
+                        Height="44"
+                        MinWidth="168"
+                        Click="StartRecordButton_Click">
+                    <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+                        <Border Width="14" Height="14" CornerRadius="7" BorderBrush="#FFFFFF" BorderThickness="1.8">
+                            <Ellipse Width="6" Height="6" Fill="#FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <TextBlock x:Name="StartRecordButtonText" Text="开始录制" FontSize="14.5" FontWeight="SemiBold" />
+                    </StackPanel>
+                </Button>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

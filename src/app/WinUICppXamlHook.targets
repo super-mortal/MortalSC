@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  MSBuild bridge that wires Microsoft.WindowsAppSDK.WinUI's MarkupCompilePass1/Pass2
+  and Windows SDK makepri.exe into a standard C++20 desktop vcxproj when building with
+  VS Build Tools without optional UWP C++ XAML MSBuild targets installed.
+-->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <ManagedAssembly>false</ManagedAssembly>
+    <IsNativeLanguage>true</IsNativeLanguage>
+    <XamlLanguage>CppWinRT</XamlLanguage>
+    <DefaultLanguageSourceExtension>.cpp</DefaultLanguageSourceExtension>
+    <OutputType>exe</OutputType>
+    <XamlGeneratedOutputPath>$(GeneratedFilesDir)</XamlGeneratedOutputPath>
+    <XamlProjectName>$(ProjectName)</XamlProjectName>
+    <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+    <UseXamlCompilerExecutable>false</UseXamlCompilerExecutable>
+    <EnablePriGenTooling>true</EnablePriGenTooling>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <BeforeMidlCompileTargets>
+      $(BeforeMidlCompileTargets);
+      _MortalSCPrepareXamlPass1;
+      MarkupCompilePass1;
+    </BeforeMidlCompileTargets>
+
+    <ComputeCompileInputsTargets>
+      _MortalSCPrepareXamlPass2;
+      MarkupCompilePass2;
+      CppWinRTAddXamlMetaDataProviderCpp;
+      _MortalSCAddGeneratedXamlSources;
+      $(ComputeCompileInputsTargets);
+    </ComputeCompileInputsTargets>
+  </PropertyGroup>
+
+  <Target Name="_MortalSCPrepareXamlPass1" DependsOnTargets="ResolveReferences;ResolveAssemblyReferences;CppWinRTImplicitlyExpandTargetPlatform">
+    <MakeDir Directories="$(XamlGeneratedOutputPath)" />
+  </Target>
+
+  <Target Name="_MortalSCPrepareXamlPass2" DependsOnTargets="ResolveReferences;ResolveAssemblyReferences;CppWinRTImplicitlyExpandTargetPlatform;CppWinRTMergeProjectWinMDInputs;CppWinRTGetResolvedWinMD">
+    <PropertyGroup>
+      <LocalAssembly>$(CppWinRTProjectWinMD)</LocalAssembly>
+      <XamlLocalAssembly>$(CppWinRTProjectWinMD)</XamlLocalAssembly>
+    </PropertyGroup>
+    <ItemGroup>
+      <WinMDReferenceToCompile Remove="@(WinMDReferenceToCompile)" />
+      <WinMDReferenceToCompile Include="@(ReferencePath)" Condition="'%(Extension)' == '.winmd' and Exists('%(Identity)')" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_MortalSCAddGeneratedXamlSources" DependsOnTargets="CppWinRTAddXamlMetaDataProviderCpp">
+    <PropertyGroup>
+      <_MortalSCMetaCpp>$(GeneratedFilesDir)XamlMetaDataProvider.cpp</_MortalSCMetaCpp>
+    </PropertyGroup>
+    <WriteLinesToFile
+      File="$(_MortalSCMetaCpp)"
+      Lines="#include &quot;pch.h&quot;;#include &quot;XamlMetaDataProvider.h&quot;;#include &quot;XamlMetaDataProvider.g.cpp&quot;"
+      Overwrite="true"
+      WriteOnlyWhenDifferent="true"
+      Condition="!Exists('$(_MortalSCMetaCpp)') and Exists('$(GeneratedFilesDir)XamlMetaDataProvider.g.cpp')" />
+    <ItemGroup>
+      <_MortalSCXamlCpp Include="$(GeneratedFilesDir)XamlTypeInfo.g.cpp" Condition="Exists('$(GeneratedFilesDir)XamlTypeInfo.g.cpp')" />
+      <_MortalSCXamlCpp Include="$(GeneratedFilesDir)XamlTypeInfo.Impl.g.cpp" Condition="Exists('$(GeneratedFilesDir)XamlTypeInfo.Impl.g.cpp')" />
+      <_MortalSCXamlCpp Include="$(GeneratedFilesDir)XamlLibMetadataProvider.g.cpp" Condition="Exists('$(GeneratedFilesDir)XamlLibMetadataProvider.g.cpp')" />
+      <_MortalSCXamlCpp Include="$(_MortalSCMetaCpp)" Condition="Exists('$(_MortalSCMetaCpp)')" />
+      <ClCompile Remove="@(_MortalSCXamlCpp)" />
+      <ClCompile Include="@(_MortalSCXamlCpp)">
+        <PrecompiledHeader>Use</PrecompiledHeader>
+        <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+        <CompileAs>CompileAsCpp</CompileAs>
+        <ObjectFileName>$(IntDir)xaml_%(Filename).obj</ObjectFileName>
+      </ClCompile>
+    </ItemGroup>
+    <Message Importance="High" Text="Added generated XAML C++ files: @(_MortalSCXamlCpp)" />
+  </Target>
+
+  <Target Name="_MortalSCCopyXamlOutputs" AfterTargets="Build" Condition="Exists('$(OutDir)')">
+    <Copy SourceFiles="@(_GeneratedXbfFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="'@(_GeneratedXbfFiles)' != ''" />
+    <Copy SourceFiles="@(_GeneratedXamlFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="'@(_GeneratedXamlFiles)' != ''" />
+
+    <!-- Generate resources.pri so unpackaged self-contained WinUI 3 resolves ms-appx:/// XAML & XBF resources -->
+    <PropertyGroup>
+      <_MortalSCMakePri>$(WindowsSdkDir)bin\$(TargetPlatformVersion)\x64\makepri.exe</_MortalSCMakePri>
+      <_MortalSCPriConfig>$(IntDir)priconfig.xml</_MortalSCPriConfig>
+      <_MortalSCOutDirTrimmed>$(OutDir.TrimEnd('\'))</_MortalSCOutDirTrimmed>
+    </PropertyGroup>
+    <ItemGroup>
+      <_OldPri Include="$(OutDir)resources*.pri" />
+    </ItemGroup>
+    <Delete Files="@(_OldPri)" Condition="'@(_OldPri)' != ''" />
+    <Exec Command="&quot;$(_MortalSCMakePri)&quot; createconfig /cf &quot;$(_MortalSCPriConfig)&quot; /dq en-US /o" Condition="Exists('$(_MortalSCMakePri)')" />
+    <Exec Command="&quot;$(_MortalSCMakePri)&quot; new /pr &quot;$(_MortalSCOutDirTrimmed)&quot; /cf &quot;$(_MortalSCPriConfig)&quot; /in $(RootNamespace) /of &quot;$(OutDir)resources.pri&quot; /o" Condition="Exists('$(_MortalSCMakePri)')" />
+  </Target>
+</Project>
