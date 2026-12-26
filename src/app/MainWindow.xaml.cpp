@@ -6,16 +6,21 @@
 
 #include "AppIcon.h"
 #include "mortalsc/app_paths.h"
+#include "mortalsc/camera_capture.h"
+#include "mortalsc/camera_tiers.h"
 #include "mortalsc/config.h"
 #include "mortalsc/file_uri.h"
+#include "mortalsc/hotkeys.h"
 #include "mortalsc/logger.h"
 #include "mortalsc/recording_library.h"
+#include "mortalsc/space_estimate.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -99,6 +104,57 @@ namespace winrt::MortalSC::implementation
             LocalFree(argv);
             return value;
         }
+
+        constexpr int kHotkeyBaseId = 0x4D50;
+        constexpr int kHotkeyProbeId = 0x4D5F;
+
+        const wchar_t* HotkeyActionLabel(mortalsc::HotkeyAction action)
+        {
+            switch (action)
+            {
+                case mortalsc::HotkeyAction::StartStopRecording: return L"开始 / 停止录制";
+                case mortalsc::HotkeyAction::PauseResume: return L"暂停 / 继续录制";
+                case mortalsc::HotkeyAction::AddMarker: return L"添加时间轴标记";
+                case mortalsc::HotkeyAction::ToggleMainWindow: return L"显示 / 隐藏主窗口";
+                default: return L"快捷键";
+            }
+        }
+
+        bool IsHotkeyModifierKey(WPARAM vk)
+        {
+            switch (vk)
+            {
+                case VK_SHIFT:
+                case VK_LSHIFT:
+                case VK_RSHIFT:
+                case VK_CONTROL:
+                case VK_LCONTROL:
+                case VK_RCONTROL:
+                case VK_MENU:
+                case VK_LMENU:
+                case VK_RMENU:
+                case VK_LWIN:
+                case VK_RWIN:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        uint32_t CurrentHotkeyModifiers()
+        {
+            uint32_t mods = 0;
+            if (GetKeyState(VK_CONTROL) & 0x8000) mods |= mortalsc::kHotkeyModControl;
+            if (GetKeyState(VK_MENU) & 0x8000) mods |= mortalsc::kHotkeyModAlt;
+            if (GetKeyState(VK_SHIFT) & 0x8000) mods |= mortalsc::kHotkeyModShift;
+            if ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) mods |= mortalsc::kHotkeyModWin;
+            return mods;
+        }
+
+        std::wstring FormatCameraTierLabel(mortalsc::CameraResolutionTier tier)
+        {
+            return mortalsc::Utf8ToWide(mortalsc::ToString(tier));
+        }
     } // namespace
 
     LRESULT CALLBACK MainWindow::WindowSubclassProc(
@@ -134,6 +190,45 @@ namespace winrt::MortalSC::implementation
                 }
             }
             return 0;
+        }
+        if (msg == WM_HOTKEY)
+        {
+            auto* self = reinterpret_cast<MainWindow*>(refData);
+            if (self)
+            {
+                // Ignore any stale queued WM_HOTKEY while capturing a new shortcut;
+                // hotkeys are unregistered on capture entry (and restored on exit).
+                if (self->m_hotkeyCaptureAction < 0)
+                {
+                    self->HandleGlobalHotkey(static_cast<int>(wp));
+                }
+                return 0;
+            }
+        }
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+        {
+            auto* self = reinterpret_cast<MainWindow*>(refData);
+            if (self && self->m_hotkeyCaptureAction >= 0)
+            {
+                self->HandleHotkeyCaptureKey(wp);
+                return 0;
+            }
+        }
+        if (msg == WM_KEYUP || msg == WM_SYSKEYUP || msg == WM_SYSCHAR)
+        {
+            auto* self = reinterpret_cast<MainWindow*>(refData);
+            if (self && self->m_hotkeyCaptureAction >= 0)
+            {
+                return 0;
+            }
+        }
+        if (msg == WM_KILLFOCUS)
+        {
+            auto* self = reinterpret_cast<MainWindow*>(refData);
+            if (self && self->m_hotkeyCaptureAction >= 0)
+            {
+                self->CancelHotkeyCapture();
+            }
         }
         return DefSubclassProc(hwnd, msg, wp, lp);
     }
@@ -237,6 +332,16 @@ namespace winrt::MortalSC::implementation
         RefreshEncoderCapabilities();
         SyncUiFromConfig();
 
+        // Initialize global hotkeys and the camera preview polling timer.
+        m_hotkeys = mortalsc::ResolveHotkeySettings(m_config);
+        RegisterGlobalHotkeys();
+        UpdateHotkeyStatusUi();
+
+        m_cameraPreviewTimer = DispatcherQueue().CreateTimer();
+        m_cameraPreviewTimer.Interval(std::chrono::milliseconds(33));
+        m_cameraPreviewTimer.IsRepeating(true);
+        m_cameraPreviewTimer.Tick([this](auto&&, auto&&) { OnCameraPreviewTick(); });
+
         // Initialize system tray icon (skipped during --smoke-test / --smoke-library automation runs).
         if (!m_smokeMode && !m_smokeLibraryMode)
         {
@@ -336,7 +441,13 @@ namespace winrt::MortalSC::implementation
                 }
                 m_windowClosing.store(true);
                 CancelActiveDialogForShutdown();
+                CancelHotkeyCapture();
+                UnregisterGlobalHotkeys();
+                LogSmokeHotkeyExitCleanup();
                 if (m_previewPosTimer) m_previewPosTimer.Stop();
+                if (m_cameraPreviewTimer) m_cameraPreviewTimer.Stop();
+                StopPreviewCameraCapture();
+                m_cameraPreview.Hide();
                 CancelLibraryScan();
                 CancelAndJoinClipExport();
                 ReleasePreviewMedia();
@@ -373,12 +484,24 @@ namespace winrt::MortalSC::implementation
         {
             StartSmokeLibraryMode(cmdLine);
         }
+        else
+        {
+            // Bring up the live camera preview float window when enabled in persisted config.
+            SyncCameraPreviewState();
+        }
     }
 
     MainWindow::~MainWindow()
     {
         m_windowClosing.store(true);
         CancelActiveDialogForShutdown();
+        CancelHotkeyCapture();
+        if (m_previewPosTimer) m_previewPosTimer.Stop();
+        if (m_cameraPreviewTimer) m_cameraPreviewTimer.Stop();
+        UnregisterGlobalHotkeys();
+        LogSmokeHotkeyExitCleanup();
+        StopPreviewCameraCapture();
+        m_cameraPreview.Hide();
         CancelLibraryScan();
         CancelAndJoinClipExport();
         if (m_stopRecordThread.joinable())
@@ -727,7 +850,13 @@ namespace winrt::MortalSC::implementation
         }
 
         m_suppressUiEvents = false;
+        RefreshCameraTiers();
+        UpdateCameraModeSummaryUi();
         UpdateCameraControlsVisuals();
+        if (m_cameraPreviewTimer)
+        {
+            SyncCameraPreviewState();
+        }
     }
 
     void MainWindow::RefreshEncoderCapabilities()
@@ -748,6 +877,7 @@ namespace winrt::MortalSC::implementation
             if (m_config.codec == mortalsc::VideoCodec::Hevc)
             {
                 m_config.codec = mortalsc::VideoCodec::H264;
+                m_config.compactHevc = false;
                 PersistConfig();
             }
             CodecHintText().Text(L"当前显卡不支持 D3D11 硬件 HEVC，已禁用 HEVC 并默认 H.264");
@@ -770,6 +900,8 @@ namespace winrt::MortalSC::implementation
         MicAudioToggle().IsOn(m_config.enableMicrophone);
         CameraToggle().IsOn(m_config.enableCamera && !m_cameras.empty());
         CameraMirrorToggle().IsOn(m_config.cameraMirror);
+        CameraPreviewToggle().IsOn(m_config.cameraPreviewVisible);
+        CameraPreviewRecordToggle().IsOn(m_config.cameraPreviewShowWhileRecording);
         SettingsCursorToggle().IsOn(m_config.captureCursor);
 
         const std::wstring recDirW = mortalsc::Utf8ToWide(m_config.recordingDir);
@@ -785,7 +917,11 @@ namespace winrt::MortalSC::implementation
         UpdateSourceModeVisuals();
         UpdateRegionSummaryUi();
         UpdateOptionButtonsVisuals();
+        ApplyPreviewShapeVisuals();
         UpdateCameraControlsVisuals();
+        UpdateCameraModeSummaryUi();
+        UpdateSpaceEstimateUi();
+        UpdateHotkeyStatusUi();
 
         m_suppressUiEvents = false;
     }
@@ -808,6 +944,7 @@ namespace winrt::MortalSC::implementation
             ModeScreenCard().Style(m_captureMode == mortalsc::CaptureMode::Screen ? selectedCard : normalCard);
             ModeWindowCard().Style(m_captureMode == mortalsc::CaptureMode::Window ? selectedCard : normalCard);
             ModeRegionCard().Style(m_captureMode == mortalsc::CaptureMode::Region ? selectedCard : normalCard);
+            ModeCameraCard().Style(m_captureMode == mortalsc::CaptureMode::Camera ? selectedCard : normalCard);
         }
 
         auto accentBrush = SolidColorBrush(winrt::Windows::UI::ColorHelper::FromArgb(255, 249, 115, 22));
@@ -815,10 +952,23 @@ namespace winrt::MortalSC::implementation
         ModeScreenIcon().Foreground(m_captureMode == mortalsc::CaptureMode::Screen ? accentBrush : mutedBrush);
         ModeWindowIcon().Foreground(m_captureMode == mortalsc::CaptureMode::Window ? accentBrush : mutedBrush);
         ModeRegionIcon().Foreground(m_captureMode == mortalsc::CaptureMode::Region ? accentBrush : mutedBrush);
+        ModeCameraIcon().Foreground(m_captureMode == mortalsc::CaptureMode::Camera ? accentBrush : mutedBrush);
 
         ScreenSourcePanel().Visibility(m_captureMode == mortalsc::CaptureMode::Screen ? Visibility::Visible : Visibility::Collapsed);
         WindowSourcePanel().Visibility(m_captureMode == mortalsc::CaptureMode::Window ? Visibility::Visible : Visibility::Collapsed);
         RegionSourcePanel().Visibility(m_captureMode == mortalsc::CaptureMode::Region ? Visibility::Visible : Visibility::Collapsed);
+        CameraSourcePanel().Visibility(m_captureMode == mortalsc::CaptureMode::Camera ? Visibility::Visible : Visibility::Collapsed);
+
+        const bool isIdle = (m_recorder.GetState() == mortalsc::RecorderState::Idle);
+        const bool cameraOnly = (m_captureMode == mortalsc::CaptureMode::Camera);
+        SystemAudioToggle().IsEnabled(!cameraOnly && isIdle);
+        ToolTipService::SetToolTip(
+            SystemAudioToggle(),
+            box_value(cameraOnly ? L"仅摄像头模式不捕获系统声音，仅使用麦克风录制人声" : L"捕获桌面与应用播放音轨"));
+
+        UpdateCameraModeSummaryUi();
+        UpdateCameraControlsVisuals();
+        UpdateSpaceEstimateUi();
     }
 
     void MainWindow::UpdateRegionSummaryUi()
@@ -880,7 +1030,28 @@ namespace winrt::MortalSC::implementation
         Res1440Btn().Style(m_config.resolutionPreset == mortalsc::ResolutionPreset::P1440 ? activeStyle : normalStyle);
         Res4kBtn().Style(m_config.resolutionPreset == mortalsc::ResolutionPreset::P2160 ? activeStyle : normalStyle);
 
+        const bool compactAvailable =
+            (m_config.codec == mortalsc::VideoCodec::Hevc) && m_encoderCaps.hevcD3d11AwareOnAdapter;
+        if (!compactAvailable)
+        {
+            m_config.compactHevc = false;
+        }
+        {
+            const bool prevSuppress = m_suppressUiEvents;
+            m_suppressUiEvents = true;
+            CompactHevcToggle().IsEnabled(compactAvailable);
+            CompactHevcToggle().IsOn(compactAvailable && m_config.compactHevc);
+            m_suppressUiEvents = prevSuppress;
+        }
+        CompactHevcLabel().Opacity(compactAvailable ? 1.0 : 0.55);
+        CompactHevcCaption().Text(
+            compactAvailable
+                ? L"已启用 HEVC，可进一步压低码率并同步更新估算"
+                : L"仅 HEVC 可用，压低码率并同步更新容量估算");
+
+        ApplyPreviewShapeVisuals();
         UpdateCameraControlsVisuals();
+        UpdateSpaceEstimateUi();
     }
 
     void MainWindow::UpdateCameraControlsVisuals()
@@ -901,12 +1072,28 @@ namespace winrt::MortalSC::implementation
 
         const bool isIdle = (m_recorder.GetState() == mortalsc::RecorderState::Idle);
         const bool hasCam = !m_cameras.empty();
-        const bool subEnabled = isIdle && hasCam && m_config.enableCamera;
+        const bool cameraOnly = (m_captureMode == mortalsc::CaptureMode::Camera);
+        const bool cameraActive = cameraOnly || (hasCam && m_config.enableCamera);
+        const bool subEnabled = isIdle && hasCam && m_config.enableCamera && !cameraOnly;
+        const bool previewControlsEnabled = isIdle && hasCam && cameraActive;
 
-        CameraToggle().IsEnabled(isIdle && hasCam);
+        {
+            const bool prevSuppress = m_suppressUiEvents;
+            m_suppressUiEvents = true;
+            CameraToggle().IsOn(!cameraOnly && m_config.enableCamera && hasCam);
+            m_suppressUiEvents = prevSuppress;
+        }
+
+        CameraToggle().IsEnabled(isIdle && hasCam && !cameraOnly);
         RefreshCamerasButton().IsEnabled(isIdle);
         CameraDeviceCombo().IsEnabled(isIdle && hasCam);
-        CameraMirrorToggle().IsEnabled(subEnabled);
+        CameraMirrorToggle().IsEnabled(isIdle && hasCam && cameraActive);
+        CameraTierCombo().IsEnabled(isIdle && hasCam);
+        CameraPreviewToggle().IsEnabled(previewControlsEnabled);
+        CameraPreviewRecordToggle().IsEnabled(previewControlsEnabled);
+        PreviewShapeCircleBtn().IsEnabled(previewControlsEnabled);
+        PreviewShapeRoundedBtn().IsEnabled(previewControlsEnabled);
+        PreviewShapeNativeBtn().IsEnabled(previewControlsEnabled);
         CamPosBrBtn().IsEnabled(subEnabled);
         CamPosBlBtn().IsEnabled(subEnabled);
         CamPosTrBtn().IsEnabled(subEnabled);
@@ -914,6 +1101,980 @@ namespace winrt::MortalSC::implementation
         CamSizeSmallBtn().IsEnabled(subEnabled);
         CamSizeMedBtn().IsEnabled(subEnabled);
         CamSizeLargeBtn().IsEnabled(subEnabled);
+    }
+
+    // ==================== v0.4.0: Space Estimate, Camera Modes, Preview, Hotkeys ====================
+
+    void MainWindow::UpdateSpaceEstimateUi()
+    {
+        uint32_t w = 1920;
+        uint32_t h = 1080;
+
+        if (m_captureMode == mortalsc::CaptureMode::Screen)
+        {
+            if (!m_displays.empty())
+            {
+                const int idx = std::clamp(DisplayCombo().SelectedIndex(), 0, static_cast<int>(m_displays.size()) - 1);
+                const auto& d = m_displays[idx];
+                if (d.width > 0 && d.height > 0)
+                {
+                    const auto dims = mortalsc::ResolveOutputDimensions(
+                        static_cast<uint32_t>(d.width),
+                        static_cast<uint32_t>(d.height),
+                        m_config.resolutionPreset,
+                        0,
+                        0);
+                    if (dims.width >= 16 && dims.height >= 16)
+                    {
+                        w = dims.width;
+                        h = dims.height;
+                    }
+                }
+            }
+        }
+        else if (m_captureMode == mortalsc::CaptureMode::Window)
+        {
+            const int idx = WindowCombo().SelectedIndex();
+            if (idx >= 0 && static_cast<size_t>(idx) < m_windows.size())
+            {
+                const auto& win = m_windows[idx];
+                if (win.width >= 16 && win.height >= 16)
+                {
+                    w = static_cast<uint32_t>(win.width);
+                    h = static_cast<uint32_t>(win.height);
+                }
+            }
+        }
+        else if (m_captureMode == mortalsc::CaptureMode::Region)
+        {
+            if (m_hasSelectedRegion && m_selectedRegion.IsValid())
+            {
+                w = static_cast<uint32_t>(m_selectedRegion.width);
+                h = static_cast<uint32_t>(m_selectedRegion.height);
+            }
+        }
+        else if (m_captureMode == mortalsc::CaptureMode::Camera)
+        {
+            const auto dims = mortalsc::TierTargetDimensions(m_config.cameraTier);
+            if (dims.width >= 16 && dims.height >= 16)
+            {
+                w = dims.width;
+                h = dims.height;
+            }
+        }
+
+        const bool hasAudio = (m_captureMode == mortalsc::CaptureMode::Camera)
+            ? m_config.enableMicrophone
+            : (m_config.enableSystemAudio || m_config.enableMicrophone);
+        const double audioMbps = hasAudio ? mortalsc::kDefaultAacAudioBitrateMbps : 0.0;
+
+        const auto estimate = mortalsc::EstimateRecordingSpace(
+            w, h, m_config.fps, m_config.quality, m_config.codec, m_config.compactHevc, 0, audioMbps);
+        const std::string text = mortalsc::FormatSpaceEstimateText(estimate);
+        SpaceEstimateText().Text(mortalsc::Utf8ToWide(text));
+        ToolTipService::SetToolTip(
+            SpaceEstimateText(),
+            box_value(
+                L"按 " + std::to_wstring(w) + L"×" + std::to_wstring(h) + L" @ " +
+                std::to_wstring(m_config.fps) + L" FPS 估算：视频 " +
+                std::to_wstring(estimate.videoBitrateMbps) + L" Mbps" +
+                (hasAudio ? L" + AAC 0.192 Mbps" : L"（无音频）") +
+                (m_config.codec == mortalsc::VideoCodec::Hevc
+                    ? (m_config.compactHevc ? L"（HEVC 紧凑码率）" : L"（HEVC）")
+                    : L"（H.264）")));
+    }
+
+    void MainWindow::RefreshCameraTiers()
+    {
+        const bool prevSuppress = m_suppressUiEvents;
+        m_suppressUiEvents = true;
+
+        m_supportedCameraTiers.clear();
+        m_cameraTierOptions.clear();
+        CameraTierCombo().Items().Clear();
+
+        const bool smoke = m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode;
+        if (!m_cameras.empty() && !smoke)
+        {
+            std::vector<mortalsc::CameraResolutionTier> tiers;
+            const auto err = mortalsc::CameraCapture::QuerySupportedTiers(m_config.cameraDeviceId, tiers);
+            if (err.Ok())
+            {
+                m_supportedCameraTiers = std::move(tiers);
+            }
+            else
+            {
+                mortalsc::LogWarn("QuerySupportedTiers failed: " + err.message);
+            }
+        }
+
+        auto isSupported = [this](mortalsc::CameraResolutionTier tier) {
+            return std::find(m_supportedCameraTiers.begin(), m_supportedCameraTiers.end(), tier) != m_supportedCameraTiers.end();
+        };
+
+        if (m_supportedCameraTiers.empty())
+        {
+            m_cameraTierOptions = mortalsc::AllCameraTiers();
+        }
+        else
+        {
+            for (const auto tier : mortalsc::AllCameraTiers())
+            {
+                if (isSupported(tier) || tier == m_config.cameraTier)
+                {
+                    m_cameraTierOptions.push_back(tier);
+                }
+            }
+            if (m_cameraTierOptions.empty())
+            {
+                m_cameraTierOptions = mortalsc::AllCameraTiers();
+            }
+        }
+
+        int selectedIdx = 0;
+        for (size_t i = 0; i < m_cameraTierOptions.size(); ++i)
+        {
+            const auto tier = m_cameraTierOptions[i];
+            std::wstring label = FormatCameraTierLabel(tier);
+            if (!m_supportedCameraTiers.empty() && !isSupported(tier))
+            {
+                label += L"（自动回退）";
+            }
+            CameraTierCombo().Items().Append(box_value(label));
+            if (tier == m_config.cameraTier)
+            {
+                selectedIdx = static_cast<int>(i);
+            }
+        }
+        if (!m_cameraTierOptions.empty())
+        {
+            CameraTierCombo().SelectedIndex(selectedIdx);
+        }
+
+        if (m_cameras.empty())
+        {
+            CameraTierHintText().Text(L"未检测到摄像头设备。");
+        }
+        else if (m_supportedCameraTiers.empty())
+        {
+            CameraTierHintText().Text(L"未能读取摄像头原生分辨率清单，录制时将按所选档位自动协商最接近的可用格式。");
+        }
+        else
+        {
+            std::wstring supportedList;
+            for (size_t i = 0; i < m_supportedCameraTiers.size(); ++i)
+            {
+                if (i > 0) supportedList += L" / ";
+                supportedList += FormatCameraTierLabel(m_supportedCameraTiers[i]);
+            }
+            std::wstring hint = L"当前摄像头原生支持：" + supportedList + L"。";
+            if (!isSupported(m_config.cameraTier))
+            {
+                hint += L"所选 " + FormatCameraTierLabel(m_config.cameraTier) +
+                        L" 不支持，录制时会自动回退到最接近的可用档位。";
+            }
+            CameraTierHintText().Text(hint);
+        }
+
+        m_suppressUiEvents = prevSuppress;
+    }
+
+    void MainWindow::UpdateCameraModeSummaryUi()
+    {
+        const bool hasCam = !m_cameras.empty();
+        const bool cameraOnly = (m_captureMode == mortalsc::CaptureMode::Camera);
+
+        std::wstring deviceName = L"默认摄像头";
+        if (!m_cameras.empty())
+        {
+            if (!m_config.cameraDeviceId.empty())
+            {
+                for (const auto& cam : m_cameras)
+                {
+                    if (cam.id == m_config.cameraDeviceId)
+                    {
+                        deviceName = mortalsc::Utf8ToWide(cam.name);
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                deviceName = mortalsc::Utf8ToWide(m_cameras[0].name);
+            }
+        }
+
+        const std::wstring summaryDetail =
+            L"设备：" + deviceName +
+            L" · 清晰度：" + FormatCameraTierLabel(m_config.cameraTier) +
+            L" · 镜像：" + (m_config.cameraMirror ? L"开" : L"关") +
+            L" · 麦克风：" + (m_config.enableMicrophone ? L"开" : L"关");
+
+        CameraModeSummaryTitle().Text(L"仅摄像头录制 · " + FormatCameraTierLabel(m_config.cameraTier));
+        CameraModeSummaryDetail().Text(
+            hasCam
+                ? summaryDetail + L"（不捕获屏幕内容）"
+                : L"未检测到摄像头设备，请连接设备后点击「刷新」或在设置中检查隐私权限。");
+
+        if (cameraOnly)
+        {
+            CameraCardTitleText().Text(L"摄像头画面");
+            ModeCameraSubtext().Text(hasCam
+                ? (deviceName + L" · " + FormatCameraTierLabel(m_config.cameraTier))
+                : L"未检测到摄像头");
+            CameraStatusCaption().Text(hasCam
+                ? L"仅摄像头模式：直接采集摄像头原生画面，不捕获屏幕内容（麦克风与镜像在此生效）"
+                : L"未检测到摄像头，请连接设备后点击右侧刷新");
+            if (!hasCam)
+            {
+                CameraStatusCaption().Text(L"未检测到摄像头");
+            }
+        }
+        else
+        {
+            CameraCardTitleText().Text(L"摄像头画中画");
+            ModeCameraSubtext().Text(hasCam ? L"口播 / 人像直录" : L"未检测到摄像头");
+            CameraStatusCaption().Text(hasCam
+                ? L"在录制画面角落叠加圆形人像小窗（整屏 / 窗口 / 区域均生效）"
+                : L"未检测到摄像头");
+        }
+    }
+
+    void MainWindow::ApplyPreviewShapeVisuals()
+    {
+        auto activeStyle = LookupStyle(L"SegmentOptionActiveStyle");
+        auto normalStyle = LookupStyle(L"SegmentOptionStyle");
+        if (!activeStyle || !normalStyle) return;
+        PreviewShapeCircleBtn().Style(
+            m_config.cameraPreviewShape == mortalsc::CameraPreviewShape::Circle ? activeStyle : normalStyle);
+        PreviewShapeRoundedBtn().Style(
+            m_config.cameraPreviewShape == mortalsc::CameraPreviewShape::RoundedSquare ? activeStyle : normalStyle);
+        PreviewShapeNativeBtn().Style(
+            m_config.cameraPreviewShape == mortalsc::CameraPreviewShape::Native ? activeStyle : normalStyle);
+    }
+
+    void MainWindow::RegisterGlobalHotkeys()
+    {
+        UnregisterGlobalHotkeys();
+        if (!m_hwnd) return;
+        // Never register OS hotkeys while a capture is active; capture entry
+        // suspends them and cancel/commit explicitly restores registration.
+        if (m_hotkeyCaptureAction >= 0) return;
+        m_hotkeys = mortalsc::ResolveHotkeySettings(m_config);
+
+        for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i)
+        {
+            const auto action = static_cast<mortalsc::HotkeyAction>(i);
+            m_hotkeyRegistered[i] = false;
+            m_hotkeyOsFailed[i] = false;
+            const auto& binding = m_hotkeys[action];
+            if (!binding.IsValid())
+            {
+                m_hotkeyOsFailed[i] = true;
+                continue;
+            }
+
+            mortalsc::HotkeyAction other{};
+            if (mortalsc::FindConflictForAction(m_hotkeys, action, other) &&
+                static_cast<size_t>(other) < i)
+            {
+                // Duplicate binding: the earlier action already claimed this chord.
+                m_hotkeyOsFailed[i] = true;
+                continue;
+            }
+
+            const int id = kHotkeyBaseId + static_cast<int>(i);
+            if (RegisterHotKey(m_hwnd, id, binding.EffectiveModifiers(), binding.virtualKey))
+            {
+                m_hotkeyRegistered[i] = true;
+            }
+            else
+            {
+                m_hotkeyOsFailed[i] = true;
+                mortalsc::LogWarn(
+                    "RegisterHotKey failed for " + mortalsc::SerializeHotkey(binding) +
+                    " error=" + std::to_string(GetLastError()));
+            }
+        }
+    }
+
+    void MainWindow::UnregisterGlobalHotkeys()
+    {
+        for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i)
+        {
+            if (m_hotkeyRegistered[i])
+            {
+                if (m_hwnd)
+                {
+                    UnregisterHotKey(m_hwnd, kHotkeyBaseId + static_cast<int>(i));
+                }
+                m_hotkeyRegistered[i] = false;
+            }
+        }
+    }
+
+    void MainWindow::UpdateHotkeyStatusUi()
+    {
+        using winrt::Windows::UI::ColorHelper;
+
+        auto updateRow = [this](mortalsc::HotkeyAction action, Button const& button, TextBlock const& statusText) {
+            const size_t idx = static_cast<size_t>(action);
+            const std::string serialized = mortalsc::SerializeHotkey(m_hotkeys[action]);
+            button.Content(box_value(mortalsc::Utf8ToWide(serialized)));
+
+            mortalsc::HotkeyAction other{};
+            const bool hasConflict = mortalsc::FindConflictForAction(m_hotkeys, action, other);
+
+            std::wstring text;
+            winrt::Windows::UI::Color color = ColorHelper::FromArgb(255, 156, 163, 178);
+            const bool capturing = m_hotkeyCaptureAction >= 0;
+            if (static_cast<int>(idx) == m_hotkeyCaptureAction)
+            {
+                text = L"请按下新的组合键…（Esc 取消）";
+                color = ColorHelper::FromArgb(255, 249, 115, 22);
+            }
+            else if (capturing)
+            {
+                if (hasConflict)
+                {
+                    text = std::wstring(L"冲突：与「") + HotkeyActionLabel(other) + L"」重复";
+                    color = ColorHelper::FromArgb(255, 239, 68, 68);
+                }
+                else if (m_hotkeyOsFailed[idx])
+                {
+                    text = L"注册失败：可能被其他程序占用";
+                    color = ColorHelper::FromArgb(255, 245, 158, 11);
+                }
+                else
+                {
+                    text = L"捕获中暂挂，结束后恢复";
+                    color = ColorHelper::FromArgb(255, 245, 158, 11);
+                }
+            }
+            else if (hasConflict && !m_hotkeyRegistered[idx])
+            {
+                text = std::wstring(L"冲突：与「") + HotkeyActionLabel(other) + L"」重复，未生效";
+                color = ColorHelper::FromArgb(255, 239, 68, 68);
+            }
+            else if (m_hotkeyRegistered[idx])
+            {
+                text = hasConflict
+                    ? (std::wstring(L"已生效（与「") + HotkeyActionLabel(other) + L"」冲突，对方未生效）")
+                    : L"已生效";
+                color = hasConflict
+                    ? ColorHelper::FromArgb(255, 245, 158, 11)
+                    : ColorHelper::FromArgb(255, 16, 185, 129);
+            }
+            else if (m_hotkeyOsFailed[idx])
+            {
+                text = L"注册失败：可能被其他程序占用";
+                color = ColorHelper::FromArgb(255, 245, 158, 11);
+            }
+            else
+            {
+                text = L"未注册";
+            }
+            statusText.Text(text);
+            statusText.Foreground(SolidColorBrush(color));
+        };
+
+        updateRow(mortalsc::HotkeyAction::StartStopRecording, HotkeyStartStopButton(), HotkeyStartStopStatus());
+        updateRow(mortalsc::HotkeyAction::PauseResume, HotkeyPauseResumeButton(), HotkeyPauseResumeStatus());
+        updateRow(mortalsc::HotkeyAction::AddMarker, HotkeyAddMarkerButton(), HotkeyAddMarkerStatus());
+        updateRow(mortalsc::HotkeyAction::ToggleMainWindow, HotkeyToggleMainWindowButton(), HotkeyToggleMainWindowStatus());
+
+        int registeredCount = 0;
+        for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i)
+        {
+            if (m_hotkeyRegistered[i]) ++registeredCount;
+        }
+        const bool anyConflict = !mortalsc::FindHotkeyConflicts(m_hotkeys).empty();
+        std::wstring summary;
+        if (m_hotkeyCaptureAction >= 0)
+        {
+            summary = L"正在捕获快捷键，原全局快捷键已暂时挂起；按 Esc 取消并恢复。";
+        }
+        else
+        {
+            summary = L"已注册 " + std::to_wstring(registeredCount) + L" / 4 个全局快捷键";
+            if (anyConflict)
+            {
+                summary += L"；存在重复绑定冲突，请在下方更换组合键或点击「恢复默认」。";
+            }
+            else if (registeredCount < static_cast<int>(mortalsc::kHotkeyActionCount))
+            {
+                summary += L"；未注册的快捷键可能被其他程序占用，仍可使用悬浮录制条或界面按钮操作，也可在下方更换组合键。";
+            }
+            else
+            {
+                summary += L"；在任意应用（包括全屏程序）中均可触发。";
+            }
+        }
+        HotkeyRegistrationSummary().Text(summary);
+
+        if (m_hotkeyCaptureAction >= 0 && m_hotkeyCaptureAction < static_cast<int>(mortalsc::kHotkeyActionCount))
+        {
+            const auto action = static_cast<mortalsc::HotkeyAction>(m_hotkeyCaptureAction);
+            std::wstring prompt = std::wstring(L"正在设置「") + HotkeyActionLabel(action) +
+                L"」：请直接按下新的组合键（需含 Ctrl / Alt / Shift / Win，或功能键 F1–F24，Esc 取消）。";
+            if (!m_hotkeyCaptureMessage.empty())
+            {
+                prompt += L"\n" + m_hotkeyCaptureMessage;
+            }
+            HotkeyHintText().Text(prompt);
+            HotkeyHintText().Foreground(SolidColorBrush(ColorHelper::FromArgb(255, 249, 115, 22)));
+        }
+        else
+        {
+            HotkeyHintText().Text(L"点击右侧快捷键按钮后按下新的组合键（需包含 Ctrl / Alt / Shift / Win，或功能键 F1–F24）；按 Esc 取消。");
+            HotkeyHintText().Foreground(SolidColorBrush(ColorHelper::FromArgb(255, 156, 163, 178)));
+        }
+
+        const std::wstring footer =
+            L"全局快捷键：" +
+            mortalsc::Utf8ToWide(mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::StartStopRecording])) + L" 开始/停止 · " +
+            mortalsc::Utf8ToWide(mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::PauseResume])) + L" 暂停 · " +
+            mortalsc::Utf8ToWide(mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::AddMarker])) + L" 标记 · " +
+            mortalsc::Utf8ToWide(mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::ToggleMainWindow])) + L" 显隐窗口";
+        HotkeyFooterText().Text(footer);
+    }
+
+    void MainWindow::BeginHotkeyCapture(mortalsc::HotkeyAction action)
+    {
+        if (m_windowClosing.load())
+        {
+            return;
+        }
+        // Suspend registered global hotkeys so pressing any current combination
+        // reaches WM_KEYDOWN/capture instead of firing its real action.
+        if (m_hotkeyCaptureAction < 0)
+        {
+            UnregisterGlobalHotkeys();
+        }
+        m_hotkeyCaptureAction = static_cast<int>(action);
+        m_hotkeyCaptureMessage.clear();
+        UpdateHotkeyStatusUi();
+        if (m_hwnd)
+        {
+            SetForegroundWindow(m_hwnd);
+            SetFocus(m_hwnd);
+        }
+    }
+
+    void MainWindow::CancelHotkeyCapture()
+    {
+        const bool wasCapturing = m_hotkeyCaptureAction >= 0;
+        if (!wasCapturing && m_hotkeyCaptureMessage.empty())
+        {
+            return;
+        }
+        m_hotkeyCaptureAction = -1;
+        m_hotkeyCaptureMessage.clear();
+        if (wasCapturing && !m_windowClosing.load())
+        {
+            // Restore previous persisted bindings and report any OS registration failures.
+            RegisterGlobalHotkeys();
+        }
+        UpdateHotkeyStatusUi();
+    }
+
+    void MainWindow::HandleHotkeyCaptureKey(WPARAM vk)
+    {
+        const int idx = m_hotkeyCaptureAction;
+        if (idx < 0 || idx >= static_cast<int>(mortalsc::kHotkeyActionCount))
+        {
+            return;
+        }
+        if (vk == VK_ESCAPE)
+        {
+            CancelHotkeyCapture();
+            return;
+        }
+        if (IsHotkeyModifierKey(vk) || vk == VK_PROCESSKEY)
+        {
+            return;
+        }
+
+        const uint32_t mods = CurrentHotkeyModifiers();
+        const mortalsc::HotkeyBinding binding{mods, static_cast<uint32_t>(vk)};
+        HandleHotkeyCaptureBinding(binding);
+    }
+
+    void MainWindow::HandleHotkeyCaptureBinding(mortalsc::HotkeyBinding binding)
+    {
+        const int idx = m_hotkeyCaptureAction;
+        if (idx < 0 || idx >= static_cast<int>(mortalsc::kHotkeyActionCount))
+        {
+            return;
+        }
+        const std::string serialized = mortalsc::SerializeHotkey(binding);
+        if (serialized.empty())
+        {
+            m_hotkeyCaptureMessage = L"该按键组合无效：请同时按住 Ctrl / Alt / Shift / Win 之一，或使用 F1–F24 功能键。";
+            UpdateHotkeyStatusUi();
+            return;
+        }
+
+        const auto action = static_cast<mortalsc::HotkeyAction>(idx);
+        mortalsc::HotkeySettings candidate = m_hotkeys;
+        candidate[action] = binding;
+        mortalsc::HotkeyAction other{};
+        if (mortalsc::FindConflictForAction(candidate, action, other))
+        {
+            m_hotkeyCaptureMessage = std::wstring(L"冲突：") + mortalsc::Utf8ToWide(serialized) +
+                L" 已分配给「" + HotkeyActionLabel(other) + L"」，请换一个组合键（Esc 取消）。";
+            UpdateHotkeyStatusUi();
+            return;
+        }
+
+        // Probe OS registration before persisting: a chord occupied by another program
+        // must keep the previous binding intact and stay in capture for retry/cancel.
+        if (!m_hwnd)
+        {
+            m_hotkeyCaptureMessage = L"无法验证快捷键：主窗口当前不可用，请稍后重试。";
+            UpdateHotkeyStatusUi();
+            return;
+        }
+        if (!RegisterHotKey(m_hwnd, kHotkeyProbeId, binding.EffectiveModifiers(), binding.virtualKey))
+        {
+            const DWORD err = GetLastError();
+            m_hotkeyCaptureMessage = std::wstring(L"冲突：") + mortalsc::Utf8ToWide(serialized) +
+                L" 已被其他程序占用，请换一个组合键（Esc 取消）。";
+            mortalsc::LogWarn(
+                "Hotkey capture tentative RegisterHotKey failed for " + serialized +
+                " error=" + std::to_string(err));
+            UpdateHotkeyStatusUi();
+            return;
+        }
+        UnregisterHotKey(m_hwnd, kHotkeyProbeId);
+
+        m_hotkeyCaptureAction = -1;
+        m_hotkeyCaptureMessage.clear();
+        m_hotkeys = candidate;
+        mortalsc::ApplyHotkeySettingsToAppConfig(m_config, m_hotkeys);
+        PersistConfig();
+        RegisterGlobalHotkeys();
+        UpdateHotkeyStatusUi();
+    }
+
+    void MainWindow::ResetHotkeysToDefaults()
+    {
+        m_hotkeyCaptureAction = -1;
+        m_hotkeyCaptureMessage.clear();
+        m_hotkeys = mortalsc::DefaultHotkeySettings();
+        mortalsc::ApplyHotkeySettingsToAppConfig(m_config, m_hotkeys);
+        PersistConfig();
+        RegisterGlobalHotkeys();
+        UpdateHotkeyStatusUi();
+    }
+
+    void MainWindow::LogSmokeHotkeyExitCleanup()
+    {
+        if (!m_smokeMode || m_smokeHotkeyExitCleanupLogged)
+        {
+            return;
+        }
+        m_smokeHotkeyExitCleanupLogged = true;
+        wchar_t smokeExePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, smokeExePath, MAX_PATH);
+        const auto smokeLogPath =
+            std::filesystem::path(smokeExePath).parent_path() / L"mortalsc_smoke.log";
+        int registeredAtExit = 0;
+        for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i)
+        {
+            if (m_hotkeyRegistered[i]) ++registeredAtExit;
+        }
+        std::ofstream log(smokeLogPath, std::ios::app);
+        log << "SMOKE_HOTKEY_EXIT_CLEANUP registered=" << registeredAtExit
+            << " capture_active=" << (m_hotkeyCaptureAction >= 0 ? "true" : "false") << "\n";
+    }
+
+    void MainWindow::HandleGlobalHotkey(int hotkeyId)
+    {
+        if (m_hotkeyCaptureAction >= 0 || m_windowClosing.load())
+        {
+            return;
+        }
+        const int idx = hotkeyId - kHotkeyBaseId;
+        if (idx < 0 || idx >= static_cast<int>(mortalsc::kHotkeyActionCount))
+        {
+            return;
+        }
+        if (!m_hotkeyRegistered[static_cast<size_t>(idx)])
+        {
+            return;
+        }
+        TriggerGlobalHotkeyAction(static_cast<mortalsc::HotkeyAction>(idx));
+    }
+
+    void MainWindow::TriggerGlobalHotkeyAction(mortalsc::HotkeyAction action)
+    {
+        if (m_windowClosing.load())
+        {
+            return;
+        }
+        switch (action)
+        {
+            case mortalsc::HotkeyAction::StartStopRecording:
+            {
+                if (m_countdownOverlay.IsActive())
+                {
+                    m_countdownOverlay.Cancel();
+                    UpdateHeaderStatus(mortalsc::RecorderState::Idle);
+                    ShowAndActivateMainWindow();
+                    return;
+                }
+                const auto st = m_recorder.GetState();
+                if (st == mortalsc::RecorderState::Idle)
+                {
+                    if (m_stoppingInProgress) return;
+                    if (m_clipExportInProgress) CancelAndJoinClipExport();
+                    BeginRecordingWorkflow();
+                }
+                else if (st == mortalsc::RecorderState::Recording || st == mortalsc::RecorderState::Paused)
+                {
+                    StopRecordingWorkflow(false);
+                }
+                return;
+            }
+            case mortalsc::HotkeyAction::PauseResume:
+            {
+                const auto st = m_recorder.GetState();
+                if (st == mortalsc::RecorderState::Recording || st == mortalsc::RecorderState::Paused)
+                {
+                    TogglePauseResume();
+                }
+                else
+                {
+                    mortalsc::LogInfo("Global hotkey PauseResume ignored while not recording.");
+                    if (!m_smokeMode && !m_smokeLibraryMode)
+                    {
+                        m_tray.ShowBalloonHint(L"暂停 / 继续", L"当前未在录制，快捷键暂无可操作任务。");
+                    }
+                }
+                return;
+            }
+            case mortalsc::HotkeyAction::AddMarker:
+            {
+                const auto st = m_recorder.GetState();
+                if (st == mortalsc::RecorderState::Recording || st == mortalsc::RecorderState::Paused)
+                {
+                    AddTimelineMarker();
+                }
+                else
+                {
+                    mortalsc::LogInfo("Global hotkey AddMarker ignored while not recording.");
+                    if (!m_smokeMode && !m_smokeLibraryMode)
+                    {
+                        m_tray.ShowBalloonHint(L"添加标记", L"当前未在录制，时间轴标记仅在录制中生效。");
+                    }
+                }
+                return;
+            }
+            case mortalsc::HotkeyAction::ToggleMainWindow:
+                ToggleMainWindowVisibility();
+                return;
+        }
+    }
+
+    bool MainWindow::IsMainWindowShown() const
+    {
+        if (!m_hwnd) return false;
+        if (!IsWindowVisible(m_hwnd) || IsIconic(m_hwnd)) return false;
+        return true;
+    }
+
+    void MainWindow::ToggleMainWindowVisibility()
+    {
+        if (!m_hwnd) return;
+        const HWND fg = GetForegroundWindow();
+        const HWND fgRoot = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
+        if (IsMainWindowShown() && fgRoot == m_hwnd)
+        {
+            HideMainWindowToTray();
+        }
+        else
+        {
+            ShowAndActivateMainWindow();
+        }
+    }
+
+    void MainWindow::StartPreviewCameraCapture()
+    {
+        if (m_previewCameraRunning) return;
+        if (m_recorder.GetState() != mortalsc::RecorderState::Idle) return;
+        m_previewFrameSeq = 0;
+        m_previewUsingRecorder = false;
+        const auto err = m_previewCamera.Start(m_config.cameraDeviceId, m_config.cameraTier);
+        if (!err.Ok())
+        {
+            mortalsc::LogWarn("Camera preview start failed: " + err.message);
+            m_previewCameraRunning = false;
+            if (m_cameraPreview.IsVisible())
+            {
+                m_cameraPreview.SetStatusText(L"预览暂不可用：" + mortalsc::Utf8ToWide(err.message));
+            }
+            return;
+        }
+        m_previewCameraRunning = true;
+        const auto stats = m_previewCamera.GetStats();
+        if (stats.tierFallback)
+        {
+            mortalsc::LogWarn(
+                "Camera preview tier fallback: requested=" +
+                std::string(mortalsc::ToString(stats.requestedTier)) +
+                " actual=" + std::string(mortalsc::ToString(stats.actualTier)));
+        }
+        if (m_cameraPreview.IsVisible())
+        {
+            m_cameraPreview.SetMirror(m_config.cameraMirror);
+            m_cameraPreview.SetStatusText(L"");
+        }
+    }
+
+    void MainWindow::StopPreviewCameraCapture()
+    {
+        m_previewCameraRunning = false;
+        m_previewFrameSeq = 0;
+        m_previewCamera.Stop();
+    }
+
+    void MainWindow::SyncCameraPreviewState()
+    {
+        if (m_windowClosing.load()) return;
+        if (!m_cameraPreviewTimer) return;
+
+        const auto st = m_recorder.GetState();
+        const bool recorderBusy = (st != mortalsc::RecorderState::Idle);
+        const bool cameraRequested = (m_captureMode == mortalsc::CaptureMode::Camera) || m_config.enableCamera;
+        const bool hasCam = !m_cameras.empty();
+        const bool wantVisible = m_config.cameraPreviewVisible && hasCam && cameraRequested &&
+            (!recorderBusy || m_config.cameraPreviewShowWhileRecording);
+
+        if (!wantVisible)
+        {
+            if (m_cameraPreview.IsVisible())
+            {
+                m_cameraPreview.Hide();
+            }
+            if (!recorderBusy)
+            {
+                StopPreviewCameraCapture();
+                m_previewUsingRecorder = false;
+            }
+            m_cameraPreviewTimer.Stop();
+            return;
+        }
+
+        if (!m_cameraPreview.IsVisible())
+        {
+            m_cameraPreview.SetShape(m_config.cameraPreviewShape);
+            m_cameraPreview.SetMirror(m_config.cameraMirror);
+            mortalsc::ui::CameraPreviewCallbacks cbs{};
+            cbs.onPositionChanged = [this](int32_t x, int32_t y)
+            {
+                auto dq = DispatcherQueue();
+                if (dq)
+                {
+                    dq.TryEnqueue([this, x, y]()
+                    {
+                        m_config.cameraPreviewX = x;
+                        m_config.cameraPreviewY = y;
+                        PersistConfig();
+                    });
+                }
+            };
+            cbs.onHideRequested = [this]()
+            {
+                auto dq = DispatcherQueue();
+                if (dq)
+                {
+                    dq.TryEnqueue([this]() { HandleCameraPreviewHideRequest(); });
+                }
+            };
+            if (!m_cameraPreview.Show(m_config.cameraPreviewX, m_config.cameraPreviewY, std::move(cbs)))
+            {
+                mortalsc::LogError("Failed to show camera preview float window.");
+                return;
+            }
+        }
+        else
+        {
+            m_cameraPreview.SetShape(m_config.cameraPreviewShape);
+            m_cameraPreview.SetMirror(m_config.cameraMirror);
+        }
+
+        if (!recorderBusy)
+        {
+            if (m_previewUsingRecorder)
+            {
+                m_previewUsingRecorder = false;
+                m_previewFrameSeq = 0;
+            }
+            if (!m_previewCameraRunning)
+            {
+                StartPreviewCameraCapture();
+            }
+        }
+        else
+        {
+            if (!m_previewUsingRecorder)
+            {
+                m_previewFrameSeq = 0;
+                StopPreviewCameraCapture();
+            }
+            m_previewUsingRecorder = true;
+        }
+        m_cameraPreviewTimer.Start();
+    }
+
+    void MainWindow::OnCameraPreviewTick()
+    {
+        if (!m_cameraPreview.IsVisible())
+        {
+            return;
+        }
+        mortalsc::CameraFrameSnapshot frame{};
+        bool got = false;
+        if (m_previewUsingRecorder)
+        {
+            got = m_recorder.CopyLatestCameraFrameIfNewer(m_previewFrameSeq, frame);
+        }
+        else if (m_previewCameraRunning)
+        {
+            got = m_previewCamera.CopyLatestFrameIfNewer(m_previewFrameSeq, frame);
+        }
+        if (got && frame.width > 0 && frame.height > 0 && !frame.bgra.empty())
+        {
+            m_previewFrameSeq = frame.seq;
+            m_cameraPreview.SetFrame(frame);
+        }
+    }
+
+    void MainWindow::HandleCameraPreviewHideRequest()
+    {
+        m_config.cameraPreviewVisible = false;
+        {
+            const bool prevSuppress = m_suppressUiEvents;
+            m_suppressUiEvents = true;
+            CameraPreviewToggle().IsOn(false);
+            m_suppressUiEvents = prevSuppress;
+        }
+        PersistConfig();
+        SyncCameraPreviewState();
+        UpdateCameraControlsVisuals();
+    }
+
+    void MainWindow::CameraTierCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    {
+        if (m_suppressUiEvents) return;
+        const int idx = CameraTierCombo().SelectedIndex();
+        if (idx < 0 || static_cast<size_t>(idx) >= m_cameraTierOptions.size()) return;
+        const auto tier = m_cameraTierOptions[static_cast<size_t>(idx)];
+        if (tier == m_config.cameraTier) return;
+
+        m_config.cameraTier = tier;
+        if (m_previewCameraRunning && m_recorder.GetState() == mortalsc::RecorderState::Idle)
+        {
+            StopPreviewCameraCapture();
+        }
+        RefreshCameraTiers();
+        PersistConfig();
+        UpdateCameraModeSummaryUi();
+        UpdateSpaceEstimateUi();
+        if (m_cameraPreviewTimer)
+        {
+            SyncCameraPreviewState();
+        }
+    }
+
+    void MainWindow::CompactHevcToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressUiEvents) return;
+        const bool allowed =
+            m_config.codec == mortalsc::VideoCodec::Hevc && m_encoderCaps.hevcD3d11AwareOnAdapter;
+        m_config.compactHevc = allowed && CompactHevcToggle().IsOn();
+        if (!allowed)
+        {
+            const bool prevSuppress = m_suppressUiEvents;
+            m_suppressUiEvents = true;
+            CompactHevcToggle().IsOn(false);
+            m_suppressUiEvents = prevSuppress;
+        }
+        UpdateOptionButtonsVisuals();
+        PersistConfig();
+    }
+
+    void MainWindow::CameraPreviewToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressUiEvents) return;
+        m_config.cameraPreviewVisible = CameraPreviewToggle().IsOn();
+        PersistConfig();
+        if (m_cameraPreviewTimer)
+        {
+            SyncCameraPreviewState();
+        }
+        UpdateCameraControlsVisuals();
+    }
+
+    void MainWindow::CameraPreviewRecordToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressUiEvents) return;
+        m_config.cameraPreviewShowWhileRecording = CameraPreviewRecordToggle().IsOn();
+        PersistConfig();
+        if (m_cameraPreviewTimer)
+        {
+            SyncCameraPreviewState();
+        }
+    }
+
+    void MainWindow::PreviewShapeCircleBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_config.cameraPreviewShape = mortalsc::CameraPreviewShape::Circle;
+        ApplyPreviewShapeVisuals();
+        m_cameraPreview.SetShape(m_config.cameraPreviewShape);
+        PersistConfig();
+    }
+
+    void MainWindow::PreviewShapeRoundedBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_config.cameraPreviewShape = mortalsc::CameraPreviewShape::RoundedSquare;
+        ApplyPreviewShapeVisuals();
+        m_cameraPreview.SetShape(m_config.cameraPreviewShape);
+        PersistConfig();
+    }
+
+    void MainWindow::PreviewShapeNativeBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_config.cameraPreviewShape = mortalsc::CameraPreviewShape::Native;
+        ApplyPreviewShapeVisuals();
+        m_cameraPreview.SetShape(m_config.cameraPreviewShape);
+        PersistConfig();
+    }
+
+    void MainWindow::HotkeyStartStopButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        BeginHotkeyCapture(mortalsc::HotkeyAction::StartStopRecording);
+    }
+
+    void MainWindow::HotkeyPauseResumeButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        BeginHotkeyCapture(mortalsc::HotkeyAction::PauseResume);
+    }
+
+    void MainWindow::HotkeyAddMarkerButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        BeginHotkeyCapture(mortalsc::HotkeyAction::AddMarker);
+    }
+
+    void MainWindow::HotkeyToggleMainWindowButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        BeginHotkeyCapture(mortalsc::HotkeyAction::ToggleMainWindow);
+    }
+
+    void MainWindow::ResetHotkeysButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        ResetHotkeysToDefaults();
     }
 
     void MainWindow::UpdateHeaderStatus(mortalsc::RecorderState state, const std::wstring& customText)
@@ -1421,6 +2582,20 @@ namespace winrt::MortalSC::implementation
         }
     }
 
+    void MainWindow::ModeCameraCard_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_captureMode = mortalsc::CaptureMode::Camera;
+        UpdateSourceModeVisuals();
+        if (m_cameras.empty())
+        {
+            RefreshCamerasButton_Click(nullptr, nullptr);
+        }
+        if (m_cameraPreviewTimer)
+        {
+            SyncCameraPreviewState();
+        }
+    }
+
     void MainWindow::DisplayCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
     {
         if (m_suppressUiEvents) return;
@@ -1437,6 +2612,7 @@ namespace winrt::MortalSC::implementation
             GpuBadgeText().Text(mortalsc::Utf8ToWide(gpu.str()));
             RefreshEncoderCapabilities();
         }
+        UpdateSpaceEstimateUi();
     }
 
     void MainWindow::WindowCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
@@ -1447,6 +2623,7 @@ namespace winrt::MortalSC::implementation
         {
             ModeWindowSubtext().Text(mortalsc::Utf8ToWide(m_windows[idx].title));
         }
+        UpdateSpaceEstimateUi();
     }
 
     void MainWindow::RefreshDisplaysButton_Click(IInspectable const&, RoutedEventArgs const&)
@@ -1478,6 +2655,7 @@ namespace winrt::MortalSC::implementation
                         m_selectedRegion = rect;
                         m_hasSelectedRegion = true;
                         UpdateRegionSummaryUi();
+                        UpdateSpaceEstimateUi();
                     }
                     ShowAndActivateMainWindow();
                 });
@@ -1523,6 +2701,7 @@ namespace winrt::MortalSC::implementation
     {
         if (m_suppressUiEvents) return;
         m_config.enableSystemAudio = SystemAudioToggle().IsOn();
+        UpdateSpaceEstimateUi();
         PersistConfig();
     }
 
@@ -1530,6 +2709,8 @@ namespace winrt::MortalSC::implementation
     {
         if (m_suppressUiEvents) return;
         m_config.enableMicrophone = MicAudioToggle().IsOn();
+        UpdateSpaceEstimateUi();
+        UpdateCameraModeSummaryUi();
         PersistConfig();
     }
 
@@ -1594,7 +2775,12 @@ namespace winrt::MortalSC::implementation
         }
         m_config.enableCamera = CameraToggle().IsOn();
         UpdateCameraControlsVisuals();
+        UpdateCameraModeSummaryUi();
         PersistConfig();
+        if (m_cameraPreviewTimer)
+        {
+            SyncCameraPreviewState();
+        }
     }
 
     void MainWindow::CameraDeviceCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
@@ -1609,7 +2795,19 @@ namespace winrt::MortalSC::implementation
         {
             m_config.cameraDeviceId = m_cameras[idx - 1].id;
         }
+        const bool wasPreviewRunning = m_previewCameraRunning;
+        if (wasPreviewRunning && m_recorder.GetState() == mortalsc::RecorderState::Idle)
+        {
+            StopPreviewCameraCapture();
+        }
+        RefreshCameraTiers();
+        UpdateCameraModeSummaryUi();
+        UpdateSpaceEstimateUi();
         PersistConfig();
+        if (m_cameraPreviewTimer)
+        {
+            SyncCameraPreviewState();
+        }
     }
 
     void MainWindow::RefreshCamerasButton_Click(IInspectable const&, RoutedEventArgs const&)
@@ -1618,12 +2816,18 @@ namespace winrt::MortalSC::implementation
         m_suppressUiEvents = true;
         CameraToggle().IsOn(m_config.enableCamera && !m_cameras.empty());
         m_suppressUiEvents = false;
+        if (m_cameraPreviewTimer)
+        {
+            SyncCameraPreviewState();
+        }
     }
 
     void MainWindow::CameraMirrorToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
     {
         if (m_suppressUiEvents) return;
         m_config.cameraMirror = CameraMirrorToggle().IsOn();
+        m_cameraPreview.SetMirror(m_config.cameraMirror);
+        UpdateCameraModeSummaryUi();
         PersistConfig();
     }
 
@@ -1714,6 +2918,7 @@ namespace winrt::MortalSC::implementation
     void MainWindow::CodecH264Btn_Click(IInspectable const&, RoutedEventArgs const&)
     {
         m_config.codec = mortalsc::VideoCodec::H264;
+        m_config.compactHevc = false;
         UpdateOptionButtonsVisuals();
         PersistConfig();
     }
@@ -1910,8 +3115,9 @@ namespace winrt::MortalSC::implementation
             targetMonitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
         }
 
-        // 3. Validate camera availability when enabled
-        if (m_config.enableCamera && !m_smokeRecordMode)
+        // 3. Validate camera availability when enabled (PiP or camera-only mode)
+        const bool cameraOnlyMode = (m_captureMode == mortalsc::CaptureMode::Camera);
+        if ((cameraOnlyMode || m_config.enableCamera) && !m_smokeRecordMode)
         {
             if (m_cameras.empty())
             {
@@ -1921,7 +3127,9 @@ namespace winrt::MortalSC::implementation
             {
                 ShowMessageDialogAsync(
                     L"未检测到摄像头",
-                    L"您开启了摄像头画中画，但当前未检测到可用的摄像头设备。\n请连接摄像头后点击刷新，或关闭摄像头开关再开始录制。");
+                    cameraOnlyMode
+                        ? L"当前为「仅摄像头」录制模式，但未检测到可用的摄像头设备。\n请连接摄像头后点击刷新，或切换为其他录制模式。"
+                        : L"您开启了摄像头画中画，但当前未检测到可用的摄像头设备。\n请连接摄像头后点击刷新，或关闭摄像头开关再开始录制。");
                 return;
             }
         }
@@ -1990,14 +3198,17 @@ namespace winrt::MortalSC::implementation
         recCfg.allowHevcFallbackToH264 = true;
         recCfg.captureCursor = m_config.captureCursor;
         recCfg.disableCaptureBorder = true;
-        recCfg.enableSystemAudio = m_config.enableSystemAudio;
+        const bool cameraOnlyMode = (m_captureMode == mortalsc::CaptureMode::Camera);
+        recCfg.enableSystemAudio = cameraOnlyMode ? false : m_config.enableSystemAudio;
         recCfg.enableMicrophone = m_config.enableMicrophone;
         recCfg.microphoneDeviceId = m_config.microphoneDeviceId;
-        recCfg.enableCamera = m_smokeRecordMode ? false : m_config.enableCamera;
+        recCfg.enableCamera = cameraOnlyMode ? false : (m_smokeRecordMode ? false : m_config.enableCamera);
         recCfg.cameraDeviceId = m_config.cameraDeviceId;
         recCfg.cameraPosition = m_config.cameraPosition;
         recCfg.cameraSize = m_config.cameraSize;
         recCfg.cameraMirror = m_config.cameraMirror;
+        recCfg.cameraTier = m_config.cameraTier;
+        recCfg.compactHevc = (m_config.codec == mortalsc::VideoCodec::Hevc) && m_config.compactHevc;
         recCfg.outputPath = m_currentOutputPath;
 
         if (m_captureMode == mortalsc::CaptureMode::Screen)
@@ -2018,6 +3229,18 @@ namespace winrt::MortalSC::implementation
             recCfg.regionInLogicalDips = false;
             recCfg.resolutionPreset = mortalsc::ResolutionPreset::Original;
         }
+        else if (cameraOnlyMode)
+        {
+            recCfg.resolutionPreset = mortalsc::ResolutionPreset::Original;
+        }
+
+        // Hand off the camera device from the idle preview capture to the recorder.
+        if (m_previewCameraRunning)
+        {
+            StopPreviewCameraCapture();
+        }
+        m_previewUsingRecorder = false;
+        m_previewFrameSeq = 0;
 
         mortalsc::LogInfo("Starting recording -> " + m_currentOutputPath);
         auto err = m_recorder.Start(recCfg);
@@ -2025,6 +3248,9 @@ namespace winrt::MortalSC::implementation
         {
             mortalsc::LogError("ScreenRecorder::Start failed: " + err.message);
             UpdateHeaderStatus(mortalsc::RecorderState::Idle);
+            m_previewUsingRecorder = false;
+            m_previewFrameSeq = 0;
+            SyncCameraPreviewState();
             ShowAndActivateMainWindow();
             if (err.code == mortalsc::ErrorCode::CameraUnavailable)
             {
@@ -2066,9 +3292,28 @@ namespace winrt::MortalSC::implementation
         };
         m_floatingBar.Show(m_config.floatingBarX, m_config.floatingBarY, std::move(barCbs));
 
-        if (!m_floatingBar.IsHotkeyRegistered())
+        // The recorder now owns the camera stream; keep the preview fed from recorder frames.
+        m_previewUsingRecorder = true;
+        m_previewFrameSeq = 0;
+        SyncCameraPreviewState();
+
         {
-            ShowWarningBanner(L"全局标记快捷键 Ctrl+Alt+M 已被其他程序占用，您仍可点击悬浮录制条上的标记按钮打点。");
+            std::wstring failedHotkeys;
+            for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i)
+            {
+                if (!m_hotkeyRegistered[i])
+                {
+                    if (!failedHotkeys.empty()) failedHotkeys += L"、";
+                    failedHotkeys += mortalsc::Utf8ToWide(
+                        mortalsc::SerializeHotkey(m_hotkeys[static_cast<mortalsc::HotkeyAction>(i)]));
+                }
+            }
+            if (!failedHotkeys.empty())
+            {
+                ShowWarningBanner(
+                    L"部分全局快捷键未生效（" + failedHotkeys +
+                    L"），可能被其他程序占用；您仍可使用悬浮录制条按钮或界面按钮操作，也可在设置中更换组合键。");
+            }
         }
 
         if (m_telemetryTimer) m_telemetryTimer.Start();
@@ -2182,6 +3427,11 @@ namespace winrt::MortalSC::implementation
                 m_libraryDirty = true;
                 UpdateHeaderStatus(mortalsc::RecorderState::Idle);
                 m_tray.UpdateRecorderState(mortalsc::RecorderState::Idle);
+
+                // Reclaim the camera for idle preview (or hide it) after the recorder releases it.
+                m_previewUsingRecorder = false;
+                m_previewFrameSeq = 0;
+                SyncCameraPreviewState();
 
                 if (exitAfterStop)
                 {
@@ -3154,10 +4404,15 @@ namespace winrt::MortalSC::implementation
         mortalsc::LogInfo("System end-session received; performing graceful shutdown.");
         m_windowClosing.store(true);
         CancelActiveDialogForShutdown();
+        CancelHotkeyCapture();
+        UnregisterGlobalHotkeys();
         m_allowTrueClose = true;
 
         if (m_telemetryTimer) m_telemetryTimer.Stop();
         if (m_previewPosTimer) m_previewPosTimer.Stop();
+        if (m_cameraPreviewTimer) m_cameraPreviewTimer.Stop();
+        StopPreviewCameraCapture();
+        m_cameraPreview.Hide();
         m_countdownOverlay.Cancel();
         m_regionOverlay.Cancel();
         m_floatingBar.Hide();
@@ -3706,7 +4961,229 @@ namespace winrt::MortalSC::implementation
         {
             std::ofstream log(logPath, std::ios::app);
             log << "MORTALSC_DISPATCHER_TICK_OK\n";
+
+            int registeredCount = 0;
+            for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i)
+            {
+                if (m_hotkeyRegistered[i]) ++registeredCount;
+            }
+            const auto conflictPairs = mortalsc::FindHotkeyConflicts(m_hotkeys);
+            log << "SMOKE_HOTKEYS registered=" << registeredCount
+                << " total=" << mortalsc::kHotkeyActionCount
+                << " conflicts=" << conflictPairs.size()
+                << " defaults=" << mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::StartStopRecording])
+                << "," << mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::PauseResume])
+                << "," << mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::AddMarker])
+                << "," << mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::ToggleMainWindow])
+                << "\n";
+            log << "SMOKE_HOTKEY_SETTINGS button_count=4 summary="
+                << mortalsc::WideToUtf8(HotkeyRegistrationSummary().Text())
+                << " start_button=" << mortalsc::WideToUtf8(
+                    winrt::unbox_value_or<winrt::hstring>(HotkeyStartStopButton().Content(), L"").c_str())
+                << "\n";
+
+            // v0.4.0 review-fix regression smoke: shortcut capture, conflict, occupied chord,
+            // remap, restore defaults, cancel and exit cleanup.
+            auto serializeAction = [](const mortalsc::HotkeySettings& settings, mortalsc::HotkeyAction action) {
+                return mortalsc::SerializeHotkey(settings[action]);
+            };
+            auto settingsEqual = [&](const mortalsc::HotkeySettings& a, const mortalsc::HotkeySettings& b) {
+                for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i) {
+                    const auto act = static_cast<mortalsc::HotkeyAction>(i);
+                    if (serializeAction(a, act) != serializeAction(b, act)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            auto countRegistered = [&]() {
+                int count = 0;
+                for (bool registered : m_hotkeyRegistered) {
+                    if (registered) ++count;
+                }
+                return count;
+            };
+            auto wasRestored = [&](const std::array<bool, mortalsc::kHotkeyActionCount>& beforeMask) {
+                for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i) {
+                    if (beforeMask[i] && !m_hotkeyRegistered[i]) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            const auto originalSettings = m_hotkeys;
+            const auto initialRegisteredMask = m_hotkeyRegistered;
+            const int startIdx = static_cast<int>(mortalsc::HotkeyAction::StartStopRecording);
+            const int pauseIdx = static_cast<int>(mortalsc::HotkeyAction::PauseResume);
+            const int markerIdx = static_cast<int>(mortalsc::HotkeyAction::AddMarker);
+            const int toggleIdx = static_cast<int>(mortalsc::HotkeyAction::ToggleMainWindow);
+
+            // P2: capture entry suspends all hotkeys and ignores stale WM_HOTKEY messages.
+            BeginHotkeyCapture(mortalsc::HotkeyAction::PauseResume);
+            const bool captureActive = (m_hotkeyCaptureAction == pauseIdx);
+            const bool captureSuspended = (countRegistered() == 0);
+            const bool savedStartRegistered = m_hotkeyRegistered[static_cast<size_t>(startIdx)];
+            m_hotkeyRegistered[static_cast<size_t>(startIdx)] = true;
+            const auto stateBeforeIgnoredHotkey = m_recorder.GetState();
+            HandleGlobalHotkey(kHotkeyBaseId + startIdx);
+            const bool wmHotkeyIgnored =
+                (m_recorder.GetState() == stateBeforeIgnoredHotkey) &&
+                !m_countdownOverlay.IsActive() &&
+                (m_recorder.GetState() == mortalsc::RecorderState::Idle);
+            m_hotkeyRegistered[static_cast<size_t>(startIdx)] = savedStartRegistered;
+            log << "SMOKE_HOTKEY_CAPTURE active=" << (captureActive ? "true" : "false")
+                << " suspended=" << (captureSuspended ? "true" : "false")
+                << " wm_hotkey_ignored=" << (wmHotkeyIgnored ? "true" : "false") << "\n";
+
+            // Pressing a currently registered combination while capturing must not fire its action.
+            int conflictIdx = -1;
+            for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i) {
+                if (static_cast<int>(i) != pauseIdx && initialRegisteredMask[i]) {
+                    conflictIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (conflictIdx < 0) {
+                for (size_t i = 0; i < mortalsc::kHotkeyActionCount; ++i) {
+                    if (static_cast<int>(i) != pauseIdx) {
+                        conflictIdx = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+            const auto conflictAction = static_cast<mortalsc::HotkeyAction>(conflictIdx);
+            const auto conflictBinding = originalSettings[conflictAction];
+            HandleHotkeyCaptureBinding(conflictBinding);
+            const bool conflictHandled =
+                (m_hotkeyCaptureAction == pauseIdx) &&
+                (m_hotkeyCaptureMessage.find(L"冲突：") != std::wstring::npos) &&
+                settingsEqual(m_hotkeys, originalSettings) &&
+                (m_recorder.GetState() == mortalsc::RecorderState::Idle);
+            log << "SMOKE_HOTKEY_CONFLICT handled=" << (conflictHandled ? "true" : "false")
+                << " capture_active=" << (m_hotkeyCaptureAction == pauseIdx ? "true" : "false")
+                << " binding=" << serializeAction(originalSettings, conflictAction) << "\n";
+
+            CancelHotkeyCapture();
+            const bool cancelRestored =
+                (m_hotkeyCaptureAction == -1) &&
+                m_hotkeyCaptureMessage.empty() &&
+                settingsEqual(m_hotkeys, originalSettings) &&
+                wasRestored(initialRegisteredMask);
+            log << "SMOKE_HOTKEY_CANCEL restored=" << (cancelRestored ? "true" : "false")
+                << " active=" << (m_hotkeyCaptureAction >= 0 ? "true" : "false")
+                << " registered=" << countRegistered() << "\n";
+
+            // P3: an OS-occupied chord must be rejected before persisting, keeping the old binding.
+            const auto occupiedParsed = mortalsc::ParseHotkey("Ctrl+Alt+Shift+F7");
+            const mortalsc::HotkeyBinding occupiedBinding =
+                occupiedParsed.Ok() ? occupiedParsed.value : mortalsc::HotkeyBinding{};
+            const int occupiedTempId = kHotkeyBaseId + 0x20;
+            const bool occupiedTempOwned = m_hwnd && occupiedBinding.IsValid() &&
+                RegisterHotKey(m_hwnd, occupiedTempId, occupiedBinding.EffectiveModifiers(),
+                    occupiedBinding.virtualKey) != FALSE;
+            BeginHotkeyCapture(mortalsc::HotkeyAction::AddMarker);
+            if (occupiedBinding.IsValid()) {
+                HandleHotkeyCaptureBinding(occupiedBinding);
+            }
+            const bool occupiedRejected =
+                (m_hotkeyCaptureAction == markerIdx) &&
+                !m_hotkeyRegistered[static_cast<size_t>(markerIdx)];
+            const bool occupiedPreviousPreserved =
+                settingsEqual(m_hotkeys, originalSettings) &&
+                (m_config.hotkeyAddMarker ==
+                    serializeAction(originalSettings, mortalsc::HotkeyAction::AddMarker));
+            const bool occupiedPrompt =
+                (m_hotkeyCaptureMessage.find(L"冲突：") != std::wstring::npos) &&
+                (m_hotkeyCaptureMessage.find(L"占用") != std::wstring::npos);
+            if (occupiedTempOwned) {
+                UnregisterHotKey(m_hwnd, occupiedTempId);
+            }
+            CancelHotkeyCapture();
+            const bool occupiedCancelRestored =
+                (m_hotkeyCaptureAction == -1) &&
+                settingsEqual(m_hotkeys, originalSettings) &&
+                wasRestored(initialRegisteredMask);
+            log << "SMOKE_HOTKEY_OCCUPIED rejected=" << (occupiedRejected ? "true" : "false")
+                << " previous_preserved=" << (occupiedPreviousPreserved ? "true" : "false")
+                << " conflict_prompt=" << (occupiedPrompt ? "true" : "false")
+                << " cancel_restored=" << (occupiedCancelRestored ? "true" : "false") << "\n";
+
+            // Remap to an available chord, persist it, and verify reload.
+            const char* remapCandidateTexts[] = {
+                "Ctrl+Alt+Shift+F12", "Ctrl+Alt+Shift+F11", "Ctrl+Alt+Shift+F10",
+                "Ctrl+Alt+Shift+F9", "Ctrl+Alt+Shift+0", "Ctrl+Alt+Shift+9"
+            };
+            bool remapApplied = false;
+            bool remapRegistered = false;
+            bool remapPersisted = false;
+            std::string remappedBindingText;
+            BeginHotkeyCapture(mortalsc::HotkeyAction::AddMarker);
+            for (const char* candidateText : remapCandidateTexts) {
+                const auto parsed = mortalsc::ParseHotkey(candidateText);
+                if (!parsed.Ok()) continue;
+                HandleHotkeyCaptureBinding(parsed.value);
+                if (m_hotkeyCaptureAction < 0) {
+                    const std::string expected = mortalsc::SerializeHotkey(parsed.value);
+                    remappedBindingText = serializeAction(m_hotkeys, mortalsc::HotkeyAction::AddMarker);
+                    remapApplied = (remappedBindingText == expected);
+                    remapRegistered = m_hotkeyRegistered[static_cast<size_t>(markerIdx)];
+                    const auto reloaded = mortalsc::LoadAppConfig();
+                    remapPersisted = (m_config.hotkeyAddMarker == expected) &&
+                                     reloaded.Ok() &&
+                                     (reloaded.value.hotkeyAddMarker == expected);
+                    break;
+                }
+            }
+            if (m_hotkeyCaptureAction >= 0) {
+                CancelHotkeyCapture();
+            }
+            log << "SMOKE_HOTKEY_REMAP applied=" << (remapApplied ? "true" : "false")
+                << " registered=" << (remapRegistered ? "true" : "false")
+                << " persisted=" << (remapPersisted ? "true" : "false")
+                << " binding=" << remappedBindingText << "\n";
+
+            // Restore defaults (even from an active capture) and verify persistence/conflicts.
+            BeginHotkeyCapture(mortalsc::HotkeyAction::ToggleMainWindow);
+            ResetHotkeysToDefaults();
+            const auto defaults = mortalsc::DefaultHotkeySettings();
+            const auto reloadedDefaults = mortalsc::LoadAppConfig();
+            const bool restoreSettings = settingsEqual(m_hotkeys, defaults) &&
+                (m_config.hotkeyStartStop == "Ctrl+Alt+R") &&
+                (m_config.hotkeyPauseResume == "Ctrl+Alt+P") &&
+                (m_config.hotkeyAddMarker == "Ctrl+Alt+M") &&
+                (m_config.hotkeyToggleMainWindow == "Ctrl+Alt+H");
+            const bool restorePersisted = reloadedDefaults.Ok() &&
+                (reloadedDefaults.value.hotkeyStartStop == "Ctrl+Alt+R") &&
+                (reloadedDefaults.value.hotkeyPauseResume == "Ctrl+Alt+P") &&
+                (reloadedDefaults.value.hotkeyAddMarker == "Ctrl+Alt+M") &&
+                (reloadedDefaults.value.hotkeyToggleMainWindow == "Ctrl+Alt+H");
+            const bool restoreNoCapture = (m_hotkeyCaptureAction == -1) &&
+                (m_hotkeyCaptureAction != toggleIdx);
+            log << "SMOKE_HOTKEY_RESTORE defaults=" << (restoreSettings ? "true" : "false")
+                << " persisted=" << (restorePersisted ? "true" : "false")
+                << " capture_active=" << (restoreNoCapture ? "false" : "true")
+                << " conflicts=" << mortalsc::FindHotkeyConflicts(m_hotkeys).size()
+                << " registered=" << countRegistered() << "\n";
+
+            const auto savedMode = m_captureMode;
+            m_captureMode = mortalsc::CaptureMode::Camera;
+            UpdateSourceModeVisuals();
+            log << "SMOKE_CAMERA_MODE panel_visible="
+                << (CameraSourcePanel().Visibility() == Visibility::Visible ? "true" : "false")
+                << " tier_items=" << CameraTierCombo().Items().Size()
+                << " selected_tier=" << CameraTierCombo().SelectedIndex()
+                << " summary=" << mortalsc::WideToUtf8(CameraModeSummaryTitle().Text())
+                << " preview_controls=" << (CameraPreviewToggle().Visibility() == Visibility::Visible ? "present" : "missing")
+                << " compact_enabled=" << (CompactHevcToggle().IsEnabled() ? "true" : "false")
+                << " space_estimate=" << mortalsc::WideToUtf8(SpaceEstimateText().Text())
+                << "\n";
+            m_captureMode = savedMode;
+            UpdateSourceModeVisuals();
+            log << "SMOKE_SPACE_ESTIMATE=" << mortalsc::WideToUtf8(SpaceEstimateText().Text()) << "\n";
+
             log << "MORTALSC_CLOSING_CLEANLY\n";
+            log.flush();
             m_allowTrueClose = true;
             Close();
         });

@@ -17,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "MortalSC"
             VALUE "FileDescription", "MortalSC Native Windows Screen Recorder"
-            VALUE "FileVersion", "0.3.0.0"
+            VALUE "FileVersion", "0.4.0.0"
             VALUE "InternalName", "MortalSC"
             VALUE "OriginalFilename", "MortalSC.exe"
             VALUE "ProductName", "MortalSC"
-            VALUE "ProductVersion", "0.3.0"
+            VALUE "ProductVersion", "0.4.0"
         END
     END
     BLOCK "VarFileInfo"

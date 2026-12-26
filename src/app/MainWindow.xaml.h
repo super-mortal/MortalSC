@@ -1,19 +1,24 @@
 #pragma once
 #include "MainWindow.g.h"
 
+#include "CameraPreviewWindow.h"
 #include "CountdownOverlay.h"
 #include "FloatingRecordingBar.h"
 #include "RegionSelectorOverlay.h"
 #include "TrayIconManager.h"
 
 #include "mortalsc/app_config.h"
+#include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
 #include "mortalsc/device_enumerator.h"
+#include "mortalsc/hotkeys.h"
 #include "mortalsc/markers.h"
 #include "mortalsc/recorder.h"
 #include "mortalsc/recording_library.h"
+#include "mortalsc/space_estimate.h"
 #include "mortalsc/types.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -48,6 +53,8 @@ namespace winrt::MortalSC::implementation
         void ModeScreenCard_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void ModeWindowCard_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void ModeRegionCard_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void ModeCameraCard_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CameraTierCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
         void DisplayCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
         void WindowCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
         void RefreshDisplaysButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -78,6 +85,21 @@ namespace winrt::MortalSC::implementation
         void CamSizeSmallBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void CamSizeMedBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void CamSizeLargeBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+
+        // Camera live preview floating window & compact HEVC
+        void CameraPreviewToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CameraPreviewRecordToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void PreviewShapeCircleBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void PreviewShapeRoundedBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void PreviewShapeNativeBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompactHevcToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+
+        // Global hotkey settings
+        void HotkeyStartStopButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void HotkeyPauseResumeButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void HotkeyAddMarkerButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void HotkeyToggleMainWindowButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void ResetHotkeysButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
 
         // Video & Countdown Options
         void Fps30Btn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -150,6 +172,30 @@ namespace winrt::MortalSC::implementation
         void UpdateOptionButtonsVisuals();
         void UpdateCameraControlsVisuals();
         void UpdateHeaderStatus(mortalsc::RecorderState state, const std::wstring& customText = L"");
+
+        // v0.4.0 features
+        void UpdateSpaceEstimateUi();
+        void RefreshCameraTiers();
+        void UpdateCameraModeSummaryUi();
+        void ApplyPreviewShapeVisuals();
+        void RegisterGlobalHotkeys();
+        void UnregisterGlobalHotkeys();
+        void UpdateHotkeyStatusUi();
+        void BeginHotkeyCapture(mortalsc::HotkeyAction action);
+        void CancelHotkeyCapture();
+        void HandleHotkeyCaptureKey(WPARAM vk);
+        void HandleHotkeyCaptureBinding(mortalsc::HotkeyBinding binding);
+        void ResetHotkeysToDefaults();
+        void LogSmokeHotkeyExitCleanup();
+        void HandleGlobalHotkey(int hotkeyId);
+        void TriggerGlobalHotkeyAction(mortalsc::HotkeyAction action);
+        bool IsMainWindowShown() const;
+        void ToggleMainWindowVisibility();
+        void SyncCameraPreviewState();
+        void StartPreviewCameraCapture();
+        void StopPreviewCameraCapture();
+        void OnCameraPreviewTick();
+        void HandleCameraPreviewHideRequest();
 
         void ShowWarningBanner(const std::wstring& message);
         void ShowLibraryWarningBanner(const std::wstring& message);
@@ -238,6 +284,7 @@ namespace winrt::MortalSC::implementation
         bool m_smokeMode{ false };
         bool m_smokeRecordMode{ false };
         bool m_smokeLibraryMode{ false };
+        bool m_smokeHotkeyExitCleanupLogged{ false };
         bool m_stoppingInProgress{ false };
         ActiveView m_activeView{ ActiveView::Studio };
         CompleteSource m_completeSource{ CompleteSource::Recording };
@@ -302,6 +349,23 @@ namespace winrt::MortalSC::implementation
         mortalsc::ui::RegionSelectorOverlay m_regionOverlay;
         mortalsc::ui::CountdownOverlay m_countdownOverlay;
         mortalsc::ui::FloatingRecordingBar m_floatingBar;
+        mortalsc::ui::CameraPreviewWindow m_cameraPreview;
+
+        // Global hotkeys (registered centrally on the main window)
+        mortalsc::HotkeySettings m_hotkeys{};
+        std::array<bool, mortalsc::kHotkeyActionCount> m_hotkeyRegistered{};
+        std::array<bool, mortalsc::kHotkeyActionCount> m_hotkeyOsFailed{};
+        int m_hotkeyCaptureAction{ -1 };
+        std::wstring m_hotkeyCaptureMessage;
+
+        // Live camera preview session (owned capture outside recording; shared frames during recording)
+        mortalsc::CameraCapture m_previewCamera;
+        uint64_t m_previewFrameSeq{ 0 };
+        bool m_previewCameraRunning{ false };
+        bool m_previewUsingRecorder{ false };
+        std::vector<mortalsc::CameraResolutionTier> m_supportedCameraTiers;
+        std::vector<mortalsc::CameraResolutionTier> m_cameraTierOptions;
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_cameraPreviewTimer{ nullptr };
 
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_telemetryTimer{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_previewPosTimer{ nullptr };

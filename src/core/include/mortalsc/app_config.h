@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mortalsc/hotkeys.h"
 #include "mortalsc/types.h"
 
 #include <cstdint>
@@ -26,6 +27,15 @@ struct AppConfig {
     CameraPosition cameraPosition = CameraPosition::BottomRight;
     CameraSizePreset cameraSize = CameraSizePreset::Medium;
     bool cameraMirror = true;
+    CameraResolutionTier cameraTier = CameraResolutionTier::P1080;
+    bool compactHevc = false; // HEVC-only space-saving bitrate
+
+    // Camera live preview floating window
+    CameraPreviewShape cameraPreviewShape = CameraPreviewShape::RoundedSquare;
+    bool cameraPreviewVisible = true;
+    bool cameraPreviewShowWhileRecording = true;
+    int32_t cameraPreviewX = -1; // -1 means auto-position
+    int32_t cameraPreviewY = -1;
 
     int32_t countdownSeconds = 3; // 0 or 3
     bool captureCursor = true;
@@ -33,7 +43,19 @@ struct AppConfig {
     int32_t floatingBarX = -1; // -1 means auto-position
     int32_t floatingBarY = -1;
     bool minimizeToTrayHintShown = false;
+
+    // Global hotkeys (canonical strings, e.g. "Ctrl+Alt+R"). Empty/invalid falls back to defaults.
+    std::string hotkeyStartStop = "Ctrl+Alt+R";
+    std::string hotkeyPauseResume = "Ctrl+Alt+P";
+    std::string hotkeyAddMarker = "Ctrl+Alt+M";
+    std::string hotkeyToggleMainWindow = "Ctrl+Alt+H";
 };
+
+// Resolves persisted hotkey strings into validated bindings, falling back to defaults per action.
+HotkeySettings ResolveHotkeySettings(const AppConfig& config);
+
+// Writes canonical hotkey strings back into AppConfig.
+void ApplyHotkeySettingsToAppConfig(AppConfig& config, const HotkeySettings& settings);
 
 // Returns an AppConfig populated with standard defaults (including Known Folder Videos\MortalSC).
 AppConfig MakeDefaultAppConfig();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mortalsc/camera_capture.h"
 #include "mortalsc/types.h"
 
 #include <functional>
@@ -38,6 +39,10 @@ public:
     RecordingStats GetStats() const;
     AudioLevels GetAudioLevels() const noexcept;
     double GetCurrentDurationSeconds() const noexcept;
+
+    // Shares the active camera stream with the live preview window while recording
+    // (avoids opening the device a second time). Returns true if a newer frame was copied.
+    bool CopyLatestCameraFrameIfNewer(uint64_t lastSeq, CameraFrameSnapshot& out);
 
 private:
     struct Impl;

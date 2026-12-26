@@ -1,5 +1,6 @@
 #include "mortalsc/app_config.h"
 #include "mortalsc/app_paths.h"
+#include "mortalsc/camera_tiers.h"
 
 #include <algorithm>
 #include <cctype>
@@ -290,6 +291,21 @@ CameraSizePreset CameraSizeFromString(const std::string& s, CameraSizePreset fal
     return fallback;
 }
 
+CameraPreviewShape CameraPreviewShapeFromString(const std::string& s, CameraPreviewShape fallback) {
+    if (s == "circle") return CameraPreviewShape::Circle;
+    if (s == "rounded" || s == "rounded-square") return CameraPreviewShape::RoundedSquare;
+    if (s == "native" || s == "original") return CameraPreviewShape::Native;
+    return fallback;
+}
+
+std::string SanitizeHotkeyString(const std::string& text, HotkeyAction action) {
+    const auto parsed = ParseHotkey(text);
+    if (parsed.Ok()) {
+        return SerializeHotkey(parsed.value);
+    }
+    return SerializeHotkey(DefaultHotkeySettings()[action]);
+}
+
 } // namespace
 
 AppConfig MakeDefaultAppConfig() {
@@ -310,11 +326,23 @@ AppConfig MakeDefaultAppConfig() {
     cfg.cameraPosition = CameraPosition::BottomRight;
     cfg.cameraSize = CameraSizePreset::Medium;
     cfg.cameraMirror = true;
+    cfg.cameraTier = CameraResolutionTier::P1080;
+    cfg.compactHevc = false;
+    cfg.cameraPreviewShape = CameraPreviewShape::RoundedSquare;
+    cfg.cameraPreviewVisible = true;
+    cfg.cameraPreviewShowWhileRecording = true;
+    cfg.cameraPreviewX = -1;
+    cfg.cameraPreviewY = -1;
     cfg.countdownSeconds = 3;
     cfg.captureCursor = true;
     cfg.floatingBarX = -1;
     cfg.floatingBarY = -1;
     cfg.minimizeToTrayHintShown = false;
+    const HotkeySettings defaults = DefaultHotkeySettings();
+    cfg.hotkeyStartStop = SerializeHotkey(defaults[HotkeyAction::StartStopRecording]);
+    cfg.hotkeyPauseResume = SerializeHotkey(defaults[HotkeyAction::PauseResume]);
+    cfg.hotkeyAddMarker = SerializeHotkey(defaults[HotkeyAction::AddMarker]);
+    cfg.hotkeyToggleMainWindow = SerializeHotkey(defaults[HotkeyAction::ToggleMainWindow]);
     return cfg;
 }
 
@@ -337,11 +365,22 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
     oss << "  \"cameraPosition\": \"" << ToString(config.cameraPosition) << "\",\n";
     oss << "  \"cameraSize\": \"" << ToString(config.cameraSize) << "\",\n";
     oss << "  \"cameraMirror\": " << (config.cameraMirror ? "true" : "false") << ",\n";
+    oss << "  \"cameraTier\": \"" << ToString(config.cameraTier) << "\",\n";
+    oss << "  \"compactHevc\": " << (config.compactHevc ? "true" : "false") << ",\n";
+    oss << "  \"cameraPreviewShape\": \"" << ToString(config.cameraPreviewShape) << "\",\n";
+    oss << "  \"cameraPreviewVisible\": " << (config.cameraPreviewVisible ? "true" : "false") << ",\n";
+    oss << "  \"cameraPreviewShowWhileRecording\": " << (config.cameraPreviewShowWhileRecording ? "true" : "false") << ",\n";
+    oss << "  \"cameraPreviewX\": " << config.cameraPreviewX << ",\n";
+    oss << "  \"cameraPreviewY\": " << config.cameraPreviewY << ",\n";
     oss << "  \"countdownSeconds\": " << config.countdownSeconds << ",\n";
     oss << "  \"captureCursor\": " << (config.captureCursor ? "true" : "false") << ",\n";
     oss << "  \"floatingBarX\": " << config.floatingBarX << ",\n";
     oss << "  \"floatingBarY\": " << config.floatingBarY << ",\n";
-    oss << "  \"minimizeToTrayHintShown\": " << (config.minimizeToTrayHintShown ? "true" : "false") << "\n";
+    oss << "  \"minimizeToTrayHintShown\": " << (config.minimizeToTrayHintShown ? "true" : "false") << ",\n";
+    oss << "  \"hotkeyStartStop\": \"" << EscapeJsonString(SanitizeHotkeyString(config.hotkeyStartStop, HotkeyAction::StartStopRecording)) << "\",\n";
+    oss << "  \"hotkeyPauseResume\": \"" << EscapeJsonString(SanitizeHotkeyString(config.hotkeyPauseResume, HotkeyAction::PauseResume)) << "\",\n";
+    oss << "  \"hotkeyAddMarker\": \"" << EscapeJsonString(SanitizeHotkeyString(config.hotkeyAddMarker, HotkeyAction::AddMarker)) << "\",\n";
+    oss << "  \"hotkeyToggleMainWindow\": \"" << EscapeJsonString(SanitizeHotkeyString(config.hotkeyToggleMainWindow, HotkeyAction::ToggleMainWindow)) << "\"\n";
     oss << "}\n";
     return oss.str();
 }
@@ -412,6 +451,26 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
     getStr("cameraSize", camSizeStr, false);
     cfg.cameraSize = CameraSizeFromString(camSizeStr, cfg.cameraSize);
     getBool("cameraMirror", cfg.cameraMirror);
+    std::string camTierStr;
+    getStr("cameraTier", camTierStr, false);
+    if (!camTierStr.empty()) {
+        auto tierParsed = ParseCameraResolutionTier(camTierStr);
+        if (tierParsed.Ok()) {
+            cfg.cameraTier = tierParsed.value;
+        }
+    }
+    getBool("compactHevc", cfg.compactHevc);
+    std::string previewShapeStr;
+    getStr("cameraPreviewShape", previewShapeStr, false);
+    cfg.cameraPreviewShape = CameraPreviewShapeFromString(previewShapeStr, cfg.cameraPreviewShape);
+    getBool("cameraPreviewVisible", cfg.cameraPreviewVisible);
+    getBool("cameraPreviewShowWhileRecording", cfg.cameraPreviewShowWhileRecording);
+    if (getInt("cameraPreviewX", num)) {
+        cfg.cameraPreviewX = static_cast<int32_t>(num);
+    }
+    if (getInt("cameraPreviewY", num)) {
+        cfg.cameraPreviewY = static_cast<int32_t>(num);
+    }
 
     if (getInt("countdownSeconds", num) && (num == 0 || num == 3)) {
         cfg.countdownSeconds = static_cast<int32_t>(num);
@@ -427,7 +486,57 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
     }
     getBool("minimizeToTrayHintShown", cfg.minimizeToTrayHintShown);
 
+    auto getHotkey = [&](const char* key, std::string& target, HotkeyAction action) {
+        std::string raw;
+        getStr(key, raw, false);
+        if (raw.empty()) {
+            return;
+        }
+        const auto parsed = ParseHotkey(raw);
+        if (parsed.Ok()) {
+            target = SerializeHotkey(parsed.value);
+        } else {
+            target = SerializeHotkey(DefaultHotkeySettings()[action]);
+        }
+    };
+    getHotkey("hotkeyStartStop", cfg.hotkeyStartStop, HotkeyAction::StartStopRecording);
+    getHotkey("hotkeyPauseResume", cfg.hotkeyPauseResume, HotkeyAction::PauseResume);
+    getHotkey("hotkeyAddMarker", cfg.hotkeyAddMarker, HotkeyAction::AddMarker);
+    getHotkey("hotkeyToggleMainWindow", cfg.hotkeyToggleMainWindow, HotkeyAction::ToggleMainWindow);
+
+    // Compact HEVC only applies to HEVC; ignore stale true value saved with H.264.
+    if (cfg.codec != VideoCodec::Hevc) {
+        cfg.compactHevc = false;
+    }
+
     return cfg;
+}
+
+HotkeySettings ResolveHotkeySettings(const AppConfig& config) {
+    HotkeySettings settings = DefaultHotkeySettings();
+    const std::string* raw[kHotkeyActionCount] = {
+        &config.hotkeyStartStop,
+        &config.hotkeyPauseResume,
+        &config.hotkeyAddMarker,
+        &config.hotkeyToggleMainWindow
+    };
+    for (size_t i = 0; i < kHotkeyActionCount; ++i) {
+        const auto action = static_cast<HotkeyAction>(i);
+        const auto parsed = ParseHotkey(*raw[i]);
+        if (parsed.Ok()) {
+            settings[action] = parsed.value;
+        } else {
+            settings[action] = DefaultHotkeySettings()[action];
+        }
+    }
+    return settings;
+}
+
+void ApplyHotkeySettingsToAppConfig(AppConfig& config, const HotkeySettings& settings) {
+    config.hotkeyStartStop = SerializeHotkey(settings[HotkeyAction::StartStopRecording]);
+    config.hotkeyPauseResume = SerializeHotkey(settings[HotkeyAction::PauseResume]);
+    config.hotkeyAddMarker = SerializeHotkey(settings[HotkeyAction::AddMarker]);
+    config.hotkeyToggleMainWindow = SerializeHotkey(settings[HotkeyAction::ToggleMainWindow]);
 }
 
 Result<AppConfig> LoadAppConfig(const std::string& configFilePathUtf8) {

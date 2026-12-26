@@ -27,6 +27,9 @@ struct CameraCaptureStats {
     uint64_t framesCaptured = 0;
     uint64_t framesDropped = 0;
     double actualFps = 0.0;
+    CameraResolutionTier requestedTier = CameraResolutionTier::P1080;
+    CameraResolutionTier actualTier = CameraResolutionTier::P1080;
+    bool tierFallback = false;
 };
 
 // RAII Media Foundation webcam capture controller.
@@ -40,9 +43,11 @@ public:
     CameraCapture(const CameraCapture&) = delete;
     CameraCapture& operator=(const CameraCapture&) = delete;
 
-    // Opens the requested camera (empty deviceId = first available camera), negotiates RGB32
-    // output near 1280x720@30fps, and verifies the device can stream before returning.
-    ErrorInfo Start(const std::string& deviceId = {});
+    // Opens the requested camera (empty deviceId = first available camera), selects the native
+    // format for the requested resolution tier (720p/1080p/1440p/4K) and negotiates RGB32 output.
+    ErrorInfo Start(
+        const std::string& deviceId = {},
+        CameraResolutionTier tier = CameraResolutionTier::P1080);
 
     // Stops asynchronous reads, shuts down IMFMediaSource, and releases the camera device handle.
     void Stop();
@@ -56,7 +61,21 @@ public:
 
     CameraCaptureStats GetStats() const;
 
+    // Native resolution tiers supported by the most recently opened camera.
+    std::vector<CameraResolutionTier> GetSupportedTiers() const;
+
+    // Opens the camera briefly (without streaming) to enumerate its supported native tiers.
+    static ErrorInfo QuerySupportedTiers(
+        const std::string& deviceId,
+        std::vector<CameraResolutionTier>& outTiers);
+
 private:
+    ErrorInfo StartInternal(
+        const std::string& deviceId,
+        CameraResolutionTier tier,
+        bool formatsOnly,
+        std::vector<CameraResolutionTier>* outTiers);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

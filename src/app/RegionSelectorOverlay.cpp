@@ -4,6 +4,7 @@
 
 #include <windowsx.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <sstream>
 
@@ -25,6 +26,68 @@ inline D2D1_RECT_F ToRectF(const RECT& r) {
 
 inline bool PtInRectSimple(const RECT& r, POINT pt) {
     return pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+}
+
+inline bool RectEmpty(const RECT& r) {
+    return r.right <= r.left || r.bottom <= r.top;
+}
+
+const wchar_t* const kRatioLabels[5] = {L"自由", L"16:9", L"9:16", L"4:3", L"1:1"};
+const int kRatioWidthsDip[5] = {46, 52, 52, 44, 42};
+
+struct MonitorWorkAreaEnumContext {
+    int virtLeft = 0;
+    int virtTop = 0;
+    std::vector<mortalsc::RegionRect>* areas = nullptr;
+};
+
+BOOL CALLBACK EnumMonitorWorkAreaProc(HMONITOR monitor, HDC, LPRECT, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<MonitorWorkAreaEnumContext*>(lParam);
+    if (!ctx || !ctx->areas || !monitor) {
+        return TRUE;
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(monitor, &mi)) {
+        const int left = mi.rcWork.left - ctx->virtLeft;
+        const int top = mi.rcWork.top - ctx->virtTop;
+        const int right = mi.rcWork.right - ctx->virtLeft;
+        const int bottom = mi.rcWork.bottom - ctx->virtTop;
+        if (right > left && bottom > top) {
+            ctx->areas->push_back(mortalsc::RegionRect{left, top, right - left, bottom - top});
+        }
+    }
+    return TRUE;
+}
+
+mortalsc::RegionRect NormalizeRawRect(POINT a, POINT b, const mortalsc::RegionRect& bounds) {
+    const int left = std::clamp<int>(std::min(a.x, b.x), bounds.x, bounds.x + bounds.width);
+    const int right = std::clamp<int>(std::max(a.x, b.x), bounds.x, bounds.x + bounds.width);
+    const int top = std::clamp<int>(std::min(a.y, b.y), bounds.y, bounds.y + bounds.height);
+    const int bottom = std::clamp<int>(std::max(a.y, b.y), bounds.y, bounds.y + bounds.height);
+    return mortalsc::RegionRect{left, top, std::max(0, right - left), std::max(0, bottom - top)};
+}
+
+LPCWSTR CursorForHandle(mortalsc::SelectionHandle handle) {
+    using mortalsc::SelectionHandle;
+    switch (handle) {
+        case SelectionHandle::Left:
+        case SelectionHandle::Right:
+            return IDC_SIZEWE;
+        case SelectionHandle::Top:
+        case SelectionHandle::Bottom:
+            return IDC_SIZENS;
+        case SelectionHandle::TopLeft:
+        case SelectionHandle::BottomRight:
+            return IDC_SIZENWSE;
+        case SelectionHandle::TopRight:
+        case SelectionHandle::BottomLeft:
+            return IDC_SIZENESW;
+        case SelectionHandle::Move:
+            return IDC_SIZEALL;
+        default:
+            return IDC_ARROW;
+    }
 }
 
 } // namespace
@@ -127,9 +190,14 @@ bool RegionSelectorOverlay::Show(CompletedCallback onCompleted, const mortalsc::
     if (screenDc) ReleaseDC(nullptr, screenDc);
     dpiScale_ = std::max(1.0f, static_cast<float>(logDpi) / 96.0f);
 
+    workAreasLocal_.clear();
+    MonitorWorkAreaEnumContext enumCtx{virtLeft_, virtTop_, &workAreasLocal_};
+    EnumDisplayMonitors(nullptr, nullptr, EnumMonitorWorkAreaProc, reinterpret_cast<LPARAM>(&enumCtx));
+
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS; // Required so WM_LBUTTONDBLCLK confirms the selection.
     wc.lpfnWndProc = &RegionSelectorOverlay::WndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
@@ -153,16 +221,32 @@ bool RegionSelectorOverlay::Show(CompletedCallback onCompleted, const mortalsc::
 
     ExcludeWindowFromCapture(hwnd_, "RegionSelectorOverlay");
 
-    dragging_ = false;
+    {
+        UINT dpi = GetDpiForWindow(hwnd_);
+        if (dpi > 0) {
+            dpiScale_ = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
+        }
+    }
+
     hasSelection_ = false;
+    selection_ = mortalsc::RegionRect{};
+    aspect_ = mortalsc::SelectionAspectRatio::Free;
+    draggingNew_ = false;
+    draggingHandle_ = false;
+    activeHandle_ = mortalsc::SelectionHandle::None;
+    hoveredHandle_ = mortalsc::SelectionHandle::None;
     hoveredButton_ = 0;
+    hoveredRatio_ = -1;
 
     if (initialRegion && initialRegion->IsValid()) {
-        dragStart_.x = initialRegion->x - virtLeft_;
-        dragStart_.y = initialRegion->y - virtTop_;
-        dragCurrent_.x = dragStart_.x + initialRegion->width;
-        dragCurrent_.y = dragStart_.y + initialRegion->height;
-        hasSelection_ = true;
+        mortalsc::RegionRect local{
+            initialRegion->x - virtLeft_,
+            initialRegion->y - virtTop_,
+            initialRegion->width,
+            initialRegion->height};
+        selection_ = mortalsc::FitSelectionToAspect(
+            local, mortalsc::SelectionAspectRatio::Free, VirtualBoundsLocal(), 16);
+        hasSelection_ = HasValidSelection();
         UpdateActionButtonsLayout();
     }
 
@@ -204,33 +288,67 @@ void RegionSelectorOverlay::Cancel() {
     textFormatBold_.Reset();
     textFormatSmall_.Reset();
     renderTarget_.Reset();
-    dragging_ = false;
+    draggingNew_ = false;
+    draggingHandle_ = false;
+    activeHandle_ = mortalsc::SelectionHandle::None;
+    hoveredHandle_ = mortalsc::SelectionHandle::None;
+    hoveredButton_ = 0;
+    hoveredRatio_ = -1;
     hasSelection_ = false;
+    selection_ = mortalsc::RegionRect{};
 }
 
-RECT RegionSelectorOverlay::GetNormalizedSelectionLocal() const {
-    RECT r{};
-    r.left = std::clamp<long>(std::min(dragStart_.x, dragCurrent_.x), 0, virtWidth_);
-    r.right = std::clamp<long>(std::max(dragStart_.x, dragCurrent_.x), 0, virtWidth_);
-    r.top = std::clamp<long>(std::min(dragStart_.y, dragCurrent_.y), 0, virtHeight_);
-    r.bottom = std::clamp<long>(std::max(dragStart_.y, dragCurrent_.y), 0, virtHeight_);
-    return r;
+mortalsc::RegionRect RegionSelectorOverlay::VirtualBoundsLocal() const {
+    return mortalsc::RegionRect{0, 0, std::max(0, virtWidth_), std::max(0, virtHeight_)};
+}
+
+mortalsc::RegionRect RegionSelectorOverlay::AspectBoundsLocal() const {
+    const mortalsc::RegionRect virt = VirtualBoundsLocal();
+    if (!hasSelection_) {
+        return virt;
+    }
+    // Use the union of all monitor work areas intersecting the selection so
+    // cross-monitor selections keep their size when aspect-locking or dragging.
+    // Single-monitor selections still respect that monitor's work area (taskbar excluded).
+    return mortalsc::UnionIntersectingWorkAreas(selection_, workAreasLocal_, virt);
 }
 
 bool RegionSelectorOverlay::HasValidSelection() const {
-    if (!hasSelection_) return false;
-    RECT r = GetNormalizedSelectionLocal();
-    return (r.right - r.left) >= 16 && (r.bottom - r.top) >= 16;
+    return hasSelection_ && selection_.width >= 16 && selection_.height >= 16;
+}
+
+void RegionSelectorOverlay::ApplyAspect(mortalsc::SelectionAspectRatio aspect) {
+    aspect_ = aspect;
+    if (HasValidSelection()) {
+        const mortalsc::RegionRect work = AspectBoundsLocal();
+        selection_ = mortalsc::FitSelectionToAspect(selection_, aspect_, work, 16);
+        if (selection_.width < 16 || selection_.height < 16) {
+            selection_ = mortalsc::FitSelectionToAspect(selection_, aspect_, VirtualBoundsLocal(), 16);
+        }
+        hasSelection_ = HasValidSelection();
+    }
+    UpdateActionButtonsLayout();
+    RefreshHover(cursorPos_);
+    Render();
 }
 
 void RegionSelectorOverlay::UpdateActionButtonsLayout() {
     SetRectEmpty(&btnConfirm_);
     SetRectEmpty(&btnReselect_);
     SetRectEmpty(&btnCancel_);
-    if (!HasValidSelection() || dragging_) return;
+    SetRectEmpty(&ratioBar_);
+    for (auto& r : ratioButtons_) {
+        SetRectEmpty(&r);
+    }
+    const bool busy = draggingNew_ || draggingHandle_;
+    if (!HasValidSelection() || busy) return;
 
-    const RECT sel = GetNormalizedSelectionLocal();
-    const int s = static_cast<int>(std::lround(dpiScale_));
+    const RECT sel{
+        selection_.x,
+        selection_.y,
+        selection_.x + selection_.width,
+        selection_.y + selection_.height};
+
     const int btnH = static_cast<int>(std::lround(34.0f * dpiScale_));
     const int confirmW = static_cast<int>(std::lround(96.0f * dpiScale_));
     const int reselectW = static_cast<int>(std::lround(82.0f * dpiScale_));
@@ -238,7 +356,6 @@ void RegionSelectorOverlay::UpdateActionButtonsLayout() {
     const int gap = static_cast<int>(std::lround(8.0f * dpiScale_));
     const int totalW = confirmW + reselectW + cancelW + gap * 2;
     const int margin = static_cast<int>(std::lround(12.0f * dpiScale_));
-    (void)s;
 
     int barX = (sel.left + sel.right - totalW) / 2;
     barX = std::clamp(barX, 16, std::max(16, virtWidth_ - totalW - 16));
@@ -254,18 +371,68 @@ void RegionSelectorOverlay::UpdateActionButtonsLayout() {
     btnConfirm_ = RECT{barX, barY, barX + confirmW, barY + btnH};
     btnReselect_ = RECT{btnConfirm_.right + gap, barY, btnConfirm_.right + gap + reselectW, barY + btnH};
     btnCancel_ = RECT{btnReselect_.right + gap, barY, btnReselect_.right + gap + cancelW, barY + btnH};
+
+    // Aspect-ratio capsule: preferred above the selection, otherwise inside its top edge.
+    int segPx[5]{};
+    int capsuleContentW = 0;
+    for (int i = 0; i < 5; ++i) {
+        segPx[i] = static_cast<int>(std::lround(static_cast<float>(kRatioWidthsDip[i]) * dpiScale_));
+        capsuleContentW += segPx[i];
+    }
+    const int padX = static_cast<int>(std::lround(4.0f * dpiScale_));
+    const int padY = static_cast<int>(std::lround(3.0f * dpiScale_));
+    const int capsuleW = capsuleContentW + padX * 2;
+    const int capsuleH = static_cast<int>(std::lround(30.0f * dpiScale_));
+
+    int capX = (sel.left + sel.right - capsuleW) / 2;
+    capX = std::clamp(capX, 8, std::max(8, virtWidth_ - capsuleW - 8));
+    int capY = sel.top - margin - capsuleH;
+    if (capY < 8) {
+        capY = sel.top + static_cast<int>(std::lround(8.0f * dpiScale_));
+    }
+    capY = std::clamp(capY, 8, std::max(8, virtHeight_ - capsuleH - 8));
+
+    ratioBar_ = RECT{capX, capY, capX + capsuleW, capY + capsuleH};
+    int x = capX + padX;
+    for (int i = 0; i < 5; ++i) {
+        ratioButtons_[static_cast<size_t>(i)] =
+            RECT{x, capY + padY, x + segPx[i], capY + capsuleH - padY};
+        x += segPx[i];
+    }
+}
+
+void RegionSelectorOverlay::RefreshHover(POINT pt) {
+    hoveredButton_ = 0;
+    hoveredRatio_ = -1;
+    hoveredHandle_ = mortalsc::SelectionHandle::None;
+    if (HasValidSelection() && !draggingNew_ && !draggingHandle_) {
+        if (PtInRectSimple(btnConfirm_, pt)) hoveredButton_ = 1;
+        else if (PtInRectSimple(btnReselect_, pt)) hoveredButton_ = 2;
+        else if (PtInRectSimple(btnCancel_, pt)) hoveredButton_ = 3;
+        else {
+            for (int i = 0; i < 5; ++i) {
+                if (PtInRectSimple(ratioButtons_[static_cast<size_t>(i)], pt)) {
+                    hoveredRatio_ = i;
+                    break;
+                }
+            }
+            if (hoveredRatio_ < 0) {
+                const int handleR = std::max(8, static_cast<int>(std::lround(9.0f * dpiScale_)));
+                const int edgeTol = std::max(4, static_cast<int>(std::lround(5.0f * dpiScale_)));
+                hoveredHandle_ = mortalsc::HitTestSelectionHandle(
+                    selection_, pt.x, pt.y, handleR, edgeTol);
+            }
+        }
+    }
 }
 
 void RegionSelectorOverlay::Finish(bool accepted) {
     mortalsc::RegionRect region{};
     if (accepted && HasValidSelection()) {
-        RECT sel = GetNormalizedSelectionLocal();
-        int32_t w = (sel.right - sel.left) & ~1;
-        int32_t h = (sel.bottom - sel.top) & ~1;
-        region.x = virtLeft_ + sel.left;
-        region.y = virtTop_ + sel.top;
-        region.width = std::max(2, w);
-        region.height = std::max(2, h);
+        region.x = virtLeft_ + selection_.x;
+        region.y = virtTop_ + selection_.y;
+        region.width = std::max(2, selection_.width & ~1);
+        region.height = std::max(2, selection_.height & ~1);
     } else {
         accepted = false;
     }
@@ -297,6 +464,7 @@ void RegionSelectorOverlay::Render() {
     ComPtr<ID2D1SolidColorBrush> pillBorderBrush;
     ComPtr<ID2D1SolidColorBrush> btnHoverBrush;
     ComPtr<ID2D1SolidColorBrush> guideBrush;
+    ComPtr<ID2D1SolidColorBrush> handleFillBrush;
 
     renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.04f, 0.05f, 0.07f, 0.56f), &scrimBrush);
     renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.976f, 0.451f, 0.086f, 1.0f), &accentBrush);
@@ -306,12 +474,17 @@ void RegionSelectorOverlay::Render() {
     renderTarget_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f), &pillBorderBrush);
     renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.16f, 0.19f, 0.25f, 0.95f), &btnHoverBrush);
     renderTarget_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f), &guideBrush);
+    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.97f, 0.98f, 1.0f, 1.0f), &handleFillBrush);
 
     const float W = static_cast<float>(virtWidth_);
     const float H = static_cast<float>(virtHeight_);
 
-    if (hasSelection_ || dragging_) {
-        RECT sel = GetNormalizedSelectionLocal();
+    if (HasValidSelection()) {
+        const RECT sel{
+            selection_.x,
+            selection_.y,
+            selection_.x + selection_.width,
+            selection_.y + selection_.height};
         const float L = static_cast<float>(sel.left);
         const float T = static_cast<float>(sel.top);
         const float R = static_cast<float>(sel.right);
@@ -324,37 +497,53 @@ void RegionSelectorOverlay::Render() {
         renderTarget_->FillRectangle(D2D1::RectF(R, T, W, B), scrimBrush.Get());
 
         if ((R - L) >= 4.0f && (B - T) >= 4.0f) {
-            // Subtle crisp border + corner L-brackets
             const float strokeW = 2.0f * dpiScale_;
             renderTarget_->DrawRectangle(D2D1::RectF(L, T, R, B), accentBrush.Get(), strokeW);
 
+            // Corner L-brackets
             const float corner = std::min(16.0f * dpiScale_, std::min((R - L) * 0.35f, (B - T) * 0.35f));
             const float thick = 3.5f * dpiScale_;
-            // Top-left
             renderTarget_->DrawLine(D2D1::Point2F(L, T), D2D1::Point2F(L + corner, T), whiteBrush.Get(), thick);
             renderTarget_->DrawLine(D2D1::Point2F(L, T), D2D1::Point2F(L, T + corner), whiteBrush.Get(), thick);
-            // Top-right
             renderTarget_->DrawLine(D2D1::Point2F(R - corner, T), D2D1::Point2F(R, T), whiteBrush.Get(), thick);
             renderTarget_->DrawLine(D2D1::Point2F(R, T), D2D1::Point2F(R, T + corner), whiteBrush.Get(), thick);
-            // Bottom-left
             renderTarget_->DrawLine(D2D1::Point2F(L, B), D2D1::Point2F(L + corner, B), whiteBrush.Get(), thick);
             renderTarget_->DrawLine(D2D1::Point2F(L, B - corner), D2D1::Point2F(L, B), whiteBrush.Get(), thick);
-            // Bottom-right
             renderTarget_->DrawLine(D2D1::Point2F(R - corner, B), D2D1::Point2F(R, B), whiteBrush.Get(), thick);
             renderTarget_->DrawLine(D2D1::Point2F(R, B - corner), D2D1::Point2F(R, B), whiteBrush.Get(), thick);
 
+            // 8 resize handles (4 corners + 4 edge midpoints)
+            const float hs = 10.0f * dpiScale_;
+            const float half = hs * 0.5f;
+            const float hr = 2.5f * dpiScale_;
+            auto drawHandle = [&](float cx, float cy, mortalsc::SelectionHandle which) {
+                const D2D1_RECT_F rc = D2D1::RectF(cx - half, cy - half, cx + half, cy + half);
+                const bool hot = (activeHandle_ == which) || (draggingHandle_ ? activeHandle_ == which : hoveredHandle_ == which);
+                D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, hr, hr);
+                renderTarget_->FillRoundedRectangle(rr, hot ? accentHoverBrush.Get() : handleFillBrush.Get());
+                renderTarget_->DrawRoundedRectangle(rr, accentBrush.Get(), 1.5f * dpiScale_);
+            };
+            drawHandle(L, T, mortalsc::SelectionHandle::TopLeft);
+            drawHandle(R, T, mortalsc::SelectionHandle::TopRight);
+            drawHandle(L, B, mortalsc::SelectionHandle::BottomLeft);
+            drawHandle(R, B, mortalsc::SelectionHandle::BottomRight);
+            drawHandle((L + R) * 0.5f, T, mortalsc::SelectionHandle::Top);
+            drawHandle((L + R) * 0.5f, B, mortalsc::SelectionHandle::Bottom);
+            drawHandle(L, (T + B) * 0.5f, mortalsc::SelectionHandle::Left);
+            drawHandle(R, (T + B) * 0.5f, mortalsc::SelectionHandle::Right);
+
             // Dimension badge above top-left of selection
-            const int32_t physW = (sel.right - sel.left) & ~1;
-            const int32_t physH = (sel.bottom - sel.top) & ~1;
+            const int32_t physW = selection_.width & ~1;
+            const int32_t physH = selection_.height & ~1;
             std::wostringstream dimStream;
             dimStream << physW << L" × " << physH << L" px";
             const std::wstring dimText = dimStream.str();
 
-            const float pillW = 128.0f * dpiScale_;
+            const float pillW = 136.0f * dpiScale_;
             const float pillH = 28.0f * dpiScale_;
             float pillX = std::clamp(L, 12.0f, W - pillW - 12.0f);
             float pillY = T - pillH - 10.0f * dpiScale_;
-            if (pillY < 12.0f) pillY = T + 10.0f * dpiScale_;
+            if (pillY < 12.0f) pillY = T + 10.0f * dpiScale_ + 34.0f * dpiScale_;
 
             D2D1_ROUNDED_RECT dimPill = D2D1::RoundedRect(
                 D2D1::RectF(pillX, pillY, pillX + pillW, pillY + pillH),
@@ -379,8 +568,38 @@ void RegionSelectorOverlay::Render() {
         renderTarget_->DrawLine(D2D1::Point2F(0, cy), D2D1::Point2F(W, cy), guideBrush.Get(), 1.0f);
     }
 
-    // Inline confirm/reselect/cancel buttons when selection finished
-    if (HasValidSelection() && !dragging_) {
+    const bool busy = draggingNew_ || draggingHandle_;
+    if (HasValidSelection() && !busy) {
+        // Aspect-ratio capsule (5 presets)
+        if (!RectEmpty(ratioBar_)) {
+            D2D1_ROUNDED_RECT barRr = D2D1::RoundedRect(
+                ToRectF(ratioBar_), 10.0f * dpiScale_, 10.0f * dpiScale_);
+            renderTarget_->FillRoundedRectangle(barRr, pillBgBrush.Get());
+            renderTarget_->DrawRoundedRectangle(barRr, pillBorderBrush.Get(), 1.0f);
+
+            const int activeIdx = static_cast<int>(aspect_);
+            for (int i = 0; i < 5; ++i) {
+                const RECT& seg = ratioButtons_[static_cast<size_t>(i)];
+                if (RectEmpty(seg)) continue;
+                if (i == activeIdx) {
+                    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(ToRectF(seg), 7.0f * dpiScale_, 7.0f * dpiScale_);
+                    renderTarget_->FillRoundedRectangle(rr, accentBrush.Get());
+                } else if (i == hoveredRatio_) {
+                    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(ToRectF(seg), 7.0f * dpiScale_, 7.0f * dpiScale_);
+                    renderTarget_->FillRoundedRectangle(rr, btnHoverBrush.Get());
+                }
+                if (textFormatSmall_) {
+                    renderTarget_->DrawTextW(
+                        kRatioLabels[i],
+                        static_cast<UINT32>(wcslen(kRatioLabels[i])),
+                        textFormatSmall_.Get(),
+                        ToRectF(seg),
+                        whiteBrush.Get());
+                }
+            }
+        }
+
+        // Inline confirm/reselect/cancel buttons
         const float rad = 8.0f * dpiScale_;
         auto drawButton = [&](const RECT& rc, const wchar_t* label, bool primary, bool hovered) {
             D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(ToRectF(rc), rad, rad);
@@ -410,10 +629,12 @@ void RegionSelectorOverlay::Render() {
         bannerCenterX = static_cast<float>((mi.rcMonitor.left + mi.rcMonitor.right) / 2 - virtLeft_);
         bannerTop = static_cast<float>(mi.rcMonitor.top - virtTop_) + 28.0f * dpiScale_;
     }
-    const std::wstring hint = HasValidSelection() && !dragging_
-        ? L"已选定区域 · 点击「确认区域」或按 Enter 确认 · 拖拽可重新框选 · Esc 取消"
-        : L"按住鼠标左键拖拽框选录制区域 · 按 Esc 退出";
-    const float bannerW = 470.0f * dpiScale_;
+    const std::wstring hint = (HasValidSelection() && !busy)
+        ? L"拖拽八向手柄微调 · 拖动选区平移 · 方向键 1px（Shift 10px）· 顶/底比例胶囊锁定 · Enter 确认 · Esc 取消"
+        : (draggingNew_
+            ? L"松开鼠标完成框选 · Esc 取消"
+            : L"按住鼠标左键拖拽框选录制区域 · 按 Esc 退出");
+    const float bannerW = (HasValidSelection() && !busy ? 760.0f : 470.0f) * dpiScale_;
     const float bannerH = 38.0f * dpiScale_;
     D2D1_ROUNDED_RECT bannerRect = D2D1::RoundedRect(
         D2D1::RectF(bannerCenterX - bannerW * 0.5f, bannerTop, bannerCenterX + bannerW * 0.5f, bannerTop + bannerH),
@@ -453,16 +674,52 @@ LRESULT CALLBACK RegionSelectorOverlay::WndProc(HWND hwnd, UINT msg, WPARAM wp, 
 
 LRESULT RegionSelectorOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-        case WM_KEYDOWN:
+        case WM_SETCURSOR: {
+            if (LOWORD(lp) == HTCLIENT) {
+                LPCWSTR cur = IDC_CROSS;
+                if (hoveredButton_ != 0 || hoveredRatio_ >= 0) {
+                    cur = IDC_HAND;
+                } else if (hoveredHandle_ != mortalsc::SelectionHandle::None) {
+                    cur = CursorForHandle(hoveredHandle_);
+                } else if (HasValidSelection()) {
+                    cur = IDC_SIZEALL;
+                }
+                SetCursor(LoadCursorW(nullptr, cur));
+                return TRUE;
+            }
+            break;
+        }
+
+        case WM_KEYDOWN: {
             if (wp == VK_ESCAPE) {
                 Finish(false);
                 return 0;
             }
-            if (wp == VK_RETURN && HasValidSelection()) {
+            if (wp == VK_RETURN && HasValidSelection() && !draggingNew_ && !draggingHandle_) {
                 Finish(true);
                 return 0;
             }
+            if (HasValidSelection() && !draggingNew_ && !draggingHandle_ &&
+                (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN)) {
+                const int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
+                int dx = 0;
+                int dy = 0;
+                if (wp == VK_LEFT) dx = -step;
+                else if (wp == VK_RIGHT) dx = step;
+                else if (wp == VK_UP) dy = -step;
+                else if (wp == VK_DOWN) dy = step;
+                mortalsc::RegionRect bounds = AspectBoundsLocal();
+                if (bounds.width < selection_.width || bounds.height < selection_.height) {
+                    bounds = VirtualBoundsLocal();
+                }
+                selection_ = mortalsc::NudgeSelection(selection_, dx, dy, bounds);
+                UpdateActionButtonsLayout();
+                RefreshHover(cursorPos_);
+                Render();
+                return 0;
+            }
             break;
+        }
 
         case WM_RBUTTONUP:
             Finish(false);
@@ -470,14 +727,19 @@ LRESULT RegionSelectorOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPA
 
         case WM_LBUTTONDOWN: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            if (HasValidSelection() && !dragging_) {
+            cursorPos_ = pt;
+            if (HasValidSelection() && !draggingNew_ && !draggingHandle_) {
                 if (PtInRectSimple(btnConfirm_, pt)) {
                     Finish(true);
                     return 0;
                 }
                 if (PtInRectSimple(btnReselect_, pt)) {
                     hasSelection_ = false;
+                    aspect_ = mortalsc::SelectionAspectRatio::Free;
                     hoveredButton_ = 0;
+                    hoveredRatio_ = -1;
+                    hoveredHandle_ = mortalsc::SelectionHandle::None;
+                    UpdateActionButtonsLayout();
                     Render();
                     return 0;
                 }
@@ -485,13 +747,42 @@ LRESULT RegionSelectorOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPA
                     Finish(false);
                     return 0;
                 }
+                for (int i = 0; i < 5; ++i) {
+                    if (PtInRectSimple(ratioButtons_[static_cast<size_t>(i)], pt)) {
+                        ApplyAspect(static_cast<mortalsc::SelectionAspectRatio>(i));
+                        return 0;
+                    }
+                }
+
+                const int handleR = std::max(8, static_cast<int>(std::lround(9.0f * dpiScale_)));
+                const int edgeTol = std::max(4, static_cast<int>(std::lround(5.0f * dpiScale_)));
+                const mortalsc::SelectionHandle hit =
+                    mortalsc::HitTestSelectionHandle(selection_, pt.x, pt.y, handleR, edgeTol);
+                if (hit != mortalsc::SelectionHandle::None) {
+                    SetCapture(hwnd);
+                    draggingHandle_ = true;
+                    activeHandle_ = hit;
+                    dragOrigin_ = pt;
+                    dragStartSelection_ = selection_;
+                    hoveredButton_ = 0;
+                    hoveredRatio_ = -1;
+                    Render();
+                    return 0;
+                }
             }
+
+            // Start a fresh freehand selection.
             SetCapture(hwnd);
-            dragging_ = true;
-            hasSelection_ = true;
+            draggingNew_ = true;
+            draggingHandle_ = false;
+            activeHandle_ = mortalsc::SelectionHandle::None;
+            hasSelection_ = false;
             dragStart_ = pt;
             dragCurrent_ = pt;
             hoveredButton_ = 0;
+            hoveredRatio_ = -1;
+            hoveredHandle_ = mortalsc::SelectionHandle::None;
+            UpdateActionButtonsLayout();
             Render();
             return 0;
         }
@@ -499,42 +790,97 @@ LRESULT RegionSelectorOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPA
         case WM_MOUSEMOVE: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             cursorPos_ = pt;
-            if (dragging_) {
+            if (draggingNew_) {
                 dragCurrent_ = pt;
+                const mortalsc::RegionRect raw = NormalizeRawRect(dragStart_, pt, VirtualBoundsLocal());
+                if (raw.width >= 16 && raw.height >= 16) {
+                    selection_ = mortalsc::FitSelectionToAspect(
+                        raw, aspect_, VirtualBoundsLocal(), 16);
+                    hasSelection_ = HasValidSelection();
+                } else {
+                    hasSelection_ = false;
+                }
                 Render();
                 return 0;
             }
-            int newHover = 0;
-            if (HasValidSelection()) {
-                if (PtInRectSimple(btnConfirm_, pt)) newHover = 1;
-                else if (PtInRectSimple(btnReselect_, pt)) newHover = 2;
-                else if (PtInRectSimple(btnCancel_, pt)) newHover = 3;
+            if (draggingHandle_) {
+                const int dx = pt.x - dragOrigin_.x;
+                const int dy = pt.y - dragOrigin_.y;
+                mortalsc::RegionRect bounds = AspectBoundsLocal();
+                if (bounds.width < selection_.width || bounds.height < selection_.height) {
+                    bounds = VirtualBoundsLocal();
+                }
+                if (activeHandle_ == mortalsc::SelectionHandle::Move) {
+                    selection_ = mortalsc::MoveSelection(dragStartSelection_, dx, dy, bounds);
+                } else {
+                    selection_ = mortalsc::DragSelectionHandle(
+                        dragStartSelection_, activeHandle_, dx, dy, aspect_, bounds, 16);
+                }
+                hasSelection_ = HasValidSelection();
+                Render();
+                return 0;
             }
-            if (newHover != hoveredButton_ || !hasSelection_) {
-                hoveredButton_ = newHover;
-                SetCursor(LoadCursorW(nullptr, newHover != 0 ? IDC_HAND : IDC_CROSS));
+
+            const int oldButton = hoveredButton_;
+            const int oldRatio = hoveredRatio_;
+            const auto oldHandle = hoveredHandle_;
+            RefreshHover(pt);
+            const bool changed = (oldButton != hoveredButton_) ||
+                                 (oldRatio != hoveredRatio_) ||
+                                 (oldHandle != hoveredHandle_);
+            if (changed || !hasSelection_) {
                 Render();
             }
             return 0;
         }
 
         case WM_LBUTTONUP: {
-            if (dragging_) {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            cursorPos_ = pt;
+            if (draggingNew_) {
+                draggingNew_ = false;
                 ReleaseCapture();
-                dragging_ = false;
-                dragCurrent_ = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                dragCurrent_ = pt;
+                const mortalsc::RegionRect raw = NormalizeRawRect(dragStart_, pt, VirtualBoundsLocal());
+                if (raw.width >= 16 && raw.height >= 16) {
+                    selection_ = mortalsc::FitSelectionToAspect(raw, aspect_, VirtualBoundsLocal(), 16);
+                    hasSelection_ = HasValidSelection();
+                } else {
+                    hasSelection_ = false;
+                }
+                UpdateActionButtonsLayout();
+                RefreshHover(pt);
+                Render();
+                return 0;
+            }
+            if (draggingHandle_) {
+                draggingHandle_ = false;
+                activeHandle_ = mortalsc::SelectionHandle::None;
+                ReleaseCapture();
+                UpdateActionButtonsLayout();
+                RefreshHover(pt);
+                Render();
+                return 0;
+            }
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED: {
+            if (draggingNew_ || draggingHandle_) {
+                draggingNew_ = false;
+                draggingHandle_ = false;
+                activeHandle_ = mortalsc::SelectionHandle::None;
                 if (!HasValidSelection()) {
                     hasSelection_ = false;
-                } else {
-                    UpdateActionButtonsLayout();
                 }
+                UpdateActionButtonsLayout();
                 Render();
             }
             return 0;
         }
 
         case WM_LBUTTONDBLCLK:
-            if (HasValidSelection()) {
+            if (HasValidSelection() && !draggingNew_ && !draggingHandle_) {
                 Finish(true);
                 return 0;
             }

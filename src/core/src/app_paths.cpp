@@ -41,9 +41,29 @@ std::tm GetNowLocalTm() {
     return tmVal;
 }
 
+// Optional automation/test isolation override: redirects profile-derived config,
+// logs and default videos under a temporary directory without touching the real user profile.
+std::string GetProfileRootOverrideUtf8() {
+    DWORD needed = GetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", nullptr, 0);
+    if (needed == 0) {
+        return {};
+    }
+    std::wstring buf(needed, L'\0');
+    DWORD len = GetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", buf.data(), needed);
+    if (len == 0 || len >= needed) {
+        return {};
+    }
+    buf.resize(len);
+    return PathToUtf8(PathFromUtf8(WideToUtf8(buf)));
+}
+
 } // namespace
 
 std::string GetUserProfileDirUtf8() {
+    const std::string overrideDir = GetProfileRootOverrideUtf8();
+    if (!overrideDir.empty()) {
+        return overrideDir;
+    }
     std::string dir = QueryKnownFolderUtf8(FOLDERID_Profile);
     if (!dir.empty()) {
         return dir;
@@ -72,6 +92,10 @@ std::string GetLogsDirUtf8() {
 }
 
 std::string GetDefaultVideosDirUtf8() {
+    const std::string overrideDir = GetProfileRootOverrideUtf8();
+    if (!overrideDir.empty()) {
+        return PathToUtf8(PathFromUtf8(overrideDir) / L"Videos" / L"MortalSC");
+    }
     std::string videos = QueryKnownFolderUtf8(FOLDERID_Videos);
     if (videos.empty()) {
         std::filesystem::path fallback = PathFromUtf8(GetUserProfileDirUtf8()) / L"Videos";
