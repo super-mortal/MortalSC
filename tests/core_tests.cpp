@@ -3,8 +3,11 @@
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
 #include "mortalsc/config.h"
+#include "mortalsc/desktop_guard.h"
 #include "mortalsc/device_enumerator.h"
+#include "mortalsc/feature_support.h"
 #include "mortalsc/file_uri.h"
+#include "mortalsc/prompter.h"
 #include "mortalsc/hotkeys.h"
 #include "mortalsc/logger.h"
 #include "mortalsc/markers.h"
@@ -1806,6 +1809,510 @@ void TestV040ConfigValidationAndAppConfig() {
     std::filesystem::remove_all(tempRoot, ec);
 }
 
+void TestQualityMasterTierAndGop() {
+    // Master tier: 1080p60 H.264 base 40 Mbps, HEVC scales by 0.72
+    const uint32_t masterH264 = ComputeTargetBitrateMbps(1920, 1080, 60, QualityPreset::Master, VideoCodec::H264);
+    const uint32_t masterHevc = ComputeTargetBitrateMbps(1920, 1080, 60, QualityPreset::Master, VideoCodec::Hevc);
+    EXPECT_EQ(masterH264, 40u);
+    EXPECT_EQ(masterHevc, 29u);
+    EXPECT_EQ(std::string(ToString(QualityPreset::Master)), std::string("master"));
+
+    // 4K60 master scales up (~130 Mbps) and stays under the 200 Mbps master cap
+    const uint32_t master4k = ComputeTargetBitrateMbps(3840, 2160, 60, QualityPreset::Master, VideoCodec::H264);
+    EXPECT_TRUE(master4k > 100u && master4k <= 200u);
+    // 8K master clamps to 200 Mbps
+    EXPECT_EQ(ComputeTargetBitrateMbps(7680, 4320, 60, QualityPreset::Master, VideoCodec::H264), 200u);
+    // Non-master tiers keep the legacy 80 Mbps cap
+    EXPECT_EQ(ComputeTargetBitrateMbps(7680, 4320, 60, QualityPreset::High, VideoCodec::H264), 80u);
+    // Explicit override still respected/clamped to 200
+    EXPECT_EQ(ComputeTargetBitrateMbps(1920, 1080, 60, QualityPreset::Master, VideoCodec::H264, 150), 150u);
+    EXPECT_EQ(ComputeTargetBitrateMbps(1920, 1080, 60, QualityPreset::Master, VideoCodec::H264, 250), 200u);
+    // Lower fps master scales down via existing 0.68 fps ratio
+    const uint32_t master30 = ComputeTargetBitrateMbps(1920, 1080, 30, QualityPreset::Master, VideoCodec::H264);
+    EXPECT_EQ(master30, static_cast<uint32_t>(std::llround(40.0 * 0.68)));
+
+    // GOP: master uses short 0.5s interval; others keep 2s interval
+    EXPECT_EQ(ComputeGopSize(60, QualityPreset::Master), 30u);
+    EXPECT_EQ(ComputeGopSize(30, QualityPreset::Master), 15u);
+    EXPECT_EQ(ComputeGopSize(24, QualityPreset::Master), 12u);
+    EXPECT_EQ(ComputeGopSize(1, QualityPreset::Master), 1u);
+    EXPECT_EQ(ComputeGopSize(60, QualityPreset::High), 120u);
+    EXPECT_EQ(ComputeGopSize(30, QualityPreset::Medium), 60u);
+    EXPECT_EQ(ComputeGopSize(0, QualityPreset::Master), 1u);
+}
+
+void TestProcessLoopbackCompatibilityMatrix() {
+    // Windows 10 pre-20348 lacks process loopback; 20348+ and Windows 11 are supported
+    EXPECT_TRUE(!IsProcessLoopbackBuildSupported(10, 19045));
+    EXPECT_TRUE(!IsProcessLoopbackBuildSupported(10, 20347));
+    EXPECT_TRUE(IsProcessLoopbackBuildSupported(10, 20348));
+    EXPECT_TRUE(IsProcessLoopbackBuildSupported(10, 22621));
+    EXPECT_TRUE(IsProcessLoopbackBuildSupported(11, 22000));
+    EXPECT_TRUE(!IsProcessLoopbackBuildSupported(6, 7601));
+    EXPECT_TRUE(!IsProcessLoopbackBuildSupported(7, 99999));
+
+    uint32_t major = 0;
+    uint32_t build = 0;
+    GetRuntimeOsVersion(major, build);
+    EXPECT_TRUE(major >= 10 && build > 0);
+    EXPECT_EQ(IsProcessLoopbackSupported(), IsProcessLoopbackBuildSupported(major, build));
+    EXPECT_TRUE(!DescribeProcessLoopbackSupport().empty());
+}
+
+void TestPrompterLineSplittingCursorViewportScroll() {
+    const std::string script = "  第一行  \r\n\r\n\t第二行\n  \n第三行\r第四行 \n";
+    const auto lines = SplitPrompterLines(script);
+    EXPECT_EQ(lines.size(), 4u);
+    EXPECT_EQ(lines[0], std::string("第一行"));
+    EXPECT_EQ(lines[1], std::string("第二行"));
+    EXPECT_EQ(lines[2], std::string("第三行"));
+    EXPECT_EQ(lines[3], std::string("第四行"));
+
+    EXPECT_EQ(SplitPrompterLines("").size(), 0u);
+    EXPECT_EQ(SplitPrompterLines(" \r\n\n\t ").size(), 0u);
+
+    // Cursor mapping across trimmed lines and blank lines
+    const std::string doc = "第一行\r\n\r\n  第二行  \n第三行";
+    const size_t secondPos = doc.find("第二行");
+    const size_t thirdPos = doc.find("第三行");
+    EXPECT_EQ(FindPrompterLineForCursor(doc, 0), 0);
+    EXPECT_EQ(FindPrompterLineForCursor(doc, secondPos + 3), 1);
+    EXPECT_EQ(FindPrompterLineForCursor(doc, thirdPos), 2);
+    EXPECT_EQ(FindPrompterLineForCursor(doc, doc.size()), 2);
+    // Cursor sitting on the blank intermediate line maps forward to the next non-empty line
+    EXPECT_EQ(FindPrompterLineForCursor(doc, doc.find("\r\n\r\n") + 2), 1);
+    EXPECT_EQ(FindPrompterLineForCursor("", 0), 0);
+    EXPECT_EQ(FindPrompterLineForCursor("   \n\n", 2), 0);
+
+    // Centered viewport for 3 lines with clamping at script boundaries
+    PrompterViewport vp = ComputePrompterViewport(0, 10, 3);
+    EXPECT_EQ(vp.firstLine, 0);
+    EXPECT_EQ(vp.activeRow, 0);
+    EXPECT_EQ(vp.visibleLines, 3);
+    vp = ComputePrompterViewport(1, 10, 3);
+    EXPECT_EQ(vp.firstLine, 0);
+    EXPECT_EQ(vp.activeRow, 1);
+    vp = ComputePrompterViewport(5, 10, 3);
+    EXPECT_EQ(vp.firstLine, 4);
+    EXPECT_EQ(vp.activeLine, 5);
+    EXPECT_EQ(vp.activeRow, 1);
+    vp = ComputePrompterViewport(9, 10, 3);
+    EXPECT_EQ(vp.firstLine, 7);
+    EXPECT_EQ(vp.activeRow, 2);
+    vp = ComputePrompterViewport(5, 10, 1);
+    EXPECT_EQ(vp.firstLine, 5);
+    EXPECT_EQ(vp.activeRow, 0);
+    EXPECT_EQ(vp.visibleLines, 1);
+    vp = ComputePrompterViewport(5, 10, 9);
+    EXPECT_EQ(vp.visibleLines, 3);
+    vp = ComputePrompterViewport(99, 4, 3);
+    EXPECT_EQ(vp.firstLine, 1);
+    EXPECT_EQ(vp.activeLine, 3);
+    EXPECT_EQ(vp.activeRow, 2);
+    vp = ComputePrompterViewport(-5, 10, 3);
+    EXPECT_EQ(vp.activeLine, 0);
+    vp = ComputePrompterViewport(0, 0, 3);
+    EXPECT_EQ(vp.firstLine, 0);
+    EXPECT_EQ(vp.activeRow, 0);
+
+    // Smooth auto-scroll: speed in lines/minute, clamped range, monotonic clamp at end
+    PrompterScrollState st{};
+    st = AdvancePrompterScroll(st, 30.0, 60, 100);
+    EXPECT_TRUE(std::fabs(st.offsetLines - 30.0) < 1e-6);
+    EXPECT_EQ(st.activeLine, 30);
+    st = AdvancePrompterScroll(st, -5.0, 60, 100);
+    EXPECT_TRUE(std::fabs(st.offsetLines - 30.0) < 1e-6);
+    st = AdvancePrompterScroll(st, 60.0, 5, 100); // speed clamps to 10 lines/min
+    EXPECT_TRUE(std::fabs(st.offsetLines - 40.0) < 1e-6);
+    EXPECT_EQ(st.activeLine, 40);
+    PrompterScrollState endState = AdvancePrompterScroll(PrompterScrollState{}, 600.0, 180, 12);
+    EXPECT_TRUE(std::fabs(endState.offsetLines - 11.0) < 1e-6);
+    EXPECT_EQ(endState.activeLine, 11);
+    PrompterScrollState emptyState = AdvancePrompterScroll(PrompterScrollState{}, 10.0, 60, 0);
+    EXPECT_TRUE(std::fabs(emptyState.offsetLines) < 1e-9);
+    EXPECT_EQ(emptyState.activeLine, 0);
+
+    EXPECT_TRUE(std::fabs(ComputePrompterPixelOffset(0.0, 40.0f, 3.0f)) < 1e-4f);
+    EXPECT_TRUE(std::fabs(ComputePrompterPixelOffset(1.0, 40.0f, 3.0f) + 40.0f) < 1e-4f);
+    EXPECT_TRUE(std::fabs(ComputePrompterPixelOffset(5.0, 40.0f, 3.0f) + 80.0f) < 1e-4f);
+    EXPECT_TRUE(std::fabs(ComputePrompterPixelOffset(1.0, 40.0f, 1.0f)) < 1e-4f);
+
+    PrompterSettings raw{};
+    raw.fontSize = 4.0f;
+    raw.backgroundOpacity = 2.0f;
+    raw.visibleLines = 9;
+    raw.scrollSpeed = 5;
+    raw.speechFollow = true;
+    const PrompterSettings sane = SanitizePrompterSettings(raw);
+    EXPECT_TRUE(std::fabs(sane.fontSize - 16.0f) < 1e-4f);
+    EXPECT_TRUE(std::fabs(sane.backgroundOpacity - 1.0f) < 1e-4f);
+    EXPECT_EQ(sane.visibleLines, 3);
+    EXPECT_EQ(sane.scrollSpeed, 10);
+    EXPECT_EQ(sane.speechFollow, true);
+    raw.fontSize = 99.0f;
+    raw.backgroundOpacity = 0.01f;
+    raw.visibleLines = 0;
+    raw.scrollSpeed = 999;
+    const PrompterSettings sane2 = SanitizePrompterSettings(raw);
+    EXPECT_TRUE(std::fabs(sane2.fontSize - 40.0f) < 1e-4f);
+    EXPECT_TRUE(std::fabs(sane2.backgroundOpacity - 0.25f) < 1e-4f);
+    EXPECT_EQ(sane2.visibleLines, 1);
+    EXPECT_EQ(sane2.scrollSpeed, 180);
+}
+
+void TestPrompterSpeechFollowFallback() {
+    SpeechFollowDecision d = ResolveSpeechFollow(false, true, true);
+    EXPECT_TRUE(!d.active && !d.requested && d.hint.empty());
+    d = ResolveSpeechFollow(true, true, true);
+    EXPECT_TRUE(d.active && d.requested);
+    EXPECT_EQ(d.availability, SpeechFollowAvailability::Available);
+    EXPECT_TRUE(d.hint.empty());
+
+    d = ResolveSpeechFollow(true, false, true);
+    EXPECT_TRUE(!d.active && d.requested);
+    EXPECT_EQ(d.availability, SpeechFollowAvailability::UnavailableNoRuntime);
+    EXPECT_TRUE(!d.hint.empty());
+
+    d = ResolveSpeechFollow(true, true, false);
+    EXPECT_TRUE(!d.active && d.requested);
+    EXPECT_EQ(d.availability, SpeechFollowAvailability::UnavailableNoLanguagePack);
+    EXPECT_TRUE(!d.hint.empty());
+
+    d = ResolveSpeechFollow(true, false, false);
+    EXPECT_TRUE(!d.active);
+    EXPECT_EQ(d.availability, SpeechFollowAvailability::UnavailableNoRuntime);
+}
+
+struct FakeDesktopBackend : DesktopGuardBackend {
+    bool iconsVisible = true;
+    bool taskbarAutoHide = false;
+    int iconSetCalls = 0;
+    int taskbarSetCalls = 0;
+    bool failIcons = false;
+
+    bool SetDesktopIconsVisible(bool visible) override {
+        ++iconSetCalls;
+        if (failIcons) return false;
+        iconsVisible = visible;
+        return true;
+    }
+    bool IsTaskbarAutoHideEnabled() override {
+        return taskbarAutoHide;
+    }
+    bool SetTaskbarAutoHideEnabled(bool enable) override {
+        ++taskbarSetCalls;
+        taskbarAutoHide = enable;
+        return true;
+    }
+};
+
+void TestDesktopIconGuardStateMachineAndRecovery() {
+    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path() / L"mortalsc_guard_测试";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::create_directories(tempRoot, ec);
+    const std::string markerPath = PathToUtf8(tempRoot / L"desktop_guard.json");
+
+    // Marker serialization / parsing roundtrip
+    DesktopGuardState markerState{};
+    markerState.active = true;
+    markerState.iconsHidden = true;
+    markerState.taskbarAutoHideChanged = true;
+    markerState.originalTaskbarAutoHide = false;
+    DesktopGuardState parsedState{};
+    EXPECT_TRUE(DesktopIconGuard::ParseMarkerState(DesktopIconGuard::SerializeMarkerState(markerState), parsedState));
+    EXPECT_EQ(parsedState.active, true);
+    EXPECT_EQ(parsedState.iconsHidden, true);
+    EXPECT_EQ(parsedState.taskbarAutoHideChanged, true);
+    EXPECT_EQ(parsedState.originalTaskbarAutoHide, false);
+    EXPECT_TRUE(!DesktopIconGuard::ParseMarkerState("garbage", parsedState));
+
+    // No-op activation never writes a marker or touches the shell
+    {
+        FakeDesktopBackend backend;
+        DesktopIconGuard guard(markerPath, &backend);
+        EXPECT_TRUE(guard.Activate(false, false));
+        EXPECT_TRUE(!guard.IsActive());
+        EXPECT_EQ(backend.iconSetCalls, 0);
+        EXPECT_EQ(backend.taskbarSetCalls, 0);
+        EXPECT_TRUE(!std::filesystem::exists(PathFromUtf8(markerPath)));
+    }
+
+    // Icons only: hide writes marker before mutation, restore is idempotent
+    {
+        FakeDesktopBackend backend;
+        DesktopIconGuard guard(markerPath, &backend);
+        EXPECT_TRUE(guard.Activate(true, false));
+        EXPECT_TRUE(guard.IsActive());
+        EXPECT_TRUE(guard.IconsHidden());
+        EXPECT_TRUE(!guard.TaskbarAutoHideChanged());
+        EXPECT_TRUE(!backend.iconsVisible);
+        EXPECT_EQ(backend.taskbarSetCalls, 0);
+        EXPECT_TRUE(std::filesystem::exists(PathFromUtf8(markerPath)));
+        EXPECT_TRUE(!guard.RecoverIfNeeded()); // no-op because marker exists but guard active? recovery would double-restore; startup only
+
+        guard.Restore();
+        EXPECT_TRUE(backend.iconsVisible);
+        EXPECT_TRUE(!guard.IsActive());
+        EXPECT_TRUE(!std::filesystem::exists(PathFromUtf8(markerPath)));
+        const int callsAfterRestore = backend.iconSetCalls;
+        guard.Restore();
+        EXPECT_EQ(backend.iconSetCalls, callsAfterRestore);
+        EXPECT_TRUE(!guard.RecoverIfNeeded());
+    }
+
+    // Icons + taskbar auto-hide toggle: both restored to original state
+    {
+        FakeDesktopBackend backend;
+        DesktopIconGuard guard(markerPath, &backend);
+        EXPECT_TRUE(guard.Activate(true, true));
+        EXPECT_TRUE(!backend.iconsVisible);
+        EXPECT_TRUE(backend.taskbarAutoHide);
+        EXPECT_TRUE(guard.TaskbarAutoHideChanged());
+        guard.Restore();
+        EXPECT_TRUE(backend.iconsVisible);
+        EXPECT_TRUE(!backend.taskbarAutoHide);
+        EXPECT_TRUE(!std::filesystem::exists(PathFromUtf8(markerPath)));
+    }
+
+    // Taskbar already auto-hidden by user: not changed and not toggled back on restore
+    {
+        FakeDesktopBackend backend;
+        backend.taskbarAutoHide = true;
+        DesktopIconGuard guard(markerPath, &backend);
+        EXPECT_TRUE(guard.Activate(true, true));
+        EXPECT_TRUE(!guard.TaskbarAutoHideChanged());
+        EXPECT_EQ(backend.taskbarSetCalls, 0);
+        guard.Restore();
+        EXPECT_TRUE(backend.taskbarAutoHide);
+        EXPECT_EQ(backend.taskbarSetCalls, 0);
+    }
+
+    // Crash simulation: process dies without Restore -> next launch recovers and clears marker
+    {
+        FakeDesktopBackend backend;
+        {
+            DesktopIconGuard crashed(markerPath, &backend);
+            EXPECT_TRUE(crashed.Activate(true, true));
+            EXPECT_TRUE(!backend.iconsVisible);
+            EXPECT_TRUE(backend.taskbarAutoHide);
+        }
+        EXPECT_TRUE(!backend.iconsVisible); // destructor intentionally does not restore (simulates crash)
+        EXPECT_TRUE(std::filesystem::exists(PathFromUtf8(markerPath)));
+
+        DesktopIconGuard relaunched(markerPath, &backend);
+        EXPECT_TRUE(relaunched.RecoverIfNeeded());
+        EXPECT_TRUE(backend.iconsVisible);
+        EXPECT_TRUE(!backend.taskbarAutoHide);
+        EXPECT_TRUE(!std::filesystem::exists(PathFromUtf8(markerPath)));
+        EXPECT_TRUE(!relaunched.IsActive());
+        const int iconCalls = backend.iconSetCalls;
+        const int taskbarCalls = backend.taskbarSetCalls;
+        EXPECT_TRUE(!relaunched.RecoverIfNeeded()); // idempotent
+        EXPECT_EQ(backend.iconSetCalls, iconCalls);
+        EXPECT_EQ(backend.taskbarSetCalls, taskbarCalls);
+    }
+
+    // Corrupted marker still restores icons and removes the marker without touching taskbar
+    {
+        FakeDesktopBackend backend;
+        backend.iconsVisible = false;
+        {
+            std::ofstream f(PathFromUtf8(markerPath));
+            f << "{ truncated";
+        }
+        DesktopIconGuard guard(markerPath, &backend);
+        EXPECT_TRUE(guard.RecoverIfNeeded());
+        EXPECT_TRUE(backend.iconsVisible);
+        EXPECT_EQ(backend.taskbarSetCalls, 0);
+        EXPECT_TRUE(!std::filesystem::exists(PathFromUtf8(markerPath)));
+    }
+
+    // Marker write failure prevents shell mutation (crash-safety invariant)
+    {
+        const std::filesystem::path blockingFile = tempRoot / L"blocker";
+        { std::ofstream f(blockingFile); f << "x"; }
+        const std::string badMarker = PathToUtf8(blockingFile / L"desktop_guard.json");
+        FakeDesktopBackend backend;
+        DesktopIconGuard guard(badMarker, &backend);
+        EXPECT_TRUE(!guard.Activate(true, true));
+        EXPECT_TRUE(backend.iconsVisible);
+        EXPECT_EQ(backend.iconSetCalls, 0);
+        EXPECT_EQ(backend.taskbarSetCalls, 0);
+        EXPECT_TRUE(!guard.LastError().empty());
+        std::error_code rmEc;
+        std::filesystem::remove(blockingFile, rmEc);
+    }
+
+    // Icon view unavailable: marker is dropped when no mutation actually happened
+    {
+        FakeDesktopBackend backend;
+        backend.failIcons = true;
+        DesktopIconGuard guard(markerPath, &backend);
+        EXPECT_TRUE(!guard.Activate(true, false));
+        EXPECT_TRUE(!guard.IsActive());
+        EXPECT_TRUE(!std::filesystem::exists(PathFromUtf8(markerPath)));
+    }
+
+    std::filesystem::remove_all(tempRoot, ec);
+}
+
+void TestAudioSourceConfigValidation() {
+    RecordingConfig cfg{};
+    cfg.enableSystemAudio = true;
+    cfg.audioSource = AudioSourceMode::SelectedApp;
+    cfg.audioAppPid = 0;
+    EXPECT_TRUE(!ValidateRecordingConfig(cfg).Ok());
+
+    cfg.audioAppPid = 12345;
+    EXPECT_TRUE(ValidateRecordingConfig(cfg).Ok());
+
+    // Selected-app audio while system audio is disabled is allowed and ignored at runtime
+    RecordingConfig disabledCfg{};
+    disabledCfg.enableSystemAudio = false;
+    disabledCfg.audioSource = AudioSourceMode::SelectedApp;
+    disabledCfg.audioAppPid = 0;
+    EXPECT_TRUE(ValidateRecordingConfig(disabledCfg).Ok());
+
+    // Invalid enum value rejected
+    RecordingConfig badEnum{};
+    badEnum.audioSource = static_cast<AudioSourceMode>(9);
+    EXPECT_TRUE(!ValidateRecordingConfig(badEnum).Ok());
+
+    EXPECT_EQ(std::string(ToString(AudioSourceMode::System)), std::string("system"));
+    EXPECT_EQ(std::string(ToString(AudioSourceMode::SelectedApp)), std::string("selectedApp"));
+}
+
+void TestAppConfigV05FieldsRoundtripAndClamps() {
+    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path() / L"mortalsc_cfg_v05_测试";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    const std::string cfgPath = PathToUtf8(tempRoot / L"config.json");
+
+    const AppConfig defaults = MakeDefaultAppConfig();
+    EXPECT_EQ(defaults.audioSource, AudioSourceMode::System);
+    EXPECT_EQ(defaults.audioAppPid, 0u);
+    EXPECT_TRUE(std::fabs(defaults.microphoneGain - 0.85f) < 1e-5f);
+    EXPECT_EQ(defaults.hideDesktopIcons, false);
+    EXPECT_EQ(defaults.experimentalAutoHideTaskbar, false);
+    EXPECT_TRUE(std::fabs(defaults.prompterFontSize - 28.0f) < 1e-5f);
+    EXPECT_TRUE(std::fabs(defaults.prompterOpacity - 0.86f) < 1e-5f);
+    EXPECT_EQ(defaults.prompterVisibleLines, 3);
+    EXPECT_EQ(defaults.prompterScrollSpeed, 45);
+    EXPECT_EQ(defaults.prompterSpeechFollow, false);
+    EXPECT_EQ(defaults.memoWidth, 420);
+    EXPECT_EQ(defaults.memoHeight, 260);
+    EXPECT_EQ(defaults.memoX, -1);
+    EXPECT_EQ(defaults.memoY, -1);
+
+    AppConfig cfg = defaults;
+    cfg.quality = QualityPreset::Master;
+    cfg.audioSource = AudioSourceMode::SelectedApp;
+    cfg.audioAppPid = 4321;
+    cfg.microphoneGain = 1.35f;
+    cfg.hideDesktopIcons = true;
+    cfg.experimentalAutoHideTaskbar = true;
+    cfg.prompterFontSize = 33.5f;
+    cfg.prompterOpacity = 0.63f;
+    cfg.prompterVisibleLines = 2;
+    cfg.prompterScrollSpeed = 90;
+    cfg.prompterSpeechFollow = true;
+    cfg.memoX = 120;
+    cfg.memoY = 240;
+    cfg.memoWidth = 512;
+    cfg.memoHeight = 333;
+
+    const std::string json = SerializeAppConfigToJson(cfg);
+    EXPECT_TRUE(json.find("\"quality\": \"master\"") != std::string::npos);
+    EXPECT_TRUE(json.find("\"audioSource\": \"selectedApp\"") != std::string::npos);
+    EXPECT_TRUE(json.find("\"audioAppPid\": 4321") != std::string::npos);
+    EXPECT_TRUE(json.find("\"microphoneGain\": 1.35") != std::string::npos);
+
+    EXPECT_TRUE(SaveAppConfig(cfg, cfgPath).Ok());
+    auto loadedRes = LoadAppConfig(cfgPath);
+    EXPECT_TRUE(loadedRes.Ok());
+    const AppConfig& loaded = loadedRes.value;
+    EXPECT_EQ(loaded.quality, QualityPreset::Master);
+    EXPECT_EQ(loaded.audioSource, AudioSourceMode::SelectedApp);
+    EXPECT_EQ(loaded.audioAppPid, 4321u);
+    EXPECT_TRUE(std::fabs(loaded.microphoneGain - 1.35f) < 1e-4f);
+    EXPECT_EQ(loaded.hideDesktopIcons, true);
+    EXPECT_EQ(loaded.experimentalAutoHideTaskbar, true);
+    EXPECT_TRUE(std::fabs(loaded.prompterFontSize - 33.5f) < 1e-4f);
+    EXPECT_TRUE(std::fabs(loaded.prompterOpacity - 0.63f) < 1e-4f);
+    EXPECT_EQ(loaded.prompterVisibleLines, 2);
+    EXPECT_EQ(loaded.prompterScrollSpeed, 90);
+    EXPECT_EQ(loaded.prompterSpeechFollow, true);
+    EXPECT_EQ(loaded.memoX, 120);
+    EXPECT_EQ(loaded.memoY, 240);
+    EXPECT_EQ(loaded.memoWidth, 512);
+    EXPECT_EQ(loaded.memoHeight, 333);
+
+    // Out-of-range values are clamped to supported ranges
+    const std::string extremeJson =
+        "{\"microphoneGain\": 9.5, \"prompterFontSize\": 5, \"prompterOpacity\": 0.1,"
+        " \"prompterVisibleLines\": 7, \"prompterScrollSpeed\": 5, \"memoWidth\": 10,"
+        " \"memoHeight\": 9999, \"quality\": \"master\", \"audioSource\": \"selectedApp\","
+        " \"audioAppPid\": 77}";
+    const AppConfig clamped = ParseAppConfigFromJson(extremeJson, MakeDefaultAppConfig());
+    EXPECT_TRUE(std::fabs(clamped.microphoneGain - 4.0f) < 1e-4f);
+    EXPECT_TRUE(std::fabs(clamped.prompterFontSize - 16.0f) < 1e-4f);
+    EXPECT_TRUE(std::fabs(clamped.prompterOpacity - 0.25f) < 1e-4f);
+    EXPECT_EQ(clamped.prompterVisibleLines, 3);
+    EXPECT_EQ(clamped.prompterScrollSpeed, 10);
+    EXPECT_EQ(clamped.memoWidth, 220);
+    EXPECT_EQ(clamped.memoHeight, 1200);
+    EXPECT_EQ(clamped.quality, QualityPreset::Master);
+    EXPECT_EQ(clamped.audioSource, AudioSourceMode::SelectedApp);
+    EXPECT_EQ(clamped.audioAppPid, 77u);
+
+    // Legacy v0.3 config JSON without v0.5 keys keeps backward-compatible defaults
+    const std::string legacyJson =
+        "{\"version\": 1, \"fps\": 30, \"quality\": \"high\", \"enableSystemAudio\": true,"
+        " \"enableMicrophone\": true, \"floatingBarX\": 10, \"floatingBarY\": 20}";
+    const AppConfig legacy = ParseAppConfigFromJson(legacyJson, MakeDefaultAppConfig());
+    EXPECT_EQ(legacy.fps, 30u);
+    EXPECT_EQ(legacy.quality, QualityPreset::High);
+    EXPECT_EQ(legacy.enableMicrophone, true);
+    EXPECT_EQ(legacy.audioSource, AudioSourceMode::System);
+    EXPECT_EQ(legacy.audioAppPid, 0u);
+    EXPECT_TRUE(std::fabs(legacy.microphoneGain - 0.85f) < 1e-5f);
+    EXPECT_EQ(legacy.hideDesktopIcons, false);
+    EXPECT_EQ(legacy.prompterVisibleLines, 3);
+    EXPECT_EQ(legacy.prompterScrollSpeed, 45);
+    EXPECT_EQ(legacy.memoWidth, 420);
+    EXPECT_EQ(legacy.memoHeight, 260);
+
+    // Unknown audio source value falls back cleanly
+    const AppConfig unknownSrc = ParseAppConfigFromJson("{\"audioSource\": \"bogus\"}", MakeDefaultAppConfig());
+    EXPECT_EQ(unknownSrc.audioSource, AudioSourceMode::System);
+
+    std::filesystem::remove_all(tempRoot, ec);
+}
+
+void TestLocalMemoFilesAndLocalOnlyPaths() {
+    EXPECT_TRUE(GetMemoFilePathUtf8().find("memo.txt") != std::string::npos);
+    EXPECT_TRUE(GetPrompterFilePathUtf8().find("prompter.txt") != std::string::npos);
+    EXPECT_TRUE(GetDesktopGuardMarkerPathUtf8().find("desktop_guard.json") != std::string::npos);
+    EXPECT_TRUE(GetMemoFilePathUtf8() != GetPrompterFilePathUtf8());
+
+    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path() / L"mortalsc_memo_测试";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    const std::string memoPath = PathToUtf8(tempRoot / L"sub" / L"memo.txt");
+    const std::string content = "第一条备忘：打开设置\r\n第二条：演示导出\n";
+    EXPECT_TRUE(WriteLocalTextFileUtf8(memoPath, content).Ok());
+    auto readRes = ReadLocalTextFileUtf8(memoPath);
+    EXPECT_TRUE(readRes.Ok());
+    EXPECT_EQ(readRes.value, content);
+    // Overwrite is atomic and complete
+    EXPECT_TRUE(WriteLocalTextFileUtf8(memoPath, "更新后的内容").Ok());
+    EXPECT_EQ(ReadLocalTextFileUtf8(memoPath).value, std::string("更新后的内容"));
+    // Missing file reads as empty string
+    EXPECT_EQ(ReadLocalTextFileUtf8(PathToUtf8(tempRoot / L"missing.txt")).value, std::string());
+    EXPECT_TRUE(!WriteLocalTextFileUtf8("", "x").Ok());
+    std::filesystem::remove_all(tempRoot, ec);
+}
 } // namespace
 
 int main() {
@@ -1837,6 +2344,14 @@ int main() {
     TestSpaceEstimatePureLogic();
     TestCameraTiersPureLogic();
     TestV040ConfigValidationAndAppConfig();
+    TestQualityMasterTierAndGop();
+    TestProcessLoopbackCompatibilityMatrix();
+    TestPrompterLineSplittingCursorViewportScroll();
+    TestPrompterSpeechFollowFallback();
+    TestDesktopIconGuardStateMachineAndRecovery();
+    TestAudioSourceConfigValidation();
+    TestAppConfigV05FieldsRoundtripAndClamps();
+    TestLocalMemoFilesAndLocalOnlyPaths();
 
     std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
     return (g_failed == 0) ? 0 : 1;

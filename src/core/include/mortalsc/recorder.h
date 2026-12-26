@@ -16,6 +16,8 @@ struct RecorderCallbacks {
     std::function<void(const ErrorInfo& error)> onError;
     // Called if capture target (e.g. recorded window) closes unexpectedly.
     std::function<void(const std::string& reason)> onSourceClosed;
+    // Called once when the microphone endpoint disconnects mid-recording.
+    std::function<void()> onMicDisconnected;
 };
 
 // RAII screen/window/region recording controller.

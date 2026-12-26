@@ -80,7 +80,13 @@ enum class VideoCodec {
 enum class QualityPreset {
     Low = 0,
     Medium = 1,
-    High = 2
+    High = 2,
+    Master = 3
+};
+
+enum class AudioSourceMode {
+    System = 0,
+    SelectedApp = 1
 };
 
 enum class ResolutionPreset {
@@ -225,6 +231,8 @@ struct RecordingConfig {
     // Audio settings
     bool enableSystemAudio = true;
     bool enableMicrophone = false;
+    AudioSourceMode audioSource = AudioSourceMode::System;
+    uint32_t audioAppPid = 0;              // target process ID when audioSource == SelectedApp
     std::string microphoneDeviceId;        // empty = default capture device
     std::string microphoneDeviceNameQuery; // optional substring match if ID empty
     float systemAudioGain = 1.0f;
@@ -270,6 +278,9 @@ struct RecordingStats {
     bool loopbackActive = false;
     std::string loopbackDevice;
     std::string loopbackStatus;
+    AudioSourceMode audioSource = AudioSourceMode::System;
+    uint32_t audioTargetPid = 0;
+    bool audioTargetExited = false;
     bool micActive = false;
     std::string micDevice;
     std::string micStatus;
@@ -288,6 +299,7 @@ struct RecordingStats {
     uint32_t outputHeight = 0;
     uint32_t fps = 0;
     uint32_t targetBitrateMbps = 0;
+    uint32_t gopSize = 0;
     VideoCodec activeCodec = VideoCodec::H264;
     std::string encoderName;
     bool hardwareAccelerated = false;
@@ -348,6 +360,7 @@ const char* ToString(RecorderState state) noexcept;
 const char* ToString(CaptureMode mode) noexcept;
 const char* ToString(VideoCodec codec) noexcept;
 const char* ToString(QualityPreset quality) noexcept;
+const char* ToString(AudioSourceMode source) noexcept;
 const char* ToString(ResolutionPreset preset) noexcept;
 const char* ToString(CameraPosition position) noexcept;
 const char* ToString(CameraSizePreset sizePreset) noexcept;

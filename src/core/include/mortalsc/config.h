@@ -100,6 +100,10 @@ uint32_t ComputeTargetBitrateMbps(
     uint32_t overrideMbps = 0,
     bool compactHevc = false) noexcept;
 
+// Computes keyframe interval (GOP size in frames) for the given fps and quality preset.
+// Master tier uses a short 0.5-second GOP for responsive editing; other tiers use 2 seconds.
+uint32_t ComputeGopSize(uint32_t fps, QualityPreset quality) noexcept;
+
 // Generates default timestamped file name: MortalSC_YYYYMMDD_HHMMSS.mp4
 std::string BuildDefaultRecordingFilename(const std::tm& localTime);
 

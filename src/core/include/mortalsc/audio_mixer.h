@@ -15,6 +15,8 @@ namespace mortalsc {
 struct AudioMixerConfig {
     bool enableLoopback = true;
     bool enableMic = false;
+    AudioSourceMode audioSource = AudioSourceMode::System;
+    uint32_t appProcessId = 0;      // target PID when audioSource == SelectedApp
     std::string micDeviceId;        // empty = system default capture endpoint
     std::string micDeviceNameQuery; // optional substring match when micDeviceId is empty
     float loopbackGain = 1.0f;
@@ -26,6 +28,9 @@ struct AudioMixerStats {
     std::string loopbackDevice;
     std::string loopbackFormat;
     std::string loopbackStatus;
+    bool loopbackIsProcessScoped = false;
+    uint32_t loopbackTargetPid = 0;
+    bool loopbackTargetExited = false;
     uint64_t loopbackPackets = 0;
     uint64_t loopbackFrames = 0;
     uint64_t loopbackNonSilentFrames = 0;
@@ -49,6 +54,7 @@ public:
         int64_t timestamp100ns,
         int64_t duration100ns)>;
     using WarningCallback = std::function<void(const std::string&)>;
+    using MicDisconnectedCallback = std::function<void()>;
 
     static constexpr uint32_t kOutSampleRate = 48000;
     static constexpr uint32_t kOutChannels = 2;
@@ -66,7 +72,8 @@ public:
         const RecordingTimeline* timeline,
         const AudioMixerConfig& config,
         ChunkCallback onChunk,
-        WarningCallback onWarning = nullptr);
+        WarningCallback onWarning = nullptr,
+        MicDisconnectedCallback onMicDisconnected = nullptr);
 
     void Stop();
 
@@ -89,6 +96,7 @@ private:
     AudioMixerConfig config_{};
     ChunkCallback onChunk_;
     WarningCallback onWarning_;
+    MicDisconnectedCallback onMicDisconnected_;
     std::atomic<bool> running_{false};
 
     mutable std::mutex mixMutex_;

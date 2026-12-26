@@ -6,17 +6,22 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include "mortalsc/feature_support.h"
+
 #include <windows.h>
 #include <audioclient.h>
+#include <audioclientactivationparams.h>
 #include <avrt.h>
 #include <mmdeviceapi.h>
 #include <propsys.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cwctype>
+#include <filesystem>
 #include <sstream>
 
 using Microsoft::WRL::ComPtr;
@@ -191,6 +196,132 @@ void ConvertAndResampleToStereo48k(
     }
 }
 
+std::string QueryProcessDisplayName(DWORD pid) {
+    std::string label;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h) {
+        wchar_t path[1024]{};
+        DWORD size = static_cast<DWORD>(std::size(path));
+        if (QueryFullProcessImageNameW(h, 0, path, &size) && size > 0) {
+            label = WideToUtf8(std::filesystem::path(path).filename().wstring());
+        }
+        CloseHandle(h);
+    }
+    if (label.empty()) {
+        return "Process " + std::to_string(pid);
+    }
+    return label + " (PID " + std::to_string(pid) + ")";
+}
+
+bool IsProcessStillAlive(HANDLE processHandle) {
+    if (!processHandle) {
+        return true;
+    }
+    return WaitForSingleObject(processHandle, 0) != WAIT_OBJECT_0;
+}
+
+#if defined(NTDDI_VERSION) && (NTDDI_VERSION >= NTDDI_WIN10_FE)
+// FtmBase implements IAgileObject; without an agile handler ActivateAudioInterfaceAsync
+// rejects the call synchronously with E_ILLEGAL_METHOD_CALL on an MTA capture thread.
+class ProcessLoopbackActivationHandler
+    : public Microsoft::WRL::RuntimeClass<
+          Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+          IActivateAudioInterfaceCompletionHandler,
+          Microsoft::WRL::FtmBase> {
+public:
+    ProcessLoopbackActivationHandler() {
+        event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+
+    ~ProcessLoopbackActivationHandler() {
+        if (event_) {
+            CloseHandle(event_);
+            event_ = nullptr;
+        }
+    }
+
+    STDMETHOD(ActivateCompleted)(IActivateAudioInterfaceAsyncOperation* operation) override {
+        HRESULT activateResult = E_FAIL;
+        ComPtr<IUnknown> activated;
+        if (operation) {
+            HRESULT hrActivate = E_FAIL;
+            const HRESULT hrCall = operation->GetActivateResult(&hrActivate, &activated);
+            if (SUCCEEDED(hrCall) && SUCCEEDED(hrActivate) && activated) {
+                ComPtr<IAudioClient> client;
+                if (SUCCEEDED(activated.As(&client)) && client) {
+                    client_ = std::move(client);
+                    activateResult = S_OK;
+                } else {
+                    activateResult = E_NOINTERFACE;
+                }
+            } else {
+                activateResult = FAILED(hrCall) ? hrCall : hrActivate;
+            }
+        }
+        resultHr_ = activateResult;
+        if (event_) {
+            SetEvent(event_);
+        }
+        return S_OK;
+    }
+
+    HRESULT WaitForClient(DWORD timeoutMs, ComPtr<IAudioClient>& outClient) {
+        if (!event_) {
+            return E_FAIL;
+        }
+        const DWORD waitResult = WaitForSingleObject(event_, timeoutMs);
+        if (waitResult != WAIT_OBJECT_0) {
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+        if (SUCCEEDED(resultHr_)) {
+            outClient = client_;
+        }
+        return resultHr_;
+    }
+
+private:
+    HANDLE event_ = nullptr;
+    HRESULT resultHr_ = E_FAIL;
+    ComPtr<IAudioClient> client_;
+};
+
+HRESULT ActivateProcessLoopbackClient(DWORD targetPid, ComPtr<IAudioClient>& outClient) {
+    outClient.Reset();
+    AUDIOCLIENT_ACTIVATION_PARAMS activationParams{};
+    activationParams.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    activationParams.ProcessLoopbackParams.TargetProcessId = targetPid;
+    activationParams.ProcessLoopbackParams.ProcessLoopbackMode =
+        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+
+    PROPVARIANT propParams{};
+    propParams.vt = VT_BLOB;
+    propParams.blob.cbSize = sizeof(activationParams);
+    propParams.blob.pBlobData = reinterpret_cast<BYTE*>(&activationParams);
+
+    auto handler = Microsoft::WRL::Make<ProcessLoopbackActivationHandler>();
+    if (!handler) {
+        return E_OUTOFMEMORY;
+    }
+
+    ComPtr<IActivateAudioInterfaceAsyncOperation> operation;
+    HRESULT hr = ActivateAudioInterfaceAsync(
+        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        __uuidof(IAudioClient),
+        &propParams,
+        handler.Get(),
+        &operation);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    return handler->WaitForClient(2500, outClient);
+}
+#else
+HRESULT ActivateProcessLoopbackClient(DWORD, ComPtr<IAudioClient>& outClient) {
+    outClient.Reset();
+    return E_NOTIMPL;
+}
+#endif
+
 } // namespace
 
 AudioCaptureMixer::AudioCaptureMixer()
@@ -204,7 +335,8 @@ bool AudioCaptureMixer::Start(
     const RecordingTimeline* timeline,
     const AudioMixerConfig& config,
     ChunkCallback onChunk,
-    WarningCallback onWarning)
+    WarningCallback onWarning,
+    MicDisconnectedCallback onMicDisconnected)
 {
     Stop();
     if (!timeline) {
@@ -215,6 +347,7 @@ bool AudioCaptureMixer::Start(
     config_ = config;
     onChunk_ = std::move(onChunk);
     onWarning_ = std::move(onWarning);
+    onMicDisconnected_ = std::move(onMicDisconnected);
 
     {
         std::lock_guard<std::mutex> lk(mixMutex_);
@@ -331,20 +464,10 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
     DWORD taskIdx = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
 
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    ComPtr<IMMDevice> device;
-    ComPtr<IAudioClient> client;
-    ComPtr<IAudioCaptureClient> capture;
-
-    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
-    if (SUCCEEDED(hr)) {
-        hr = OpenAudioEndpoint(
-            enumerator.Get(),
-            isLoopback,
-            config_.micDeviceId,
-            config_.micDeviceNameQuery,
-            device);
-    }
+    auto cleanupThread = [&]() {
+        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        if (comInit) CoUninitialize();
+    };
 
     auto notifyWarn = [&](const std::string& msg) {
         if (onWarning_) {
@@ -352,72 +475,187 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
         }
     };
 
-    if (FAILED(hr) || !device) {
-        std::string status = (hr == E_NOTFOUND || hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
-            ? (isLoopback ? "No system audio output device found" : "No microphone device found")
-            : ("Audio endpoint lookup failed: " + FormatHResult(hr));
+    const bool processLoopback = isLoopback && config_.audioSource == AudioSourceMode::SelectedApp;
+    const DWORD targetPid = config_.appProcessId;
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    ComPtr<IMMDevice> device;
+    ComPtr<IAudioClient> client;
+    ComPtr<IAudioCaptureClient> capture;
+    WAVEFORMATEX processFormat{};
+    WAVEFORMATEX* mixFmtAllocated = nullptr;
+    const WAVEFORMATEX* mixFmt = nullptr;
+    HANDLE targetProcess = nullptr;
+    std::string devName;
+    std::string micEndpointId;
+
+    auto failInit = [&](bool forLoopback, const std::string& status, const std::string& warnMsg, bool targetExited) {
         {
             std::lock_guard<std::mutex> lk(statsMutex_);
-            if (isLoopback) {
-                stats_.loopbackOk = false;
-                stats_.loopbackStatus = status;
-            } else {
-                stats_.micOk = false;
-                stats_.micStatus = status;
-            }
-        }
-        notifyWarn((isLoopback ? "System audio unavailable: " : "Microphone unavailable: ") + status);
-        if (initReady) initReady->store(true);
-        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
-        if (comInit) CoUninitialize();
-        return;
-    }
-
-    const std::string devName = GetDeviceFriendlyName(device.Get());
-    hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client);
-
-    WAVEFORMATEX* mixFmt = nullptr;
-    if (SUCCEEDED(hr)) {
-        hr = client->GetMixFormat(&mixFmt);
-    }
-
-    const DWORD flags = isLoopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
-    if (SUCCEEDED(hr)) {
-        hr = client->Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            flags,
-            1'000'000, // 100ms shared buffer
-            0,
-            mixFmt,
-            nullptr);
-    }
-    if (SUCCEEDED(hr)) {
-        hr = client->GetService(IID_PPV_ARGS(&capture));
-    }
-    if (SUCCEEDED(hr)) {
-        hr = client->Start();
-    }
-
-    if (FAILED(hr) || !mixFmt) {
-        std::string status = "WASAPI init failed: " + FormatHResult(hr);
-        {
-            std::lock_guard<std::mutex> lk(statsMutex_);
-            if (isLoopback) {
+            if (forLoopback) {
                 stats_.loopbackOk = false;
                 stats_.loopbackDevice = devName;
                 stats_.loopbackStatus = status;
+                stats_.loopbackIsProcessScoped = processLoopback;
+                stats_.loopbackTargetPid = processLoopback ? targetPid : 0;
+                if (targetExited) {
+                    stats_.loopbackTargetExited = true;
+                }
             } else {
                 stats_.micOk = false;
                 stats_.micDevice = devName;
                 stats_.micStatus = status;
             }
         }
-        notifyWarn((isLoopback ? "System audio init failed (" : "Microphone init failed (") + devName + "): " + status);
-        if (mixFmt) CoTaskMemFree(mixFmt);
+        if (!warnMsg.empty()) {
+            notifyWarn(warnMsg);
+        }
         if (initReady) initReady->store(true);
-        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
-        if (comInit) CoUninitialize();
-        return;
+        if (targetProcess) {
+            CloseHandle(targetProcess);
+            targetProcess = nullptr;
+        }
+        if (mixFmtAllocated) {
+            CoTaskMemFree(mixFmtAllocated);
+            mixFmtAllocated = nullptr;
+        }
+        cleanupThread();
+    };
+
+    HRESULT hr = S_OK;
+
+    if (processLoopback) {
+        if (targetPid == 0) {
+            failInit(true, "invalid target process id", "Selected-app audio unavailable: invalid target process ID.", false);
+            return;
+        }
+        if (!IsProcessLoopbackSupported()) {
+            failInit(
+                true,
+                "unsupported Windows build (requires Windows 10 build 20348 or Windows 11)",
+                "Selected-app audio unavailable: this Windows build does not support per-process loopback.",
+                false);
+            return;
+        }
+
+        devName = QueryProcessDisplayName(targetPid);
+        targetProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, targetPid);
+        if (!targetProcess) {
+            const DWORD openErr = GetLastError();
+            if (openErr == ERROR_INVALID_PARAMETER) {
+                failInit(true, "target process exited", "Selected-app audio unavailable: target process already exited.", true);
+                return;
+            }
+            // Access-denied targets can still be captured; exit detection falls back to WASAPI status.
+        } else if (!IsProcessStillAlive(targetProcess)) {
+            CloseHandle(targetProcess);
+            targetProcess = nullptr;
+            failInit(true, "target process exited", "Selected-app audio unavailable: target process already exited.", true);
+            return;
+        }
+
+        hr = ActivateProcessLoopbackClient(targetPid, client);
+        if (FAILED(hr) || !client) {
+            failInit(
+                true,
+                "WASAPI process loopback activation failed: " + FormatHResult(hr),
+                "Selected-app audio init failed (" + devName + "): " + FormatHResult(hr),
+                false);
+            return;
+        }
+
+        processFormat.wFormatTag = WAVE_FORMAT_PCM;
+        processFormat.nChannels = 2;
+        processFormat.nSamplesPerSec = kOutSampleRate;
+        processFormat.wBitsPerSample = 16;
+        processFormat.nBlockAlign = static_cast<WORD>(processFormat.nChannels * processFormat.wBitsPerSample / 8);
+        processFormat.nAvgBytesPerSec = processFormat.nSamplesPerSec * processFormat.nBlockAlign;
+        processFormat.cbSize = 0;
+        mixFmt = &processFormat;
+
+        hr = client->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            1'000'000,
+            0,
+            &processFormat,
+            nullptr);
+        if (SUCCEEDED(hr)) {
+            hr = client->GetService(IID_PPV_ARGS(&capture));
+        }
+        if (SUCCEEDED(hr)) {
+            hr = client->Start();
+        }
+        if (FAILED(hr)) {
+            failInit(
+                true,
+                "WASAPI init failed: " + FormatHResult(hr),
+                "Selected-app audio init failed (" + devName + "): WASAPI init failed: " + FormatHResult(hr),
+                false);
+            return;
+        }
+    } else {
+        hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+        if (SUCCEEDED(hr)) {
+            hr = OpenAudioEndpoint(
+                enumerator.Get(),
+                isLoopback,
+                config_.micDeviceId,
+                config_.micDeviceNameQuery,
+                device);
+        }
+
+        if (FAILED(hr) || !device) {
+            const std::string status = (hr == E_NOTFOUND || hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
+                ? (isLoopback ? "No system audio output device found" : "No microphone device found")
+                : ("Audio endpoint lookup failed: " + FormatHResult(hr));
+            failInit(isLoopback, status, (isLoopback ? "System audio unavailable: " : "Microphone unavailable: ") + status, false);
+            return;
+        }
+
+        devName = GetDeviceFriendlyName(device.Get());
+        if (!isLoopback) {
+            LPWSTR wideId = nullptr;
+            if (SUCCEEDED(device->GetId(&wideId)) && wideId) {
+                micEndpointId = WideToUtf8(wideId);
+                CoTaskMemFree(wideId);
+            }
+        }
+
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client);
+        if (SUCCEEDED(hr)) {
+            hr = client->GetMixFormat(&mixFmtAllocated);
+            if (SUCCEEDED(hr)) {
+                mixFmt = mixFmtAllocated;
+            }
+        }
+
+        const DWORD flags = isLoopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
+        if (SUCCEEDED(hr) && mixFmt) {
+            hr = client->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                flags,
+                1'000'000, // 100ms shared buffer
+                0,
+                mixFmt,
+                nullptr);
+        }
+        if (SUCCEEDED(hr)) {
+            hr = client->GetService(IID_PPV_ARGS(&capture));
+        }
+        if (SUCCEEDED(hr)) {
+            hr = client->Start();
+        }
+
+        if (FAILED(hr) || !mixFmt) {
+            const std::string status = "WASAPI init failed: " + FormatHResult(hr);
+            failInit(
+                isLoopback,
+                status,
+                (isLoopback ? "System audio init failed (" : "Microphone init failed (") + devName + "): " + status,
+                false);
+            return;
+        }
     }
 
     {
@@ -428,14 +666,19 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
             stats_.loopbackOk = true;
             stats_.loopbackDevice = devName;
             stats_.loopbackFormat = oss.str();
-            stats_.loopbackStatus = "active";
+            stats_.loopbackStatus = processLoopback ? "active (process loopback)" : "active";
+            stats_.loopbackIsProcessScoped = processLoopback;
+            stats_.loopbackTargetPid = processLoopback ? targetPid : 0;
+            stats_.loopbackTargetExited = false;
             systemActive_.store(true);
+            systemPeak_.store(0.0f);
         } else {
             stats_.micOk = true;
             stats_.micDevice = devName;
             stats_.micFormat = oss.str();
             stats_.micStatus = "active";
             micActive_.store(true);
+            micPeak_.store(0.0f);
         }
     }
 
@@ -444,13 +687,95 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
     int64_t expectedFrame = 0;
     bool hasExpected = false;
     std::vector<float> resampled;
-    const float gain = isLoopback ? config_.loopbackGain : config_.micGain;
+    const float gain = std::clamp(isLoopback ? config_.loopbackGain : config_.micGain, 0.0f, 4.0f);
+    auto lastMicDeviceCheck = std::chrono::steady_clock::now();
+
+    auto markDisconnected = [&](const std::string& status, const std::string& warnMsg, bool targetExited) {
+        if (isLoopback) {
+            {
+                std::lock_guard<std::mutex> lk(statsMutex_);
+                stats_.loopbackOk = false;
+                stats_.loopbackStatus = status;
+                if (targetExited) {
+                    stats_.loopbackTargetExited = true;
+                }
+            }
+            systemActive_.store(false);
+            systemPeak_.store(0.0f);
+            notifyWarn(warnMsg);
+        } else {
+            {
+                std::lock_guard<std::mutex> lk(statsMutex_);
+                stats_.micOk = false;
+                stats_.micStatus = status;
+            }
+            micActive_.store(false);
+            micPeak_.store(0.0f);
+            notifyWarn(warnMsg);
+            if (onMicDisconnected_) {
+                onMicDisconnected_();
+            }
+        }
+    };
 
     while (running_.load()) {
-        UINT32 pktLen = 0;
-        if (FAILED(capture->GetNextPacketSize(&pktLen))) {
+        // Per-app capture: stop cleanly when target process exits.
+        if (processLoopback && targetProcess && !IsProcessStillAlive(targetProcess)) {
+            markDisconnected(
+                "target process exited",
+                "Selected-app audio stopped: target process exited; continuing video-only capture.",
+                true);
             break;
         }
+
+        // Mic capture: poll endpoint state every ~500ms to surface unexpected disconnects.
+        if (!isLoopback && !micEndpointId.empty()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastMicDeviceCheck).count() >= 500) {
+                lastMicDeviceCheck = now;
+                DWORD devState = DEVICE_STATE_ACTIVE;
+                ComPtr<IMMDevice> checkDevice;
+                const std::wstring wideId = Utf8ToWide(micEndpointId);
+                HRESULT stateHr = enumerator
+                    ? enumerator->GetDevice(wideId.c_str(), &checkDevice)
+                    : E_FAIL;
+                if (SUCCEEDED(stateHr) && checkDevice) {
+                    stateHr = checkDevice->GetState(&devState);
+                }
+                if (FAILED(stateHr) || devState != DEVICE_STATE_ACTIVE) {
+                    markDisconnected(
+                        "microphone disconnected",
+                        "Microphone disconnected during recording; continuing without microphone audio.",
+                        false);
+                    break;
+                }
+            }
+        }
+
+        UINT32 pktLen = 0;
+        hr = capture->GetNextPacketSize(&pktLen);
+        if (FAILED(hr)) {
+            if (isLoopback) {
+                if (processLoopback && targetProcess && !IsProcessStillAlive(targetProcess)) {
+                    markDisconnected(
+                        "target process exited",
+                        "Selected-app audio stopped: target process exited; continuing video-only capture.",
+                        true);
+                } else {
+                    markDisconnected(
+                        "WASAPI loopback stopped: " + FormatHResult(hr),
+                        "System audio capture stopped: " + FormatHResult(hr),
+                        false);
+                }
+            } else {
+                markDisconnected(
+                    "microphone disconnected",
+                    "Microphone disconnected during recording; continuing without microphone audio.",
+                    false);
+            }
+            break;
+        }
+
         if (pktLen == 0) {
             // Smoothly decay peak meter when idle
             if (isLoopback) {
@@ -462,6 +787,9 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
             continue;
         }
 
+        bool captureFailed = false;
+        HRESULT captureFailHr = S_OK;
+
         while (pktLen > 0 && running_.load()) {
             BYTE* data = nullptr;
             UINT32 numFrames = 0;
@@ -470,6 +798,8 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
             UINT64 qpcPos = 0;
             hr = capture->GetBuffer(&data, &numFrames, &bufFlags, &devPos, &qpcPos);
             if (FAILED(hr)) {
+                captureFailed = true;
+                captureFailHr = hr;
                 break;
             }
 
@@ -508,21 +838,52 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
                 hasExpected = false;
             }
 
-            if (FAILED(capture->GetNextPacketSize(&pktLen))) {
+            hr = capture->GetNextPacketSize(&pktLen);
+            if (FAILED(hr)) {
+                captureFailed = true;
+                captureFailHr = hr;
                 break;
             }
         }
+
+        if (captureFailed) {
+            if (isLoopback) {
+                if (processLoopback && targetProcess && !IsProcessStillAlive(targetProcess)) {
+                    markDisconnected(
+                        "target process exited",
+                        "Selected-app audio stopped: target process exited; continuing video-only capture.",
+                        true);
+                } else {
+                    markDisconnected(
+                        "WASAPI loopback stopped: " + FormatHResult(captureFailHr),
+                        "System audio capture stopped: " + FormatHResult(captureFailHr),
+                        false);
+                }
+            } else {
+                markDisconnected(
+                    "microphone disconnected",
+                    "Microphone disconnected during recording; continuing without microphone audio.",
+                    false);
+            }
+            break;
+        }
     }
 
-    client->Stop();
-    CoTaskMemFree(mixFmt);
+    if (client) {
+        client->Stop();
+    }
+    if (mixFmtAllocated) {
+        CoTaskMemFree(mixFmtAllocated);
+    }
+    if (targetProcess) {
+        CloseHandle(targetProcess);
+    }
     if (isLoopback) {
         systemActive_.store(false);
     } else {
         micActive_.store(false);
     }
-    if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
-    if (comInit) CoUninitialize();
+    cleanupThread();
 }
 
 void AudioCaptureMixer::DrainLoop() {

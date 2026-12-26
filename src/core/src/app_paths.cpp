@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 namespace mortalsc {
 
@@ -89,6 +90,70 @@ std::string GetConfigFilePathUtf8() {
 std::string GetLogsDirUtf8() {
     std::filesystem::path p = PathFromUtf8(GetConfigDirUtf8()) / L"logs";
     return PathToUtf8(p);
+}
+
+std::string GetMemoFilePathUtf8() {
+    std::filesystem::path p = PathFromUtf8(GetConfigDirUtf8()) / L"memo.txt";
+    return PathToUtf8(p);
+}
+
+std::string GetPrompterFilePathUtf8() {
+    std::filesystem::path p = PathFromUtf8(GetConfigDirUtf8()) / L"prompter.txt";
+    return PathToUtf8(p);
+}
+
+std::string GetDesktopGuardMarkerPathUtf8() {
+    std::filesystem::path p = PathFromUtf8(GetConfigDirUtf8()) / L"desktop_guard.json";
+    return PathToUtf8(p);
+}
+
+Result<std::string> ReadLocalTextFileUtf8(const std::string& pathUtf8) {
+    if (pathUtf8.empty()) {
+        return Result<std::string>::Success(std::string());
+    }
+    std::ifstream ifs(PathFromUtf8(pathUtf8), std::ios::binary);
+    if (!ifs.is_open()) {
+        return Result<std::string>::Success(std::string());
+    }
+    std::ostringstream buffer;
+    buffer << ifs.rdbuf();
+    return Result<std::string>::Success(buffer.str());
+}
+
+ErrorInfo WriteLocalTextFileUtf8(const std::string& pathUtf8, const std::string& contentUtf8) {
+    if (pathUtf8.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "Local text file path is empty.");
+    }
+    const std::filesystem::path filePath = PathFromUtf8(pathUtf8);
+    if (filePath.has_parent_path()) {
+        ErrorInfo dirErr = EnsureDirectoryExists(PathToUtf8(filePath.parent_path()));
+        if (!dirErr.Ok()) {
+            return dirErr;
+        }
+    }
+    const std::filesystem::path tmpPath = filePath.wstring() + L".tmp";
+    {
+        std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return ErrorInfo::Make(ErrorCode::IoError, "Failed to open local text file for writing.");
+        }
+        ofs.write(contentUtf8.data(), static_cast<std::streamsize>(contentUtf8.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            return ErrorInfo::Make(ErrorCode::IoError, "Failed to write local text file.");
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmpPath, filePath, ec);
+    if (ec) {
+        std::filesystem::copy_file(tmpPath, filePath, std::filesystem::copy_options::overwrite_existing, ec);
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+        if (ec) {
+            return ErrorInfo::Make(ErrorCode::IoError, "Failed to replace local text file: " + ec.message());
+        }
+    }
+    return ErrorInfo::Success();
 }
 
 std::string GetDefaultVideosDirUtf8() {

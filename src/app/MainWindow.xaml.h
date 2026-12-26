@@ -4,12 +4,14 @@
 #include "CameraPreviewWindow.h"
 #include "CountdownOverlay.h"
 #include "FloatingRecordingBar.h"
+#include "MemoPrompterOverlay.h"
 #include "RegionSelectorOverlay.h"
 #include "TrayIconManager.h"
 
 #include "mortalsc/app_config.h"
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
+#include "mortalsc/desktop_guard.h"
 #include "mortalsc/device_enumerator.h"
 #include "mortalsc/hotkeys.h"
 #include "mortalsc/markers.h"
@@ -72,6 +74,11 @@ namespace winrt::MortalSC::implementation
         void MicAudioToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void MicDeviceCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
         void RefreshAudioButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void AudioSourceSystemBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void AudioSourceAppBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void AudioAppCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
+        void RefreshAudioAppsButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void MicGainSlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
 
         // Camera Picture-in-Picture
         void CameraToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -107,6 +114,7 @@ namespace winrt::MortalSC::implementation
         void QualLowBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void QualMedBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void QualHighBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void QualMasterBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void CodecH264Btn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void CodecHevcBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void CountdownOffBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -127,6 +135,17 @@ namespace winrt::MortalSC::implementation
         void ThemeDarkBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void ThemeLightBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void ThemeSystemBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsHideDesktopIconsToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsHideTaskbarToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OpenMemoOverlayButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsOpenMemoOverlayButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void PrompterFontSizeSlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
+        void PrompterOpacitySlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
+        void PrompterScrollSpeedSlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
+        void PrompterSpeechFollowToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void PrompterLines1Btn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void PrompterLines2Btn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void PrompterLines3Btn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
 
         // Complete View Actions
         void OpenCompletedVideoButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -159,8 +178,14 @@ namespace winrt::MortalSC::implementation
         void SyncTitleBarCaptionColors(bool darkTheme);
         void SwitchView(ActiveView view);
 
+        struct AudioAppEntry {
+            uint32_t pid = 0;
+            std::string title;
+        };
+
         void RefreshDisplays();
         void RefreshWindows();
+        void RefreshAudioApps();
         void RefreshAudioDevices();
         void RefreshCameraDevices();
         void RefreshEncoderCapabilities();
@@ -171,6 +196,12 @@ namespace winrt::MortalSC::implementation
         void UpdateRegionSummaryUi();
         void UpdateOptionButtonsVisuals();
         void UpdateCameraControlsVisuals();
+        void UpdateAudioControlsVisuals();
+        void UpdateDesktopGuardVisuals();
+        void UpdatePrompterControlsVisuals();
+        mortalsc::ui::MemoOverlayOptions BuildMemoOverlayOptions() const;
+        void ShowMemoOverlay();
+        void RestoreDesktopGuard(const char* reason);
         void UpdateHeaderStatus(mortalsc::RecorderState state, const std::wstring& customText = L"");
 
         // v0.4.0 features
@@ -272,6 +303,7 @@ namespace winrt::MortalSC::implementation
         void StartSmokeTestMode(const std::wstring& cmdLine);
         void StartSmokeRecordMode(const std::wstring& cmdLine);
         void StartSmokeLibraryMode(const std::wstring& cmdLine);
+        void StartSmokeOverlayMode(const std::wstring& cmdLine);
         void CompleteSmokeLibraryVerification();
 
         static LRESULT CALLBACK WindowSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR subclassId, DWORD_PTR refData);
@@ -284,6 +316,7 @@ namespace winrt::MortalSC::implementation
         bool m_smokeMode{ false };
         bool m_smokeRecordMode{ false };
         bool m_smokeLibraryMode{ false };
+        bool m_smokeOverlayMode{ false };
         bool m_smokeHotkeyExitCleanupLogged{ false };
         bool m_stoppingInProgress{ false };
         ActiveView m_activeView{ ActiveView::Studio };
@@ -296,6 +329,9 @@ namespace winrt::MortalSC::implementation
 
         std::vector<mortalsc::DisplayInfo> m_displays;
         std::vector<mortalsc::WindowInfo> m_windows;
+        std::vector<AudioAppEntry> m_audioApps;
+        std::string m_memoPathOverride;
+        std::string m_prompterPathOverride;
         std::vector<mortalsc::AudioDeviceInfo> m_micDevices;
         std::vector<mortalsc::CameraDeviceInfo> m_cameras;
         mortalsc::EncoderCapabilities m_encoderCaps{};
@@ -350,6 +386,8 @@ namespace winrt::MortalSC::implementation
         mortalsc::ui::CountdownOverlay m_countdownOverlay;
         mortalsc::ui::FloatingRecordingBar m_floatingBar;
         mortalsc::ui::CameraPreviewWindow m_cameraPreview;
+        mortalsc::ui::MemoPrompterOverlay m_memoOverlay;
+        mortalsc::DesktopIconGuard m_desktopGuard;
 
         // Global hotkeys (registered centrally on the main window)
         mortalsc::HotkeySettings m_hotkeys{};

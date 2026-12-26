@@ -20,7 +20,10 @@ struct AppConfig {
 
     bool enableSystemAudio = true;
     bool enableMicrophone = false;
+    AudioSourceMode audioSource = AudioSourceMode::System; // "system" or "selectedApp"
+    uint32_t audioAppPid = 0;                              // target PID for per-app audio
     std::string microphoneDeviceId;
+    float microphoneGain = 0.85f;                          // 0.0..4.0
 
     bool enableCamera = false;
     std::string cameraDeviceId;
@@ -49,6 +52,21 @@ struct AppConfig {
     std::string hotkeyPauseResume = "Ctrl+Alt+P";
     std::string hotkeyAddMarker = "Ctrl+Alt+M";
     std::string hotkeyToggleMainWindow = "Ctrl+Alt+H";
+
+    // Anti-distraction desktop mode (guard restores on all exit paths)
+    bool hideDesktopIcons = false;
+    bool experimentalAutoHideTaskbar = false;
+
+    // Memo overlay / teleprompter preferences
+    float prompterFontSize = 28.0f;   // 16..40
+    float prompterOpacity = 0.86f;    // 0.25..1.0
+    int32_t prompterVisibleLines = 3; // 1..3
+    int32_t prompterScrollSpeed = 45; // 10..180 lines/min
+    bool prompterSpeechFollow = false;
+    int32_t memoX = -1;               // -1 = auto position
+    int32_t memoY = -1;
+    int32_t memoWidth = 420;
+    int32_t memoHeight = 260;
 };
 
 // Resolves persisted hotkey strings into validated bindings, falling back to defaults per action.

@@ -17,7 +17,9 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iomanip>
@@ -63,11 +65,14 @@ void PrintUsage() {
         << "  --resolution <preset|WxH>       original | 1080p | 1440p | 4k | WxH (default: original)\n"
         << "  --codec <h264|hevc>             Video codec (default: h264)\n"
         << "  --allow-hevc-fallback           Fallback to H.264 if HEVC D3D11 HW MFT unavailable\n"
-        << "  --quality <high|medium|low>     Bitrate quality preset (default: high)\n"
+        << "  --quality <high|medium|low|master> Bitrate quality preset (default: high)\n"
         << "  --bitrate <mbps>                Optional explicit target bitrate in Mbps\n"
         << "  --system-audio <0|1>            Capture system loopback audio (default: 1)\n"
+        << "  --audio-source <system|app>     System mix or selected-app-only loopback (default: system)\n"
+        << "  --audio-app-pid <pid>           Target process ID for per-app audio (implies --audio-source app)\n"
         << "  --mic <0|1>                     Capture microphone audio (default: 0)\n"
         << "  --mic-device <query>            Optional mic device name substring or ID\n"
+        << "  --mic-gain <0.0-4.0>            Microphone input gain multiplier (default: 0.85)\n"
         << "  --camera <0|idx|device-id>      Enable camera PiP (off|none disables; 0 or ID enables)\n"
         << "  --camera-tier <tier>            Native camera tier: 720p|1080p|1440p|4k (default: 1080p)\n"
         << "  --camera-position <br|bl|tr|tl> Camera PiP corner position (default: br)\n"
@@ -94,6 +99,38 @@ bool ParseBoolFlag(const std::string& val, bool& out) {
         return true;
     }
     return false;
+}
+
+bool ParseDoubleStrict(const std::string& val, double& out) {
+    if (val.empty()) {
+        return false;
+    }
+    char* endp = nullptr;
+    const double parsed = std::strtod(val.c_str(), &endp);
+    if (!endp || endp == val.c_str() || *endp != '\0' || !std::isfinite(parsed)) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+bool ParseUInt32Strict(const std::string& val, uint32_t& out) {
+    if (val.empty()) {
+        return false;
+    }
+    for (char c : val) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    errno = 0;
+    char* endp = nullptr;
+    const unsigned long long parsed = std::strtoull(val.c_str(), &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0' || parsed > 0xFFFFFFFFULL) {
+        return false;
+    }
+    out = static_cast<uint32_t>(parsed);
+    return true;
 }
 
 int PrintDisplays() {
@@ -475,18 +512,42 @@ int wmain(int argc, wchar_t* argv[]) {
             if (val == "low") cfg.quality = QualityPreset::Low;
             else if (val == "medium") cfg.quality = QualityPreset::Medium;
             else if (val == "high") cfg.quality = QualityPreset::High;
+            else if (val == "master") cfg.quality = QualityPreset::Master;
             else {
-                std::cerr << "Invalid --quality: " << val << " (expected low|medium|high)\n";
+                std::cerr << "Invalid --quality: " << val << " (expected low|medium|high|master)\n";
                 return 1;
             }
         } else if (a == "--bitrate") {
             if (!needVal(val)) return 1;
-            cfg.bitrateMbpsOverride = static_cast<uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+            if (!ParseUInt32Strict(val, cfg.bitrateMbpsOverride)) {
+                std::cerr << "Invalid --bitrate value (expected positive integer Mbps): " << val << "\n";
+                return 1;
+            }
         } else if (a == "--system-audio") {
             if (!needVal(val) || !ParseBoolFlag(val, cfg.enableSystemAudio)) {
                 std::cerr << "Invalid --system-audio flag (expected 0|1)\n";
                 return 1;
             }
+        } else if (a == "--audio-source") {
+            if (!needVal(val)) return 1;
+            if (val == "system") {
+                cfg.audioSource = AudioSourceMode::System;
+            } else if (val == "app" || val == "selectedApp") {
+                cfg.audioSource = AudioSourceMode::SelectedApp;
+            } else {
+                std::cerr << "Invalid --audio-source: " << val << " (expected system|app)\n";
+                return 1;
+            }
+        } else if (a == "--audio-app-pid") {
+            if (!needVal(val)) return 1;
+            uint32_t pid = 0;
+            if (!ParseUInt32Strict(val, pid) || pid == 0) {
+                std::cerr << "Invalid --audio-app-pid value (expected positive process ID): " << val << "\n";
+                return 1;
+            }
+            cfg.audioAppPid = pid;
+            cfg.audioSource = AudioSourceMode::SelectedApp;
+            cfg.enableSystemAudio = true;
         } else if (a == "--mic") {
             if (!needVal(val) || !ParseBoolFlag(val, cfg.enableMicrophone)) {
                 std::cerr << "Invalid --mic flag (expected 0|1)\n";
@@ -494,6 +555,14 @@ int wmain(int argc, wchar_t* argv[]) {
             }
         } else if (a == "--mic-device") {
             if (!needVal(cfg.microphoneDeviceNameQuery)) return 1;
+        } else if (a == "--mic-gain") {
+            if (!needVal(val)) return 1;
+            double gain = 0.0;
+            if (!ParseDoubleStrict(val, gain) || gain < 0.0 || gain > 4.0) {
+                std::cerr << "Invalid --mic-gain value (expected 0.0-4.0): " << val << "\n";
+                return 1;
+            }
+            cfg.microphoneGain = static_cast<float>(gain);
         } else if (a == "--camera") {
             if (!needVal(val)) return 1;
             if (val == "off" || val == "none" || val == "false") {
@@ -597,6 +666,10 @@ int wmain(int argc, wchar_t* argv[]) {
         std::cerr << "Invalid --duration: " << durationErr.message << "\n";
         return 1;
     }
+    if (cfg.enableSystemAudio && cfg.audioSource == AudioSourceMode::SelectedApp && cfg.audioAppPid == 0) {
+        std::cerr << "Error: --audio-source app requires --audio-app-pid <pid>.\n";
+        return 1;
+    }
     ErrorInfo cfgErr = ValidateRecordingConfig(cfg);
     if (!cfgErr.Ok()) {
         std::cerr << "Invalid arguments [" << ToString(cfgErr.code) << "]: " << cfgErr.message << "\n";
@@ -634,6 +707,9 @@ int wmain(int argc, wchar_t* argv[]) {
         std::cout << "[SourceClosed] " << reason << "\n";
         sourceClosed.store(true);
     };
+    cbs.onMicDisconnected = [&]() {
+        std::cout << "[MicDisconnected] Microphone disconnected during recording.\n";
+    };
     recorder.SetCallbacks(std::move(cbs));
 
     std::cout << "=== Starting MortalSC Recording ===\n";
@@ -649,9 +725,16 @@ int wmain(int argc, wchar_t* argv[]) {
               << " | Codec=" << ToString(initStats.activeCodec)
               << " (" << initStats.encoderName << ", HW=" << (initStats.hardwareAccelerated ? "yes" : "no") << ")"
               << " | GPU[" << initStats.adapterIndex << "]=" << initStats.adapterName
-              << " | Bitrate=" << initStats.targetBitrateMbps << "Mbps\n";
-    std::cout << "Audio: System=" << (initStats.loopbackActive ? initStats.loopbackDevice : initStats.loopbackStatus)
-              << " | Mic=" << (initStats.micActive ? initStats.micDevice : initStats.micStatus) << "\n";
+              << " | Quality=" << ToString(cfg.quality)
+              << " | Bitrate=" << initStats.targetBitrateMbps << "Mbps"
+              << " | GOP=" << initStats.gopSize << "\n";
+    std::cout << "Audio: Source=" << ToString(cfg.audioSource);
+    if (cfg.audioSource == AudioSourceMode::SelectedApp) {
+        std::cout << " (PID=" << initStats.audioTargetPid << ")";
+    }
+    std::cout << " | System=" << (initStats.loopbackActive ? initStats.loopbackDevice : initStats.loopbackStatus)
+              << " | Mic=" << (initStats.micActive ? initStats.micDevice : initStats.micStatus)
+              << " | MicGain=" << std::fixed << std::setprecision(2) << cfg.microphoneGain << "\n";
     {
         const double audioMbps = (cfg.enableSystemAudio || cfg.enableMicrophone)
             ? kDefaultAacAudioBitrateMbps : 0.0;
@@ -731,8 +814,15 @@ int wmain(int argc, wchar_t* argv[]) {
     if (res.stats.activeDurationSec > 0.0) {
         std::cout << "Encoded Avg FPS:  " << (static_cast<double>(res.stats.framesEncoded) / res.stats.activeDurationSec) << "\n";
     }
+    std::cout << "Quality:          " << ToString(cfg.quality)
+              << " | GOP=" << res.stats.gopSize
+              << " | AudioSource=" << ToString(res.stats.audioSource)
+              << " | TargetPID=" << res.stats.audioTargetPid
+              << " | TargetExited=" << (res.stats.audioTargetExited ? "yes" : "no") << "\n";
     std::cout << "Audio Written:    chunks=" << res.stats.audioChunksWritten
-              << " frames=" << res.stats.audioFramesWritten << "\n";
+              << " frames=" << res.stats.audioFramesWritten
+              << " | LoopbackStatus=" << res.stats.loopbackStatus
+              << " | MicStatus=" << res.stats.micStatus << "\n";
     if (cfg.mode == CaptureMode::Camera) {
         std::cout << "Camera Only:      device=" << res.stats.cameraDevice
                   << " source=" << res.stats.cameraSourceWidth << "x" << res.stats.cameraSourceHeight
