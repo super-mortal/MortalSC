@@ -26,7 +26,7 @@ MortalSC 是一款面向 Windows 11 的原生高性能录屏工具，采用 C++2
   - 支持标准安装向导（默认 `Program Files\MortalSC`，可选目录、开始菜单与可选桌面快捷方式）、升级前仅匹配当前安装目录下的 `MortalSC.exe` 进程并先尝试优雅关闭（等待其保存并封口当前录制，超时后经用户确认才按精确 PID 强制结束，不误杀其他路径的同名进程）、静默安装仅尝试优雅关闭且失败即安全中止、卸载不删除 `%USERPROFILE%\.mortalsc` 用户配置
 - **命令行工具与自动化校验**：
   - `mortalsc-cli.exe`（无界面录制、摄像头画中画参数、设备/编码器探测、使用 `IMFSourceReader` 的原生 MP4 校验与媒体探测、原生 WIC 抽帧 PNG、以及 `--clip` 片段裁剪导出）
-  - `mortal_core_tests.exe` 核心单元测试（386 项断言）
+  - `mortal_core_tests.exe` 核心单元测试（388 项断言）
 
 ## 技术栈
 
