@@ -1,4 +1,5 @@
 #include "mortalsc/camera_capture.h"
+#include "mortalsc/camera_tiers.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -57,20 +58,29 @@ bool IsIrOrDepthSubtype(const GUID& sub) {
            sub == MFVideoFormat_D16;
 }
 
-struct ChosenFormat {
-    bool found = false;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t fpsNum = 30;
-    uint32_t fpsDen = 1;
-    ComPtr<IMFMediaType> nativeType;
+int32_t FormatPreferenceForSubtype(const GUID& sub) {
+    if (sub == MFVideoFormat_NV12) return 0;
+    if (sub == MFVideoFormat_YUY2) return 1;
+    if (sub == MFVideoFormat_RGB32) return 2;
+    if (sub == MFVideoFormat_RGB24) return 3;
+    if (sub == MFVideoFormat_I420) return 4;
+    if (sub == MFVideoFormat_IYUV) return 5;
+    if (sub == MFVideoFormat_UYVY) return 6;
+    if (sub == MFVideoFormat_MJPG) return 7;
+    if (IsPreferredColorSubtype(sub)) return 8;
+    return 50;
+}
+
+struct NativeFormatEntry {
+    CameraFormatCandidate candidate;
+    ComPtr<IMFMediaType> mediaType;
+    UINT32 fpsNum = 30;
+    UINT32 fpsDen = 1;
 };
 
-ChosenFormat SelectBestNativeCameraFormat(IMFSourceReader* reader) {
-    ChosenFormat best{};
-    double bestScore = 1e18;
-
-    for (DWORD idx = 0; idx < 128; ++idx) {
+std::vector<NativeFormatEntry> EnumerateNativeCameraFormats(IMFSourceReader* reader) {
+    std::vector<NativeFormatEntry> entries;
+    for (DWORD idx = 0; idx < 256; ++idx) {
         ComPtr<IMFMediaType> mt;
         HRESULT hr = reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, idx, &mt);
         if (hr == MF_E_NO_MORE_TYPES || FAILED(hr) || !mt) {
@@ -100,28 +110,33 @@ ChosenFormat SelectBestNativeCameraFormat(IMFSourceReader* reader) {
             continue;
         }
 
-        const double targetPixels = 1280.0 * 720.0;
-        const double pixels = static_cast<double>(w) * static_cast<double>(h);
-        const double resPenalty = std::fabs(std::log2(pixels / targetPixels)) * 100.0;
-        const double aspectPenalty = std::fabs((static_cast<double>(w) / h) - (16.0 / 9.0)) * 20.0;
-        const double fpsPenalty = std::fabs(fps - 30.0) * 3.0;
-        double formatPenalty = 0.0;
-        if (!IsPreferredColorSubtype(sub)) formatPenalty += 80.0;
-        if (sub == MFVideoFormat_MJPG) formatPenalty += 5.0;
-        if (w > 1920) formatPenalty += 120.0;
+        NativeFormatEntry entry{};
+        entry.candidate.width = w;
+        entry.candidate.height = h;
+        entry.candidate.fps = fps;
+        entry.candidate.mediaSubtype = sub.Data1;
+        entry.candidate.formatPreference = FormatPreferenceForSubtype(sub);
+        entry.mediaType = mt;
+        entry.fpsNum = fpsNum;
+        entry.fpsDen = fpsDen;
+        entries.push_back(std::move(entry));
+    }
+    return entries;
+}
 
-        const double score = resPenalty + aspectPenalty + fpsPenalty + formatPenalty;
-        if (score < bestScore) {
-            bestScore = score;
-            best.found = true;
-            best.width = w;
-            best.height = h;
-            best.fpsNum = fpsNum;
-            best.fpsDen = fpsDen;
-            best.nativeType = mt;
+const NativeFormatEntry* FindEntryForSelection(
+    const std::vector<NativeFormatEntry>& entries,
+    const CameraFormatCandidate& selected)
+{
+    for (const auto& entry : entries) {
+        if (entry.candidate.width == selected.width &&
+            entry.candidate.height == selected.height &&
+            entry.candidate.mediaSubtype == selected.mediaSubtype &&
+            std::fabs(entry.candidate.fps - selected.fps) < 0.05) {
+            return &entry;
         }
     }
-    return best;
+    return nullptr;
 }
 
 bool QueryCurrentVideoLayout(IMFSourceReader* reader, uint32_t& outW, uint32_t& outH, int32_t& outStride) {
@@ -442,6 +457,10 @@ struct CameraCapture::Impl {
 
     std::string deviceId;
     std::string deviceName;
+    std::vector<CameraResolutionTier> supportedTiers;
+    CameraResolutionTier requestedTier = CameraResolutionTier::P1080;
+    CameraResolutionTier actualTier = CameraResolutionTier::P1080;
+    bool tierFallback = false;
 
     void ReleaseComResources() {
         if (state) {
@@ -470,8 +489,36 @@ CameraCapture::~CameraCapture() {
     Stop();
 }
 
-ErrorInfo CameraCapture::Start(const std::string& requestedDeviceId) {
+ErrorInfo CameraCapture::Start(const std::string& requestedDeviceId, CameraResolutionTier tier) {
+    return StartInternal(requestedDeviceId, tier, false, nullptr);
+}
+
+ErrorInfo CameraCapture::QuerySupportedTiers(
+    const std::string& requestedDeviceId,
+    std::vector<CameraResolutionTier>& outTiers)
+{
+    outTiers.clear();
+    CameraCapture probe;
+    std::vector<CameraResolutionTier> tiers;
+    ErrorInfo err = probe.StartInternal(requestedDeviceId, CameraResolutionTier::P1080, true, &tiers);
+    if (err.Ok()) {
+        outTiers = std::move(tiers);
+    }
+    probe.Stop();
+    return err;
+}
+
+ErrorInfo CameraCapture::StartInternal(
+    const std::string& requestedDeviceId,
+    CameraResolutionTier tier,
+    bool formatsOnly,
+    std::vector<CameraResolutionTier>* outTiers)
+{
     Stop();
+    impl_->supportedTiers.clear();
+    impl_->requestedTier = tier;
+    impl_->actualTier = tier;
+    impl_->tierFallback = false;
 
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     impl_->comInitialized = SUCCEEDED(comHr);
@@ -622,19 +669,49 @@ ErrorInfo CameraCapture::Start(const std::string& requestedDeviceId) {
             hr);
     }
 
-    const ChosenFormat chosen = SelectBestNativeCameraFormat(reader.Get());
-    if (chosen.found && chosen.nativeType) {
+    const std::vector<NativeFormatEntry> entries = EnumerateNativeCameraFormats(reader.Get());
+    std::vector<CameraFormatCandidate> candidates;
+    candidates.reserve(entries.size());
+    for (const auto& entry : entries) {
+        candidates.push_back(entry.candidate);
+    }
+    impl_->supportedTiers = ListSupportedCameraTiers(candidates);
+
+    if (formatsOnly) {
+        if (outTiers) {
+            *outTiers = impl_->supportedTiers;
+        }
+        reader.Reset();
+        impl_->ReleaseComResources();
+        return ErrorInfo::Success();
+    }
+
+    const CameraFormatSelection selection =
+        SelectCameraFormatForTier(candidates, tier, 30.0);
+    const NativeFormatEntry* chosenEntry = nullptr;
+    if (selection.found) {
+        chosenEntry = FindEntryForSelection(entries, selection.format);
+        if (!chosenEntry && !entries.empty()) {
+            chosenEntry = &entries.front();
+        }
+    }
+    impl_->requestedTier = tier;
+    impl_->actualTier = selection.found ? selection.actualTier : tier;
+    impl_->tierFallback = selection.found ? selection.usedFallback : true;
+
+    if (chosenEntry && chosenEntry->mediaType) {
         reader->SetCurrentMediaType(
-            MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, chosen.nativeType.Get());
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, chosenEntry->mediaType.Get());
     }
 
     ComPtr<IMFMediaType> rgbType;
     MFCreateMediaType(&rgbType);
     rgbType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     rgbType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-    if (chosen.found) {
-        MFSetAttributeSize(rgbType.Get(), MF_MT_FRAME_SIZE, chosen.width, chosen.height);
-        MFSetAttributeRatio(rgbType.Get(), MF_MT_FRAME_RATE, chosen.fpsNum, chosen.fpsDen);
+    if (chosenEntry) {
+        MFSetAttributeSize(rgbType.Get(), MF_MT_FRAME_SIZE,
+            chosenEntry->candidate.width, chosenEntry->candidate.height);
+        MFSetAttributeRatio(rgbType.Get(), MF_MT_FRAME_RATE, chosenEntry->fpsNum, chosenEntry->fpsDen);
     }
 
     hr = reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, rgbType.Get());
@@ -666,6 +743,14 @@ ErrorInfo CameraCapture::Start(const std::string& requestedDeviceId) {
 
     impl_->deviceId = chosenId;
     impl_->deviceName = chosenName;
+    if (selection.found) {
+        impl_->actualTier = TierForResolution(w, h);
+        impl_->tierFallback = (impl_->actualTier != tier) ||
+                              !IsExactTierResolution(tier, w, h);
+    } else {
+        impl_->actualTier = TierForResolution(w, h);
+        impl_->tierFallback = true;
+    }
     impl_->state->width.store(w);
     impl_->state->height.store(h);
     impl_->state->defaultStride.store(stride);
@@ -789,6 +874,9 @@ CameraCaptureStats CameraCapture::GetStats() const {
     s.height = impl_->state->height.load();
     s.framesCaptured = impl_->state->framesCaptured.load();
     s.framesDropped = impl_->state->framesDropped.load();
+    s.requestedTier = impl_->requestedTier;
+    s.actualTier = impl_->actualTier;
+    s.tierFallback = impl_->tierFallback;
 
     if (impl_->state->startQpc100ns > 0 && s.framesCaptured > 0) {
         const double elapsedSec = static_cast<double>(NowQpc100ns() - impl_->state->startQpc100ns) / 1e7;
@@ -797,6 +885,10 @@ CameraCaptureStats CameraCapture::GetStats() const {
         }
     }
     return s;
+}
+
+std::vector<CameraResolutionTier> CameraCapture::GetSupportedTiers() const {
+    return impl_->supportedTiers;
 }
 
 } // namespace mortalsc

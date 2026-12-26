@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mortalsc/selection_geometry.h"
 #include "mortalsc/types.h"
 
 #include <windows.h>
@@ -7,12 +8,15 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <functional>
 
 namespace mortalsc::ui {
 
 // Full-virtual-desktop borderless Direct2D region selection overlay.
 // Returns selected region in physical virtual-screen coordinates.
+// Supports initial freehand drag, 8 resize handles, whole-selection move,
+// arrow-key nudging (1px / Shift+arrow 10px) and aspect-ratio capsule locking.
 class RegionSelectorOverlay {
 public:
     using CompletedCallback = std::function<void(bool accepted, mortalsc::RegionRect physicalRegion)>;
@@ -34,8 +38,12 @@ private:
     bool EnsureDirect2D();
     void Render();
     void UpdateActionButtonsLayout();
-    RECT GetNormalizedSelectionLocal() const;
+    mortalsc::RegionRect VirtualBoundsLocal() const;
+    mortalsc::RegionRect AspectBoundsLocal() const;
+    mortalsc::RegionRect GetSelectionLocal() const { return selection_; }
     bool HasValidSelection() const;
+    void ApplyAspect(mortalsc::SelectionAspectRatio aspect);
+    void RefreshHover(POINT pt);
     void Finish(bool accepted);
 
     HWND hwnd_ = nullptr;
@@ -45,16 +53,32 @@ private:
     int virtHeight_ = 0;
     float dpiScale_ = 1.0f;
 
-    bool dragging_ = false;
     bool hasSelection_ = false;
+    mortalsc::RegionRect selection_{}; // Overlay-local physical pixels
+    mortalsc::SelectionAspectRatio aspect_ = mortalsc::SelectionAspectRatio::Free;
+
+    // Initial freehand drag state
+    bool draggingNew_ = false;
     POINT dragStart_{};
     POINT dragCurrent_{};
+
+    // Resize / move drag state
+    bool draggingHandle_ = false;
+    mortalsc::SelectionHandle activeHandle_ = mortalsc::SelectionHandle::None;
+    mortalsc::SelectionHandle hoveredHandle_ = mortalsc::SelectionHandle::None;
+    POINT dragOrigin_{};
+    mortalsc::RegionRect dragStartSelection_{};
+
     POINT cursorPos_{};
 
     RECT btnConfirm_{};
     RECT btnReselect_{};
     RECT btnCancel_{};
     int hoveredButton_ = 0; // 0=none, 1=confirm, 2=reselect, 3=cancel
+
+    RECT ratioBar_{};
+    std::array<RECT, 5> ratioButtons_{};
+    int hoveredRatio_ = -1; // -1=none, 0..4 aspect presets
 
     CompletedCallback onCompleted_;
 

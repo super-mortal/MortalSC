@@ -1,8 +1,11 @@
+#include "mortalsc/camera_capture.h"
+#include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
 #include "mortalsc/config.h"
 #include "mortalsc/device_enumerator.h"
 #include "mortalsc/mp4_verifier.h"
 #include "mortalsc/recorder.h"
+#include "mortalsc/space_estimate.h"
 #include "mortalsc/types.h"
 
 #ifndef NOMINMAX
@@ -50,7 +53,7 @@ void PrintUsage() {
         << "  mortalsc-cli --clip-probe <input.mp4>\n"
         << "  mortalsc-cli --clip <input.mp4> <output.mp4> --start <sec> --end <sec>\n\n"
         << "Recording Options:\n"
-        << "  --mode <screen|window|region>   Capture source mode (default: screen)\n"
+        << "  --mode <screen|window|region|camera> Capture source mode (default: screen)\n"
         << "  --display <idx|name>            Target display index or device name\n"
         << "  --window-title <substr>         Target window title substring (UTF-8)\n"
         << "  --window-id <hwnd>              Target window HWND (hex 0x... or decimal)\n"
@@ -66,13 +69,15 @@ void PrintUsage() {
         << "  --mic <0|1>                     Capture microphone audio (default: 0)\n"
         << "  --mic-device <query>            Optional mic device name substring or ID\n"
         << "  --camera <0|idx|device-id>      Enable camera PiP (off|none disables; 0 or ID enables)\n"
+        << "  --camera-tier <tier>            Native camera tier: 720p|1080p|1440p|4k (default: 1080p)\n"
         << "  --camera-position <br|bl|tr|tl> Camera PiP corner position (default: br)\n"
         << "  --camera-size <small|medium|large> Camera PiP size preset (default: medium)\n"
         << "  --camera-mirror <0|1>           Mirror camera horizontally (default: 1)\n"
+        << "  --compact-hevc                  HEVC-only compact bitrate (space-saving; requires --codec hevc)\n"
         << "  --cursor <0|1>                  Capture mouse cursor (default: 1)\n"
         << "  --audio-offset-ms <int>         Audio sync offset in ms (default: -21)\n"
         << "  --adapter <idx>                 Override DXGI GPU adapter index (-1 = auto)\n"
-        << "  --duration <sec>                Recording duration in seconds (default: 10)\n"
+        << "  --duration <sec>                Recording duration in seconds, min 0.2 (default: 10)\n"
         << "  --pause-at <sec>                Optional pause start time for automated testing\n"
         << "  --pause-duration <sec>          Optional pause duration in seconds (default: 2)\n"
         << "  --output <path.mp4>             Output MP4 file or directory path\n"
@@ -143,7 +148,19 @@ int PrintCameras() {
     for (size_t i = 0; i < cameras.size(); ++i) {
         const auto& c = cameras[i];
         std::cout << "  [" << i << "] " << (c.isDefault ? "*DEFAULT* " : "")
-                  << c.name << " | ID=" << c.id << "\n";
+                  << c.name << " | ID=" << c.id;
+        std::vector<CameraResolutionTier> tiers;
+        ErrorInfo tierErr = CameraCapture::QuerySupportedTiers(c.id, tiers);
+        if (tierErr.Ok() && !tiers.empty()) {
+            std::cout << " | NativeTiers=";
+            for (size_t t = 0; t < tiers.size(); ++t) {
+                if (t > 0) std::cout << ",";
+                std::cout << ToString(tiers[t]);
+            }
+        } else {
+            std::cout << " | NativeTiers=(unavailable)";
+        }
+        std::cout << "\n";
     }
     return 0;
 }
@@ -393,8 +410,9 @@ int wmain(int argc, wchar_t* argv[]) {
             if (val == "screen") cfg.mode = CaptureMode::Screen;
             else if (val == "window") cfg.mode = CaptureMode::Window;
             else if (val == "region") cfg.mode = CaptureMode::Region;
+            else if (val == "camera") cfg.mode = CaptureMode::Camera;
             else {
-                std::cerr << "Invalid --mode: " << val << " (expected screen|window|region)\n";
+                std::cerr << "Invalid --mode: " << val << " (expected screen|window|region|camera)\n";
                 return 1;
             }
         } else if (a == "--display") {
@@ -485,6 +503,16 @@ int wmain(int argc, wchar_t* argv[]) {
                 cfg.enableCamera = true;
                 cfg.cameraDeviceId = (val == "default" || val == "on" || val == "true") ? "" : val;
             }
+        } else if (a == "--camera-tier") {
+            if (!needVal(val)) return 1;
+            auto tierParsed = ParseCameraResolutionTier(val);
+            if (!tierParsed.Ok()) {
+                std::cerr << "Invalid --camera-tier: " << val << " (expected 720p|1080p|1440p|4k)\n";
+                return 1;
+            }
+            cfg.cameraTier = tierParsed.value;
+        } else if (a == "--compact-hevc") {
+            cfg.compactHevc = true;
         } else if (a == "--camera-position") {
             if (!needVal(val)) return 1;
             if (val == "br" || val == "bottom-right") cfg.cameraPosition = CameraPosition::BottomRight;
@@ -522,7 +550,12 @@ int wmain(int argc, wchar_t* argv[]) {
             cfg.adapterIndexOverride = static_cast<int32_t>(std::strtol(val.c_str(), nullptr, 10));
         } else if (a == "--duration") {
             if (!needVal(val)) return 1;
-            durationSec = std::strtod(val.c_str(), nullptr);
+            char* endp = nullptr;
+            durationSec = std::strtod(val.c_str(), &endp);
+            if (!endp || *endp != '\0') {
+                std::cerr << "Invalid --duration value: " << val << "\n";
+                return 1;
+            }
         } else if (a == "--pause-at") {
             if (!needVal(val)) return 1;
             pauseAtSec = std::strtod(val.c_str(), nullptr);
@@ -558,9 +591,30 @@ int wmain(int argc, wchar_t* argv[]) {
         return 0;
     }
 
-    if (durationSec <= 0.0) {
-        std::cerr << "Duration must be > 0 seconds.\n";
+    // Validate arguments before touching hardware/Media Foundation.
+    ErrorInfo durationErr = ValidateRecordDuration(durationSec);
+    if (!durationErr.Ok()) {
+        std::cerr << "Invalid --duration: " << durationErr.message << "\n";
         return 1;
+    }
+    ErrorInfo cfgErr = ValidateRecordingConfig(cfg);
+    if (!cfgErr.Ok()) {
+        std::cerr << "Invalid arguments [" << ToString(cfgErr.code) << "]: " << cfgErr.message << "\n";
+        return 1;
+    }
+    if (cfg.compactHevc && cfg.codec != VideoCodec::Hevc) {
+        std::cerr << "Invalid arguments: --compact-hevc requires --codec hevc.\n";
+        return 1;
+    }
+
+    // Reject duplicate output paths instead of silently overwriting an existing clip.
+    {
+        const std::string resolvedOut = ResolveOutputFilePath(cfg.outputPath, "");
+        ErrorInfo pathErr = ValidateOutputPathAvailable(resolvedOut, false);
+        if (!pathErr.Ok()) {
+            std::cerr << "Invalid --output: " << pathErr.message << "\n";
+            return 1;
+        }
     }
 
     ScreenRecorder recorder;
@@ -598,8 +652,28 @@ int wmain(int argc, wchar_t* argv[]) {
               << " | Bitrate=" << initStats.targetBitrateMbps << "Mbps\n";
     std::cout << "Audio: System=" << (initStats.loopbackActive ? initStats.loopbackDevice : initStats.loopbackStatus)
               << " | Mic=" << (initStats.micActive ? initStats.micDevice : initStats.micStatus) << "\n";
-    if (cfg.enableCamera) {
+    {
+        const double audioMbps = (cfg.enableSystemAudio || cfg.enableMicrophone)
+            ? kDefaultAacAudioBitrateMbps : 0.0;
+        const bool compactApplied = cfg.compactHevc && initStats.activeCodec == VideoCodec::Hevc;
+        const SpaceEstimate est = EstimateRecordingSpace(
+            initStats.outputWidth, initStats.outputHeight, initStats.fps,
+            cfg.quality, initStats.activeCodec, compactApplied,
+            cfg.bitrateMbpsOverride, audioMbps);
+        std::cout << "Space Estimate: " << FormatSpaceEstimateText(est)
+                  << " (video=" << est.videoBitrateMbps << " Mbps, audio="
+                  << std::fixed << std::setprecision(2) << est.audioBitrateMbps
+                  << " Mbps, compactHevc=" << (compactApplied ? "on" : "off") << ")\n";
+    }
+    if (cfg.mode == CaptureMode::Camera) {
+        std::cout << "Camera Only: " << (initStats.cameraDevice.empty() ? "(default)" : initStats.cameraDevice)
+                  << " | source=" << initStats.cameraSourceWidth << "x" << initStats.cameraSourceHeight
+                  << " | requestedTier=" << ToString(cfg.cameraTier)
+                  << " | actualTier=" << ToString(initStats.cameraTier)
+                  << " | mirror=" << (cfg.cameraMirror ? "on" : "off") << "\n";
+    } else if (cfg.enableCamera) {
         std::cout << "Camera PiP: " << (initStats.cameraDevice.empty() ? "(default)" : initStats.cameraDevice)
+                  << " | tier=" << ToString(initStats.cameraTier)
                   << " | pos=" << ToString(cfg.cameraPosition)
                   << " size=" << ToString(cfg.cameraSize)
                   << " mirror=" << (cfg.cameraMirror ? "on" : "off") << "\n";
@@ -659,8 +733,16 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     std::cout << "Audio Written:    chunks=" << res.stats.audioChunksWritten
               << " frames=" << res.stats.audioFramesWritten << "\n";
-    if (cfg.enableCamera) {
+    if (cfg.mode == CaptureMode::Camera) {
+        std::cout << "Camera Only:      device=" << res.stats.cameraDevice
+                  << " source=" << res.stats.cameraSourceWidth << "x" << res.stats.cameraSourceHeight
+                  << " tier=" << ToString(res.stats.cameraTier)
+                  << " captured=" << res.stats.cameraFramesCaptured
+                  << " dropped=" << res.stats.cameraFramesDropped
+                  << " fps=" << res.stats.cameraFps << "\n";
+    } else if (cfg.enableCamera) {
         std::cout << "Camera PiP:       device=" << res.stats.cameraDevice
+                  << " tier=" << ToString(res.stats.cameraTier)
                   << " captured=" << res.stats.cameraFramesCaptured
                   << " dropped=" << res.stats.cameraFramesDropped
                   << " fps=" << res.stats.cameraFps << "\n";

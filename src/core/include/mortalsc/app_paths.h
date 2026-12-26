@@ -9,6 +9,7 @@ namespace mortalsc {
 
 // Returns the current user's profile directory (%USERPROFILE%) in UTF-8.
 // Uses Windows Known Folder API (FOLDERID_Profile) so Unicode/Chinese usernames work reliably.
+// If MORTALSC_PROFILE_ROOT is set, that directory is used as the profile root for test isolation.
 std::string GetUserProfileDirUtf8();
 
 // Returns the MortalSC configuration directory: <UserProfile>\.mortalsc
@@ -21,7 +22,8 @@ std::string GetConfigFilePathUtf8();
 std::string GetLogsDirUtf8();
 
 // Returns the default recording/export directory: <KnownFolder Videos>\MortalSC
-// Supports redirected Videos libraries and localized/Unicode display names.
+// Supports redirected Videos libraries and localized/Unicode display names; when
+// MORTALSC_PROFILE_ROOT is set, uses <profile root>\Videos\MortalSC for isolation.
 std::string GetDefaultVideosDirUtf8();
 
 // Creates the directory (including parent directories) if it does not already exist.

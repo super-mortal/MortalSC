@@ -1,12 +1,16 @@
 #include "mortalsc/app_config.h"
 #include "mortalsc/app_paths.h"
+#include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
 #include "mortalsc/config.h"
 #include "mortalsc/device_enumerator.h"
 #include "mortalsc/file_uri.h"
+#include "mortalsc/hotkeys.h"
 #include "mortalsc/logger.h"
 #include "mortalsc/markers.h"
 #include "mortalsc/recording_library.h"
+#include "mortalsc/selection_geometry.h"
+#include "mortalsc/space_estimate.h"
 #include "mortalsc/state_machine.h"
 #include "mortalsc/timeline.h"
 #include "mortalsc/types.h"
@@ -1111,6 +1115,608 @@ void TestClipStreamingResamplerContinuity() {
     EXPECT_TRUE(floatResampler.Process(nullptr, 32).empty());
 }
 
+void TestHotkeysPureLogic() {
+    const HotkeySettings defaults = DefaultHotkeySettings();
+    EXPECT_EQ(SerializeHotkey(defaults[HotkeyAction::StartStopRecording]), std::string("Ctrl+Alt+R"));
+    EXPECT_EQ(SerializeHotkey(defaults[HotkeyAction::PauseResume]), std::string("Ctrl+Alt+P"));
+    EXPECT_EQ(SerializeHotkey(defaults[HotkeyAction::AddMarker]), std::string("Ctrl+Alt+M"));
+    EXPECT_EQ(SerializeHotkey(defaults[HotkeyAction::ToggleMainWindow]), std::string("Ctrl+Alt+H"));
+    EXPECT_TRUE(FindHotkeyConflicts(defaults).empty());
+
+    // Parse is case-insensitive for modifiers and canonicalizes order.
+    auto parsed = ParseHotkey(" alt + ctrl + r ");
+    EXPECT_TRUE(parsed.Ok());
+    EXPECT_EQ(parsed.value.NormalizedModifiers(), kHotkeyModControl | kHotkeyModAlt);
+    EXPECT_EQ(parsed.value.virtualKey, static_cast<uint32_t>('R'));
+    EXPECT_EQ(SerializeHotkey(parsed.value), std::string("Ctrl+Alt+R"));
+    EXPECT_TRUE((parsed.value.EffectiveModifiers() & kHotkeyModNoRepeat) != 0);
+
+    auto f9 = ParseHotkey("Ctrl+Shift+F9");
+    EXPECT_TRUE(f9.Ok());
+    EXPECT_EQ(f9.value.virtualKey, 0x78u);
+    EXPECT_EQ(SerializeHotkey(f9.value), std::string("Ctrl+Shift+F9"));
+
+    auto space = ParseHotkey("Alt+Space");
+    EXPECT_TRUE(space.Ok());
+    EXPECT_EQ(space.value.virtualKey, 0x20u);
+    EXPECT_EQ(SerializeHotkey(space.value), std::string("Alt+Space"));
+
+    auto multiMod = ParseHotkey("Win+Shift+1");
+    EXPECT_TRUE(multiMod.Ok());
+    EXPECT_EQ(SerializeHotkey(multiMod.value), std::string("Shift+Win+1"));
+
+    // Function keys are valid without modifiers.
+    auto fnOnly = ParseHotkey("f12");
+    EXPECT_TRUE(fnOnly.Ok());
+    EXPECT_EQ(fnOnly.value.virtualKey, 0x7Bu);
+    EXPECT_EQ(SerializeHotkey(fnOnly.value), std::string("F12"));
+    EXPECT_EQ(HotkeyKeyName(0x7Bu), std::string("F12"));
+    EXPECT_EQ(HotkeyKeyName(0x20u), std::string("Space"));
+    EXPECT_TRUE(HotkeyKeyName(0xFFu).empty());
+
+    // Reject malformed or unsafe shortcuts.
+    EXPECT_EQ(ParseHotkey("").error.code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ParseHotkey("Ctrl+Shift").error.code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ParseHotkey("Ctrl+Ctrl+A").error.code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ParseHotkey("Ctrl+A+B").error.code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ParseHotkey("A").error.code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ParseHotkey("Ctrl+NotAKey").error.code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ParseHotkey("Ctrl++A").error.code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ParseHotkey("F25").error.code, ErrorCode::InvalidArgument);
+
+    // IsValid rejects modifiers-only keys and unknown extra modifier bits.
+    HotkeyBinding bareModifier{kHotkeyModControl, 0x11};
+    EXPECT_TRUE(!bareModifier.IsValid());
+    EXPECT_TRUE(SerializeHotkey(bareModifier).empty());
+    HotkeyBinding badBits{0x0100 | kHotkeyModControl, 'R'};
+    EXPECT_TRUE(!badBits.IsValid());
+    HotkeyBinding noRepeat{kHotkeyModControl | kHotkeyModAlt | kHotkeyModNoRepeat, 'R'};
+    EXPECT_TRUE(noRepeat.IsValid());
+    EXPECT_TRUE(noRepeat == defaults[HotkeyAction::StartStopRecording]);
+
+    // Conflict detection across actions.
+    HotkeySettings conflicting = defaults;
+    conflicting[HotkeyAction::PauseResume] = conflicting[HotkeyAction::StartStopRecording];
+    const auto pairs = FindHotkeyConflicts(conflicting);
+    EXPECT_EQ(pairs.size(), 1u);
+    EXPECT_EQ(static_cast<int>(pairs[0].first), static_cast<int>(HotkeyAction::StartStopRecording));
+    EXPECT_EQ(static_cast<int>(pairs[0].second), static_cast<int>(HotkeyAction::PauseResume));
+    HotkeyAction other = HotkeyAction::AddMarker;
+    EXPECT_TRUE(FindConflictForAction(conflicting, HotkeyAction::PauseResume, other));
+    EXPECT_EQ(static_cast<int>(other), static_cast<int>(HotkeyAction::StartStopRecording));
+    EXPECT_TRUE(!FindConflictForAction(defaults, HotkeyAction::AddMarker, other));
+
+    HotkeySettings invalidOne = defaults;
+    invalidOne[HotkeyAction::AddMarker] = HotkeyBinding{kHotkeyModAlt, 0};
+    EXPECT_TRUE(FindHotkeyConflicts(invalidOne).empty());
+    EXPECT_TRUE(!FindConflictForAction(invalidOne, HotkeyAction::AddMarker, other));
+}
+
+void TestSelectionGeometryPureLogic() {
+    const RegionRect bounds{0, 0, 1920, 1080};
+    const RegionRect base{100, 100, 400, 300};
+
+    // Aspect fitting preserves center and yields exact integer ratios with even dimensions.
+    const RegionRect fit169 = FitSelectionToAspect(RegionRect{100, 100, 500, 700}, SelectionAspectRatio::Ratio16x9, bounds);
+    EXPECT_EQ(fit169.width, 480);
+    EXPECT_EQ(fit169.height, 270);
+    EXPECT_EQ(fit169.x, 110);
+    EXPECT_EQ(fit169.y, 315);
+    EXPECT_TRUE(fit169.width * 9 == fit169.height * 16);
+    EXPECT_TRUE((fit169.width % 2) == 0 && (fit169.height % 2) == 0);
+
+    const RegionRect fit916 = FitSelectionToAspect(RegionRect{100, 100, 500, 700}, SelectionAspectRatio::Ratio9x16, bounds);
+    EXPECT_EQ(fit916.width, 378);
+    EXPECT_EQ(fit916.height, 672);
+    EXPECT_EQ(fit916.x, 161);
+    EXPECT_EQ(fit916.y, 114);
+    EXPECT_TRUE(fit916.width * 16 == fit916.height * 9);
+    EXPECT_TRUE(fit916.x >= 0 && fit916.y >= 0 && fit916.x + fit916.width <= 1920 && fit916.y + fit916.height <= 1080);
+
+    const RegionRect fit43 = FitSelectionToAspect(RegionRect{200, 200, 800, 600}, SelectionAspectRatio::Ratio4x3, bounds);
+    EXPECT_EQ(fit43.width, 800);
+    EXPECT_EQ(fit43.height, 600);
+    EXPECT_TRUE(fit43.width * 3 == fit43.height * 4);
+
+    const RegionRect fit11 = FitSelectionToAspect(RegionRect{10, 10, 101, 99}, SelectionAspectRatio::Ratio1x1, bounds);
+    EXPECT_EQ(fit11.width, 98);
+    EXPECT_EQ(fit11.height, 98);
+    EXPECT_EQ(fit11.width, fit11.height);
+    EXPECT_EQ(fit11.x, 11);
+    EXPECT_EQ(fit11.y, 10);
+
+    const RegionRect fitClamped = FitSelectionToAspect(RegionRect{1800, 1000, 400, 300}, SelectionAspectRatio::Ratio16x9, bounds);
+    EXPECT_TRUE(fitClamped.x >= bounds.x && fitClamped.y >= bounds.y);
+    EXPECT_TRUE(fitClamped.x + fitClamped.width <= bounds.x + bounds.width);
+    EXPECT_TRUE(fitClamped.y + fitClamped.height <= bounds.y + bounds.height);
+    EXPECT_TRUE(fitClamped.width * 9 == fitClamped.height * 16);
+
+    const RegionRect fitFree = FitSelectionToAspect(RegionRect{11, 13, 501, 301}, SelectionAspectRatio::Free, bounds);
+    EXPECT_EQ(fitFree.x, 11);
+    EXPECT_EQ(fitFree.y, 13);
+    EXPECT_EQ(fitFree.width, 500);
+    EXPECT_EQ(fitFree.height, 300);
+    EXPECT_TRUE((fitFree.width % 2) == 0 && (fitFree.height % 2) == 0);
+
+    // Whole-selection move and keyboard nudge clamp without resizing.
+    const RegionRect moved = MoveSelection(base, 5000, -5000, bounds);
+    EXPECT_EQ(moved.x, 1520);
+    EXPECT_EQ(moved.y, 0);
+    EXPECT_EQ(moved.width, 400);
+    EXPECT_EQ(moved.height, 300);
+
+    const RegionRect movedLeft = MoveSelection(base, -5000, 5000, bounds);
+    EXPECT_EQ(movedLeft.x, 0);
+    EXPECT_EQ(movedLeft.y, 780);
+    EXPECT_EQ(movedLeft.width, 400);
+
+    const RegionRect nudged1 = NudgeSelection(base, 1, -1, bounds);
+    EXPECT_EQ(nudged1.x, 101);
+    EXPECT_EQ(nudged1.y, 99);
+    EXPECT_EQ(nudged1.width, 400);
+
+    const RegionRect nudged10 = NudgeSelection(base, 10, 0, bounds);
+    EXPECT_EQ(nudged10.x, 110);
+    EXPECT_EQ(nudged10.y, 100);
+    const RegionRect nudged10Back = NudgeSelection(nudged10, -10, 0, bounds);
+    EXPECT_EQ(nudged10Back.x, base.x);
+
+    // Free resize handles: right edge grows width with even alignment, left edge keeps right fixed.
+    const RegionRect dragRight = DragSelectionHandle(base, SelectionHandle::Right, 123, 0, SelectionAspectRatio::Free, bounds);
+    EXPECT_EQ(dragRight.x, 100);
+    EXPECT_EQ(dragRight.y, 100);
+    EXPECT_EQ(dragRight.width, 522);
+    EXPECT_EQ(dragRight.height, 300);
+
+    const RegionRect dragRightClamped = DragSelectionHandle(base, SelectionHandle::Right, 5000, 0, SelectionAspectRatio::Free, bounds);
+    EXPECT_EQ(dragRightClamped.x, 100);
+    EXPECT_EQ(dragRightClamped.x + dragRightClamped.width, 1920);
+
+    const RegionRect dragLeft = DragSelectionHandle(base, SelectionHandle::Left, -5000, 0, SelectionAspectRatio::Free, bounds);
+    EXPECT_EQ(dragLeft.x, 0);
+    EXPECT_EQ(dragLeft.x + dragLeft.width, 500);
+    EXPECT_EQ(dragLeft.width, 500);
+
+    const RegionRect dragMin = DragSelectionHandle(base, SelectionHandle::Right, -5000, 0, SelectionAspectRatio::Free, bounds);
+    EXPECT_EQ(dragMin.x, 100);
+    EXPECT_EQ(dragMin.width, 16);
+
+    const RegionRect dragTopLeft = DragSelectionHandle(
+        base, SelectionHandle::TopLeft, 50, 40, SelectionAspectRatio::Free, bounds);
+    EXPECT_EQ(dragTopLeft.x, 150);
+    EXPECT_EQ(dragTopLeft.y, 140);
+    EXPECT_EQ(dragTopLeft.width, 350);
+    EXPECT_EQ(dragTopLeft.height, 260);
+
+    const RegionRect dragBottom = DragSelectionHandle(base, SelectionHandle::Bottom, 0, -5000, SelectionAspectRatio::Free, bounds);
+    EXPECT_EQ(dragBottom.y, 100);
+    EXPECT_EQ(dragBottom.height, 16);
+    EXPECT_TRUE((dragBottom.width % 2) == 0 && (dragBottom.height % 2) == 0);
+
+    const RegionRect dragMove = DragSelectionHandle(base, SelectionHandle::Move, 25, -15, SelectionAspectRatio::Free, bounds);
+    EXPECT_EQ(dragMove.x, 125);
+    EXPECT_EQ(dragMove.y, 85);
+    EXPECT_EQ(dragMove.width, 400);
+    EXPECT_EQ(dragMove.height, 300);
+
+    EXPECT_EQ(DragSelectionHandle(base, SelectionHandle::None, 50, 50, SelectionAspectRatio::Free, bounds).x, base.x);
+
+    // Aspect-locked resize by corner keeps anchor and exact ratio; clamps to monitor bounds.
+    const RegionRect r169{100, 100, 480, 270};
+    const RegionRect dragCorner = DragSelectionHandle(
+        r169, SelectionHandle::BottomRight, 160, 90, SelectionAspectRatio::Ratio16x9, bounds);
+    EXPECT_EQ(dragCorner.x, 100);
+    EXPECT_EQ(dragCorner.y, 100);
+    EXPECT_EQ(dragCorner.width, 640);
+    EXPECT_EQ(dragCorner.height, 360);
+    EXPECT_TRUE(dragCorner.width * 9 == dragCorner.height * 16);
+
+    const RegionRect dragCornerMax = DragSelectionHandle(
+        r169, SelectionHandle::BottomRight, 5000, 5000, SelectionAspectRatio::Ratio16x9, bounds);
+    EXPECT_EQ(dragCornerMax.x, 100);
+    EXPECT_EQ(dragCornerMax.y, 100);
+    EXPECT_EQ(dragCornerMax.width, 1728);
+    EXPECT_EQ(dragCornerMax.height, 972);
+    EXPECT_TRUE(dragCornerMax.x + dragCornerMax.width <= 1920);
+    EXPECT_TRUE(dragCornerMax.y + dragCornerMax.height <= 1080);
+
+    const RegionRect dragTopLeftAspect = DragSelectionHandle(
+        r169, SelectionHandle::TopLeft, -160, -90, SelectionAspectRatio::Ratio16x9, bounds);
+    EXPECT_EQ(dragTopLeftAspect.x + dragTopLeftAspect.width, r169.x + r169.width);
+    EXPECT_EQ(dragTopLeftAspect.y + dragTopLeftAspect.height, r169.y + r169.height);
+    // Expansion would cross the left/top monitor edge, so it clamps to the largest fitting ratio.
+    EXPECT_EQ(dragTopLeftAspect.width, 576);
+    EXPECT_EQ(dragTopLeftAspect.height, 324);
+    EXPECT_EQ(dragTopLeftAspect.x, 4);
+    EXPECT_EQ(dragTopLeftAspect.y, 46);
+    EXPECT_TRUE(dragTopLeftAspect.x >= bounds.x && dragTopLeftAspect.y >= bounds.y);
+
+    // Single-edge aspect resize grows around the perpendicular center line.
+    const RegionRect r169b{200, 200, 640, 360};
+    const RegionRect dragEdgeAspect = DragSelectionHandle(
+        r169b, SelectionHandle::Right, 320, 0, SelectionAspectRatio::Ratio16x9, bounds);
+    EXPECT_EQ(dragEdgeAspect.x, 200);
+    EXPECT_EQ(dragEdgeAspect.width, 960);
+    EXPECT_EQ(dragEdgeAspect.height, 540);
+    EXPECT_EQ(dragEdgeAspect.y + dragEdgeAspect.height / 2, 380);
+    EXPECT_TRUE(dragEdgeAspect.width * 9 == dragEdgeAspect.height * 16);
+
+    // Hit testing for all 8 handles, interior move, and outside.
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 100, 100)), static_cast<int>(SelectionHandle::TopLeft));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 500, 100)), static_cast<int>(SelectionHandle::TopRight));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 100, 400)), static_cast<int>(SelectionHandle::BottomLeft));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 500, 400)), static_cast<int>(SelectionHandle::BottomRight));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 300, 100)), static_cast<int>(SelectionHandle::Top));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 300, 400)), static_cast<int>(SelectionHandle::Bottom));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 100, 250)), static_cast<int>(SelectionHandle::Left));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 500, 250)), static_cast<int>(SelectionHandle::Right));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 300, 250)), static_cast<int>(SelectionHandle::Move));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 50, 250)), static_cast<int>(SelectionHandle::None));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 300, 80)), static_cast<int>(SelectionHandle::None));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 92, 100)), static_cast<int>(SelectionHandle::TopLeft));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 300, 104)), static_cast<int>(SelectionHandle::Top));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(base, 300, 106)), static_cast<int>(SelectionHandle::Move));
+    EXPECT_EQ(static_cast<int>(HitTestSelectionHandle(RegionRect{0, 0, 0, 0}, 0, 0)), static_cast<int>(SelectionHandle::None));
+
+    EXPECT_TRUE(IsResizeHandle(SelectionHandle::Left));
+    EXPECT_TRUE(IsResizeHandle(SelectionHandle::BottomRight));
+    EXPECT_TRUE(!IsResizeHandle(SelectionHandle::Move));
+    EXPECT_TRUE(!IsResizeHandle(SelectionHandle::None));
+    EXPECT_TRUE(IsCornerHandle(SelectionHandle::TopLeft));
+    EXPECT_TRUE(!IsCornerHandle(SelectionHandle::Top));
+}
+
+void TestSpaceEstimatePureLogic() {
+    // Reference: 1920x1080@60 High H.264 = 16 Mbps; HEVC normal = 12 Mbps; compact HEVC = 9 Mbps.
+    const SpaceEstimate h264 = EstimateRecordingSpace(1920, 1080, 60, QualityPreset::High, VideoCodec::H264);
+    EXPECT_EQ(h264.videoBitrateMbps, 16u);
+    EXPECT_TRUE(std::fabs(h264.audioBitrateMbps) < 1e-9);
+    EXPECT_TRUE(std::fabs(h264.megabytesPerMinute - 114.44091796875) < 0.01);
+    EXPECT_EQ(FormatSpaceEstimateText(h264), std::string("预计每分钟约占 114 MB"));
+    EXPECT_TRUE(h264.gigabytesPerHour > 6.6 && h264.gigabytesPerHour < 6.8);
+
+    const SpaceEstimate h264WithAudio = EstimateRecordingSpace(
+        1920, 1080, 60, QualityPreset::High, VideoCodec::H264, false, 0, kDefaultAacAudioBitrateMbps);
+    EXPECT_TRUE(std::fabs(h264WithAudio.totalBitrateMbps - 16.192) < 1e-6);
+    EXPECT_EQ(FormatSpaceEstimateText(h264WithAudio), std::string("预计每分钟约占 116 MB"));
+
+    const SpaceEstimate hevc = EstimateRecordingSpace(1920, 1080, 60, QualityPreset::High, VideoCodec::Hevc);
+    EXPECT_EQ(hevc.videoBitrateMbps, 12u);
+    EXPECT_TRUE(hevc.megabytesPerMinute < h264.megabytesPerMinute);
+
+    const SpaceEstimate compactHevc = EstimateRecordingSpace(
+        1920, 1080, 60, QualityPreset::High, VideoCodec::Hevc, true);
+    EXPECT_EQ(compactHevc.videoBitrateMbps, 9u);
+    EXPECT_TRUE(compactHevc.megabytesPerMinute < hevc.megabytesPerMinute);
+
+    // Compact flag is HEVC-only; H.264 estimate ignores it.
+    const SpaceEstimate h264CompactFlag = EstimateRecordingSpace(
+        1920, 1080, 60, QualityPreset::High, VideoCodec::H264, true);
+    EXPECT_EQ(h264CompactFlag.videoBitrateMbps, h264.videoBitrateMbps);
+    EXPECT_TRUE(std::fabs(h264CompactFlag.megabytesPerMinute - h264.megabytesPerMinute) < 1e-9);
+
+    // Manual bitrate override wins over codec/compact factors.
+    EXPECT_EQ(ComputeTargetBitrateMbps(1920, 1080, 60, QualityPreset::High, VideoCodec::Hevc, 20, true), 20u);
+    const SpaceEstimate overridden = EstimateRecordingSpace(
+        1920, 1080, 60, QualityPreset::High, VideoCodec::Hevc, true, 20, 0.192);
+    EXPECT_EQ(overridden.videoBitrateMbps, 20u);
+    EXPECT_TRUE(std::fabs(overridden.totalBitrateMbps - 20.192) < 1e-6);
+
+    // Negative audio bitrate clamps to zero; tiny estimates still display at least 1 MB.
+    const SpaceEstimate clampedAudio = EstimateRecordingSpace(
+        1920, 1080, 60, QualityPreset::High, VideoCodec::H264, false, 0, -5.0);
+    EXPECT_TRUE(std::fabs(clampedAudio.audioBitrateMbps) < 1e-9);
+    SpaceEstimate tiny{};
+    tiny.megabytesPerMinute = 0.01;
+    EXPECT_EQ(FormatSpaceEstimateText(tiny), std::string("预计每分钟约占 1 MB"));
+
+    // Lower resolutions/fps scale down consistently.
+    const SpaceEstimate p720 = EstimateRecordingSpace(1280, 720, 30, QualityPreset::Medium, VideoCodec::H264);
+    EXPECT_TRUE(p720.videoBitrateMbps >= 2u && p720.videoBitrateMbps < h264.videoBitrateMbps);
+}
+
+void TestCameraTiersPureLogic() {
+    EXPECT_EQ(std::string(ToString(CameraResolutionTier::P720)), std::string("720p"));
+    EXPECT_EQ(std::string(ToString(CameraResolutionTier::P1080)), std::string("1080p"));
+    EXPECT_EQ(std::string(ToString(CameraResolutionTier::P1440)), std::string("1440p"));
+    EXPECT_EQ(std::string(ToString(CameraResolutionTier::P2160)), std::string("4k"));
+
+    EXPECT_EQ(static_cast<int>(ParseCameraResolutionTier("720p").value), static_cast<int>(CameraResolutionTier::P720));
+    EXPECT_EQ(static_cast<int>(ParseCameraResolutionTier("HD").value), static_cast<int>(CameraResolutionTier::P720));
+    EXPECT_EQ(ParseCameraResolutionTier("1920").error.code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(static_cast<int>(ParseCameraResolutionTier("FHD").value), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_EQ(static_cast<int>(ParseCameraResolutionTier("2K").value), static_cast<int>(CameraResolutionTier::P1440));
+    EXPECT_EQ(static_cast<int>(ParseCameraResolutionTier("1440P").value), static_cast<int>(CameraResolutionTier::P1440));
+    EXPECT_EQ(static_cast<int>(ParseCameraResolutionTier("2160p").value), static_cast<int>(CameraResolutionTier::P2160));
+    EXPECT_EQ(static_cast<int>(ParseCameraResolutionTier("UHD").value), static_cast<int>(CameraResolutionTier::P2160));
+    EXPECT_EQ(ParseCameraResolutionTier("8k").error.code, ErrorCode::InvalidArgument);
+
+    const auto d720 = TierTargetDimensions(CameraResolutionTier::P720);
+    const auto d1080 = TierTargetDimensions(CameraResolutionTier::P1080);
+    const auto d1440 = TierTargetDimensions(CameraResolutionTier::P1440);
+    const auto d2160 = TierTargetDimensions(CameraResolutionTier::P2160);
+    EXPECT_TRUE(d720.width == 1280 && d720.height == 720);
+    EXPECT_TRUE(d1080.width == 1920 && d1080.height == 1080);
+    EXPECT_TRUE(d1440.width == 2560 && d1440.height == 1440);
+    EXPECT_TRUE(d2160.width == 3840 && d2160.height == 2160);
+
+    EXPECT_EQ(static_cast<int>(TierForResolution(1280, 720)), static_cast<int>(CameraResolutionTier::P720));
+    EXPECT_EQ(static_cast<int>(TierForResolution(1920, 1080)), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_EQ(static_cast<int>(TierForResolution(1080, 1920)), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_EQ(static_cast<int>(TierForResolution(1920, 1200)), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_EQ(static_cast<int>(TierForResolution(2560, 1440)), static_cast<int>(CameraResolutionTier::P1440));
+    EXPECT_EQ(static_cast<int>(TierForResolution(3840, 2160)), static_cast<int>(CameraResolutionTier::P2160));
+    EXPECT_EQ(static_cast<int>(TierForResolution(1280, 800)), static_cast<int>(CameraResolutionTier::P720));
+    EXPECT_EQ(static_cast<int>(TierForResolution(8, 8)), static_cast<int>(CameraResolutionTier::P720));
+
+    EXPECT_TRUE(IsExactTierResolution(CameraResolutionTier::P1080, 1920, 1080));
+    EXPECT_TRUE(IsExactTierResolution(CameraResolutionTier::P1080, 1080, 1920));
+    EXPECT_TRUE(IsExactTierResolution(CameraResolutionTier::P1080, 1920, 1088));
+    EXPECT_TRUE(!IsExactTierResolution(CameraResolutionTier::P1080, 1920, 1200));
+    EXPECT_TRUE(!IsExactTierResolution(CameraResolutionTier::P2160, 1920, 1080));
+    EXPECT_TRUE(IsExactTierResolution(CameraResolutionTier::P720, 1280, 720));
+    EXPECT_TRUE(!IsExactTierResolution(CameraResolutionTier::P720, 1920, 1080));
+
+    const auto allTiers = AllCameraTiers();
+    EXPECT_EQ(allTiers.size(), 4u);
+    EXPECT_EQ(static_cast<int>(allTiers[0]), static_cast<int>(CameraResolutionTier::P720));
+    EXPECT_EQ(static_cast<int>(allTiers[3]), static_cast<int>(CameraResolutionTier::P2160));
+
+    std::vector<CameraFormatCandidate> formats = {
+        {1920, 1080, 30.0, 0, 1},
+        {1280, 720, 30.0, 0, 0},
+        {1920, 1080, 60.0, 0, 0},
+        {2560, 1440, 30.0, 0, 0},
+        {3840, 2160, 30.0, 0, 0},
+        {800, 600, 30.0, 0, 0},
+        {100, 200, 30.0, 0, 0},
+        {5120, 1440, 30.0, 0, 0},
+        {1920, 1080, 0.0, 0, 0},
+    };
+    const auto supported = ListSupportedCameraTiers(formats);
+    EXPECT_EQ(supported.size(), 4u);
+    EXPECT_EQ(static_cast<int>(supported[0]), static_cast<int>(CameraResolutionTier::P720));
+    EXPECT_EQ(static_cast<int>(supported[1]), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_EQ(static_cast<int>(supported[2]), static_cast<int>(CameraResolutionTier::P1440));
+    EXPECT_EQ(static_cast<int>(supported[3]), static_cast<int>(CameraResolutionTier::P2160));
+
+    const std::vector<CameraFormatCandidate> only720 = {{1280, 720, 30.0, 0, 0}};
+    const auto supportedLow = ListSupportedCameraTiers(only720);
+    EXPECT_EQ(supportedLow.size(), 1u);
+    EXPECT_EQ(static_cast<int>(supportedLow[0]), static_cast<int>(CameraResolutionTier::P720));
+    EXPECT_TRUE(ListSupportedCameraTiers({}).empty());
+
+    // Selection prefers exact tier and native format preference / target fps.
+    const std::vector<CameraFormatCandidate> exact = {
+        {1920, 1080, 30.0, 0, 0},
+        {1920, 1080, 60.0, 0, 0},
+        {1280, 720, 30.0, 0, 0}
+    };
+    const auto sel30 = SelectCameraFormatForTier(exact, CameraResolutionTier::P1080, 30.0);
+    EXPECT_TRUE(sel30.found);
+    EXPECT_EQ(static_cast<int>(sel30.actualTier), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_TRUE(sel30.exactTierMatch);
+    EXPECT_TRUE(!sel30.usedFallback);
+    EXPECT_TRUE(std::fabs(sel30.format.fps - 30.0) < 1e-6);
+
+    const auto sel60 = SelectCameraFormatForTier(exact, CameraResolutionTier::P1080, 60.0);
+    EXPECT_TRUE(sel60.found);
+    EXPECT_TRUE(std::fabs(sel60.format.fps - 60.0) < 1e-6);
+
+    const std::vector<CameraFormatCandidate> pref = {
+        {1920, 1080, 60.0, 0, 1},
+        {1920, 1080, 30.0, 0, 0}
+    };
+    const auto selPref = SelectCameraFormatForTier(pref, CameraResolutionTier::P1080, 60.0);
+    EXPECT_TRUE(selPref.found);
+    EXPECT_TRUE(std::fabs(selPref.format.fps - 30.0) < 1e-6);
+
+    const std::vector<CameraFormatCandidate> portrait = {{1080, 1920, 30.0, 0, 0}};
+    const auto selPortrait = SelectCameraFormatForTier(portrait, CameraResolutionTier::P1080, 30.0);
+    EXPECT_TRUE(selPortrait.found);
+    EXPECT_TRUE(selPortrait.exactTierMatch);
+    EXPECT_TRUE(!selPortrait.usedFallback);
+
+    // Fallbacks: prefer nearest lower tier, then nearest higher tier.
+    const std::vector<CameraFormatCandidate> low = {
+        {1280, 720, 30.0, 0, 0},
+        {1920, 1080, 30.0, 0, 0}
+    };
+    const auto selFallbackLow = SelectCameraFormatForTier(low, CameraResolutionTier::P2160, 30.0);
+    EXPECT_TRUE(selFallbackLow.found);
+    EXPECT_EQ(static_cast<int>(selFallbackLow.requestedTier), static_cast<int>(CameraResolutionTier::P2160));
+    EXPECT_EQ(static_cast<int>(selFallbackLow.actualTier), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_TRUE(selFallbackLow.usedFallback);
+    EXPECT_TRUE(!selFallbackLow.exactTierMatch);
+
+    const std::vector<CameraFormatCandidate> high = {{1920, 1080, 30.0, 0, 0}};
+    const auto selFallbackHigh = SelectCameraFormatForTier(high, CameraResolutionTier::P720, 30.0);
+    EXPECT_TRUE(selFallbackHigh.found);
+    EXPECT_EQ(static_cast<int>(selFallbackHigh.actualTier), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_TRUE(selFallbackHigh.usedFallback);
+
+    const std::vector<CameraFormatCandidate> skipMid = {
+        {1280, 720, 30.0, 0, 0},
+        {3840, 2160, 30.0, 0, 0}
+    };
+    const auto selSkipMid = SelectCameraFormatForTier(skipMid, CameraResolutionTier::P1440, 30.0);
+    EXPECT_TRUE(selSkipMid.found);
+    EXPECT_EQ(static_cast<int>(selSkipMid.actualTier), static_cast<int>(CameraResolutionTier::P720));
+
+    // No eligible tier at all: still falls back to the best available usable format.
+    const std::vector<CameraFormatCandidate> odd = {{1600, 900, 30.0, 0, 0}};
+    const auto selOdd = SelectCameraFormatForTier(odd, CameraResolutionTier::P1080, 30.0);
+    EXPECT_TRUE(selOdd.found);
+    EXPECT_TRUE(selOdd.usedFallback);
+    EXPECT_EQ(static_cast<int>(selOdd.actualTier), static_cast<int>(CameraResolutionTier::P720));
+
+    const auto selEmpty = SelectCameraFormatForTier({}, CameraResolutionTier::P1080, 30.0);
+    EXPECT_TRUE(!selEmpty.found);
+    EXPECT_EQ(static_cast<int>(selEmpty.requestedTier), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_EQ(static_cast<int>(selEmpty.actualTier), static_cast<int>(CameraResolutionTier::P1080));
+}
+
+void TestV040ConfigValidationAndAppConfig() {
+    RecordingConfig rec{};
+    EXPECT_EQ(static_cast<int>(rec.cameraTier), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_EQ(rec.compactHevc, false);
+    EXPECT_TRUE(ValidateRecordingConfig(rec).Ok());
+
+    rec.compactHevc = true;
+    EXPECT_EQ(ValidateRecordingConfig(rec).code, ErrorCode::InvalidArgument);
+    rec.codec = VideoCodec::Hevc;
+    EXPECT_TRUE(ValidateRecordingConfig(rec).Ok());
+    rec.codec = VideoCodec::H264;
+    rec.compactHevc = false;
+    rec.cameraTier = static_cast<CameraResolutionTier>(99);
+    EXPECT_EQ(ValidateRecordingConfig(rec).code, ErrorCode::InvalidArgument);
+    rec.cameraTier = CameraResolutionTier::P2160;
+    EXPECT_TRUE(ValidateRecordingConfig(rec).Ok());
+
+    rec.mode = CaptureMode::Camera;
+    EXPECT_TRUE(ValidateRecordingConfig(rec).Ok());
+    rec.mode = static_cast<CaptureMode>(42);
+    EXPECT_EQ(ValidateRecordingConfig(rec).code, ErrorCode::InvalidArgument);
+
+    // Duration validation rejects zero, extremely short and overly long durations.
+    EXPECT_TRUE(ValidateRecordDuration(0.2).Ok());
+    EXPECT_TRUE(ValidateRecordDuration(12.0 * 3600.0).Ok());
+    EXPECT_EQ(ValidateRecordDuration(0.0).code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ValidateRecordDuration(-1.0).code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ValidateRecordDuration(0.199).code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ValidateRecordDuration(12.0 * 3600.0 + 1.0).code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ValidateRecordDuration(std::numeric_limits<double>::quiet_NaN()).code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ValidateRecordDuration(std::numeric_limits<double>::infinity()).code, ErrorCode::InvalidArgument);
+
+    // Duplicate output path rejection unless explicitly allowed.
+    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path() / L"mortalsc_v040_测试";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::create_directories(tempRoot, ec);
+    const std::string existingPath = PathToUtf8(tempRoot / L"existing.mp4");
+    const std::string freshPath = PathToUtf8(tempRoot / L"fresh.mp4");
+    { std::ofstream f(PathFromUtf8(existingPath), std::ios::binary); f << "data"; }
+    EXPECT_TRUE(ValidateOutputPathAvailable(existingPath, true).Ok());
+    EXPECT_EQ(ValidateOutputPathAvailable(existingPath, false).code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(ValidateOutputPathAvailable(existingPath).code, ErrorCode::InvalidArgument);
+    EXPECT_TRUE(ValidateOutputPathAvailable(freshPath).Ok());
+    EXPECT_EQ(ValidateOutputPathAvailable("").code, ErrorCode::InvalidArgument);
+
+    // AppConfig defaults for new v0.4.0 fields.
+    AppConfig defCfg = MakeDefaultAppConfig();
+    EXPECT_EQ(static_cast<int>(defCfg.cameraTier), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_EQ(defCfg.compactHevc, false);
+    EXPECT_EQ(static_cast<int>(defCfg.cameraPreviewShape), static_cast<int>(CameraPreviewShape::RoundedSquare));
+    EXPECT_EQ(defCfg.cameraPreviewVisible, true);
+    EXPECT_EQ(defCfg.cameraPreviewShowWhileRecording, true);
+    EXPECT_EQ(defCfg.cameraPreviewX, -1);
+    EXPECT_EQ(defCfg.cameraPreviewY, -1);
+    EXPECT_EQ(defCfg.hotkeyStartStop, std::string("Ctrl+Alt+R"));
+    EXPECT_EQ(defCfg.hotkeyPauseResume, std::string("Ctrl+Alt+P"));
+    EXPECT_EQ(defCfg.hotkeyAddMarker, std::string("Ctrl+Alt+M"));
+    EXPECT_EQ(defCfg.hotkeyToggleMainWindow, std::string("Ctrl+Alt+H"));
+
+    // JSON roundtrip for all v0.4.0 settings.
+    AppConfig custom = defCfg;
+    custom.codec = VideoCodec::Hevc;
+    custom.compactHevc = true;
+    custom.cameraTier = CameraResolutionTier::P2160;
+    custom.cameraPreviewShape = CameraPreviewShape::Circle;
+    custom.cameraPreviewVisible = false;
+    custom.cameraPreviewShowWhileRecording = false;
+    custom.cameraPreviewX = 123;
+    custom.cameraPreviewY = -45;
+    custom.hotkeyStartStop = "Ctrl+Shift+F9";
+    custom.hotkeyPauseResume = "Alt+Shift+P";
+    custom.hotkeyAddMarker = "Win+F10";
+    custom.hotkeyToggleMainWindow = "Ctrl+Alt+H";
+
+    const std::string json = SerializeAppConfigToJson(custom);
+    AppConfig parsed = ParseAppConfigFromJson(json, defCfg);
+    EXPECT_EQ(parsed.codec, VideoCodec::Hevc);
+    EXPECT_EQ(parsed.compactHevc, true);
+    EXPECT_EQ(static_cast<int>(parsed.cameraTier), static_cast<int>(CameraResolutionTier::P2160));
+    EXPECT_EQ(static_cast<int>(parsed.cameraPreviewShape), static_cast<int>(CameraPreviewShape::Circle));
+    EXPECT_EQ(parsed.cameraPreviewVisible, false);
+    EXPECT_EQ(parsed.cameraPreviewShowWhileRecording, false);
+    EXPECT_EQ(parsed.cameraPreviewX, 123);
+    EXPECT_EQ(parsed.cameraPreviewY, -45);
+    EXPECT_EQ(parsed.hotkeyStartStop, std::string("Ctrl+Shift+F9"));
+    EXPECT_EQ(parsed.hotkeyPauseResume, std::string("Alt+Shift+P"));
+    EXPECT_EQ(parsed.hotkeyAddMarker, std::string("Win+F10"));
+    EXPECT_EQ(parsed.hotkeyToggleMainWindow, std::string("Ctrl+Alt+H"));
+
+    // Backward compatibility: older config JSON without new keys keeps defaults.
+    const std::string legacyJson =
+        "{\"version\":1,\"fps\":30,\"codec\":\"h264\",\"theme\":\"light\",\"enableSystemAudio\":false}";
+    AppConfig legacy = ParseAppConfigFromJson(legacyJson, defCfg);
+    EXPECT_EQ(legacy.fps, 30u);
+    EXPECT_EQ(legacy.theme, std::string("light"));
+    EXPECT_EQ(legacy.enableSystemAudio, false);
+    EXPECT_EQ(legacy.compactHevc, false);
+    EXPECT_EQ(static_cast<int>(legacy.cameraTier), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_EQ(static_cast<int>(legacy.cameraPreviewShape), static_cast<int>(CameraPreviewShape::RoundedSquare));
+    EXPECT_EQ(legacy.cameraPreviewVisible, true);
+    EXPECT_EQ(legacy.cameraPreviewShowWhileRecording, true);
+    EXPECT_EQ(legacy.cameraPreviewX, -1);
+    EXPECT_EQ(legacy.cameraPreviewY, -1);
+    EXPECT_EQ(legacy.hotkeyStartStop, std::string("Ctrl+Alt+R"));
+    EXPECT_EQ(legacy.hotkeyPauseResume, std::string("Ctrl+Alt+P"));
+    EXPECT_EQ(legacy.hotkeyAddMarker, std::string("Ctrl+Alt+M"));
+    EXPECT_EQ(legacy.hotkeyToggleMainWindow, std::string("Ctrl+Alt+H"));
+
+    // Invalid hotkey strings fall back per action; valid ones canonicalize.
+    const std::string badHotkeys =
+        "{\"cameraTier\":\"bogus\",\"cameraPreviewShape\":\"weird\","
+        "\"hotkeyStartStop\":\"not-a-hotkey\",\"hotkeyPauseResume\":\" alt + shift + p \","
+        "\"hotkeyAddMarker\":\"\",\"hotkeyToggleMainWindow\":\"Ctrl+\"}";
+    AppConfig repaired = ParseAppConfigFromJson(badHotkeys, defCfg);
+    EXPECT_EQ(static_cast<int>(repaired.cameraTier), static_cast<int>(CameraResolutionTier::P1080));
+    EXPECT_EQ(static_cast<int>(repaired.cameraPreviewShape), static_cast<int>(CameraPreviewShape::RoundedSquare));
+    EXPECT_EQ(repaired.hotkeyStartStop, std::string("Ctrl+Alt+R"));
+    EXPECT_EQ(repaired.hotkeyPauseResume, std::string("Alt+Shift+P"));
+    EXPECT_EQ(repaired.hotkeyAddMarker, std::string("Ctrl+Alt+M"));
+    EXPECT_EQ(repaired.hotkeyToggleMainWindow, std::string("Ctrl+Alt+H"));
+
+    // Compact HEVC is forced off when persisted codec is H.264.
+    AppConfig compactForcedOff = ParseAppConfigFromJson(
+        "{\"codec\":\"h264\",\"compactHevc\":true}", defCfg);
+    EXPECT_EQ(compactForcedOff.compactHevc, false);
+    AppConfig compactKept = ParseAppConfigFromJson(
+        "{\"codec\":\"hevc\",\"compactHevc\":true}", defCfg);
+    EXPECT_EQ(compactKept.compactHevc, true);
+
+    // ResolveHotkeySettings and ApplyHotkeySettingsToAppConfig bridge strings and bindings.
+    const HotkeySettings resolved = ResolveHotkeySettings(repaired);
+    EXPECT_EQ(SerializeHotkey(resolved[HotkeyAction::StartStopRecording]), std::string("Ctrl+Alt+R"));
+    EXPECT_EQ(SerializeHotkey(resolved[HotkeyAction::PauseResume]), std::string("Alt+Shift+P"));
+    EXPECT_EQ(SerializeHotkey(resolved[HotkeyAction::AddMarker]), std::string("Ctrl+Alt+M"));
+    EXPECT_EQ(SerializeHotkey(resolved[HotkeyAction::ToggleMainWindow]), std::string("Ctrl+Alt+H"));
+
+    AppConfig mutated = defCfg;
+    HotkeySettings newBindings = resolved;
+    newBindings[HotkeyAction::StartStopRecording] = HotkeyBinding{kHotkeyModControl | kHotkeyModShift, 0x7B};
+    ApplyHotkeySettingsToAppConfig(mutated, newBindings);
+    EXPECT_EQ(mutated.hotkeyStartStop, std::string("Ctrl+Shift+F12"));
+    EXPECT_EQ(mutated.hotkeyPauseResume, std::string("Alt+Shift+P"));
+
+    // File save/load roundtrip with new fields in a temp directory.
+    const std::string cfgPath = PathToUtf8(tempRoot / L"config.json");
+    EXPECT_TRUE(SaveAppConfig(custom, cfgPath).Ok());
+    auto loadedRes = LoadAppConfig(cfgPath);
+    EXPECT_TRUE(loadedRes.Ok());
+    EXPECT_EQ(loadedRes.value.compactHevc, true);
+    EXPECT_EQ(static_cast<int>(loadedRes.value.cameraTier), static_cast<int>(CameraResolutionTier::P2160));
+    EXPECT_EQ(static_cast<int>(loadedRes.value.cameraPreviewShape), static_cast<int>(CameraPreviewShape::Circle));
+    EXPECT_EQ(loadedRes.value.cameraPreviewVisible, false);
+    EXPECT_EQ(loadedRes.value.cameraPreviewShowWhileRecording, false);
+    EXPECT_EQ(loadedRes.value.cameraPreviewX, 123);
+    EXPECT_EQ(loadedRes.value.cameraPreviewY, -45);
+    EXPECT_EQ(loadedRes.value.hotkeyStartStop, std::string("Ctrl+Shift+F9"));
+
+    std::filesystem::remove_all(tempRoot, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1137,6 +1743,11 @@ int main() {
     TestFileUriEncoding();
     TestClipRotationAndAudioResampleHelpers();
     TestClipStreamingResamplerContinuity();
+    TestHotkeysPureLogic();
+    TestSelectionGeometryPureLogic();
+    TestSpaceEstimatePureLogic();
+    TestCameraTiersPureLogic();
+    TestV040ConfigValidationAndAppConfig();
 
     std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
     return (g_failed == 0) ? 0 : 1;

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 
 namespace mortalsc {
 
@@ -56,6 +57,61 @@ ErrorInfo ValidateRecordingConfig(const RecordingConfig& config) {
     if (sizeVal < static_cast<int>(CameraSizePreset::Small) ||
         sizeVal > static_cast<int>(CameraSizePreset::Large)) {
         return ErrorInfo::Make(ErrorCode::InvalidArgument, "Invalid camera PiP size preset.");
+    }
+    const int modeVal = static_cast<int>(config.mode);
+    if (modeVal < static_cast<int>(CaptureMode::Screen) ||
+        modeVal > static_cast<int>(CaptureMode::Camera)) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "Invalid capture mode.");
+    }
+    const int tierVal = static_cast<int>(config.cameraTier);
+    if (tierVal < static_cast<int>(CameraResolutionTier::P720) ||
+        tierVal > static_cast<int>(CameraResolutionTier::P2160)) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "Invalid camera resolution tier.");
+    }
+    if (config.compactHevc && config.codec != VideoCodec::Hevc) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "Compact HEVC bitrate requires HEVC codec.");
+    }
+    return ErrorInfo::Success();
+}
+
+ErrorInfo ValidateRecordDuration(double durationSec) {
+    if (!std::isfinite(durationSec)) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "Duration must be a finite number.");
+    }
+    if (durationSec <= 0.0) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "Duration must be > 0 seconds.");
+    }
+    if (durationSec < kMinRecordDurationSec) {
+        return ErrorInfo::Make(
+            ErrorCode::InvalidArgument,
+            "Duration is too short (minimum 0.2 seconds).");
+    }
+    if (durationSec > kMaxRecordDurationSec) {
+        return ErrorInfo::Make(
+            ErrorCode::InvalidArgument,
+            "Duration exceeds maximum of 12 hours.");
+    }
+    return ErrorInfo::Success();
+}
+
+ErrorInfo ValidateOutputPathAvailable(const std::string& resolvedPathUtf8, bool allowOverwrite) {
+    if (resolvedPathUtf8.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "Output path is empty.");
+    }
+    const std::filesystem::path p = PathFromUtf8(resolvedPathUtf8);
+    std::error_code ec;
+    if (std::filesystem::exists(p, ec)) {
+        if (allowOverwrite) {
+            return ErrorInfo::Success();
+        }
+        return ErrorInfo::Make(
+            ErrorCode::InvalidArgument,
+            "Output file already exists (duplicate path overwrite rejected): " + resolvedPathUtf8);
+    }
+    if (ec) {
+        return ErrorInfo::Make(
+            ErrorCode::IoError,
+            "Failed to inspect output path: " + resolvedPathUtf8 + " (" + ec.message() + ")");
     }
     return ErrorInfo::Success();
 }
@@ -264,7 +320,8 @@ uint32_t ComputeTargetBitrateMbps(
     uint32_t fps,
     QualityPreset quality,
     VideoCodec codec,
-    uint32_t overrideMbps) noexcept
+    uint32_t overrideMbps,
+    bool compactHevc) noexcept
 {
     if (overrideMbps > 0) {
         return std::clamp<uint32_t>(overrideMbps, 1u, 200u);
@@ -281,7 +338,11 @@ uint32_t ComputeTargetBitrateMbps(
         case QualityPreset::High:   base1080p60 = 16.0; break;
     }
 
-    const double codecFactor = (codec == VideoCodec::Hevc) ? 0.72 : 1.0;
+    // HEVC normal = 0.72x of H.264; HEVC compact space-saving = 0.55x (~24% lower than normal HEVC).
+    double codecFactor = 1.0;
+    if (codec == VideoCodec::Hevc) {
+        codecFactor = compactHevc ? 0.55 : 0.72;
+    }
     // Sublinear scaling with pixel count (pixels^0.85) so 4K is reasonable without exploding file size
     const double scaled = base1080p60 * std::pow(std::max(0.25, pixelRatio), 0.85) * fpsRatio * codecFactor;
     const uint32_t mbps = static_cast<uint32_t>(std::llround(scaled));

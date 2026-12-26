@@ -68,7 +68,8 @@ struct Result {
 enum class CaptureMode {
     Screen = 0,
     Window = 1,
-    Region = 2
+    Region = 2,
+    Camera = 3
 };
 
 enum class VideoCodec {
@@ -114,6 +115,19 @@ enum class CameraSizePreset {
     Small = 0,
     Medium = 1,
     Large = 2
+};
+
+enum class CameraResolutionTier {
+    P720 = 0,
+    P1080 = 1,
+    P1440 = 2,
+    P2160 = 3
+};
+
+enum class CameraPreviewShape {
+    Circle = 0,
+    RoundedSquare = 1,
+    Native = 2
 };
 
 struct CameraDeviceInfo {
@@ -204,6 +218,7 @@ struct RecordingConfig {
     bool allowHevcFallbackToH264 = false;
     QualityPreset quality = QualityPreset::High;
     uint32_t bitrateMbpsOverride = 0; // 0 = computed from resolution, fps, quality, codec
+    bool compactHevc = false;         // HEVC-only compact bitrate (window/camera/screen modes)
     bool captureCursor = true;
     bool disableCaptureBorder = true;
 
@@ -216,12 +231,13 @@ struct RecordingConfig {
     float microphoneGain = 0.85f;
     int32_t audioOffsetMs = -21;           // compensates MF AAC priming (~21ms at 48kHz)
 
-    // Camera Picture-in-Picture settings
+    // Camera Picture-in-Picture / camera-only settings
     bool enableCamera = false;
     std::string cameraDeviceId; // empty = default (first available) camera
     CameraPosition cameraPosition = CameraPosition::BottomRight;
     CameraSizePreset cameraSize = CameraSizePreset::Medium;
     bool cameraMirror = true;
+    CameraResolutionTier cameraTier = CameraResolutionTier::P1080;
 
     // GPU selection (-1 = automatic same-adapter affinity for target monitor)
     int32_t adapterIndexOverride = -1;
@@ -264,6 +280,9 @@ struct RecordingStats {
     uint64_t cameraFramesCaptured = 0;
     uint64_t cameraFramesDropped = 0;
     double cameraFps = 0.0;
+    uint32_t cameraSourceWidth = 0;
+    uint32_t cameraSourceHeight = 0;
+    CameraResolutionTier cameraTier = CameraResolutionTier::P1080;
 
     uint32_t outputWidth = 0;
     uint32_t outputHeight = 0;
@@ -332,6 +351,7 @@ const char* ToString(QualityPreset quality) noexcept;
 const char* ToString(ResolutionPreset preset) noexcept;
 const char* ToString(CameraPosition position) noexcept;
 const char* ToString(CameraSizePreset sizePreset) noexcept;
+const char* ToString(CameraPreviewShape shape) noexcept;
 const char* ToString(ErrorCode code) noexcept;
 
 } // namespace mortalsc

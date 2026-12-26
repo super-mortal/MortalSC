@@ -19,7 +19,6 @@ namespace mortalsc::ui {
 namespace {
 
 constexpr wchar_t kFloatingBarClassName[] = L"MortalSC_FloatingRecordingBar_v1";
-constexpr int kHotkeyMarkerId = 0x4D4B; // Ctrl+Alt+M
 constexpr UINT_PTR kTimerPulseId = 10;
 
 inline bool PtInRectSimple(const RECT& r, POINT pt) {
@@ -248,13 +247,8 @@ bool FloatingRecordingBar::Show(int32_t savedX, int32_t savedY, FloatingBarCallb
         SendMessageW(tooltipHwnd_, TTM_SETMAXTIPWIDTH, 0, 320);
     }
 
-    // Register global marker hotkey Ctrl+Alt+M
-    hotkeyRegistered_ = (RegisterHotKey(hwnd_, kHotkeyMarkerId, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M') != FALSE);
-    if (hotkeyRegistered_) {
-        mortalsc::LogInfo("Global marker hotkey Ctrl+Alt+M registered.");
-    } else {
-        mortalsc::LogWarn("Failed to register global hotkey Ctrl+Alt+M (may conflict with another application).");
-    }
+    // Global hotkeys are owned centrally by the main window so all four actions share
+    // one registration lifecycle and conflict reporting.
 
     if (!EnsureDirect2D()) {
         Hide();
@@ -278,10 +272,6 @@ bool FloatingRecordingBar::Show(int32_t savedX, int32_t savedY, FloatingBarCallb
 void FloatingRecordingBar::Hide() {
     if (hwnd_) {
         KillTimer(hwnd_, kTimerPulseId);
-        if (hotkeyRegistered_) {
-            UnregisterHotKey(hwnd_, kHotkeyMarkerId);
-            hotkeyRegistered_ = false;
-        }
         if (tooltipHwnd_) {
             DestroyWindow(tooltipHwnd_);
             tooltipHwnd_ = nullptr;
@@ -349,7 +339,7 @@ void FloatingRecordingBar::UpdateTooltipText(int hoveredButton) {
             text = (state_ == mortalsc::RecorderState::Paused) ? L"继续录制" : L"暂停录制";
             break;
         case 2:
-            text = hotkeyRegistered_ ? L"添加时间轴标记 (Ctrl+Alt+M)" : L"添加时间轴标记 (热键 Ctrl+Alt+M 被占用)";
+            text = L"添加时间轴标记";
             break;
         case 3:
             text = L"结束录制并保存视频";
@@ -622,14 +612,6 @@ LRESULT FloatingRecordingBar::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPAR
         case WM_TIMER:
             if (wp == kTimerPulseId) {
                 Render();
-                return 0;
-            }
-            break;
-
-        case WM_HOTKEY:
-            if (static_cast<int>(wp) == kHotkeyMarkerId) {
-                TriggerMarkerFeedback();
-                if (callbacks_.onAddMarker) callbacks_.onAddMarker();
                 return 0;
             }
             break;

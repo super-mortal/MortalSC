@@ -123,6 +123,7 @@ const char* ToString(CaptureMode mode) noexcept {
         case CaptureMode::Screen: return "screen";
         case CaptureMode::Window: return "window";
         case CaptureMode::Region: return "region";
+        case CaptureMode::Camera: return "camera";
         default: return "unknown";
     }
 }
@@ -171,6 +172,15 @@ const char* ToString(CameraSizePreset sizePreset) noexcept {
         case CameraSizePreset::Medium: return "medium";
         case CameraSizePreset::Large: return "large";
         default: return "medium";
+    }
+}
+
+const char* ToString(CameraPreviewShape shape) noexcept {
+    switch (shape) {
+        case CameraPreviewShape::Circle: return "circle";
+        case CameraPreviewShape::RoundedSquare: return "rounded";
+        case CameraPreviewShape::Native: return "native";
+        default: return "rounded";
     }
 }
 

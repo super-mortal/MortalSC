@@ -38,6 +38,16 @@ struct CropRectF {
 // Validates RecordingConfig fields before attempting hardware/system initialization.
 ErrorInfo ValidateRecordingConfig(const RecordingConfig& config);
 
+// Minimum / maximum requested recording duration accepted by CLI validation.
+constexpr double kMinRecordDurationSec = 0.2;
+constexpr double kMaxRecordDurationSec = 12.0 * 3600.0;
+
+// Validates a requested recording duration (rejects NaN/Inf, non-positive, extreme-short < 0.2s, > 12h).
+ErrorInfo ValidateRecordDuration(double durationSec);
+
+// Rejects an output path that already exists unless allowOverwrite is true.
+ErrorInfo ValidateOutputPathAvailable(const std::string& resolvedPathUtf8, bool allowOverwrite = false);
+
 // Aligns width/height downward to even dimensions (>= 2) required by NV12/H.264/HEVC.
 Dimensions AlignEvenDimensions(uint32_t width, uint32_t height) noexcept;
 
@@ -80,13 +90,15 @@ CropRectF ComputeCoverCropRect(
     uint32_t dstHeight) noexcept;
 
 // Computes recommended target video bitrate in Mbps based on resolution, fps, quality, and codec.
+// compactHevc applies the HEVC-only space-saving bitrate (ignored for H.264).
 uint32_t ComputeTargetBitrateMbps(
     uint32_t width,
     uint32_t height,
     uint32_t fps,
     QualityPreset quality,
     VideoCodec codec,
-    uint32_t overrideMbps = 0) noexcept;
+    uint32_t overrideMbps = 0,
+    bool compactHevc = false) noexcept;
 
 // Generates default timestamped file name: MortalSC_YYYYMMDD_HHMMSS.mp4
 std::string BuildDefaultRecordingFilename(const std::tm& localTime);

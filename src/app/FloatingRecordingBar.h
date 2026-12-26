@@ -22,7 +22,7 @@ struct FloatingBarCallbacks {
 
 // Topmost borderless draggable Direct2D dark-glass recording control capsule.
 // Excluded from screen capture via WDA_EXCLUDEFROMCAPTURE.
-// Registers global hotkey Ctrl+Alt+M for timeline marker creation.
+// Global hotkeys are registered centrally by the main window.
 class FloatingRecordingBar {
 public:
     FloatingRecordingBar() = default;
@@ -42,7 +42,6 @@ public:
         size_t markerCount);
 
     void TriggerMarkerFeedback();
-    bool IsHotkeyRegistered() const noexcept { return hotkeyRegistered_; }
     HWND Hwnd() const noexcept { return hwnd_; }
 
 private:
@@ -57,7 +56,6 @@ private:
 
     HWND hwnd_ = nullptr;
     HWND tooltipHwnd_ = nullptr;
-    bool hotkeyRegistered_ = false;
     bool mouseTracked_ = false;
 
     int winX_ = 0;
