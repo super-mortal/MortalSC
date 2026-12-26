@@ -1,3 +1,4 @@
+#include "mortalsc/clip_exporter.h"
 #include "mortalsc/config.h"
 #include "mortalsc/device_enumerator.h"
 #include "mortalsc/mp4_verifier.h"
@@ -45,7 +46,9 @@ void PrintUsage() {
         << "  mortalsc-cli --list-cameras\n"
         << "  mortalsc-cli --check-encoders [--adapter <idx>]\n"
         << "  mortalsc-cli --verify <path.mp4>\n"
-        << "  mortalsc-cli --extract-frame <path.mp4> <out.png> [--at-sec <sec>]\n\n"
+        << "  mortalsc-cli --extract-frame <path.mp4> <out.png> [--at-sec <sec>]\n"
+        << "  mortalsc-cli --clip-probe <input.mp4>\n"
+        << "  mortalsc-cli --clip <input.mp4> <output.mp4> --start <sec> --end <sec>\n\n"
         << "Recording Options:\n"
         << "  --mode <screen|window|region>   Capture source mode (default: screen)\n"
         << "  --display <idx|name>            Target display index or device name\n"
@@ -206,6 +209,85 @@ int RunVerifyCommand(const std::string& mp4Path) {
     return v.valid ? 0 : 1;
 }
 
+int RunClipProbeCommand(const std::string& mp4Path) {
+    MediaProbeInfo info = ProbeMp4MediaInfo(mp4Path);
+    if (!info.valid) {
+        std::cerr << "Clip probe failed [" << ToString(info.error.code) << "]: " << info.error.message << "\n";
+        return 1;
+    }
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "=== MortalSC Media Probe ===\n";
+    std::cout << "File:          " << info.filePath << "\n";
+    std::cout << "File Size:     " << info.fileSizeBytes << " bytes\n";
+    std::cout << "Duration:      " << info.durationSeconds << " s ("
+              << FormatClipTimestampDisplay(info.durationSeconds, true) << ")\n";
+    std::cout << "Video:         " << info.videoCodec << " | " << info.videoWidth << "x" << info.videoHeight
+              << " | FPS=" << std::setprecision(2) << info.nominalFps
+              << " | Rotation=" << info.rotationDegrees << " deg\n";
+    if (info.hasAudio) {
+        std::cout << "Audio:         " << info.audioCodec << " | " << info.audioSampleRate
+                  << "Hz " << info.audioChannels << "ch\n";
+    } else {
+        std::cout << "Audio:         NONE\n";
+    }
+    return 0;
+}
+
+int RunClipExportCommand(
+    const std::string& inputPath,
+    const std::string& outputPath,
+    double startSec,
+    double endSec,
+    bool hasStart,
+    bool hasEnd)
+{
+    if (!hasStart || !hasEnd) {
+        std::cerr << "Error: --clip requires both --start <sec> and --end <sec>.\n";
+        return 1;
+    }
+
+    ClipExportRequest req{};
+    req.sourcePath = inputPath;
+    req.outputPath = outputPath;
+    req.startSeconds = startSec;
+    req.endSeconds = endSec;
+
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "=== MortalSC Clip Export ===\n";
+    std::cout << "Source:   " << req.sourcePath << "\n";
+    std::cout << "Output:   " << req.outputPath << "\n";
+    std::cout << "Range:    " << startSec << " s -> " << endSec << " s\n";
+
+    int lastPct = -1;
+    ClipExportResult res = ExportClip(
+        req,
+        [&](double p) {
+            int pct = static_cast<int>(std::lround(p * 100.0));
+            if (pct >= lastPct + 20 || pct == 100) {
+                lastPct = pct;
+                std::cout << "Progress: " << pct << "%\n";
+            }
+        },
+        &g_stopRequested);
+
+    if (!res.success) {
+        std::cerr << "Clip export " << (res.cancelled ? "cancelled" : "failed")
+                  << " [" << ToString(res.error.code) << "]: " << res.error.message << "\n";
+        return res.cancelled ? 4 : 2;
+    }
+
+    std::cout << "Result:   PASS\n";
+    std::cout << "Actual:   " << res.actualStartSeconds << " s -> " << res.actualEndSeconds << " s"
+              << (res.endClampedToSource ? " (end clamped to source duration)" : "") << "\n";
+    std::cout << "Duration: " << res.exportedDurationSeconds << " s | Size=" << res.fileSizeBytes << " bytes\n";
+    std::cout << "Video:    " << res.outputWidth << "x" << res.outputHeight << "@" << res.outputFps
+              << "fps | Frames=" << res.videoFramesWritten
+              << " | Encoder=" << res.encoderName
+              << " (HW=" << (res.hardwareAccelerated ? "yes" : "no") << ")\n";
+    std::cout << "Audio:    " << (res.hasAudio ? ("AAC 48000Hz 2ch (samples=" + std::to_string(res.audioSamplesWritten) + ")") : "NONE") << "\n";
+    return 0;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
@@ -233,6 +315,13 @@ int wmain(int argc, wchar_t* argv[]) {
     std::string extractMp4Path;
     std::string extractPngPath;
     double extractAtSec = 1.5;
+    std::string clipProbePath;
+    std::string clipInputPath;
+    std::string clipOutputPath;
+    double clipStartSec = 0.0;
+    double clipEndSec = 0.0;
+    bool hasClipStart = false;
+    bool hasClipEnd = false;
 
     RecordingConfig cfg{};
     double durationSec = 10.0;
@@ -271,6 +360,28 @@ int wmain(int argc, wchar_t* argv[]) {
         } else if (a == "--at-sec") {
             if (!needVal(val)) return 1;
             extractAtSec = std::strtod(val.c_str(), nullptr);
+        } else if (a == "--clip-probe") {
+            if (!needVal(clipProbePath)) return 1;
+        } else if (a == "--clip") {
+            if (!needVal(clipInputPath) || !needVal(clipOutputPath)) return 1;
+        } else if (a == "--start") {
+            if (!needVal(val)) return 1;
+            char* endp = nullptr;
+            clipStartSec = std::strtod(val.c_str(), &endp);
+            if (!endp || *endp != '\0') {
+                std::cerr << "Invalid --start value: " << val << "\n";
+                return 1;
+            }
+            hasClipStart = true;
+        } else if (a == "--end") {
+            if (!needVal(val)) return 1;
+            char* endp = nullptr;
+            clipEndSec = std::strtod(val.c_str(), &endp);
+            if (!endp || *endp != '\0') {
+                std::cerr << "Invalid --end value: " << val << "\n";
+                return 1;
+            }
+            hasClipEnd = true;
         } else if (a == "--mode") {
             if (!needVal(val)) return 1;
             if (val == "screen") cfg.mode = CaptureMode::Screen;
@@ -427,6 +538,10 @@ int wmain(int argc, wchar_t* argv[]) {
     if (listCameras) return PrintCameras();
     if (checkEncoders) return PrintEncoders(cfg.adapterIndexOverride);
     if (!verifyPath.empty()) return RunVerifyCommand(verifyPath);
+    if (!clipProbePath.empty()) return RunClipProbeCommand(clipProbePath);
+    if (!clipInputPath.empty()) {
+        return RunClipExportCommand(clipInputPath, clipOutputPath, clipStartSec, clipEndSec, hasClipStart, hasClipEnd);
+    }
     if (!extractMp4Path.empty()) {
         ErrorInfo err = ExtractMp4FrameToPng(extractMp4Path, extractPngPath, extractAtSec);
         if (!err.Ok()) {

@@ -820,7 +820,7 @@
                                            FontSize="13.5"
                                            FontWeight="SemiBold"
                                            Foreground="{ThemeResource TextPrimaryBrush}" />
-                                <TextBlock Text="（录制完成后可一键导出成片至此目录，默认与录制目录一致）"
+                                <TextBlock Text="（用于存放裁剪片段与完整视频复制导出，默认与录制目录一致）"
                                            FontSize="11.5"
                                            Foreground="{ThemeResource TextMutedBrush}"
                                            VerticalAlignment="Center" />
@@ -1065,7 +1065,8 @@
                                        Foreground="{ThemeResource TextSecondaryBrush}" />
                         </StackPanel>
                     </StackPanel>
-                    <Button Style="{StaticResource SecondaryButtonStyle}"
+                    <Button x:Name="CompleteBackToStudioButton"
+                            Style="{StaticResource SecondaryButtonStyle}"
                             HorizontalAlignment="Right"
                             VerticalAlignment="Center"
                             Click="StartNewRecordingButton_Click">
@@ -1081,7 +1082,7 @@
                         BorderBrush="{ThemeResource BorderSubtleBrush}"
                         BorderThickness="1"
                         CornerRadius="12"
-                        Height="244">
+                        Height="230">
                     <Grid>
                         <MediaPlayerElement x:Name="PreviewPlayer"
                                             AreTransportControlsEnabled="True"
@@ -1141,6 +1142,331 @@
                     </Border>
                 </Grid>
 
+                <!-- Lightweight Clip Trimming & Marker Export Card -->
+                <Border Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="16,14">
+                    <StackPanel Spacing="12">
+                        <!-- Card Header -->
+                        <Grid>
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}"
+                                          Glyph="&#xE8C6;"
+                                          FontSize="14"
+                                          Foreground="{ThemeResource AccentPrimaryBrush}" />
+                                <TextBlock Text="轻量剪辑与片段导出"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="14"
+                                           FontWeight="SemiBold"
+                                           Foreground="{ThemeResource TextPrimaryBrush}" />
+                            </StackPanel>
+                            <Border HorizontalAlignment="Right"
+                                    VerticalAlignment="Center"
+                                    Background="{ThemeResource AccentSubtleBrush}"
+                                    BorderBrush="{ThemeResource AccentBorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="999"
+                                    Padding="10,3">
+                                <TextBlock x:Name="ClipSummaryBadgeText"
+                                           Text="片段时长 00:00.0"
+                                           FontFamily="{StaticResource MonoFontFamily}"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{ThemeResource AccentPrimaryBrush}" />
+                            </Border>
+                        </Grid>
+
+                        <!-- Playhead Sync Bar -->
+                        <Border Background="{ThemeResource SurfaceElevatedBrush}"
+                                BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="9"
+                                Padding="12,8">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <FontIcon FontFamily="{StaticResource IconFontFamily}"
+                                              Glyph="&#xE768;"
+                                              FontSize="12"
+                                              Foreground="{ThemeResource TextSecondaryBrush}" />
+                                    <TextBlock x:Name="ClipPlayheadText"
+                                               Text="预览位置 00:00.0 / 00:00.0"
+                                               FontFamily="{StaticResource MonoFontFamily}"
+                                               FontSize="12"
+                                               Foreground="{ThemeResource TextSecondaryBrush}"
+                                               VerticalAlignment="Center" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Button x:Name="SetClipStartFromPlayerButton"
+                                            Style="{StaticResource SecondaryButtonStyle}"
+                                            Padding="10,5"
+                                            FontSize="12"
+                                            Click="SetClipStartFromPlayerButton_Click"
+                                            ToolTipService.ToolTip="将当前预览播放位置设为片段入点">
+                                        <TextBlock Text="当前位置设为入点" />
+                                    </Button>
+                                    <Button x:Name="SetClipEndFromPlayerButton"
+                                            Style="{StaticResource SecondaryButtonStyle}"
+                                            Padding="10,5"
+                                            FontSize="12"
+                                            Click="SetClipEndFromPlayerButton_Click"
+                                            ToolTipService.ToolTip="将当前预览播放位置设为片段出点">
+                                        <TextBlock Text="当前位置设为出点" />
+                                    </Button>
+                                    <Button x:Name="ResetClipRangeButton"
+                                            Style="{StaticResource GhostButtonStyle}"
+                                            Padding="8,5"
+                                            FontSize="12"
+                                            Click="ResetClipRangeButton_Click"
+                                            ToolTipService.ToolTip="重置入点与出点为完整视频区间">
+                                        <TextBlock Text="重置" />
+                                    </Button>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+
+                        <!-- Start & End Sliders (0.1s precision) -->
+                        <StackPanel Spacing="8">
+                            <!-- Start Point Row -->
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="36" />
+                                    <ColumnDefinition Width="66" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="入点" FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                <TextBlock x:Name="ClipStartTimeText" Grid.Column="1" Text="00:00.0" FontFamily="{StaticResource MonoFontFamily}" FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                                <Button x:Name="ClipStartMinusBtn" Grid.Column="2" Style="{StaticResource SecondaryButtonStyle}" Padding="7,3" FontSize="11.5" Content="-0.1s" Click="ClipStartMinusBtn_Click" />
+                                <Slider x:Name="ClipStartSlider"
+                                        Grid.Column="3"
+                                        Minimum="0"
+                                        Maximum="10"
+                                        Value="0"
+                                        StepFrequency="0.1"
+                                        SmallChange="0.1"
+                                        LargeChange="1.0"
+                                        IsThumbToolTipEnabled="False"
+                                        VerticalAlignment="Center"
+                                        ValueChanged="ClipStartSlider_ValueChanged" />
+                                <Button x:Name="ClipStartPlusBtn" Grid.Column="4" Style="{StaticResource SecondaryButtonStyle}" Padding="7,3" FontSize="11.5" Content="+0.1s" Click="ClipStartPlusBtn_Click" />
+                            </Grid>
+
+                            <!-- End Point Row -->
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="36" />
+                                    <ColumnDefinition Width="66" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="出点" FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                <TextBlock x:Name="ClipEndTimeText" Grid.Column="1" Text="00:00.0" FontFamily="{StaticResource MonoFontFamily}" FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                                <Button x:Name="ClipEndMinusBtn" Grid.Column="2" Style="{StaticResource SecondaryButtonStyle}" Padding="7,3" FontSize="11.5" Content="-0.1s" Click="ClipEndMinusBtn_Click" />
+                                <Slider x:Name="ClipEndSlider"
+                                        Grid.Column="3"
+                                        Minimum="0"
+                                        Maximum="10"
+                                        StepFrequency="0.1"
+                                        SmallChange="0.1"
+                                        LargeChange="1.0"
+                                        IsThumbToolTipEnabled="False"
+                                        VerticalAlignment="Center"
+                                        ValueChanged="ClipEndSlider_ValueChanged" />
+                                <Button x:Name="ClipEndPlusBtn" Grid.Column="4" Style="{StaticResource SecondaryButtonStyle}" Padding="7,3" FontSize="11.5" Content="+0.1s" Click="ClipEndPlusBtn_Click" />
+                            </Grid>
+
+                            <!-- Range Summary & Validation -->
+                            <Grid>
+                                <TextBlock x:Name="ClipRangeSummaryText"
+                                           Text="入点 00:00.0 / 出点 00:00.0 / 片段时长 00:00.0"
+                                           FontFamily="{StaticResource MonoFontFamily}"
+                                           FontSize="12"
+                                           Foreground="{ThemeResource TextSecondaryBrush}"
+                                           VerticalAlignment="Center" />
+                                <TextBlock x:Name="ClipValidationErrorText"
+                                           Visibility="Collapsed"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           Foreground="{ThemeResource RecordingRedBrush}"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center" />
+                            </Grid>
+                        </StackPanel>
+
+                        <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
+
+                        <!-- Markers List -->
+                        <StackPanel Spacing="8">
+                            <Grid>
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Ellipse Width="7" Height="7" Fill="{ThemeResource MarkerCyanBrush}" VerticalAlignment="Center" />
+                                    <TextBlock Text="时间轴标记"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="12.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource TextSecondaryBrush}" />
+                                </StackPanel>
+                                <TextBlock x:Name="ClipMarkersHintText"
+                                           Text="点击标记跳转预览，或快捷设为入点 / 出点"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="11.5"
+                                           Foreground="{ThemeResource TextMutedBrush}"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center" />
+                            </Grid>
+
+                            <TextBlock x:Name="ClipMarkersEmptyText"
+                                       Text="本条录制没有标记点，可用预览位置或滑块设置入点/出点"
+                                       FontFamily="{StaticResource AppFontFamily}"
+                                       FontSize="12"
+                                       Foreground="{ThemeResource TextMutedBrush}" />
+
+                            <StackPanel x:Name="ClipMarkersListPanel"
+                                        Visibility="Collapsed"
+                                        Spacing="6" />
+                        </StackPanel>
+
+                        <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
+
+                        <!-- Clip Export Trigger Row -->
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                <TextBlock x:Name="ClipExportTargetText"
+                                           Text="导出至配置的导出目录（H.264 + AAC，自动生成片段文件名并防重名）"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="12"
+                                           Foreground="{ThemeResource TextSecondaryBrush}"
+                                           TextTrimming="CharacterEllipsis" />
+                                <TextBlock x:Name="ClipExportPreviewNameText"
+                                           FontFamily="{StaticResource MonoFontFamily}"
+                                           FontSize="11.5"
+                                           Foreground="{ThemeResource TextMutedBrush}"
+                                           TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                            <Button x:Name="ExportClipButton"
+                                    Grid.Column="1"
+                                    Style="{StaticResource PrimaryAccentButtonStyle}"
+                                    Padding="16,9"
+                                    Click="ExportClipButton_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="7">
+                                    <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE8C6;" FontSize="13" />
+                                    <TextBlock Text="导出片段" />
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+
+                        <!-- Clip Export Progress Panel (shown while transcoding) -->
+                        <Border x:Name="ClipExportProgressPanel"
+                                Visibility="Collapsed"
+                                Background="{ThemeResource SurfaceElevatedBrush}"
+                                BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="9"
+                                Padding="12,10">
+                            <StackPanel Spacing="8">
+                                <Grid ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="ClipExportStatusText"
+                                               Grid.Column="0"
+                                               Text="正在导出片段..."
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="12.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource TextPrimaryBrush}"
+                                               VerticalAlignment="Center" />
+                                    <TextBlock x:Name="ClipExportPercentText"
+                                               Grid.Column="1"
+                                               Text="0%"
+                                               FontFamily="{StaticResource MonoFontFamily}"
+                                               FontSize="12.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource AccentPrimaryBrush}"
+                                               VerticalAlignment="Center" />
+                                    <Button x:Name="CancelClipExportButton"
+                                            Grid.Column="2"
+                                            Style="{StaticResource SecondaryButtonStyle}"
+                                            Padding="10,4"
+                                            FontSize="12"
+                                            Content="取消"
+                                            Click="CancelClipExportButton_Click" />
+                                </Grid>
+                                <ProgressBar x:Name="ClipExportProgressBar"
+                                             Minimum="0"
+                                             Maximum="100"
+                                             Value="0"
+                                             Height="6"
+                                             CornerRadius="3" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Clip Export Result Banner -->
+                        <Border x:Name="ClipExportResultBanner"
+                                Visibility="Collapsed"
+                                Background="{ThemeResource SuccessSubtleBrush}"
+                                BorderBrush="{ThemeResource SuccessEmeraldBrush}"
+                                BorderThickness="1"
+                                CornerRadius="9"
+                                Padding="12,9">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon x:Name="ClipExportResultIcon"
+                                          Grid.Column="0"
+                                          FontFamily="{StaticResource IconFontFamily}"
+                                          Glyph="&#xE73E;"
+                                          FontSize="15"
+                                          Foreground="{ThemeResource SuccessEmeraldBrush}"
+                                          VerticalAlignment="Center" />
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock x:Name="ClipExportResultTitle"
+                                               Text="片段导出成功"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="12.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource TextPrimaryBrush}" />
+                                    <TextBlock x:Name="ClipExportResultPathText"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="11.5"
+                                               Foreground="{ThemeResource TextSecondaryBrush}"
+                                               TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <Button x:Name="OpenClipExportedFolderButton"
+                                        Grid.Column="2"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Padding="11,5"
+                                        FontSize="12"
+                                        Click="OpenClipExportedFolderButton_Click"
+                                        VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE8B7;" FontSize="12" />
+                                        <TextBlock Text="打开所在文件夹" />
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
                 <!-- Saved Path Box -->
                 <Border Background="{ThemeResource CardSurfaceBrush}"
                         BorderBrush="{ThemeResource BorderSubtleBrush}"
@@ -1148,7 +1474,7 @@
                         CornerRadius="10"
                         Padding="14,10">
                     <StackPanel Spacing="3">
-                        <TextBlock Text="保存路径" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                        <TextBlock Text="完整录制保存路径" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
                         <TextBlock x:Name="CompletePathText"
                                    FontFamily="{StaticResource AppFontFamily}"
                                    FontSize="12.5"
@@ -1157,7 +1483,7 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Export Result Banner (shown after exporting to exportDir) -->
+                <!-- Full-Video Export Result Banner (shown after copying full video to exportDir) -->
                 <Border x:Name="CompleteExportBanner"
                         Visibility="Collapsed"
                         Background="{ThemeResource SuccessSubtleBrush}"
@@ -1179,7 +1505,7 @@
                                   VerticalAlignment="Center" />
                         <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                             <TextBlock x:Name="CompleteExportTitle"
-                                       Text="已导出到导出目录"
+                                       Text="已复制完整视频到导出目录"
                                        FontFamily="{StaticResource AppFontFamily}"
                                        FontSize="12.5"
                                        FontWeight="SemiBold"
@@ -1206,25 +1532,25 @@
                 <!-- Action Buttons -->
                 <Grid>
                     <StackPanel Orientation="Horizontal" Spacing="8">
-                        <Button Style="{StaticResource PrimaryAccentButtonStyle}" Padding="16,9" Click="OpenCompletedVideoButton_Click">
+                        <Button x:Name="OpenCompletedVideoButton" Style="{StaticResource SecondaryButtonStyle}" Padding="13,9" Click="OpenCompletedVideoButton_Click">
                             <StackPanel Orientation="Horizontal" Spacing="7">
-                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE768;" FontSize="13" />
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE768;" FontSize="13" Foreground="{ThemeResource AccentPrimaryBrush}" />
                                 <TextBlock Text="打开视频" />
                             </StackPanel>
                         </Button>
                         <Button x:Name="ExportCompletedVideoButton" Style="{StaticResource SecondaryButtonStyle}" Padding="13,9" Click="ExportCompletedVideoButton_Click">
                             <StackPanel Orientation="Horizontal" Spacing="7">
-                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xEDE1;" FontSize="13" Foreground="{ThemeResource AccentPrimaryBrush}" />
-                                <TextBlock Text="导出到导出目录" />
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xEDE1;" FontSize="13" />
+                                <TextBlock Text="复制完整视频到导出目录" />
                             </StackPanel>
                         </Button>
-                        <Button Style="{StaticResource SecondaryButtonStyle}" Padding="13,9" Click="RevealCompletedVideoButton_Click">
+                        <Button x:Name="RevealCompletedVideoButton" Style="{StaticResource SecondaryButtonStyle}" Padding="13,9" Click="RevealCompletedVideoButton_Click">
                             <StackPanel Orientation="Horizontal" Spacing="7">
                                 <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE8B7;" FontSize="13" />
                                 <TextBlock Text="打开所在文件夹" />
                             </StackPanel>
                         </Button>
-                        <Button Style="{StaticResource SecondaryButtonStyle}" Padding="13,9" Click="StartNewRecordingButton_Click">
+                        <Button x:Name="StartNewRecordingButton" Style="{StaticResource SecondaryButtonStyle}" Padding="13,9" Click="StartNewRecordingButton_Click">
                             <StackPanel Orientation="Horizontal" Spacing="7">
                                 <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72C;" FontSize="13" />
                                 <TextBlock Text="开始新录制" />
@@ -1232,7 +1558,8 @@
                         </Button>
                     </StackPanel>
 
-                    <Button Style="{StaticResource DangerButtonStyle}"
+                    <Button x:Name="DeleteCompletedVideoButton"
+                            Style="{StaticResource DangerButtonStyle}"
                             Padding="13,9"
                             HorizontalAlignment="Right"
                             Click="DeleteCompletedVideoButton_Click">

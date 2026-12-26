@@ -190,6 +190,7 @@ const char* ToString(ErrorCode code) noexcept {
         case ErrorCode::Direct3DError: return "direct3d_error";
         case ErrorCode::IoError: return "io_error";
         case ErrorCode::RuntimeError: return "runtime_error";
+        case ErrorCode::Cancelled: return "cancelled";
         default: return "unknown";
     }
 }

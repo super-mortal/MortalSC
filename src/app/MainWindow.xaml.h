@@ -7,6 +7,7 @@
 #include "TrayIconManager.h"
 
 #include "mortalsc/app_config.h"
+#include "mortalsc/clip_exporter.h"
 #include "mortalsc/device_enumerator.h"
 #include "mortalsc/markers.h"
 #include "mortalsc/recorder.h"
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace winrt::MortalSC::implementation
@@ -100,6 +102,20 @@ namespace winrt::MortalSC::implementation
         void StartNewRecordingButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void DeleteCompletedVideoButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
 
+        // Lightweight Clip Trimming & Marker Export Actions
+        void SetClipStartFromPlayerButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SetClipEndFromPlayerButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void ResetClipRangeButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void ClipStartMinusBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void ClipStartPlusBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void ClipEndMinusBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void ClipEndPlusBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void ClipStartSlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
+        void ClipEndSlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
+        void ExportClipButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CancelClipExportButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OpenClipExportedFolderButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+
     private:
         enum class ActiveView { Studio, Settings, Complete };
 
@@ -133,6 +149,15 @@ namespace winrt::MortalSC::implementation
         void StopRecordingWorkflow(bool exitAfterStop = false);
         void PopulateCompleteView(const mortalsc::RecordingResult& result, size_t markerCount, const std::string& markersPath);
         void ReleasePreviewMedia();
+
+        // Lightweight clip trimming helpers
+        void InitializeClipEditorState(const std::string& mp4Path, double fallbackDurationSec);
+        void RebuildClipMarkersListUi();
+        void UpdateClipRangeUi();
+        void SetClipControlsEnabled(bool enabled);
+        double GetCurrentPreviewPositionSeconds();
+        void SeekPreviewToSeconds(double seconds);
+        void CancelAndJoinClipExport();
 
         // Window / Tray lifecycle
         void ShowAndActivateMainWindow();
@@ -171,6 +196,18 @@ namespace winrt::MortalSC::implementation
         std::string m_lastCompletedMp4Path;
         std::string m_lastCompletedMarkersPath;
         std::string m_lastExportedMp4Path;
+        std::string m_lastClipExportedMp4Path;
+
+        // Lightweight clip trimming state
+        double m_clipSourceDurationSec{ 0.0 };
+        double m_clipStartSec{ 0.0 };
+        double m_clipEndSec{ 0.0 };
+        bool m_suppressClipEvents{ true };
+        bool m_clipExportInProgress{ false };
+        std::atomic<bool> m_clipExportCancel{ false };
+        std::atomic<bool> m_windowClosing{ false };
+        std::thread m_clipExportThread;
+        std::vector<mortalsc::RecordingMarker> m_completedMarkers;
 
         mortalsc::ui::TrayIconManager m_tray;
         mortalsc::ui::RegionSelectorOverlay m_regionOverlay;
@@ -178,6 +215,7 @@ namespace winrt::MortalSC::implementation
         mortalsc::ui::FloatingRecordingBar m_floatingBar;
 
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_telemetryTimer{ nullptr };
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_previewPosTimer{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_smokeTimer{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_smokeMarkTimer{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_smokeStopTimer{ nullptr };
