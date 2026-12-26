@@ -9,7 +9,7 @@ MortalSC 是一款面向 Windows 11 的原生高性能录屏工具，采用 C++2
   - Direct3D 11 `ID3D11VideoProcessor` GPU 色彩空间转换（BGRA -> NV12 BT.709）与等比缩放/黑边适配
   - WASAPI 系统音频回环与麦克风双路采集、48 kHz 立体声混音、实时电平监测与缺失设备优雅降级
   - Media Foundation `IMFSinkWriter` 硬件编码封装（默认 H.264 硬件 MFT，HEVC 经 `D3D11_AWARE` 能力检测后启用）
-  - 五态录制状态机、暂停/继续连续时间轴、时间轴标记旁路元数据（`.markers.json`）、一键导出目录复制与防重名处理、UTF-8 配置持久化与每日日志
+  - 五态录制状态机、暂停/继续连续时间轴、时间轴标记旁路元数据（`.markers.json`）、基于 Media Foundation 的轻量片段裁剪转码导出（硬件 H.264 MFT 优先并自动软件回退 + AAC 48 kHz 立体声，支持进度回调、安全取消与半成品清理）、完整视频导出目录复制与防重名处理、UTF-8 配置持久化与每日日志
 - **WinUI 3 桌面客户端 `MortalSC.exe`**（无打包自包含部署 + 原生多分辨率应用图标）：
   - 深色创作者工作台（支持浅色/跟随系统切换）、温暖橙强调色与全套定制控件样式、自定义无边框标题栏与 100%–175% DPI 自适应
   - 录制源卡片（整屏显示器选择、指定窗口选择与刷新、自定义区域框选）、系统声音/麦克风开关与设备下拉、帧率/画质/编码/倒计时分段配置
@@ -17,15 +17,15 @@ MortalSC 是一款面向 Windows 11 的原生高性能录屏工具，采用 C++2
   - Win32/Direct2D 全虚拟桌面透明区域框选浮层、3-2-1 居中倒计时浮层（支持 Esc/点击取消）、可拖动毛玻璃悬浮录制条（带计时、双轨音频电平、暂停/继续、打点标记与结束按钮）
   - 浮层窗口全面启用 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 防自录保护
   - 全局打点快捷键 `Ctrl+Alt+M`，自动将有效录制时间点写入同目录 `<视频名>.markers.json`
-  - 录制完成预览视图（内置本地视频播放预览、元数据概览、打开视频、**一键导出到导出目录**与打开导出文件夹、定位所在文件夹、开始新录制、二次确认移至回收站）
+  - 录制完成预览视图（内置本地视频播放预览、元数据概览、**轻量剪辑与标记导出**——支持预览位置与滑块 0.1 秒精度设置入点/出点、加载 `.markers.json` 标记点击跳转与快捷设点、后台导出进度条与随时取消、打开视频、**复制完整视频到导出目录**与打开导出文件夹、定位所在文件夹、开始新录制、二次确认移至回收站）
   - 系统托盘图标与动态菜单、关闭最小化至托盘与单实例唤醒
   - 偏好设置面板：独立配置录制保存目录与导出目录、快捷打开配置/日志文件夹、改动即时写入 `%USERPROFILE%\.mortalsc\config.json`
-- **自包含分发与 Windows 安装程序**：
-  - 发布打包流程一键构建 Release、收集 Windows App SDK 1.8 与 Microsoft Visual C++ CRT 运行库并校验依赖完整度，调用 Inno Setup 6 生成 `dist/MortalSC-Setup-0.1.0.exe`（本地打包脚本不随仓库分发）
+- **自包含分发与 Windows 安装程序（v0.2.0）**：
+  - 发布打包流程一键构建 Release、收集 Windows App SDK 1.8 与 Microsoft Visual C++ CRT 运行库并校验依赖完整度，调用 Inno Setup 6 生成 `dist/MortalSC-Setup-0.2.0.exe`（本地打包脚本不随仓库分发）
   - 支持标准安装向导（默认 `Program Files\MortalSC`，可选目录、开始菜单与可选桌面快捷方式）、静默安装/卸载，安装与卸载均不删除 `%USERPROFILE%\.mortalsc` 用户配置
 - **命令行工具与自动化校验**：
-  - `mortalsc-cli.exe`（无界面录制、摄像头画中画参数、设备/编码器探测、使用 `IMFSourceReader` 的原生 MP4 校验与原生 WIC 抽帧 PNG）
-  - `mortal_core_tests.exe` 核心单元测试（179 项断言）
+  - `mortalsc-cli.exe`（无界面录制、摄像头画中画参数、设备/编码器探测、使用 `IMFSourceReader` 的原生 MP4 校验与媒体探测、原生 WIC 抽帧 PNG、以及 `--clip` 片段裁剪导出）
+  - `mortal_core_tests.exe` 核心单元测试（253 项断言）
 
 ## 技术栈
 
@@ -43,7 +43,7 @@ MortalSC 是一款面向 Windows 11 的原生高性能录屏工具，采用 C++2
   - 配置文件：`%USERPROFILE%\.mortalsc\config.json`
   - 运行日志：`%USERPROFILE%\.mortalsc\logs\mortalsc_YYYY-MM-DD.log`
 - **默认录制与导出目录**：`%USERPROFILE%\Videos\MortalSC`（通过 `FOLDERID_Videos` 获取，支持视频库重定向与中文显示名，不存在自动创建）
-- **默认文件命名**：`MortalSC_YYYY-MM-DD_HH-mm-ss.mp4`（重名自动追加 `_2`、`_3` 避免覆盖）；若录制期间添加了标记，自动生成同名 `.markers.json`
+- **默认文件命名**：`MortalSC_YYYY-MM-DD_HH-mm-ss.mp4`（重名自动追加 `_2`、`_3` 避免覆盖）；若录制期间添加了标记，自动生成同名 `.markers.json`；裁剪导出的片段默认命名为 `<源文件名>_clip_<mmss>-<mmss>.mp4`（同样支持防重名后缀）
 
 ## 目录结构
 
@@ -123,7 +123,7 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
 
 ### 4. 本地发布与安装包
 
-发布打包与端到端集成验证由本地开发脚本完成（不随仓库分发）；安装包通过 Inno Setup 6 读取 `installer\MortalSC.iss` 生成 `dist\MortalSC-Setup-0.1.0.exe`（默认安装至 `Program Files\MortalSC`，卸载不删除 `%USERPROFILE%\.mortalsc` 用户配置）。
+发布打包与端到端集成验证由本地开发脚本完成（不随仓库分发）；安装包通过 Inno Setup 6 读取 `installer\MortalSC.iss` 生成 `dist\MortalSC-Setup-0.2.0.exe`（默认安装至 `Program Files\MortalSC`，卸载不删除 `%USERPROFILE%\.mortalsc` 用户配置）。
 
 ### 启动桌面客户端
 
@@ -159,6 +159,10 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
 # 使用原生 Media Foundation 校验 MP4 流信息与帧率稳定性，并导出指定时间点预览帧 PNG
 .\build\cmake\Release\mortalsc-cli.exe --verify .\build\test-output\demo_1080p60_pip.mp4
 .\build\cmake\Release\mortalsc-cli.exe --extract-frame .\build\test-output\demo_1080p60_pip.mp4 .\build\test-output\frame.png --at-sec 2.0
+
+# 探测 MP4 媒体信息并按起止时间裁剪导出片段（H.264 + AAC）
+.\build\cmake\Release\mortalsc-cli.exe --clip-probe .\build\test-output\demo_1080p60_pip.mp4
+.\build\cmake\Release\mortalsc-cli.exe --clip .\build\test-output\demo_1080p60_pip.mp4 .\build\test-output\demo_clip.mp4 --start 1.5 --end 4.0
 ```
 
 ## 许可证

@@ -285,4 +285,79 @@ Result<std::vector<RecordingMarker>> MarkerSession::LoadSidecar(const std::strin
     return Result<std::vector<RecordingMarker>>::Success(std::move(out));
 }
 
+Result<std::vector<RecordingMarker>> LoadSortedMarkersForVideo(const std::string& mp4PathUtf8) {
+    if (mp4PathUtf8.empty()) {
+        return Result<std::vector<RecordingMarker>>::Success({});
+    }
+    const std::string sidecarPath = BuildMarkersSidecarPath(mp4PathUtf8);
+    std::error_code ec;
+    if (!std::filesystem::exists(PathFromUtf8(sidecarPath), ec)) {
+        return Result<std::vector<RecordingMarker>>::Success({});
+    }
+    auto loaded = MarkerSession::LoadSidecar(sidecarPath);
+    if (!loaded.Ok()) {
+        return loaded;
+    }
+    auto& markers = loaded.value;
+    std::stable_sort(markers.begin(), markers.end(), [](const RecordingMarker& a, const RecordingMarker& b) {
+        if (a.timestampSec != b.timestampSec) {
+            return a.timestampSec < b.timestampSec;
+        }
+        return a.index < b.index;
+    });
+    return loaded;
+}
+
+bool IsMarkerInRange(
+    const RecordingMarker& marker,
+    double startSeconds,
+    double endSeconds) noexcept
+{
+    constexpr double kEps = 1e-6;
+    if (!std::isfinite(marker.timestampSec) || !std::isfinite(startSeconds) || !std::isfinite(endSeconds)) {
+        return false;
+    }
+    if (endSeconds < startSeconds) {
+        return false;
+    }
+    return marker.timestampSec + kEps >= startSeconds && marker.timestampSec - kEps <= endSeconds;
+}
+
+std::vector<RecordingMarker> FilterMarkersInRange(
+    const std::vector<RecordingMarker>& markers,
+    double startSeconds,
+    double endSeconds)
+{
+    std::vector<RecordingMarker> out;
+    for (const auto& m : markers) {
+        if (IsMarkerInRange(m, startSeconds, endSeconds)) {
+            out.push_back(m);
+        }
+    }
+    return out;
+}
+
+MarkerClipSegment ComputeSegmentFromMarker(
+    const std::vector<RecordingMarker>& sortedMarkers,
+    size_t markerIndex,
+    double sourceDurationSeconds,
+    double fallbackSpanSeconds) noexcept
+{
+    MarkerClipSegment seg{};
+    if (markerIndex >= sortedMarkers.size() || !std::isfinite(sourceDurationSeconds) || sourceDurationSeconds <= 0.0) {
+        return seg;
+    }
+    const double start = std::clamp(sortedMarkers[markerIndex].timestampSec, 0.0, sourceDurationSeconds);
+    double end = sourceDurationSeconds;
+    if (markerIndex + 1 < sortedMarkers.size()) {
+        end = std::clamp(sortedMarkers[markerIndex + 1].timestampSec, start, sourceDurationSeconds);
+    } else if (std::isfinite(fallbackSpanSeconds) && fallbackSpanSeconds > 0.0) {
+        end = std::min(sourceDurationSeconds, start + fallbackSpanSeconds);
+    }
+    seg.startSeconds = start;
+    seg.endSeconds = end;
+    seg.valid = (end > start);
+    return seg;
+}
+
 } // namespace mortalsc

@@ -41,8 +41,21 @@
                     <SolidColorBrush x:Key="SuccessEmeraldBrush" Color="#10B981" />
                     <SolidColorBrush x:Key="SuccessSubtleBrush" Color="#2210B981" />
                     <SolidColorBrush x:Key="MarkerCyanBrush" Color="#38BDF8" />
+                    <SolidColorBrush x:Key="MarkerCyanSubtleBrush" Color="#2238BDF8" />
                     <SolidColorBrush x:Key="WarningBannerBgBrush" Color="#24F59E0B" />
                     <SolidColorBrush x:Key="WarningBannerBorderBrush" Color="#66F59E0B" />
+
+                    <SolidColorBrush x:Key="SliderTrackFill" Color="#2C3445" />
+                    <SolidColorBrush x:Key="SliderTrackFillPointerOver" Color="#394358" />
+                    <SolidColorBrush x:Key="SliderTrackFillPressed" Color="#2C3445" />
+                    <SolidColorBrush x:Key="SliderTrackValueFill" Color="#F97316" />
+                    <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="#FB923C" />
+                    <SolidColorBrush x:Key="SliderTrackValueFillPressed" Color="#EA580C" />
+                    <SolidColorBrush x:Key="SliderThumbBackground" Color="#F97316" />
+                    <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="#FB923C" />
+                    <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#EA580C" />
+                    <SolidColorBrush x:Key="ProgressBarForeground" Color="#F97316" />
+                    <SolidColorBrush x:Key="ProgressBarBackground" Color="#242A36" />
 
                     <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#F97316" />
                     <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#FB923C" />
@@ -104,8 +117,21 @@
                     <SolidColorBrush x:Key="SuccessEmeraldBrush" Color="#059669" />
                     <SolidColorBrush x:Key="SuccessSubtleBrush" Color="#1D059669" />
                     <SolidColorBrush x:Key="MarkerCyanBrush" Color="#0284C7" />
+                    <SolidColorBrush x:Key="MarkerCyanSubtleBrush" Color="#1C0284C7" />
                     <SolidColorBrush x:Key="WarningBannerBgBrush" Color="#20F59E0B" />
                     <SolidColorBrush x:Key="WarningBannerBorderBrush" Color="#66D97706" />
+
+                    <SolidColorBrush x:Key="SliderTrackFill" Color="#D4DBE7" />
+                    <SolidColorBrush x:Key="SliderTrackFillPointerOver" Color="#C2CCDC" />
+                    <SolidColorBrush x:Key="SliderTrackFillPressed" Color="#D4DBE7" />
+                    <SolidColorBrush x:Key="SliderTrackValueFill" Color="#F97316" />
+                    <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="#EA580C" />
+                    <SolidColorBrush x:Key="SliderTrackValueFillPressed" Color="#C2410C" />
+                    <SolidColorBrush x:Key="SliderThumbBackground" Color="#F97316" />
+                    <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="#EA580C" />
+                    <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#C2410C" />
+                    <SolidColorBrush x:Key="ProgressBarForeground" Color="#F97316" />
+                    <SolidColorBrush x:Key="ProgressBarBackground" Color="#DCE1EB" />
 
                     <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#F97316" />
                     <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#EA580C" />

@@ -22,7 +22,8 @@ enum class ErrorCode {
     MediaFoundationError,
     Direct3DError,
     IoError,
-    RuntimeError
+    RuntimeError,
+    Cancelled
 };
 
 struct ErrorInfo {

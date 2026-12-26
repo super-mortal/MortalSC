@@ -289,6 +289,22 @@ namespace winrt::MortalSC::implementation
             }
         });
 
+        // Preview playhead timer for the CompleteView lightweight clip editor
+        m_previewPosTimer = DispatcherQueue().CreateTimer();
+        m_previewPosTimer.Interval(std::chrono::milliseconds(120));
+        m_previewPosTimer.IsRepeating(true);
+        m_previewPosTimer.Tick([this](auto&&, auto&&)
+        {
+            if (m_activeView == ActiveView::Complete && m_clipSourceDurationSec > 0.0)
+            {
+                const double pos = GetCurrentPreviewPositionSeconds();
+                const std::wstring text = L"预览位置 " +
+                    mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(pos, true)) + L" / " +
+                    mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(m_clipSourceDurationSec, true));
+                ClipPlayheadText().Text(text);
+            }
+        });
+
         // Handle close button -> hide to tray (unless true exit / smoke test)
         if (auto appWin = AppWindow())
         {
@@ -300,6 +316,9 @@ namespace winrt::MortalSC::implementation
                     HideMainWindowToTray();
                     return;
                 }
+                m_windowClosing.store(true);
+                if (m_previewPosTimer) m_previewPosTimer.Stop();
+                CancelAndJoinClipExport();
                 ReleasePreviewMedia();
                 m_countdownOverlay.Cancel();
                 m_regionOverlay.Cancel();
@@ -325,6 +344,8 @@ namespace winrt::MortalSC::implementation
 
     MainWindow::~MainWindow()
     {
+        m_windowClosing.store(true);
+        CancelAndJoinClipExport();
         if (m_hwnd && IsWindow(m_hwnd))
         {
             RemoveWindowSubclass(m_hwnd, &MinMaxSubclassProc, kMinMaxSubclassId);
@@ -404,6 +425,11 @@ namespace winrt::MortalSC::implementation
             ThemeLightBtn().Style(themeKey == "light" ? activeStyle : normalStyle);
             ThemeSystemBtn().Style(themeKey == "system" ? activeStyle : normalStyle);
         }
+
+        if (m_activeView == ActiveView::Complete && !m_completedMarkers.empty())
+        {
+            RebuildClipMarkersListUi();
+        }
     }
 
     void MainWindow::SyncTitleBarCaptionColors(bool darkTheme)
@@ -448,6 +474,11 @@ namespace winrt::MortalSC::implementation
     {
         if (m_activeView == ActiveView::Complete && view != ActiveView::Complete)
         {
+            if (m_clipExportInProgress)
+            {
+                CancelAndJoinClipExport();
+            }
+            if (m_previewPosTimer) m_previewPosTimer.Stop();
             ReleasePreviewMedia();
         }
         m_activeView = view;
@@ -456,6 +487,11 @@ namespace winrt::MortalSC::implementation
         StudioFooterBar().Visibility(view == ActiveView::Studio ? Visibility::Visible : Visibility::Collapsed);
         SettingsView().Visibility(view == ActiveView::Settings ? Visibility::Visible : Visibility::Collapsed);
         CompleteView().Visibility(view == ActiveView::Complete ? Visibility::Visible : Visibility::Collapsed);
+
+        if (view == ActiveView::Complete && !m_smokeRecordMode && m_previewPosTimer)
+        {
+            m_previewPosTimer.Start();
+        }
 
         if (view == ActiveView::Settings)
         {
@@ -890,6 +926,7 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::NavSettingsButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
+        if (m_clipExportInProgress) return;
         SwitchView(m_activeView == ActiveView::Settings ? ActiveView::Studio : ActiveView::Settings);
     }
 
@@ -1703,10 +1740,14 @@ namespace winrt::MortalSC::implementation
         size_t markerCount,
         const std::string& markersPath)
     {
+        CancelAndJoinClipExport();
         m_lastCompletedMp4Path = result.outputPath;
         m_lastCompletedMarkersPath = markersPath;
         m_lastExportedMp4Path.clear();
+        m_lastClipExportedMp4Path.clear();
         CompleteExportBanner().Visibility(Visibility::Collapsed);
+        ClipExportProgressPanel().Visibility(Visibility::Collapsed);
+        ClipExportResultBanner().Visibility(Visibility::Collapsed);
 
         const auto fsPath = mortalsc::PathFromUtf8(result.outputPath);
         CompleteFileNameText().Text(fsPath.filename().wstring());
@@ -1755,6 +1796,295 @@ namespace winrt::MortalSC::implementation
             PreviewPlayer().Visibility(Visibility::Collapsed);
             PreviewFallbackPanel().Visibility(Visibility::Visible);
         }
+
+        InitializeClipEditorState(result.outputPath, result.stats.activeDurationSec);
+    }
+
+    void MainWindow::InitializeClipEditorState(const std::string& mp4Path, double fallbackDurationSec)
+    {
+        double durationSec = fallbackDurationSec;
+        const auto probe = mortalsc::ProbeMp4MediaInfo(mp4Path);
+        if (probe.valid && probe.durationSeconds > 0.0)
+        {
+            durationSec = probe.durationSeconds;
+            CompleteDurationText().Text(FormatDurationMmSs(durationSec));
+        }
+
+        m_clipSourceDurationSec = std::max(0.0, durationSec);
+        m_clipStartSec = 0.0;
+        m_clipEndSec = m_clipSourceDurationSec;
+
+        m_suppressClipEvents = true;
+        const double sliderMax = std::max(0.1, m_clipSourceDurationSec);
+        ClipStartSlider().Minimum(0.0);
+        ClipStartSlider().Maximum(sliderMax);
+        ClipStartSlider().Value(0.0);
+        ClipEndSlider().Minimum(0.0);
+        ClipEndSlider().Maximum(sliderMax);
+        ClipEndSlider().Value(m_clipEndSec);
+        m_suppressClipEvents = false;
+
+        const std::wstring playheadInit = L"预览位置 00:00.0 / " +
+            mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(m_clipSourceDurationSec, true));
+        ClipPlayheadText().Text(playheadInit);
+
+        m_completedMarkers.clear();
+        auto mkRes = mortalsc::LoadSortedMarkersForVideo(mp4Path);
+        if (mkRes.Ok())
+        {
+            m_completedMarkers = std::move(mkRes.value);
+        }
+
+        RebuildClipMarkersListUi();
+        SetClipControlsEnabled(true);
+        UpdateClipRangeUi();
+    }
+
+    void MainWindow::RebuildClipMarkersListUi()
+    {
+        ClipMarkersListPanel().Children().Clear();
+
+        if (m_completedMarkers.empty())
+        {
+            ClipMarkersEmptyText().Visibility(Visibility::Visible);
+            ClipMarkersListPanel().Visibility(Visibility::Collapsed);
+            return;
+        }
+
+        ClipMarkersEmptyText().Visibility(Visibility::Collapsed);
+        ClipMarkersListPanel().Visibility(Visibility::Visible);
+
+        const bool isDark = (m_config.theme == "dark") || (m_config.theme == "system" && IsSystemDarkTheme());
+        using winrt::Windows::UI::ColorHelper;
+        auto rowBg = SolidColorBrush(isDark ? ColorHelper::FromArgb(255, 21, 24, 32) : ColorHelper::FromArgb(255, 236, 239, 244));
+        auto rowBorder = SolidColorBrush(isDark ? ColorHelper::FromArgb(255, 42, 48, 62) : ColorHelper::FromArgb(255, 220, 225, 235));
+        auto cyanBrush = SolidColorBrush(isDark ? ColorHelper::FromArgb(255, 56, 189, 248) : ColorHelper::FromArgb(255, 2, 132, 199));
+        auto primaryTextBrush = SolidColorBrush(isDark ? ColorHelper::FromArgb(255, 243, 245, 248) : ColorHelper::FromArgb(255, 17, 24, 39));
+        auto secondaryStyle = LookupStyle(L"SecondaryButtonStyle");
+        auto ghostStyle = LookupStyle(L"GhostButtonStyle");
+        auto monoFont = FontFamily(L"Cascadia Mono, Consolas, Segoe UI Variable");
+        auto appFont = FontFamily(L"Segoe UI Variable, Segoe UI, Microsoft YaHei UI");
+
+        for (const auto& marker : m_completedMarkers)
+        {
+            const double markerSec = std::clamp(marker.timestampSec, 0.0, std::max(0.0, m_clipSourceDurationSec));
+
+            Border rowBorderCtrl;
+            rowBorderCtrl.Background(rowBg);
+            rowBorderCtrl.BorderBrush(rowBorder);
+            rowBorderCtrl.BorderThickness(Thickness{ 1, 1, 1, 1 });
+            rowBorderCtrl.CornerRadius(CornerRadius{ 8, 8, 8, 8 });
+            rowBorderCtrl.Padding(Thickness{ 8, 4, 8, 4 });
+
+            Grid rowGrid;
+            ColumnDefinition c0;
+            c0.Width(GridLength{ 1.0, GridUnitType::Star });
+            ColumnDefinition c1;
+            c1.Width(GridLength{ 0.0, GridUnitType::Auto });
+            rowGrid.ColumnDefinitions().Append(c0);
+            rowGrid.ColumnDefinitions().Append(c1);
+            rowGrid.ColumnSpacing(8);
+
+            // Clickable jump button (timestamp + label)
+            Button jumpBtn;
+            if (ghostStyle) jumpBtn.Style(ghostStyle);
+            jumpBtn.HorizontalAlignment(HorizontalAlignment::Left);
+            jumpBtn.Padding(Thickness{ 6, 4, 8, 4 });
+            ToolTipService::SetToolTip(jumpBtn, box_value(L"点击跳转预览播放器至此标记时间"));
+
+            StackPanel jumpContent;
+            jumpContent.Orientation(Orientation::Horizontal);
+            jumpContent.Spacing(8);
+
+            Shapes::Ellipse dot;
+            dot.Width(6.5);
+            dot.Height(6.5);
+            dot.Fill(cyanBrush);
+            dot.VerticalAlignment(VerticalAlignment::Center);
+
+            TextBlock timeTb;
+            timeTb.Text(mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(markerSec, true)));
+            timeTb.FontFamily(monoFont);
+            timeTb.FontSize(12);
+            timeTb.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+            timeTb.Foreground(cyanBrush);
+            timeTb.VerticalAlignment(VerticalAlignment::Center);
+
+            TextBlock labelTb;
+            labelTb.Text(mortalsc::Utf8ToWide(marker.label.empty() ? ("标记 #" + std::to_string(marker.index)) : marker.label));
+            labelTb.FontFamily(appFont);
+            labelTb.FontSize(12.5);
+            labelTb.Foreground(primaryTextBrush);
+            labelTb.TextTrimming(TextTrimming::CharacterEllipsis);
+            labelTb.VerticalAlignment(VerticalAlignment::Center);
+
+            jumpContent.Children().Append(dot);
+            jumpContent.Children().Append(timeTb);
+            jumpContent.Children().Append(labelTb);
+            jumpBtn.Content(jumpContent);
+            jumpBtn.Click([this, markerSec](IInspectable const&, RoutedEventArgs const&)
+            {
+                SeekPreviewToSeconds(markerSec);
+            });
+            Grid::SetColumn(jumpBtn, 0);
+
+            // Quick set-start / set-end buttons
+            StackPanel actionsPanel;
+            actionsPanel.Orientation(Orientation::Horizontal);
+            actionsPanel.Spacing(6);
+            actionsPanel.VerticalAlignment(VerticalAlignment::Center);
+
+            Button setStartBtn;
+            if (secondaryStyle) setStartBtn.Style(secondaryStyle);
+            setStartBtn.Content(box_value(L"设为入点"));
+            setStartBtn.Padding(Thickness{ 9, 4, 9, 4 });
+            setStartBtn.FontSize(11.5);
+            setStartBtn.Click([this, markerSec](IInspectable const&, RoutedEventArgs const&)
+            {
+                if (m_clipExportInProgress) return;
+                m_clipStartSec = std::round(markerSec * 10.0) / 10.0;
+                m_suppressClipEvents = true;
+                ClipStartSlider().Value(m_clipStartSec);
+                m_suppressClipEvents = false;
+                SeekPreviewToSeconds(markerSec);
+                UpdateClipRangeUi();
+            });
+
+            Button setEndBtn;
+            if (secondaryStyle) setEndBtn.Style(secondaryStyle);
+            setEndBtn.Content(box_value(L"设为出点"));
+            setEndBtn.Padding(Thickness{ 9, 4, 9, 4 });
+            setEndBtn.FontSize(11.5);
+            setEndBtn.Click([this, markerSec](IInspectable const&, RoutedEventArgs const&)
+            {
+                if (m_clipExportInProgress) return;
+                m_clipEndSec = std::round(markerSec * 10.0) / 10.0;
+                m_suppressClipEvents = true;
+                ClipEndSlider().Value(m_clipEndSec);
+                m_suppressClipEvents = false;
+                SeekPreviewToSeconds(markerSec);
+                UpdateClipRangeUi();
+            });
+
+            actionsPanel.Children().Append(setStartBtn);
+            actionsPanel.Children().Append(setEndBtn);
+            Grid::SetColumn(actionsPanel, 1);
+
+            rowGrid.Children().Append(jumpBtn);
+            rowGrid.Children().Append(actionsPanel);
+            rowBorderCtrl.Child(rowGrid);
+            ClipMarkersListPanel().Children().Append(rowBorderCtrl);
+        }
+    }
+
+    void MainWindow::UpdateClipRangeUi()
+    {
+        const std::wstring startStr = mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(m_clipStartSec, true));
+        const std::wstring endStr = mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(m_clipEndSec, true));
+        const std::wstring totalStr = mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(m_clipSourceDurationSec, true));
+
+        ClipStartTimeText().Text(startStr);
+        ClipEndTimeText().Text(endStr);
+
+        const auto validation = mortalsc::ValidateAndNormalizeClipRange(
+            m_clipStartSec, m_clipEndSec, m_clipSourceDurationSec);
+
+        if (validation.valid)
+        {
+            const std::wstring durStr = mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(validation.durationSeconds, true));
+            ClipSummaryBadgeText().Text(L"片段时长 " + durStr + L" / 总时长 " + totalStr);
+            ClipRangeSummaryText().Text(L"入点 " + startStr + L" / 出点 " + endStr + L" / 片段时长 " + durStr);
+            ClipValidationErrorText().Visibility(Visibility::Collapsed);
+            ExportClipButton().IsEnabled(!m_clipExportInProgress && !m_lastCompletedMp4Path.empty());
+
+            if (!m_lastCompletedMp4Path.empty())
+            {
+                const std::string clipName = mortalsc::BuildClipOutputFilename(
+                    m_lastCompletedMp4Path, validation.startSeconds, validation.endSeconds);
+                ClipExportPreviewNameText().Text(L"预计输出文件：" + mortalsc::Utf8ToWide(clipName));
+            }
+        }
+        else
+        {
+            ClipSummaryBadgeText().Text(L"区间无效 / 总时长 " + totalStr);
+            ClipRangeSummaryText().Text(L"入点 " + startStr + L" / 出点 " + endStr + L" / 片段时长 00:00.0");
+            ClipValidationErrorText().Text(mortalsc::Utf8ToWide(validation.error.message));
+            ClipValidationErrorText().Visibility(Visibility::Visible);
+            ExportClipButton().IsEnabled(false);
+            ClipExportPreviewNameText().Text(L"");
+        }
+    }
+
+    void MainWindow::SetClipControlsEnabled(bool enabled)
+    {
+        const bool canEdit = enabled && (m_clipSourceDurationSec > 0.0);
+        SetClipStartFromPlayerButton().IsEnabled(canEdit);
+        SetClipEndFromPlayerButton().IsEnabled(canEdit);
+        ResetClipRangeButton().IsEnabled(canEdit);
+        ClipStartMinusBtn().IsEnabled(canEdit);
+        ClipStartPlusBtn().IsEnabled(canEdit);
+        ClipStartSlider().IsEnabled(canEdit);
+        ClipEndMinusBtn().IsEnabled(canEdit);
+        ClipEndPlusBtn().IsEnabled(canEdit);
+        ClipEndSlider().IsEnabled(canEdit);
+        ClipMarkersListPanel().IsHitTestVisible(canEdit);
+        ClipMarkersListPanel().Opacity(canEdit ? 1.0 : 0.48);
+
+        // Lock conflicting CompleteView & navigation controls while clip export runs
+        CompleteBackToStudioButton().IsEnabled(enabled);
+        ExportCompletedVideoButton().IsEnabled(enabled);
+        StartNewRecordingButton().IsEnabled(enabled);
+        DeleteCompletedVideoButton().IsEnabled(enabled);
+        NavSettingsButton().IsEnabled(enabled);
+    }
+
+    double MainWindow::GetCurrentPreviewPositionSeconds()
+    {
+        try
+        {
+            if (auto player = PreviewPlayer().MediaPlayer())
+            {
+                if (auto session = player.PlaybackSession())
+                {
+                    const auto pos = session.Position();
+                    const double sec = static_cast<double>(pos.count()) / 1e7;
+                    return std::clamp(sec, 0.0, std::max(0.0, m_clipSourceDurationSec));
+                }
+            }
+        }
+        catch (...) {}
+        return 0.0;
+    }
+
+    void MainWindow::SeekPreviewToSeconds(double seconds)
+    {
+        try
+        {
+            if (auto player = PreviewPlayer().MediaPlayer())
+            {
+                if (auto session = player.PlaybackSession())
+                {
+                    const double clamped = std::clamp(seconds, 0.0, std::max(0.0, m_clipSourceDurationSec));
+                    const int64_t ticks = static_cast<int64_t>(std::llround(clamped * 1e7));
+                    session.Position(winrt::Windows::Foundation::TimeSpan{ ticks });
+                    const std::wstring text = L"预览位置 " +
+                        mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(clamped, true)) + L" / " +
+                        mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(m_clipSourceDurationSec, true));
+                    ClipPlayheadText().Text(text);
+                }
+            }
+        }
+        catch (...) {}
+    }
+
+    void MainWindow::CancelAndJoinClipExport()
+    {
+        m_clipExportCancel.store(true);
+        if (m_clipExportThread.joinable())
+        {
+            m_clipExportThread.join();
+        }
+        m_clipExportInProgress = false;
     }
 
     void MainWindow::ReleasePreviewMedia()
@@ -1801,12 +2131,12 @@ namespace winrt::MortalSC::implementation
         const std::wstring expPathW = mortalsc::Utf8ToWide(res.value.exportedPath);
         if (res.value.alreadyInExportDir)
         {
-            CompleteExportTitle().Text(L"该视频已位于配置的导出目录中（无需重复复制）");
+            CompleteExportTitle().Text(L"完整视频已位于配置的导出目录中（无需重复复制）");
         }
         else
         {
-            CompleteExportTitle().Text(L"已导出到导出目录");
-            mortalsc::LogInfo("Exported recording to: " + res.value.exportedPath);
+            CompleteExportTitle().Text(L"已复制完整视频到导出目录");
+            mortalsc::LogInfo("Exported full recording to: " + res.value.exportedPath);
         }
         CompleteExportPathText().Text(expPathW);
         ToolTipService::SetToolTip(CompleteExportPathText(), box_value(expPathW));
@@ -1835,12 +2165,13 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::StartNewRecordingButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
+        if (m_clipExportInProgress) return;
         SwitchView(ActiveView::Studio);
     }
 
     void MainWindow::DeleteCompletedVideoButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
-        if (m_lastCompletedMp4Path.empty()) return;
+        if (m_clipExportInProgress || m_lastCompletedMp4Path.empty()) return;
 
         auto doConfirm = [this]() -> fire_and_forget
         {
@@ -1856,6 +2187,7 @@ namespace winrt::MortalSC::implementation
             auto res = co_await dlg.ShowAsync();
             if (res == ContentDialogResult::Primary)
             {
+                CancelAndJoinClipExport();
                 // Release media player lock before deleting file
                 ReleasePreviewMedia();
                 const std::wstring mp4W = mortalsc::Utf8ToWide(m_lastCompletedMp4Path);
@@ -1878,6 +2210,253 @@ namespace winrt::MortalSC::implementation
             }
         };
         doConfirm();
+    }
+
+    // ==================== Lightweight Clip Trimming Actions ====================
+
+    void MainWindow::SetClipStartFromPlayerButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_clipExportInProgress) return;
+        const double pos = std::round(GetCurrentPreviewPositionSeconds() * 10.0) / 10.0;
+        m_clipStartSec = std::clamp(pos, 0.0, m_clipSourceDurationSec);
+        m_suppressClipEvents = true;
+        ClipStartSlider().Value(m_clipStartSec);
+        m_suppressClipEvents = false;
+        UpdateClipRangeUi();
+    }
+
+    void MainWindow::SetClipEndFromPlayerButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_clipExportInProgress) return;
+        const double pos = std::round(GetCurrentPreviewPositionSeconds() * 10.0) / 10.0;
+        m_clipEndSec = std::clamp(pos, 0.0, m_clipSourceDurationSec);
+        m_suppressClipEvents = true;
+        ClipEndSlider().Value(m_clipEndSec);
+        m_suppressClipEvents = false;
+        UpdateClipRangeUi();
+    }
+
+    void MainWindow::ResetClipRangeButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_clipExportInProgress) return;
+        m_clipStartSec = 0.0;
+        m_clipEndSec = m_clipSourceDurationSec;
+        m_suppressClipEvents = true;
+        ClipStartSlider().Value(m_clipStartSec);
+        ClipEndSlider().Value(m_clipEndSec);
+        m_suppressClipEvents = false;
+        UpdateClipRangeUi();
+    }
+
+    void MainWindow::ClipStartMinusBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_clipExportInProgress) return;
+        m_clipStartSec = std::clamp(std::round((m_clipStartSec - 0.1) * 10.0) / 10.0, 0.0, m_clipSourceDurationSec);
+        m_suppressClipEvents = true;
+        ClipStartSlider().Value(m_clipStartSec);
+        m_suppressClipEvents = false;
+        UpdateClipRangeUi();
+    }
+
+    void MainWindow::ClipStartPlusBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_clipExportInProgress) return;
+        m_clipStartSec = std::clamp(std::round((m_clipStartSec + 0.1) * 10.0) / 10.0, 0.0, m_clipSourceDurationSec);
+        m_suppressClipEvents = true;
+        ClipStartSlider().Value(m_clipStartSec);
+        m_suppressClipEvents = false;
+        UpdateClipRangeUi();
+    }
+
+    void MainWindow::ClipEndMinusBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_clipExportInProgress) return;
+        m_clipEndSec = std::clamp(std::round((m_clipEndSec - 0.1) * 10.0) / 10.0, 0.0, m_clipSourceDurationSec);
+        m_suppressClipEvents = true;
+        ClipEndSlider().Value(m_clipEndSec);
+        m_suppressClipEvents = false;
+        UpdateClipRangeUi();
+    }
+
+    void MainWindow::ClipEndPlusBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_clipExportInProgress) return;
+        m_clipEndSec = std::clamp(std::round((m_clipEndSec + 0.1) * 10.0) / 10.0, 0.0, m_clipSourceDurationSec);
+        m_suppressClipEvents = true;
+        ClipEndSlider().Value(m_clipEndSec);
+        m_suppressClipEvents = false;
+        UpdateClipRangeUi();
+    }
+
+    void MainWindow::ClipStartSlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& args)
+    {
+        if (m_suppressClipEvents) return;
+        m_clipStartSec = std::clamp(std::round(args.NewValue() * 10.0) / 10.0, 0.0, m_clipSourceDurationSec);
+        UpdateClipRangeUi();
+    }
+
+    void MainWindow::ClipEndSlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& args)
+    {
+        if (m_suppressClipEvents) return;
+        m_clipEndSec = std::clamp(std::round(args.NewValue() * 10.0) / 10.0, 0.0, m_clipSourceDurationSec);
+        UpdateClipRangeUi();
+    }
+
+    void MainWindow::ExportClipButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_clipExportInProgress || m_lastCompletedMp4Path.empty()) return;
+
+        const auto validation = mortalsc::ValidateAndNormalizeClipRange(
+            m_clipStartSec, m_clipEndSec, m_clipSourceDurationSec);
+        if (!validation.valid)
+        {
+            UpdateClipRangeUi();
+            return;
+        }
+
+        const auto dirErr = mortalsc::CheckDirectoryWritable(m_config.exportDir);
+        if (!dirErr.Ok())
+        {
+            ShowMessageDialogAsync(
+                L"导出目录不可用",
+                L"无法写入当前配置的导出目录：\n" + mortalsc::Utf8ToWide(m_config.exportDir) +
+                L"\n\n请在「设置 -> 导出目录」中重新选择有写权限的文件夹。");
+            return;
+        }
+
+        // Ensure any previously finished background export thread handle is cleanly joined
+        if (m_clipExportThread.joinable())
+        {
+            m_clipExportThread.join();
+        }
+
+        const std::string outPath = mortalsc::BuildUniqueClipOutputPath(
+            m_lastCompletedMp4Path, m_config.exportDir, validation.startSeconds, validation.endSeconds);
+
+        mortalsc::ClipExportRequest req{};
+        req.sourcePath = m_lastCompletedMp4Path;
+        req.outputPath = outPath;
+        req.startSeconds = validation.startSeconds;
+        req.endSeconds = validation.endSeconds;
+
+        m_clipExportInProgress = true;
+        m_clipExportCancel.store(false);
+        SetClipControlsEnabled(false);
+        ExportClipButton().IsEnabled(false);
+        ClipExportResultBanner().Visibility(Visibility::Collapsed);
+        ClipExportProgressPanel().Visibility(Visibility::Visible);
+        ClipExportProgressBar().Value(0.0);
+        ClipExportPercentText().Text(L"0%");
+        ClipExportStatusText().Text(L"正在导出片段...");
+        CancelClipExportButton().IsEnabled(true);
+
+        mortalsc::LogInfo("Starting clip export -> " + outPath +
+                          " [" + std::to_string(req.startSeconds) + "s, " + std::to_string(req.endSeconds) + "s]");
+
+        auto dq = DispatcherQueue();
+        m_clipExportThread = std::thread([this, dq, req = std::move(req)]()
+        {
+            auto result = mortalsc::ExportClip(
+                req,
+                [this, dq](double p01)
+                {
+                    if (m_windowClosing.load()) return;
+                    const double pct = std::clamp(p01 * 100.0, 0.0, 100.0);
+                    dq.TryEnqueue([this, pct]()
+                    {
+                        if (m_windowClosing.load() || !m_clipExportInProgress) return;
+                        ClipExportProgressBar().Value(pct);
+                        ClipExportPercentText().Text(std::to_wstring(static_cast<int>(std::lround(pct))) + L"%");
+                    });
+                },
+                &m_clipExportCancel);
+
+            if (m_windowClosing.load())
+            {
+                return;
+            }
+
+            dq.TryEnqueue([this, result = std::move(result)]()
+            {
+                if (m_windowClosing.load()) return;
+
+                m_clipExportInProgress = false;
+                ClipExportProgressPanel().Visibility(Visibility::Collapsed);
+                SetClipControlsEnabled(true);
+                UpdateClipRangeUi();
+
+                using winrt::Windows::UI::ColorHelper;
+                const bool isDark = (m_config.theme == "dark") || (m_config.theme == "system" && IsSystemDarkTheme());
+
+                if (result.success)
+                {
+                    m_lastClipExportedMp4Path = result.outputPath;
+                    const std::wstring pathW = mortalsc::Utf8ToWide(result.outputPath);
+                    const std::wstring durW = mortalsc::Utf8ToWide(
+                        mortalsc::FormatClipTimestampDisplay(result.exportedDurationSeconds, true));
+
+                    ClipExportResultBanner().Background(SolidColorBrush(
+                        isDark ? ColorHelper::FromArgb(34, 16, 185, 129) : ColorHelper::FromArgb(29, 5, 150, 105)));
+                    ClipExportResultBanner().BorderBrush(SolidColorBrush(
+                        isDark ? ColorHelper::FromArgb(255, 16, 185, 129) : ColorHelper::FromArgb(255, 5, 150, 105)));
+                    ClipExportResultIcon().Glyph(L"\uE73E");
+                    ClipExportResultIcon().Foreground(SolidColorBrush(
+                        isDark ? ColorHelper::FromArgb(255, 16, 185, 129) : ColorHelper::FromArgb(255, 5, 150, 105)));
+                    ClipExportResultTitle().Text(L"片段导出成功（时长 " + durW + L" · " + FormatFileSize(result.fileSizeBytes) + L"）");
+                    ClipExportResultPathText().Text(pathW);
+                    ToolTipService::SetToolTip(ClipExportResultPathText(), box_value(pathW));
+                    OpenClipExportedFolderButton().Visibility(Visibility::Visible);
+                    ClipExportResultBanner().Visibility(Visibility::Visible);
+
+                    mortalsc::LogInfo("Clip export succeeded: " + result.outputPath +
+                                      " bytes=" + std::to_string(result.fileSizeBytes) +
+                                      " encoder=" + result.encoderName);
+                }
+                else if (result.cancelled)
+                {
+                    ClipExportResultBanner().Background(SolidColorBrush(
+                        isDark ? ColorHelper::FromArgb(36, 245, 158, 11) : ColorHelper::FromArgb(32, 245, 158, 11)));
+                    ClipExportResultBanner().BorderBrush(SolidColorBrush(
+                        isDark ? ColorHelper::FromArgb(102, 245, 158, 11) : ColorHelper::FromArgb(102, 217, 119, 6)));
+                    ClipExportResultIcon().Glyph(L"\uE7BA");
+                    ClipExportResultIcon().Foreground(SolidColorBrush(
+                        isDark ? ColorHelper::FromArgb(255, 245, 158, 11) : ColorHelper::FromArgb(255, 217, 119, 6)));
+                    ClipExportResultTitle().Text(L"已取消片段导出");
+                    ClipExportResultPathText().Text(L"已自动清理未完成的临时文件，不会留下损坏视频。");
+                    OpenClipExportedFolderButton().Visibility(Visibility::Collapsed);
+                    ClipExportResultBanner().Visibility(Visibility::Visible);
+
+                    mortalsc::LogInfo("Clip export cancelled by user.");
+                }
+                else
+                {
+                    mortalsc::LogError("Clip export failed: " + result.error.message);
+                    ShowMessageDialogAsync(
+                        L"片段导出失败",
+                        L"无法完成片段裁剪导出：\n" + mortalsc::Utf8ToWide(result.error.message));
+                }
+            });
+        });
+    }
+
+    void MainWindow::CancelClipExportButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (!m_clipExportInProgress) return;
+        m_clipExportCancel.store(true);
+        CancelClipExportButton().IsEnabled(false);
+        ClipExportStatusText().Text(L"正在取消并清理临时文件...");
+    }
+
+    void MainWindow::OpenClipExportedFolderButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (!m_lastClipExportedMp4Path.empty() &&
+            std::filesystem::exists(mortalsc::PathFromUtf8(m_lastClipExportedMp4Path)))
+        {
+            mortalsc::ui::RevealFileInExplorer(mortalsc::Utf8ToWide(m_lastClipExportedMp4Path));
+            return;
+        }
+        mortalsc::EnsureDirectoryExists(m_config.exportDir);
+        mortalsc::ui::ShellOpenPath(mortalsc::Utf8ToWide(m_config.exportDir));
     }
 
     // ==================== Window / Tray Lifecycle ====================
@@ -2033,6 +2612,7 @@ namespace winrt::MortalSC::implementation
                     std::ofstream log(logPath, std::ios::app);
                     log << "SMOKE_RECORD_OUTPUT=" << m_lastCompletedMp4Path << "\n";
                     log << "SMOKE_RECORD_MARKERS=" << m_lastCompletedMarkersPath << "\n";
+                    log << "SMOKE_COMPLETE_MARKERS=" << m_completedMarkers.size() << "\n";
                     log << "SMOKE_RECORD_DONE\n";
                     m_allowTrueClose = true;
                     Close();
