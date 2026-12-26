@@ -17,6 +17,7 @@ struct TrayCallbacks {
     std::function<void()> onOpenRecordingsFolder;
     std::function<void()> onOpenSettings;
     std::function<void()> onExitRequested;
+    std::function<void()> onEndSession;
 };
 
 // Manages single-instance coordination + Win32 notification area tray icon & dynamic context menu.
@@ -34,6 +35,7 @@ public:
     static void ReleaseSingleInstance();
 
     bool Initialize(TrayCallbacks callbacks);
+    void RemoveTrayIcon();
     void Shutdown();
 
     void UpdateRecorderState(mortalsc::RecorderState state, const std::wstring& elapsedText = L"");

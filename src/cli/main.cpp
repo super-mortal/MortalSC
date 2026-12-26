@@ -285,6 +285,12 @@ int RunClipExportCommand(
               << " | Encoder=" << res.encoderName
               << " (HW=" << (res.hardwareAccelerated ? "yes" : "no") << ")\n";
     std::cout << "Audio:    " << (res.hasAudio ? ("AAC 48000Hz 2ch (samples=" + std::to_string(res.audioSamplesWritten) + ")") : "NONE") << "\n";
+    if (!res.warnings.empty()) {
+        std::cout << "Warnings (" << res.warnings.size() << "):\n";
+        for (const auto& w : res.warnings) {
+            std::cout << "  - " << w << "\n";
+        }
+    }
     return 0;
 }
 
