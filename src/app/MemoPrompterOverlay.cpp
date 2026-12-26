@@ -5,6 +5,7 @@
 #include "mortalsc/app_paths.h"
 #include "mortalsc/logger.h"
 
+#include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Globalization.h>
 #include <winrt/Windows.Media.SpeechRecognition.h>
 
@@ -16,6 +17,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <deque>
+#include <mutex>
 
 using Microsoft::WRL::ComPtr;
 
@@ -28,6 +31,10 @@ constexpr wchar_t kEditClassName[] = L"MortalSC_MemoPrompterEdit_v1";
 constexpr UINT_PTR kOverlayTimerId = 1;
 constexpr UINT_PTR kEditDebounceTimerId = 2;
 constexpr UINT kMsgFinishEdit = WM_APP + 0x41;
+constexpr UINT kMsgSpeechResult = WM_APP + 0x42;
+constexpr UINT kMsgSpeechCompleted = WM_APP + 0x43;
+constexpr UINT kMsgSpeechCompileDone = WM_APP + 0x44;
+constexpr UINT kMsgSpeechStartDone = WM_APP + 0x45;
 constexpr int kEditControlId = 1001;
 constexpr int kEditDoneButtonId = 1002;
 
@@ -85,7 +92,31 @@ std::wstring ButtonLabelForTab(int tab) {
     return tab == 0 ? L"备忘" : L"提词";
 }
 
+// Thread-safe bridge between WinRT recognition event threads and the overlay
+// UI thread. Recognized text is kept in memory only and never logged or saved.
+struct SpeechEventQueue {
+    std::mutex mutex;
+    std::deque<std::wstring> results;
+    int completedStatus = -1;
+    HWND hwnd = nullptr;
+    WPARAM sessionToken = 0;
+};
+
 } // namespace
+
+struct MemoPrompterOverlay::SpeechImpl {
+    winrt::Windows::Media::SpeechRecognition::SpeechRecognizer recognizer{nullptr};
+    winrt::Windows::Media::SpeechRecognition::SpeechContinuousRecognitionSession session{nullptr};
+    winrt::event_token resultToken{};
+    winrt::event_token completedToken{};
+    bool tokensRegistered = false;
+    std::shared_ptr<SpeechEventQueue> queue;
+    winrt::Windows::Foundation::IAsyncOperation<
+        winrt::Windows::Media::SpeechRecognition::SpeechRecognitionCompilationResult> compileOp{nullptr};
+    winrt::Windows::Foundation::IAsyncAction startOp{nullptr};
+    winrt::Windows::Foundation::IAsyncAction stopOp{nullptr};
+    winrt::Windows::Foundation::IAsyncAction pauseOp{nullptr};
+};
 
 MemoPrompterOverlay::~MemoPrompterOverlay() {
     Hide();
@@ -300,6 +331,8 @@ void MemoPrompterOverlay::RegeneratePrompterLines() {
         scroll_.offsetLines = std::clamp(scroll_.offsetLines, 0.0, static_cast<double>(count - 1));
         scroll_.activeLine = std::clamp(static_cast<int>(std::floor(scroll_.offsetLines)), 0, count - 1);
     }
+    speechProgress_.currentLine = std::clamp(
+        scroll_.activeLine, 0, std::max(0, count - 1));
 }
 
 bool MemoPrompterOverlay::Show(const MemoOverlayOptions& options, MemoOverlayCallbacks callbacks) {
@@ -310,6 +343,15 @@ bool MemoPrompterOverlay::Show(const MemoOverlayOptions& options, MemoOverlayCal
         options.fontSize, options.opacity, options.visibleLines, options.scrollSpeed, options.speechFollow});
     speechRequested_ = settings_.speechFollow;
     speechDecision_ = {};
+    speechRuntimeAvailable_ = false;
+    speechLanguagePackAvailable_ = false;
+    speechSessionActive_ = false;
+    speechStarting_ = false;
+    speechSessionFailed_ = false;
+    speechPaused_ = false;
+    speechFailureHint_.clear();
+    speechRecentText_.clear();
+    activeSpeechSessionId_ = 0;
     cursorByteOffset_ = 0;
 
     memoPath_ = options.memoPath;
@@ -403,6 +445,15 @@ bool MemoPrompterOverlay::Show(const MemoOverlayOptions& options, MemoOverlayCal
 }
 
 void MemoPrompterOverlay::Hide() {
+    StopSpeechSession();
+    speechStarting_ = false;
+    speechSessionActive_ = false;
+    speechSessionFailed_ = false;
+    speechPaused_ = false;
+    speechFailureHint_.clear();
+    speechRecentText_.clear();
+    speechDecision_ = {};
+    activeSpeechSessionId_ = 0;
     if (editHwnd_) {
         EndEditMode();
     }
@@ -464,6 +515,11 @@ void MemoPrompterOverlay::SelectTab(int tab) {
     if (activeTab_ == 1) {
         RegeneratePrompterLines();
     }
+    ResetSpeechMatchState();
+    if (activeTab_ != 1) {
+        StopSpeechSession();
+    }
+    EvaluateSpeech();
     lastTick_ = std::chrono::steady_clock::now();
     if (hwnd_) Render();
 }
@@ -480,6 +536,7 @@ void MemoPrompterOverlay::NextLine() {
     const int next = std::min(scroll_.activeLine + 1, count - 1);
     scroll_.offsetLines = static_cast<double>(next);
     scroll_.activeLine = next;
+    ResetSpeechMatchState();
     lastTick_ = std::chrono::steady_clock::now();
     if (hwnd_) Render();
 }
@@ -496,6 +553,7 @@ void MemoPrompterOverlay::PreviousLine() {
     const int prev = std::max(scroll_.activeLine - 1, 0);
     scroll_.offsetLines = static_cast<double>(prev);
     scroll_.activeLine = prev;
+    ResetSpeechMatchState();
     lastTick_ = std::chrono::steady_clock::now();
     if (hwnd_) Render();
 }
@@ -508,12 +566,18 @@ void MemoPrompterOverlay::StartFromCursor() {
     const int clamped = count > 0 ? std::clamp(line, 0, count - 1) : 0;
     scroll_.offsetLines = static_cast<double>(clamped);
     scroll_.activeLine = clamped;
+    ResetSpeechMatchState();
     lastTick_ = std::chrono::steady_clock::now();
     if (hwnd_) Render();
 }
 
 void MemoPrompterOverlay::TogglePause() {
     paused_ = !paused_;
+    if (paused_) {
+        PauseSpeechSession();
+    } else {
+        ResumeSpeechSession();
+    }
     lastTick_ = std::chrono::steady_clock::now();
     lastFlash_ = lastTick_;
     if (hwnd_) Render();
@@ -526,21 +590,398 @@ void MemoPrompterOverlay::ToggleAutoScroll() {
     if (hwnd_) Render();
 }
 
+void MemoPrompterOverlay::ResetSpeechMatchState() {
+    speechProgress_ = mortalsc::SpeechFollowProgress{};
+    speechProgress_.currentLine = scroll_.activeLine;
+    speechRecentText_.clear();
+    speechLastMatchTime_ = std::chrono::steady_clock::now();
+}
+
 void MemoPrompterOverlay::EvaluateSpeech() {
     const SpeechAvailability avail = ProbeSpeechAvailability();
-    speechDecision_ = mortalsc::ResolveSpeechFollow(speechRequested_, avail.runtimeAvailable, avail.languagePackAvailable);
+    speechRuntimeAvailable_ = avail.runtimeAvailable;
+    speechLanguagePackAvailable_ = avail.languagePackAvailable;
+    speechDecision_ = mortalsc::ResolveSpeechFollow(
+        speechRequested_, avail.runtimeAvailable, avail.languagePackAvailable);
+
+    if (!speechRequested_) {
+        StopSpeechSession();
+        speechSessionFailed_ = false;
+        speechFailureHint_.clear();
+        speechDecision_.active = false;
+        ResetSpeechMatchState();
+        return;
+    }
+
+    if (!speechDecision_.active) {
+        StopSpeechSession();
+        speechSessionFailed_ = true;
+        speechFailureHint_ = mortalsc::Utf8ToWide(speechDecision_.hint);
+        return;
+    }
+
+    // Recognition is only kept alive while the teleprompter tab is visible on
+    // an active (non-editing) overlay; releasing the microphone otherwise.
+    const bool canRunHere = hwnd_ != nullptr && activeTab_ == 1 && editHwnd_ == nullptr;
+    if (!canRunHere) {
+        StopSpeechSession();
+        speechDecision_.active = false;
+        return;
+    }
+
+    if (speechSessionActive_ || speechStarting_) {
+        return;
+    }
+
+    BeginStartSpeechSession();
+}
+
+void MemoPrompterOverlay::DegradeSpeechFollow(const std::wstring& hint) {
+    StopSpeechSession();
+    speechSessionFailed_ = true;
+    speechFailureHint_ = hint;
+    speechDecision_.active = false;
+    speechRecentText_.clear();
+    if (!hint.empty() && callbacks_.onStatusMessage) {
+        callbacks_.onStatusMessage(hint);
+    }
+    lastFlash_ = std::chrono::steady_clock::now();
+    if (hwnd_) Render();
+}
+
+void MemoPrompterOverlay::BeginStartSpeechSession() {
+    using namespace winrt::Windows::Foundation;
+    using namespace winrt::Windows::Media::SpeechRecognition;
+
+    // Release any previous session/operations before arming a new async start.
+    StopSpeechSession();
+    speechSessionFailed_ = false;
+    speechFailureHint_.clear();
+    speechPaused_ = false;
+    speechRecentText_.clear();
+
+    const uint64_t sessionId = nextSpeechSessionId_++;
+    try {
+        auto impl = std::make_shared<SpeechImpl>();
+        SpeechRecognizer recognizer;
+        SpeechRecognitionTopicConstraint constraint(SpeechRecognitionScenario::Dictation, L"dictation");
+        recognizer.Constraints().Append(constraint);
+        impl->recognizer = recognizer;
+
+        auto queue = std::make_shared<SpeechEventQueue>();
+        queue->hwnd = hwnd_;
+        queue->sessionToken = static_cast<WPARAM>(sessionId);
+        impl->queue = queue;
+
+        speechImpl_ = impl;
+        activeSpeechSessionId_ = sessionId;
+        speechStarting_ = true;
+        speechSessionActive_ = false;
+        speechDecision_.active = true;
+        speechStartDeadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+
+        std::weak_ptr<SpeechImpl> weakImpl = impl;
+        impl->compileOp = recognizer.CompileConstraintsAsync();
+        impl->compileOp.Completed(
+            [weakImpl, sessionId](
+                IAsyncOperation<SpeechRecognitionCompilationResult> const& sender,
+                AsyncStatus const&) {
+                int result = 0;
+                try {
+                    if (sender.Status() == AsyncStatus::Completed) {
+                        const auto compilation = sender.GetResults();
+                        if (compilation &&
+                            compilation.Status() == SpeechRecognitionResultStatus::Success) {
+                            result = 1;
+                        }
+                    }
+                } catch (...) {
+                    result = 0;
+                }
+                auto impl = weakImpl.lock();
+                if (!impl || !impl->queue) {
+                    return;
+                }
+                HWND hwnd = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(impl->queue->mutex);
+                    hwnd = impl->queue->hwnd;
+                }
+                if (hwnd) {
+                    PostMessageW(hwnd, kMsgSpeechCompileDone,
+                                 static_cast<WPARAM>(sessionId), static_cast<LPARAM>(result));
+                }
+            });
+    } catch (winrt::hresult_error const& e) {
+        char buf[64]{};
+        std::snprintf(buf, sizeof(buf), "hr=0x%08X", static_cast<unsigned>(e.code().value));
+        mortalsc::LogWarn(std::string("Speech follow failed to initialize (") + buf + ").");
+        DegradeSpeechFollow(L"离线语音识别初始化失败，已自动降级为快捷键/匀速滚动提词。");
+    } catch (...) {
+        mortalsc::LogWarn("Speech follow failed to initialize (unknown_error).");
+        DegradeSpeechFollow(L"离线语音识别初始化失败，已自动降级为快捷键/匀速滚动提词。");
+    }
+}
+
+void MemoPrompterOverlay::HandleSpeechCompileDoneMessage(int result) {
+    if (activeSpeechSessionId_ == 0 || !speechImpl_ || !speechStarting_) {
+        return;
+    }
+    using namespace winrt::Windows::Foundation;
+    using namespace winrt::Windows::Media::SpeechRecognition;
+
+    if (result != 1) {
+        mortalsc::LogWarn("Speech follow constraint compilation failed.");
+        DegradeSpeechFollow(L"离线语音识别初始化失败，已自动降级为快捷键/匀速滚动提词。");
+        return;
+    }
+
+    auto impl = speechImpl_;
+    const uint64_t sessionId = activeSpeechSessionId_;
+    try {
+        SpeechContinuousRecognitionSession session = impl->recognizer.ContinuousRecognitionSession();
+        impl->session = session;
+        std::weak_ptr<SpeechEventQueue> weakQueue = impl->queue;
+        impl->resultToken = session.ResultGenerated(
+            [weakQueue](SpeechContinuousRecognitionSession const&,
+                        SpeechContinuousRecognitionResultGeneratedEventArgs const& args) {
+                auto q = weakQueue.lock();
+                if (!q) {
+                    return;
+                }
+                try {
+                    const winrt::hstring text = args.Result().Text();
+                    if (text.empty()) {
+                        return;
+                    }
+                    std::lock_guard<std::mutex> lk(q->mutex);
+                    q->results.emplace_back(text.c_str());
+                    if (q->hwnd) {
+                        PostMessageW(q->hwnd, kMsgSpeechResult, q->sessionToken, 0);
+                    }
+                } catch (...) {
+                }
+            });
+        impl->completedToken = session.Completed(
+            [weakQueue](SpeechContinuousRecognitionSession const&,
+                        SpeechContinuousRecognitionCompletedEventArgs const& args) {
+                auto q = weakQueue.lock();
+                if (!q) {
+                    return;
+                }
+                const int status = static_cast<int>(args.Status());
+                std::lock_guard<std::mutex> lk(q->mutex);
+                q->completedStatus = status;
+                if (q->hwnd) {
+                    PostMessageW(q->hwnd, kMsgSpeechCompleted, q->sessionToken,
+                                 static_cast<LPARAM>(status));
+                }
+            });
+        impl->tokensRegistered = true;
+
+        impl->startOp = session.StartAsync();
+        std::weak_ptr<SpeechImpl> weakImpl = impl;
+        impl->startOp.Completed(
+            [weakImpl, sessionId](IAsyncAction const& sender, AsyncStatus const&) {
+                int startResult = 0;
+                try {
+                    if (sender.Status() == AsyncStatus::Completed) {
+                        startResult = 1;
+                    }
+                } catch (...) {
+                    startResult = 0;
+                }
+                auto impl = weakImpl.lock();
+                if (!impl || !impl->queue) {
+                    return;
+                }
+                HWND hwnd = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(impl->queue->mutex);
+                    hwnd = impl->queue->hwnd;
+                }
+                if (hwnd) {
+                    PostMessageW(hwnd, kMsgSpeechStartDone,
+                                 static_cast<WPARAM>(sessionId), static_cast<LPARAM>(startResult));
+                }
+            });
+    } catch (winrt::hresult_error const& e) {
+        char buf[64]{};
+        std::snprintf(buf, sizeof(buf), "hr=0x%08X", static_cast<unsigned>(e.code().value));
+        mortalsc::LogWarn(std::string("Speech follow session failed to start (") + buf + ").");
+        DegradeSpeechFollow(L"离线语音识别会话启动失败，已自动降级为快捷键/匀速滚动提词。");
+    } catch (...) {
+        mortalsc::LogWarn("Speech follow session failed to start (unknown_error).");
+        DegradeSpeechFollow(L"离线语音识别会话启动失败，已自动降级为快捷键/匀速滚动提词。");
+    }
+}
+
+void MemoPrompterOverlay::HandleSpeechStartDoneMessage(int result) {
+    if (activeSpeechSessionId_ == 0 || !speechImpl_ || !speechStarting_) {
+        return;
+    }
+    if (result != 1) {
+        mortalsc::LogWarn("Speech follow session could not start on this device.");
+        DegradeSpeechFollow(L"离线语音识别会话启动失败，已自动降级为快捷键/匀速滚动提词。");
+        return;
+    }
+    speechStarting_ = false;
+    speechSessionActive_ = true;
+    speechSessionFailed_ = false;
+    speechFailureHint_.clear();
+    speechDecision_.active = true;
+    ResetSpeechMatchState();
+    speechPaused_ = paused_;
+    if (paused_) {
+        PauseSpeechSession();
+    }
+    if (callbacks_.onStatusMessage) {
+        callbacks_.onStatusMessage(L"语音跟随已启用（本机离线识别）");
+    }
+    lastFlash_ = std::chrono::steady_clock::now();
+    if (hwnd_) Render();
+}
+
+void MemoPrompterOverlay::StopSpeechSession() {
+    speechStarting_ = false;
+    speechSessionActive_ = false;
+    speechPaused_ = false;
+    activeSpeechSessionId_ = 0;
+    std::shared_ptr<SpeechImpl> impl = std::move(speechImpl_);
+    if (!impl) {
+        return;
+    }
+    if (impl->queue) {
+        std::lock_guard<std::mutex> lk(impl->queue->mutex);
+        impl->queue->hwnd = nullptr;
+        impl->queue->results.clear();
+        impl->queue->completedStatus = -1;
+    }
+    try { if (impl->compileOp) impl->compileOp.Cancel(); } catch (...) {}
+    try { if (impl->startOp) impl->startOp.Cancel(); } catch (...) {}
+    try { if (impl->pauseOp) impl->pauseOp.Cancel(); } catch (...) {}
+    using namespace winrt::Windows::Media::SpeechRecognition;
+    try {
+        SpeechContinuousRecognitionSession session = impl->session;
+        if (session) {
+            if (impl->tokensRegistered) {
+                try { session.ResultGenerated(impl->resultToken); } catch (...) {}
+                try { session.Completed(impl->completedToken); } catch (...) {}
+                impl->tokensRegistered = false;
+            }
+            // Fire-and-forget: never block the UI/STA thread waiting for WASAPI
+            // or speech teardown. The operation stays alive until impl is released.
+            impl->stopOp = session.StopAsync();
+        }
+    } catch (...) {
+    }
+    impl->session = nullptr;
+    impl->recognizer = nullptr;
+    impl->compileOp = nullptr;
+    impl->startOp = nullptr;
+    impl->pauseOp = nullptr;
+    impl->queue.reset();
+}
+
+void MemoPrompterOverlay::PauseSpeechSession() {
+    speechPaused_ = true;
+    speechRecentText_.clear();
+    if (!speechSessionActive_ || !speechImpl_ || !speechImpl_->session) {
+        return;
+    }
+    try {
+        speechImpl_->pauseOp = speechImpl_->session.PauseAsync();
+    } catch (...) {
+    }
+}
+
+void MemoPrompterOverlay::ResumeSpeechSession() {
+    speechPaused_ = false;
+    speechRecentText_.clear();
+    speechLastMatchTime_ = std::chrono::steady_clock::now();
+    if (!speechSessionActive_ || !speechImpl_ || !speechImpl_->session) {
+        return;
+    }
+    try {
+        speechImpl_->session.Resume();
+    } catch (...) {
+    }
+}
+
+void MemoPrompterOverlay::HandleSpeechResultMessage() {
+    std::deque<std::wstring> results;
+    if (speechImpl_ && speechImpl_->queue) {
+        std::lock_guard<std::mutex> lk(speechImpl_->queue->mutex);
+        results.swap(speechImpl_->queue->results);
+    }
+    if (results.empty() || paused_ || activeTab_ != 1 || prompterLines_.empty()) {
+        return;
+    }
+
+    std::vector<std::string> linesUtf8;
+    linesUtf8.reserve(prompterLines_.size());
+    for (const auto& line : prompterLines_) {
+        linesUtf8.push_back(mortalsc::WideToUtf8(line));
+    }
+
+    for (const auto& text : results) {
+        speechRecentText_ += mortalsc::WideToUtf8(text);
+        if (speechRecentText_.size() > 240) {
+            size_t cut = speechRecentText_.size() - 240;
+            while (cut < speechRecentText_.size() &&
+                   (static_cast<unsigned char>(speechRecentText_[cut]) & 0xC0) == 0x80) {
+                ++cut;
+            }
+            speechRecentText_.erase(0, cut);
+        }
+        const int previousLine = speechProgress_.currentLine;
+        const mortalsc::SpeechFollowProgress next = mortalsc::AdvanceSpeechFollow(
+            speechProgress_, speechRecentText_, linesUtf8, 3);
+        speechProgress_ = next;
+        if (speechProgress_.matched) {
+            speechLastMatchTime_ = std::chrono::steady_clock::now();
+            const int targetLine = std::clamp(
+                speechProgress_.currentLine, 0, static_cast<int>(prompterLines_.size()) - 1);
+            if (targetLine != previousLine || targetLine != scroll_.activeLine) {
+                scroll_.offsetLines = static_cast<double>(targetLine);
+                scroll_.activeLine = targetLine;
+                speechProgress_.currentLine = targetLine;
+                speechRecentText_.clear();
+                lastTick_ = std::chrono::steady_clock::now();
+                lastFlash_ = lastTick_;
+                if (hwnd_) Render();
+            }
+        }
+    }
+}
+
+void MemoPrompterOverlay::HandleSpeechCompletedMessage(int status) {
+    if (!speechSessionActive_ && !speechStarting_ && !speechImpl_) {
+        return;
+    }
+    if (status == static_cast<int>(
+            winrt::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus::MicrophoneUnavailable)) {
+        DegradeSpeechFollow(L"未检测到可用麦克风，语音跟随已降级为快捷键/匀速滚动提词。");
+    } else {
+        DegradeSpeechFollow(L"离线语音识别会话已结束，已自动切换为快捷键/匀速滚动提词。");
+    }
 }
 
 void MemoPrompterOverlay::ToggleSpeechFollow() {
     speechRequested_ = !speechRequested_;
+    if (!speechRequested_) {
+        speechSessionFailed_ = false;
+        speechPaused_ = false;
+        speechFailureHint_.clear();
+    }
     EvaluateSpeech();
     if (callbacks_.onSpeechFollowChanged) {
         callbacks_.onSpeechFollowChanged(speechRequested_);
     }
-    if (speechRequested_ && !speechDecision_.active && !speechDecision_.hint.empty()) {
-        const std::wstring hint = mortalsc::Utf8ToWide(speechDecision_.hint);
-        if (callbacks_.onStatusMessage) {
-            callbacks_.onStatusMessage(hint);
+    if (speechRequested_) {
+        std::wstring message = SpeechHint();
+        if (!message.empty() && callbacks_.onStatusMessage) {
+            callbacks_.onStatusMessage(message);
         }
     }
     lastFlash_ = std::chrono::steady_clock::now();
@@ -551,16 +992,30 @@ std::wstring MemoPrompterOverlay::SpeechHint() const {
     if (!speechRequested_) {
         return {};
     }
-    if (speechDecision_.active) {
-        return L"语音跟随已启用";
+    if (speechSessionActive_) {
+        return L"语音跟随已启用（本机离线识别）";
     }
-    return mortalsc::Utf8ToWide(speechDecision_.hint);
+    if (speechStarting_) {
+        return L"正在启动本机离线语音识别…";
+    }
+    if (speechDecision_.availability != mortalsc::SpeechFollowAvailability::Available) {
+        return mortalsc::Utf8ToWide(speechDecision_.hint);
+    }
+    if (speechSessionFailed_ && !speechFailureHint_.empty()) {
+        return speechFailureHint_;
+    }
+    if (hwnd_ && activeTab_ != 1) {
+        return L"语音跟随已开启（切换至提词页后生效）";
+    }
+    return L"语音跟随未启用";
 }
 
 bool MemoPrompterOverlay::BeginEditMode() {
     if (!hwnd_ || editHwnd_) {
         return false;
     }
+    StopSpeechSession();
+    speechDecision_.active = false;
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     // Hotkeys stay registered on the hidden display window while editing.
     editBgBrush_ = CreateSolidBrush(RGB(15, 17, 21));
@@ -683,6 +1138,7 @@ void MemoPrompterOverlay::SaveCurrentDocument() {
             scroll_.offsetLines = static_cast<double>(line);
             scroll_.activeLine = line;
         }
+        ResetSpeechMatchState();
     }
     editDirty_ = false;
 }
@@ -723,6 +1179,7 @@ void MemoPrompterOverlay::EndEditMode() {
         EnsureDib();
         ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
         SetWindowPos(hwnd_, HWND_TOPMOST, winX_, winY_, winW_, winH_, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        EvaluateSpeech();
         lastTick_ = std::chrono::steady_clock::now();
         Render();
     }
@@ -998,8 +1455,8 @@ void MemoPrompterOverlay::RenderStatusBar(float s) {
     std::wstring leftText;
     ID2D1SolidColorBrush* brush = textBrush.Get();
     if (speechRequested_) {
-        if (speechDecision_.active) {
-            leftText = L"语音跟随：已启用";
+        if (speechSessionActive_) {
+            leftText = L"语音跟随：已启用（本机离线识别，文本仅内存匹配）";
             brush = okBrush.Get();
         } else {
             leftText = SpeechHint();
@@ -1014,7 +1471,7 @@ void MemoPrompterOverlay::RenderStatusBar(float s) {
             settings_.scrollSpeed);
         leftText = buf;
     } else {
-        const wchar_t* hint = speechDecision_.active
+        const wchar_t* hint = speechSessionActive_
             ? L"备忘记事 · 仅本机保存 · 滚轮浏览 · 快捷键 Ctrl+Alt+Shift+↑↓ 切换提词行"
             : L"备忘记事 · 仅本机保存 · 滚轮浏览 · Ctrl+Alt+Shift+↑↓/Enter/P/R 控制提词";
         leftText = hint;
@@ -1069,8 +1526,14 @@ void MemoPrompterOverlay::Render() {
     DrawButton(BtnTabMemo, rcTabMemo_, L"备忘", activeTab_ == 0, false);
     DrawButton(BtnTabPrompter, rcTabPrompter_, L"提词", activeTab_ == 1, false);
     DrawButton(BtnEdit, rcEdit_, L"编辑", false, false);
-    const bool speechOn = speechRequested_ && speechDecision_.active;
-    DrawButton(BtnSpeech, rcSpeech_, speechOn ? L"语音:开" : (speechRequested_ ? L"语音:降级" : L"语音:关"), speechOn, false);
+    const bool speechOn = speechRequested_ && speechSessionActive_;
+    const wchar_t* speechLabel = speechOn
+        ? L"语音:开"
+        : (speechRequested_
+            ? (speechSessionFailed_ || speechDecision_.availability != mortalsc::SpeechFollowAvailability::Available
+                ? L"语音:降级" : L"语音:待命")
+            : L"语音:关");
+    DrawButton(BtnSpeech, rcSpeech_, speechLabel, speechOn, false);
     DrawButton(BtnClose, rcClose_, L"×", false, false);
 
     // Toolbar row 2
@@ -1247,13 +1710,53 @@ LRESULT MemoPrompterOverlay::HandleEditMessage(HWND hwnd, UINT msg, WPARAM wp, L
 
 LRESULT MemoPrompterOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case kMsgSpeechResult:
+            if (static_cast<uint64_t>(wp) == activeSpeechSessionId_) {
+                HandleSpeechResultMessage();
+            }
+            return 0;
+
+        case kMsgSpeechCompleted:
+            if (static_cast<uint64_t>(wp) == activeSpeechSessionId_) {
+                HandleSpeechCompletedMessage(static_cast<int>(lp));
+            }
+            return 0;
+
+        case kMsgSpeechCompileDone:
+            if (static_cast<uint64_t>(wp) == activeSpeechSessionId_ && speechStarting_) {
+                HandleSpeechCompileDoneMessage(static_cast<int>(lp));
+            }
+            return 0;
+
+        case kMsgSpeechStartDone:
+            if (static_cast<uint64_t>(wp) == activeSpeechSessionId_ && speechStarting_) {
+                HandleSpeechStartDoneMessage(static_cast<int>(lp));
+            }
+            return 0;
+
         case WM_TIMER:
             if (wp == kOverlayTimerId) {
                 const auto now = std::chrono::steady_clock::now();
                 const double dt = std::chrono::duration<double>(now - lastTick_).count();
                 lastTick_ = now;
-                if (activeTab_ == 1 && autoScrollEnabled_ && !paused_ && !prompterLines_.empty()) {
+
+                if (speechStarting_ && now >= speechStartDeadline_) {
+                    mortalsc::LogWarn("Speech follow start timed out; degrading to timed scrolling.");
+                    DegradeSpeechFollow(L"离线语音识别启动超时，已自动降级为快捷键/匀速滚动提词。");
+                } else if (speechSessionActive_ && !paused_ && !speechPaused_) {
+                    const double sinceMatch = std::chrono::duration<double>(now - speechLastMatchTime_).count();
+                    if (mortalsc::ShouldDegradeSpeechFollowByNoMatch(true, false, sinceMatch, 8.0)) {
+                        mortalsc::LogWarn("Speech follow produced no matching utterance; degrading to timed scrolling.");
+                        DegradeSpeechFollow(L"未识别到与提词稿匹配的语音内容，已自动降级为按速度匀速滚动提词。");
+                    }
+                }
+
+                if (activeTab_ == 1 && autoScrollEnabled_ && !paused_ && !prompterLines_.empty() &&
+                    !speechSessionActive_) {
+                    // Speech-follow session drives line advancement on recognition
+                    // results; constant-speed scrolling only runs when degraded/off.
                     scroll_ = mortalsc::AdvancePrompterScroll(scroll_, dt, settings_.scrollSpeed, prompterLines_.size());
+                    speechProgress_.currentLine = scroll_.activeLine;
                     Render();
                 } else {
                     const double sinceFlash = std::chrono::duration<double>(now - lastFlash_).count();
@@ -1394,6 +1897,7 @@ LRESULT MemoPrompterOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
                 const double stepLines = -static_cast<double>(delta) / 120.0;
                 scroll_.offsetLines = std::clamp(scroll_.offsetLines + stepLines, 0.0, static_cast<double>(count - 1));
                 scroll_.activeLine = std::clamp(static_cast<int>(std::floor(scroll_.offsetLines)), 0, count - 1);
+                ResetSpeechMatchState();
                 lastTick_ = std::chrono::steady_clock::now();
             }
             Render();

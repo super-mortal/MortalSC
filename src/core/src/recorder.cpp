@@ -914,6 +914,7 @@ struct ScreenRecorder::Impl {
         s.loopbackActive = as.loopbackOk;
         s.loopbackDevice = as.loopbackDevice;
         s.loopbackStatus = as.loopbackStatus;
+        s.loopbackFallbackReason = as.loopbackFallbackReason;
         s.audioSource = activeConfig.audioSource;
         s.audioTargetPid = as.loopbackIsProcessScoped ? as.loopbackTargetPid : 0;
         s.audioTargetExited = as.loopbackTargetExited;

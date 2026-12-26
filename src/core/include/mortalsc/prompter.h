@@ -72,4 +72,38 @@ struct SpeechFollowDecision {
 // When unavailable, gracefully falls back to manual / constant-speed scrolling.
 SpeechFollowDecision ResolveSpeechFollow(bool requested, bool runtimeAvailable, bool languagePackAvailable);
 
+// Normalizes UTF-8 text for speech-line matching: ASCII letters are lowercased,
+// whitespace/punctuation/symbols are removed, and Unicode letters/digits (CJK)
+// are kept. Only in-memory text is processed; nothing is logged or persisted.
+std::string NormalizeSpeechMatchText(const std::string& textUtf8);
+
+// Scores how well recognized speech matches a single prompter line.
+// Returns a value in [0.0, 1.0]; 0.0 for empty inputs.
+double ScoreSpeechLineMatch(const std::string& normalizedSpeech, const std::string& normalizedLine) noexcept;
+
+struct SpeechFollowProgress {
+    int currentLine = 0; // current reading line, clamped by callers/state machine
+    bool matched = false; // latest recognized utterance matched a candidate line
+    int matchedLine = -1; // candidate line matched by the latest utterance (-1 = none)
+    double score = 0.0;  // best match score in [0.0, 1.0]
+};
+
+// Advances speech-follow progress using a recognized utterance. Matching is
+// forward-only within [currentLine, currentLine + maxForwardJump] so noise or
+// repeated phrases never scroll backwards. Returns the updated progress.
+SpeechFollowProgress AdvanceSpeechFollow(
+    const SpeechFollowProgress& current,
+    const std::string& recognizedTextUtf8,
+    const std::vector<std::string>& linesUtf8,
+    int maxForwardJump = 3);
+
+// Pure no-match timeout rule: while a local recognition session is active and
+// not paused, degrade to constant-speed scrolling after timeoutSec without a
+// matched utterance. Non-finite or non-positive inputs never trigger degradation.
+bool ShouldDegradeSpeechFollowByNoMatch(
+    bool sessionActive,
+    bool paused,
+    double secondsSinceMatch,
+    double timeoutSec = 8.0) noexcept;
+
 } // namespace mortalsc

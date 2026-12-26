@@ -13,43 +13,282 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 namespace mortalsc {
 
 namespace {
 
-bool FindBoolField(const std::string& json, const char* key, bool& outValue) {
-    const std::string token = std::string("\"") + key + "\"";
-    const size_t keyPos = json.find(token);
-    if (keyPos == std::string::npos) {
-        return false;
-    }
-    const size_t colon = json.find(':', keyPos + token.size());
-    if (colon == std::string::npos) {
-        return false;
-    }
-    size_t pos = colon + 1;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) {
-        ++pos;
-    }
-    if (json.compare(pos, 4, "true") == 0) {
-        outValue = true;
-        return true;
-    }
-    if (json.compare(pos, 5, "false") == 0) {
-        outValue = false;
-        return true;
-    }
-    if (json.compare(pos, 1, "1") == 0) {
-        outValue = true;
-        return true;
-    }
-    if (json.compare(pos, 1, "0") == 0) {
-        outValue = false;
-        return true;
-    }
-    return false;
+bool IsJsonWhitespace(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
+
+int HexDigit(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+void AppendUtf8Codepoint(std::string& out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+// Minimal strict JSON reader for the recovery marker. Only complete,
+// well-formed objects with exact types for every required field are accepted;
+// truncated, duplicated or wrongly-typed fields are treated as corruption.
+struct StrictJsonReader {
+    const std::string& text;
+    size_t pos = 0;
+    int depth = 0;
+
+    void SkipWhitespace() noexcept {
+        while (pos < text.size() && IsJsonWhitespace(text[pos])) {
+            ++pos;
+        }
+    }
+
+    bool Consume(char expected) noexcept {
+        if (pos < text.size() && text[pos] == expected) {
+            ++pos;
+            return true;
+        }
+        return false;
+    }
+
+    bool ParseString(std::string& out) {
+        if (pos >= text.size() || text[pos] != '"') {
+            return false;
+        }
+        ++pos;
+        out.clear();
+        while (pos < text.size()) {
+            const unsigned char c = static_cast<unsigned char>(text[pos++]);
+            if (c == '"') {
+                return true;
+            }
+            if (c < 0x20) {
+                return false;
+            }
+            if (c != '\\') {
+                out.push_back(static_cast<char>(c));
+                continue;
+            }
+            if (pos >= text.size()) {
+                return false;
+            }
+            const char esc = text[pos++];
+            switch (esc) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    if (pos + 4 > text.size()) {
+                        return false;
+                    }
+                    uint32_t cp = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const int d = HexDigit(text[pos + static_cast<size_t>(i)]);
+                        if (d < 0) {
+                            return false;
+                        }
+                        cp = (cp << 4) | static_cast<uint32_t>(d);
+                    }
+                    pos += 4;
+                    AppendUtf8Codepoint(out, cp);
+                    break;
+                }
+                default:
+                    return false;
+            }
+        }
+        return false;
+    }
+
+    bool ParseIntegerToken(int& outValue) {
+        const size_t start = pos;
+        if (pos < text.size() && text[pos] == '-') {
+            ++pos;
+        }
+        if (pos >= text.size() || text[pos] < '0' || text[pos] > '9') {
+            return false;
+        }
+        if (text[pos] == '0') {
+            ++pos;
+            if (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+                return false; // leading zeros are not valid JSON
+            }
+        } else {
+            while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+                ++pos;
+            }
+        }
+        // Integers only: fractions/exponents are not valid for the version field.
+        if (pos < text.size() && (text[pos] == '.' || text[pos] == 'e' || text[pos] == 'E')) {
+            return false;
+        }
+        try {
+            outValue = std::stoi(text.substr(start, pos - start));
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    bool ParseBool(bool& outValue) {
+        if (text.compare(pos, 4, "true") == 0) {
+            pos += 4;
+            outValue = true;
+            return true;
+        }
+        if (text.compare(pos, 5, "false") == 0) {
+            pos += 5;
+            outValue = false;
+            return true;
+        }
+        return false;
+    }
+
+    bool ParseNumber() {
+        if (pos < text.size() && text[pos] == '-') {
+            ++pos;
+        }
+        if (pos >= text.size() || text[pos] < '0' || text[pos] > '9') {
+            return false;
+        }
+        if (text[pos] == '0') {
+            ++pos;
+        } else {
+            while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+                ++pos;
+            }
+        }
+        if (pos < text.size() && text[pos] == '.') {
+            ++pos;
+            if (pos >= text.size() || text[pos] < '0' || text[pos] > '9') {
+                return false;
+            }
+            while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+                ++pos;
+            }
+        }
+        if (pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
+            ++pos;
+            if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+                ++pos;
+            }
+            if (pos >= text.size() || text[pos] < '0' || text[pos] > '9') {
+                return false;
+            }
+            while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+                ++pos;
+            }
+        }
+        return true;
+    }
+
+    bool SkipValue() {
+        if (depth >= 32) {
+            return false;
+        }
+        SkipWhitespace();
+        if (pos >= text.size()) {
+            return false;
+        }
+        const char c = text[pos];
+        if (c == '{') {
+            ++pos;
+            ++depth;
+            SkipWhitespace();
+            if (Consume('}')) {
+                --depth;
+                return true;
+            }
+            while (true) {
+                std::string key;
+                SkipWhitespace();
+                if (!ParseString(key)) {
+                    return false;
+                }
+                SkipWhitespace();
+                if (!Consume(':') || !SkipValue()) {
+                    return false;
+                }
+                SkipWhitespace();
+                if (Consume(',')) {
+                    continue;
+                }
+                if (Consume('}')) {
+                    --depth;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (c == '[') {
+            ++pos;
+            ++depth;
+            SkipWhitespace();
+            if (Consume(']')) {
+                --depth;
+                return true;
+            }
+            while (true) {
+                if (!SkipValue()) {
+                    return false;
+                }
+                SkipWhitespace();
+                if (Consume(',')) {
+                    continue;
+                }
+                if (Consume(']')) {
+                    --depth;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (c == '"') {
+            std::string ignored;
+            return ParseString(ignored);
+        }
+        if (text.compare(pos, 4, "true") == 0) {
+            pos += 4;
+            return true;
+        }
+        if (text.compare(pos, 5, "false") == 0) {
+            pos += 5;
+            return true;
+        }
+        if (text.compare(pos, 4, "null") == 0) {
+            pos += 4;
+            return true;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            return ParseNumber();
+        }
+        return false;
+    }
+};
 
 } // namespace
 
@@ -125,13 +364,100 @@ std::string DesktopIconGuard::SerializeMarkerState(const DesktopGuardState& stat
 }
 
 bool DesktopIconGuard::ParseMarkerState(const std::string& jsonText, DesktopGuardState& outState) {
+    size_t start = 0;
+    if (jsonText.size() >= 3 &&
+        static_cast<unsigned char>(jsonText[0]) == 0xEF &&
+        static_cast<unsigned char>(jsonText[1]) == 0xBB &&
+        static_cast<unsigned char>(jsonText[2]) == 0xBF) {
+        start = 3;
+    }
+    StrictJsonReader reader{jsonText, start, 0};
+    reader.SkipWhitespace();
+    if (!reader.Consume('{')) {
+        return false;
+    }
+    reader.SkipWhitespace();
+
     DesktopGuardState parsed{};
-    bool sawAny = false;
-    if (FindBoolField(jsonText, "active", parsed.active)) sawAny = true;
-    if (FindBoolField(jsonText, "iconsHidden", parsed.iconsHidden)) sawAny = true;
-    if (FindBoolField(jsonText, "taskbarAutoHideChanged", parsed.taskbarAutoHideChanged)) sawAny = true;
-    if (FindBoolField(jsonText, "originalTaskbarAutoHide", parsed.originalTaskbarAutoHide)) sawAny = true;
-    if (!sawAny) {
+    bool hasVersion = false;
+    bool hasActive = false;
+    bool hasIconsHidden = false;
+    bool hasTaskbarChanged = false;
+    bool hasOriginalTaskbar = false;
+    bool seenVersion = false;
+    bool seenActive = false;
+    bool seenIcons = false;
+    bool seenTaskbar = false;
+    bool seenOriginal = false;
+    std::unordered_set<std::string> seenKeys;
+
+    if (!reader.Consume('}')) {
+        while (true) {
+            reader.SkipWhitespace();
+            std::string key;
+            if (!reader.ParseString(key)) {
+                return false;
+            }
+            // Duplicate keys (including unknown ones) make the marker ambiguous.
+            if (!seenKeys.insert(key).second) {
+                return false;
+            }
+            reader.SkipWhitespace();
+            if (!reader.Consume(':')) {
+                return false;
+            }
+            reader.SkipWhitespace();
+
+            if (key == "version") {
+                if (seenVersion) return false;
+                seenVersion = true;
+                int version = 0;
+                if (!reader.ParseIntegerToken(version) || version != 1) {
+                    return false;
+                }
+                hasVersion = true;
+            } else if (key == "active") {
+                if (seenActive) return false;
+                seenActive = true;
+                if (!reader.ParseBool(parsed.active)) return false;
+                hasActive = true;
+            } else if (key == "iconsHidden") {
+                if (seenIcons) return false;
+                seenIcons = true;
+                if (!reader.ParseBool(parsed.iconsHidden)) return false;
+                hasIconsHidden = true;
+            } else if (key == "taskbarAutoHideChanged") {
+                if (seenTaskbar) return false;
+                seenTaskbar = true;
+                if (!reader.ParseBool(parsed.taskbarAutoHideChanged)) return false;
+                hasTaskbarChanged = true;
+            } else if (key == "originalTaskbarAutoHide") {
+                if (seenOriginal) return false;
+                seenOriginal = true;
+                if (!reader.ParseBool(parsed.originalTaskbarAutoHide)) return false;
+                hasOriginalTaskbar = true;
+            } else {
+                if (!reader.SkipValue()) {
+                    return false;
+                }
+            }
+
+            reader.SkipWhitespace();
+            if (reader.Consume(',')) {
+                continue; // a trailing comma fails in ParseString on the next iteration
+            }
+            if (reader.Consume('}')) {
+                break;
+            }
+            return false;
+        }
+    }
+
+    reader.SkipWhitespace();
+    if (reader.pos != jsonText.size()) {
+        return false; // trailing garbage after the closing brace
+    }
+    if (!hasVersion || !hasActive || !hasIconsHidden || !hasTaskbarChanged || !hasOriginalTaskbar) {
         return false;
     }
     outState = parsed;
@@ -265,46 +591,91 @@ bool DesktopIconGuard::Activate(bool hideIcons, bool experimentalTaskbarAutoHide
     return true;
 }
 
-void DesktopIconGuard::Restore() {
+bool DesktopIconGuard::Restore() {
+    lastError_.clear();
     if (state_.active) {
+        if (!backend_) {
+            lastError_ = "Desktop guard backend unavailable.";
+            return false;
+        }
+        std::string failures;
         if (state_.iconsHidden) {
-            backend_->SetDesktopIconsVisible(true);
+            if (!backend_->SetDesktopIconsVisible(true)) {
+                failures += "Failed to restore desktop icons.";
+            }
         }
         if (state_.taskbarAutoHideChanged) {
-            backend_->SetTaskbarAutoHideEnabled(state_.originalTaskbarAutoHide);
+            if (!backend_->SetTaskbarAutoHideEnabled(state_.originalTaskbarAutoHide)) {
+                if (!failures.empty()) failures += " ";
+                failures += "Failed to restore taskbar auto-hide setting.";
+            }
         }
-        RemoveMarker();
-    } else if (MarkerExists()) {
+        if (!failures.empty()) {
+            // Keep both the in-memory state and the on-disk marker so a later
+            // call can retry only the remaining restore work.
+            lastError_ = failures + " Recovery marker retained for retry.";
+            return false;
+        }
+        if (!RemoveMarker()) {
+            lastError_ = "Failed to remove desktop guard marker; recovery marker retained for retry.";
+            return false;
+        }
+        state_ = DesktopGuardState{};
+        return true;
+    }
+    if (MarkerExists()) {
         // Active flag lost but marker persisted: recover defensively.
-        RecoverIfNeeded();
-        return;
+        return RecoverIfNeeded();
     }
     state_ = DesktopGuardState{};
+    return true;
 }
 
 bool DesktopIconGuard::RecoverIfNeeded() {
     lastError_.clear();
-    if (!backend_ || state_.active || !MarkerExists()) {
+    if (!backend_) {
+        lastError_ = "Desktop guard backend unavailable.";
+        return false;
+    }
+    if (state_.active || !MarkerExists()) {
         return false;
     }
 
     DesktopGuardState markerState{};
     std::string markerText;
-    bool parsed = ReadMarker(markerText) && ParseMarkerState(markerText, markerState);
+    const bool parsed = ReadMarker(markerText) && ParseMarkerState(markerText, markerState);
 
+    std::string failures;
     if (parsed) {
         if (markerState.iconsHidden) {
-            backend_->SetDesktopIconsVisible(true);
+            if (!backend_->SetDesktopIconsVisible(true)) {
+                failures += "Failed to restore desktop icons.";
+            }
         }
         if (markerState.taskbarAutoHideChanged) {
-            backend_->SetTaskbarAutoHideEnabled(markerState.originalTaskbarAutoHide);
+            if (!backend_->SetTaskbarAutoHideEnabled(markerState.originalTaskbarAutoHide)) {
+                if (!failures.empty()) failures += " ";
+                failures += "Failed to restore taskbar auto-hide setting.";
+            }
         }
     } else {
-        // Corrupted/truncated marker: icons may have been hidden, restore them; leave taskbar untouched.
-        backend_->SetDesktopIconsVisible(true);
+        // Corrupted/truncated marker: icons may have been hidden, so restore
+        // them; never touch taskbar state that the marker no longer records.
+        if (!backend_->SetDesktopIconsVisible(true)) {
+            failures += "Failed to restore desktop icons.";
+        }
     }
 
-    RemoveMarker();
+    if (!failures.empty()) {
+        // Retain the marker (never delete evidence of an incomplete restore)
+        // so the next launch or explicit Restore() can retry.
+        lastError_ = failures + " Recovery marker retained for retry.";
+        return false;
+    }
+    if (!RemoveMarker()) {
+        lastError_ = "Failed to remove desktop guard marker; recovery marker retained for retry.";
+        return false;
+    }
     state_ = DesktopGuardState{};
     return true;
 }

@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -70,8 +71,15 @@ public:
     bool AutoScrollEnabled() const noexcept { return autoScrollEnabled_; }
     bool IsPaused() const noexcept { return paused_; }
     bool SpeechFollowRequested() const noexcept { return speechRequested_; }
-    bool SpeechFollowActive() const noexcept { return speechDecision_.active; }
+    bool SpeechFollowActive() const noexcept { return speechSessionActive_; }
+    bool SpeechFollowStarting() const noexcept { return speechStarting_; }
     std::wstring SpeechHint() const;
+    // Smoke/diagnostic: true when the continuous recognition session failed to
+    // start, stopped unexpectedly or produced no matching utterance for the
+    // timeout window and the overlay fell back to timed scroll.
+    bool SpeechFollowDegraded() const noexcept {
+        return speechRequested_ && !speechSessionActive_ && !speechStarting_ && speechSessionFailed_;
+    }
     std::wstring MemoText() const { return memoText_; }
     std::wstring PrompterText() const { return prompterText_; }
     const std::string& LastSavedPath() const noexcept { return lastSavedPath_; }
@@ -118,9 +126,21 @@ private:
     void RegeneratePrompterLines();
     void SaveCurrentDocument();
     void EvaluateSpeech();
+    void BeginStartSpeechSession();
+    void StopSpeechSession();
+    void PauseSpeechSession();
+    void ResumeSpeechSession();
+    void HandleSpeechResultMessage();
+    void HandleSpeechCompletedMessage(int status);
+    void HandleSpeechCompileDoneMessage(int result);
+    void HandleSpeechStartDoneMessage(int result);
+    void DegradeSpeechFollow(const std::wstring& hint);
+    void ResetSpeechMatchState();
     void FireButton(int id);
     void SyncGeometryCallback();
     int HitTestButton(POINT pt) const;
+
+    struct SpeechImpl;
 
     HWND hwnd_ = nullptr;
     HWND editHwnd_ = nullptr;
@@ -182,6 +202,20 @@ private:
 
     bool speechRequested_ = false;
     mortalsc::SpeechFollowDecision speechDecision_{};
+    bool speechRuntimeAvailable_ = false;
+    bool speechLanguagePackAvailable_ = false;
+    bool speechSessionActive_ = false;
+    bool speechStarting_ = false;
+    bool speechSessionFailed_ = false;
+    bool speechPaused_ = false;
+    std::wstring speechFailureHint_;
+    std::chrono::steady_clock::time_point speechStartDeadline_{};
+    std::chrono::steady_clock::time_point speechLastMatchTime_{};
+    mortalsc::SpeechFollowProgress speechProgress_{};
+    std::string speechRecentText_;
+    uint64_t nextSpeechSessionId_ = 1;
+    uint64_t activeSpeechSessionId_ = 0;
+    std::shared_ptr<SpeechImpl> speechImpl_;
     size_t cursorByteOffset_ = 0;
 
     bool editDirty_ = false;

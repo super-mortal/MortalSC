@@ -381,6 +381,61 @@ AppConfig MakeDefaultAppConfig() {
     return cfg;
 }
 
+std::string AudioAppImageNameFromPath(const std::string& pathUtf8) {
+    const size_t slash = pathUtf8.find_last_of("\\/");
+    return slash == std::string::npos ? pathUtf8 : pathUtf8.substr(slash + 1);
+}
+
+namespace {
+
+bool EqualsIgnoreCaseAscii(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca - 'A' + 'a') : ca;
+        const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb - 'A' + 'a') : cb;
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+AudioAppIdentityMatch CompareAudioAppIdentity(
+    const std::string& expectedPath,
+    const std::string& expectedImageName,
+    const std::string& expectedCreateTime,
+    const std::string& currentPath,
+    const std::string& currentImageName,
+    const std::string& currentCreateTime)
+{
+    const bool hasExpected = !expectedPath.empty() || !expectedImageName.empty() || !expectedCreateTime.empty();
+    if (!hasExpected) {
+        return AudioAppIdentityMatch::LegacyUnverified;
+    }
+    if (!expectedPath.empty()) {
+        if (currentPath.empty() || !EqualsIgnoreCaseAscii(expectedPath, currentPath)) {
+            return AudioAppIdentityMatch::Mismatch;
+        }
+    }
+    if (!expectedImageName.empty()) {
+        if (currentImageName.empty() || !EqualsIgnoreCaseAscii(expectedImageName, currentImageName)) {
+            return AudioAppIdentityMatch::Mismatch;
+        }
+    }
+    if (!expectedCreateTime.empty()) {
+        if (currentCreateTime != expectedCreateTime) {
+            return AudioAppIdentityMatch::Mismatch;
+        }
+    }
+    return AudioAppIdentityMatch::Verified;
+}
+
 std::string SerializeAppConfigToJson(const AppConfig& config) {
     std::ostringstream oss;
     oss << "{\n";
@@ -396,6 +451,9 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
     oss << "  \"enableMicrophone\": " << (config.enableMicrophone ? "true" : "false") << ",\n";
     oss << "  \"audioSource\": \"" << AudioSourceToString(config.audioSource) << "\",\n";
     oss << "  \"audioAppPid\": " << config.audioAppPid << ",\n";
+    oss << "  \"audioAppPath\": \"" << EscapeJsonString(config.audioAppPath) << "\",\n";
+    oss << "  \"audioAppImageName\": \"" << EscapeJsonString(config.audioAppImageName) << "\",\n";
+    oss << "  \"audioAppCreateTime\": \"" << EscapeJsonString(config.audioAppCreateTime) << "\",\n";
     oss << "  \"microphoneDeviceId\": \"" << EscapeJsonString(config.microphoneDeviceId) << "\",\n";
     oss << "  \"microphoneGain\": " << std::setprecision(6) << config.microphoneGain << ",\n";
     oss << "  \"enableCamera\": " << (config.enableCamera ? "true" : "false") << ",\n";
@@ -503,6 +561,9 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
     if (getInt("audioAppPid", num) && num >= 0 && num <= 0xFFFFFFFFLL) {
         cfg.audioAppPid = static_cast<uint32_t>(num);
     }
+    getStr("audioAppPath", cfg.audioAppPath, true);
+    getStr("audioAppImageName", cfg.audioAppImageName, true);
+    getStr("audioAppCreateTime", cfg.audioAppCreateTime, true);
     getStr("microphoneDeviceId", cfg.microphoneDeviceId, true);
     double dbl = 0.0;
     if (getDouble("microphoneGain", dbl) && std::isfinite(dbl)) {

@@ -330,6 +330,7 @@ namespace winrt::MortalSC::implementation
         std::vector<mortalsc::DisplayInfo> m_displays;
         std::vector<mortalsc::WindowInfo> m_windows;
         std::vector<AudioAppEntry> m_audioApps;
+        bool m_audioAppIdentityMismatch{ false };
         std::string m_memoPathOverride;
         std::string m_prompterPathOverride;
         std::vector<mortalsc::AudioDeviceInfo> m_micDevices;
@@ -411,6 +412,7 @@ namespace winrt::MortalSC::implementation
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_smokeMarkTimer{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_smokeStopTimer{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_smokeExitTimer{ nullptr };
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_smokePollTimer{ nullptr };
     };
 }
 

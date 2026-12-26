@@ -2,13 +2,70 @@
 #include "App.xaml.h"
 #include "MainWindow.xaml.h"
 #include "TrayIconManager.h"
+#include "mortalsc/app_paths.h"
 #include "mortalsc/logger.h"
+
+#include <filesystem>
 
 using namespace winrt;
 using namespace winrt::Microsoft::UI::Xaml;
 
 namespace winrt::MortalSC::implementation
 {
+    namespace
+    {
+        // Automation smoke modes must never write logs/config into the real
+        // user profile. Unless the caller already supplied MORTALSC_PROFILE_ROOT
+        // (e.g. scripts/test.ps1), point the profile root at a per-process temp
+        // directory and remember it so ~App() can clean it up.
+        std::wstring PrepareSmokeProfileIsolation()
+        {
+            wchar_t existing[2]{};
+            if (GetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", existing, 2) > 0)
+            {
+                return {};
+            }
+
+            std::error_code ec;
+            std::filesystem::path tempRoot;
+            const std::filesystem::path tempBase = std::filesystem::temp_directory_path(ec);
+            if (!ec && !tempBase.empty())
+            {
+                tempRoot = tempBase /
+                    (L"mortalsc_smoke_profile_" + std::to_wstring(GetCurrentProcessId()));
+            }
+
+            if (!tempRoot.empty())
+            {
+                ec.clear();
+                std::filesystem::create_directories(tempRoot, ec);
+                if (!ec &&
+                    SetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", tempRoot.c_str()))
+                {
+                    return tempRoot.wstring();
+                }
+                // Best-effort cleanup of the directory we just created, then use
+                // an explicit temp logs directory below.
+                std::filesystem::remove_all(tempRoot, ec);
+            }
+
+            // Fallback without the environment override: initialize the logger
+            // directly under a temp directory so the real profile stays untouched.
+            if (!tempRoot.empty())
+            {
+                const auto logsDir = tempRoot / L".mortalsc" / L"logs";
+                std::filesystem::create_directories(logsDir, ec);
+                mortalsc::InitLogger(mortalsc::PathToUtf8(logsDir));
+                return tempRoot.wstring();
+            }
+            const auto fallbackDir = tempBase /
+                (L"mortalsc_smoke_logs_" + std::to_wstring(GetCurrentProcessId()));
+            std::filesystem::create_directories(fallbackDir, ec);
+            mortalsc::InitLogger(mortalsc::PathToUtf8(fallbackDir));
+            return fallbackDir.wstring();
+        }
+    }
+
     App::App()
     {
         UnhandledException([](IInspectable const&, UnhandledExceptionEventArgs const& e)
@@ -30,6 +87,14 @@ namespace winrt::MortalSC::implementation
         {
             mortalsc::ui::TrayIconManager::ReleaseSingleInstance();
             m_ownsSingleInstance = false;
+        }
+        if (!m_tempSmokeProfileRoot.empty())
+        {
+            // Release the window before deleting its isolated profile directory.
+            window = nullptr;
+            std::error_code ec;
+            std::filesystem::remove_all(m_tempSmokeProfileRoot, ec);
+            m_tempSmokeProfileRoot.clear();
         }
     }
 
@@ -54,7 +119,18 @@ namespace winrt::MortalSC::implementation
             m_ownsSingleInstance = true;
         }
 
-        mortalsc::InitLogger();
+        if (isAutomationSmoke)
+        {
+            m_tempSmokeProfileRoot = PrepareSmokeProfileIsolation();
+            if (mortalsc::GetCurrentLogFilePathUtf8().empty())
+            {
+                mortalsc::InitLogger();
+            }
+        }
+        else
+        {
+            mortalsc::InitLogger();
+        }
         mortalsc::LogInfo("MortalSC application starting.");
 
         window = make<MainWindow>();

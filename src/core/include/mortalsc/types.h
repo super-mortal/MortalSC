@@ -278,6 +278,7 @@ struct RecordingStats {
     bool loopbackActive = false;
     std::string loopbackDevice;
     std::string loopbackStatus;
+    std::string loopbackFallbackReason;
     AudioSourceMode audioSource = AudioSourceMode::System;
     uint32_t audioTargetPid = 0;
     bool audioTargetExited = false;

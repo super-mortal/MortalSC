@@ -12,6 +12,36 @@
 
 namespace mortalsc {
 
+enum class ProcessLoopbackFailureStage {
+    InvalidTargetPid,
+    UnsupportedBuild,
+    TargetExitedBeforeStart,
+    ActivationFailed,
+    InitializeFailed,
+    StartFailed,
+    TargetExitedDuringCapture
+};
+
+// Policy result for a per-process loopback failure. Unsupported builds,
+// invalid targets and activation/init/start failures automatically fall back
+// to the full system loopback (with an explicit status + warning); a target
+// process that already exited does not fall back because the user selected a
+// single app whose audio is no longer available.
+struct ProcessLoopbackFailureDecision {
+    bool fallbackToSystem = false;
+    bool targetExited = false;
+    std::string loopbackStatus;
+    std::string fallbackReason;
+    std::string warning;
+};
+
+// Pure policy helper shared by the mixer and unit tests.
+ProcessLoopbackFailureDecision DecideProcessLoopbackFailure(
+    ProcessLoopbackFailureStage stage,
+    uint32_t targetPid,
+    const std::string& detail = {},
+    const std::string& targetName = {});
+
 struct AudioMixerConfig {
     bool enableLoopback = true;
     bool enableMic = false;
@@ -21,6 +51,10 @@ struct AudioMixerConfig {
     std::string micDeviceNameQuery; // optional substring match when micDeviceId is empty
     float loopbackGain = 1.0f;
     float micGain = 0.85f;
+    // Injectable test seams for unsupported-build / activation failure fallback.
+    std::function<bool()> processLoopbackSupportedHook;
+    // HRESULT is `long` on Windows; avoid pulling windows.h into this header.
+    std::function<long(uint32_t)> processLoopbackActivateResultHook;
 };
 
 struct AudioMixerStats {
@@ -31,6 +65,7 @@ struct AudioMixerStats {
     bool loopbackIsProcessScoped = false;
     uint32_t loopbackTargetPid = 0;
     bool loopbackTargetExited = false;
+    std::string loopbackFallbackReason;
     uint64_t loopbackPackets = 0;
     uint64_t loopbackFrames = 0;
     uint64_t loopbackNonSilentFrames = 0;

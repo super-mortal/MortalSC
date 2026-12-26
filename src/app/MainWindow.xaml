@@ -631,7 +631,7 @@
                                 <Slider x:Name="MicGainSlider"
                                         Grid.Column="1"
                                         Minimum="0"
-                                        Maximum="2"
+                                        Maximum="4"
                                         StepFrequency="0.05"
                                         Value="0.85"
                                         ValueChanged="MicGainSlider_ValueChanged"

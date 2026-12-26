@@ -324,6 +324,65 @@ HRESULT ActivateProcessLoopbackClient(DWORD, ComPtr<IAudioClient>& outClient) {
 
 } // namespace
 
+ProcessLoopbackFailureDecision DecideProcessLoopbackFailure(
+    ProcessLoopbackFailureStage stage,
+    uint32_t targetPid,
+    const std::string& detail,
+    const std::string& targetName)
+{
+    ProcessLoopbackFailureDecision d{};
+    const std::string label = targetName.empty()
+        ? ("PID " + std::to_string(targetPid))
+        : targetName;
+    const std::string suffix = detail.empty() ? std::string() : (" (" + detail + ")");
+    switch (stage) {
+        case ProcessLoopbackFailureStage::InvalidTargetPid:
+            d.fallbackToSystem = true;
+            d.loopbackStatus = "fallback (system loopback)";
+            d.fallbackReason = "invalid target process id";
+            d.warning = "Selected-app audio unavailable: invalid target process ID; fell back to full system audio capture.";
+            break;
+        case ProcessLoopbackFailureStage::UnsupportedBuild:
+            d.fallbackToSystem = true;
+            d.loopbackStatus = "fallback (system loopback)";
+            d.fallbackReason = "unsupported Windows build (requires Windows 10 build 20348 or Windows 11)" + suffix;
+            d.warning = "Selected-app audio is not supported on this Windows build; fell back to full system audio capture.";
+            break;
+        case ProcessLoopbackFailureStage::ActivationFailed:
+            d.fallbackToSystem = true;
+            d.loopbackStatus = "fallback (system loopback)";
+            d.fallbackReason = "WASAPI process loopback activation failed: " + detail;
+            d.warning = "Selected-app audio activation failed for " + label + suffix +
+                "; fell back to full system audio capture.";
+            break;
+        case ProcessLoopbackFailureStage::InitializeFailed:
+            d.fallbackToSystem = true;
+            d.loopbackStatus = "fallback (system loopback)";
+            d.fallbackReason = "WASAPI process loopback initialization failed: " + detail;
+            d.warning = "Selected-app audio init failed for " + label + suffix +
+                "; fell back to full system audio capture.";
+            break;
+        case ProcessLoopbackFailureStage::StartFailed:
+            d.fallbackToSystem = true;
+            d.loopbackStatus = "fallback (system loopback)";
+            d.fallbackReason = "WASAPI process loopback start failed: " + detail;
+            d.warning = "Selected-app audio start failed for " + label + suffix +
+                "; fell back to full system audio capture.";
+            break;
+        case ProcessLoopbackFailureStage::TargetExitedBeforeStart:
+            d.targetExited = true;
+            d.loopbackStatus = "target process exited";
+            d.warning = "Selected-app audio unavailable: target process already exited.";
+            break;
+        case ProcessLoopbackFailureStage::TargetExitedDuringCapture:
+            d.targetExited = true;
+            d.loopbackStatus = "target process exited";
+            d.warning = "Selected-app audio stopped: target process exited; continuing video-only capture.";
+            break;
+    }
+    return d;
+}
+
 AudioCaptureMixer::AudioCaptureMixer()
     : accumRing_(static_cast<size_t>(kRingFrames * kOutChannels), 0.0f) {}
 
@@ -475,8 +534,10 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
         }
     };
 
-    const bool processLoopback = isLoopback && config_.audioSource == AudioSourceMode::SelectedApp;
+    bool processLoopback = isLoopback && config_.audioSource == AudioSourceMode::SelectedApp;
     const DWORD targetPid = config_.appProcessId;
+    bool fellBackToSystem = false;
+    std::string fallbackReason;
 
     ComPtr<IMMDeviceEnumerator> enumerator;
     ComPtr<IMMDevice> device;
@@ -498,6 +559,7 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
                 stats_.loopbackStatus = status;
                 stats_.loopbackIsProcessScoped = processLoopback;
                 stats_.loopbackTargetPid = processLoopback ? targetPid : 0;
+                stats_.loopbackFallbackReason = fellBackToSystem ? fallbackReason : std::string();
                 if (targetExited) {
                     stats_.loopbackTargetExited = true;
                 }
@@ -525,76 +587,119 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
     HRESULT hr = S_OK;
 
     if (processLoopback) {
-        if (targetPid == 0) {
-            failInit(true, "invalid target process id", "Selected-app audio unavailable: invalid target process ID.", false);
-            return;
-        }
-        if (!IsProcessLoopbackSupported()) {
-            failInit(
-                true,
-                "unsupported Windows build (requires Windows 10 build 20348 or Windows 11)",
-                "Selected-app audio unavailable: this Windows build does not support per-process loopback.",
-                false);
-            return;
-        }
-
-        devName = QueryProcessDisplayName(targetPid);
-        targetProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, targetPid);
-        if (!targetProcess) {
-            const DWORD openErr = GetLastError();
-            if (openErr == ERROR_INVALID_PARAMETER) {
-                failInit(true, "target process exited", "Selected-app audio unavailable: target process already exited.", true);
+        auto applyFailure = [&](ProcessLoopbackFailureStage stage, const std::string& detail) {
+            const ProcessLoopbackFailureDecision decision =
+                DecideProcessLoopbackFailure(stage, targetPid, detail, devName);
+            if (!decision.fallbackToSystem) {
+                failInit(true, decision.loopbackStatus, decision.warning, decision.targetExited);
                 return;
             }
-            // Access-denied targets can still be captured; exit detection falls back to WASAPI status.
-        } else if (!IsProcessStillAlive(targetProcess)) {
-            CloseHandle(targetProcess);
-            targetProcess = nullptr;
-            failInit(true, "target process exited", "Selected-app audio unavailable: target process already exited.", true);
-            return;
-        }
+            // Release partially-created process-loopback resources, then re-enter
+            // the full system loopback path with an explicit fallback status.
+            if (client) {
+                client->Stop();
+            }
+            capture.Reset();
+            client.Reset();
+            enumerator.Reset();
+            device.Reset();
+            if (targetProcess) {
+                CloseHandle(targetProcess);
+                targetProcess = nullptr;
+            }
+            processFormat = WAVEFORMATEX{};
+            mixFmt = nullptr;
+            processLoopback = false;
+            fellBackToSystem = true;
+            fallbackReason = decision.fallbackReason;
+            if (!decision.warning.empty()) {
+                notifyWarn(decision.warning);
+            }
+        };
 
-        hr = ActivateProcessLoopbackClient(targetPid, client);
-        if (FAILED(hr) || !client) {
-            failInit(
-                true,
-                "WASAPI process loopback activation failed: " + FormatHResult(hr),
-                "Selected-app audio init failed (" + devName + "): " + FormatHResult(hr),
-                false);
-            return;
-        }
+        if (targetPid == 0) {
+            applyFailure(ProcessLoopbackFailureStage::InvalidTargetPid, {});
+        } else {
+            bool supported = false;
+            if (config_.processLoopbackSupportedHook) {
+                supported = config_.processLoopbackSupportedHook();
+            } else {
+                // Test-only seam used by the isolated CLI/script gate to simulate
+                // an unsupported Windows build without touching the OS or UI.
+                wchar_t forceValue[8]{};
+                const DWORD forceLen = GetEnvironmentVariableW(
+                    L"MORTALSC_TEST_FORCE_NO_PROCESS_LOOPBACK", forceValue, 8);
+                const bool forceUnsupported = forceLen > 0 && forceLen < 8 && forceValue[0] == L'1';
+                supported = !forceUnsupported && IsProcessLoopbackSupported();
+            }
+            if (!supported) {
+                applyFailure(ProcessLoopbackFailureStage::UnsupportedBuild, {});
+            } else {
+                devName = QueryProcessDisplayName(targetPid);
+                targetProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, targetPid);
+                bool targetExitedBeforeStart = false;
+                if (!targetProcess) {
+                    const DWORD openErr = GetLastError();
+                    if (openErr == ERROR_INVALID_PARAMETER) {
+                        targetExitedBeforeStart = true;
+                    }
+                    // Access-denied targets can still be captured; exit detection falls back to WASAPI status.
+                } else if (!IsProcessStillAlive(targetProcess)) {
+                    CloseHandle(targetProcess);
+                    targetProcess = nullptr;
+                    targetExitedBeforeStart = true;
+                }
 
-        processFormat.wFormatTag = WAVE_FORMAT_PCM;
-        processFormat.nChannels = 2;
-        processFormat.nSamplesPerSec = kOutSampleRate;
-        processFormat.wBitsPerSample = 16;
-        processFormat.nBlockAlign = static_cast<WORD>(processFormat.nChannels * processFormat.wBitsPerSample / 8);
-        processFormat.nAvgBytesPerSec = processFormat.nSamplesPerSec * processFormat.nBlockAlign;
-        processFormat.cbSize = 0;
-        mixFmt = &processFormat;
+                if (targetExitedBeforeStart) {
+                    applyFailure(ProcessLoopbackFailureStage::TargetExitedBeforeStart, {});
+                } else {
+                    HRESULT activateHr = E_FAIL;
+                    if (config_.processLoopbackActivateResultHook) {
+                        activateHr = config_.processLoopbackActivateResultHook(targetPid);
+                    } else {
+                        activateHr = ActivateProcessLoopbackClient(targetPid, client);
+                    }
+                    if (FAILED(activateHr) || !client) {
+                        applyFailure(
+                            ProcessLoopbackFailureStage::ActivationFailed,
+                            FormatHResult(FAILED(activateHr) ? activateHr : E_NOINTERFACE));
+                    } else {
+                        processFormat.wFormatTag = WAVE_FORMAT_PCM;
+                        processFormat.nChannels = 2;
+                        processFormat.nSamplesPerSec = kOutSampleRate;
+                        processFormat.wBitsPerSample = 16;
+                        processFormat.nBlockAlign = static_cast<WORD>(processFormat.nChannels * processFormat.wBitsPerSample / 8);
+                        processFormat.nAvgBytesPerSec = processFormat.nSamplesPerSec * processFormat.nBlockAlign;
+                        processFormat.cbSize = 0;
+                        mixFmt = &processFormat;
 
-        hr = client->Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            1'000'000,
-            0,
-            &processFormat,
-            nullptr);
-        if (SUCCEEDED(hr)) {
-            hr = client->GetService(IID_PPV_ARGS(&capture));
+                        hr = client->Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_LOOPBACK,
+                            1'000'000,
+                            0,
+                            &processFormat,
+                            nullptr);
+                        if (FAILED(hr)) {
+                            applyFailure(ProcessLoopbackFailureStage::InitializeFailed, FormatHResult(hr));
+                        } else {
+                            hr = client->GetService(IID_PPV_ARGS(&capture));
+                            if (FAILED(hr)) {
+                                applyFailure(ProcessLoopbackFailureStage::InitializeFailed, FormatHResult(hr));
+                            } else {
+                                hr = client->Start();
+                                if (FAILED(hr)) {
+                                    applyFailure(ProcessLoopbackFailureStage::StartFailed, FormatHResult(hr));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if (SUCCEEDED(hr)) {
-            hr = client->Start();
-        }
-        if (FAILED(hr)) {
-            failInit(
-                true,
-                "WASAPI init failed: " + FormatHResult(hr),
-                "Selected-app audio init failed (" + devName + "): WASAPI init failed: " + FormatHResult(hr),
-                false);
-            return;
-        }
-    } else {
+    }
+
+    if (!processLoopback) {
         hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
         if (SUCCEEDED(hr)) {
             hr = OpenAudioEndpoint(
@@ -606,10 +711,18 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
         }
 
         if (FAILED(hr) || !device) {
-            const std::string status = (hr == E_NOTFOUND || hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
+            const std::string baseStatus = (hr == E_NOTFOUND || hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
                 ? (isLoopback ? "No system audio output device found" : "No microphone device found")
                 : ("Audio endpoint lookup failed: " + FormatHResult(hr));
-            failInit(isLoopback, status, (isLoopback ? "System audio unavailable: " : "Microphone unavailable: ") + status, false);
+            const std::string status = fellBackToSystem
+                ? ("fallback (system loopback) failed: " + baseStatus)
+                : baseStatus;
+            failInit(
+                isLoopback,
+                status,
+                (isLoopback ? "System audio unavailable: " : "Microphone unavailable: ") + baseStatus +
+                    (fellBackToSystem ? " (after selected-app audio fallback)" : ""),
+                false);
             return;
         }
 
@@ -648,11 +761,15 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
         }
 
         if (FAILED(hr) || !mixFmt) {
-            const std::string status = "WASAPI init failed: " + FormatHResult(hr);
+            const std::string baseStatus = "WASAPI init failed: " + FormatHResult(hr);
+            const std::string status = fellBackToSystem
+                ? ("fallback (system loopback) failed: " + baseStatus)
+                : baseStatus;
             failInit(
                 isLoopback,
                 status,
-                (isLoopback ? "System audio init failed (" : "Microphone init failed (") + devName + "): " + status,
+                (isLoopback ? "System audio init failed (" : "Microphone init failed (") + devName + "): " + baseStatus +
+                    (fellBackToSystem ? " (after selected-app audio fallback)" : ""),
                 false);
             return;
         }
@@ -666,10 +783,13 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
             stats_.loopbackOk = true;
             stats_.loopbackDevice = devName;
             stats_.loopbackFormat = oss.str();
-            stats_.loopbackStatus = processLoopback ? "active (process loopback)" : "active";
+            stats_.loopbackStatus = processLoopback
+                ? "active (process loopback)"
+                : (fellBackToSystem ? "fallback (system loopback)" : "active");
             stats_.loopbackIsProcessScoped = processLoopback;
             stats_.loopbackTargetPid = processLoopback ? targetPid : 0;
             stats_.loopbackTargetExited = false;
+            stats_.loopbackFallbackReason = fellBackToSystem ? fallbackReason : std::string();
             systemActive_.store(true);
             systemPeak_.store(0.0f);
         } else {

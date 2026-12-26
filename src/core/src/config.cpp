@@ -53,7 +53,7 @@ ErrorInfo ValidateRecordingConfig(const RecordingConfig& config) {
         audioSourceVal > static_cast<int>(AudioSourceMode::SelectedApp)) {
         return ErrorInfo::Make(ErrorCode::InvalidArgument, "Invalid audio source mode.");
     }
-    if (config.enableSystemAudio && config.audioSource == AudioSourceMode::SelectedApp && config.audioAppPid == 0) {
+    if (config.audioSource == AudioSourceMode::SelectedApp && config.audioAppPid == 0) {
         return ErrorInfo::Make(
             ErrorCode::InvalidArgument,
             "Selected-app audio capture requires a valid target process ID.");

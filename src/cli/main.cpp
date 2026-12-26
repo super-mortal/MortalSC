@@ -66,10 +66,11 @@ void PrintUsage() {
         << "  --codec <h264|hevc>             Video codec (default: h264)\n"
         << "  --allow-hevc-fallback           Fallback to H.264 if HEVC D3D11 HW MFT unavailable\n"
         << "  --quality <high|medium|low|master> Bitrate quality preset (default: high)\n"
-        << "  --bitrate <mbps>                Optional explicit target bitrate in Mbps\n"
+        << "  --bitrate <mbps>                Optional explicit target bitrate in Mbps (1-200; omit for default)\n"
         << "  --system-audio <0|1>            Capture system loopback audio (default: 1)\n"
-        << "  --audio-source <system|app>     System mix or selected-app-only loopback (default: system)\n"
-        << "  --audio-app-pid <pid>           Target process ID for per-app audio (implies --audio-source app)\n"
+        << "  --audio-source <system|app>     System mix or selected-app-only loopback (default: system); app requires --audio-app-pid\n"
+        << "  --audio-app-pid <pid>           Target process ID for per-app audio (implies --audio-source app; cannot be\n"
+        << "                                  combined with --audio-source system or --system-audio 0)\n"
         << "  --mic <0|1>                     Capture microphone audio (default: 0)\n"
         << "  --mic-device <query>            Optional mic device name substring or ID\n"
         << "  --mic-gain <0.0-4.0>            Microphone input gain multiplier (default: 0.85)\n"
@@ -387,6 +388,9 @@ int wmain(int argc, wchar_t* argv[]) {
     double durationSec = 10.0;
     double pauseAtSec = -1.0;
     double pauseDurSec = 2.0;
+    bool hasAudioAppPidArg = false;
+    bool explicitAudioSourceSystem = false;
+    bool explicitSystemAudioOff = false;
 
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
@@ -519,19 +523,27 @@ int wmain(int argc, wchar_t* argv[]) {
             }
         } else if (a == "--bitrate") {
             if (!needVal(val)) return 1;
-            if (!ParseUInt32Strict(val, cfg.bitrateMbpsOverride)) {
-                std::cerr << "Invalid --bitrate value (expected positive integer Mbps): " << val << "\n";
+            uint32_t bitrateMbps = 0;
+            if (!ParseUInt32Strict(val, bitrateMbps) || bitrateMbps < 1 || bitrateMbps > 200) {
+                std::cerr << "Invalid --bitrate value (expected integer 1-200 Mbps): " << val << "\n";
                 return 1;
             }
+            cfg.bitrateMbpsOverride = bitrateMbps;
         } else if (a == "--system-audio") {
-            if (!needVal(val) || !ParseBoolFlag(val, cfg.enableSystemAudio)) {
+            bool enabled = false;
+            if (!needVal(val) || !ParseBoolFlag(val, enabled)) {
                 std::cerr << "Invalid --system-audio flag (expected 0|1)\n";
                 return 1;
+            }
+            cfg.enableSystemAudio = enabled;
+            if (!enabled) {
+                explicitSystemAudioOff = true;
             }
         } else if (a == "--audio-source") {
             if (!needVal(val)) return 1;
             if (val == "system") {
                 cfg.audioSource = AudioSourceMode::System;
+                explicitAudioSourceSystem = true;
             } else if (val == "app" || val == "selectedApp") {
                 cfg.audioSource = AudioSourceMode::SelectedApp;
             } else {
@@ -548,6 +560,7 @@ int wmain(int argc, wchar_t* argv[]) {
             cfg.audioAppPid = pid;
             cfg.audioSource = AudioSourceMode::SelectedApp;
             cfg.enableSystemAudio = true;
+            hasAudioAppPidArg = true;
         } else if (a == "--mic") {
             if (!needVal(val) || !ParseBoolFlag(val, cfg.enableMicrophone)) {
                 std::cerr << "Invalid --mic flag (expected 0|1)\n";
@@ -666,7 +679,15 @@ int wmain(int argc, wchar_t* argv[]) {
         std::cerr << "Invalid --duration: " << durationErr.message << "\n";
         return 1;
     }
-    if (cfg.enableSystemAudio && cfg.audioSource == AudioSourceMode::SelectedApp && cfg.audioAppPid == 0) {
+    if (hasAudioAppPidArg && explicitAudioSourceSystem) {
+        std::cerr << "Error: --audio-app-pid cannot be combined with --audio-source system.\n";
+        return 1;
+    }
+    if (hasAudioAppPidArg && explicitSystemAudioOff) {
+        std::cerr << "Error: --audio-app-pid cannot be combined with --system-audio 0.\n";
+        return 1;
+    }
+    if (cfg.audioSource == AudioSourceMode::SelectedApp && cfg.audioAppPid == 0) {
         std::cerr << "Error: --audio-source app requires --audio-app-pid <pid>.\n";
         return 1;
     }
@@ -728,9 +749,16 @@ int wmain(int argc, wchar_t* argv[]) {
               << " | Quality=" << ToString(cfg.quality)
               << " | Bitrate=" << initStats.targetBitrateMbps << "Mbps"
               << " | GOP=" << initStats.gopSize << "\n";
-    std::cout << "Audio: Source=" << ToString(cfg.audioSource);
-    if (cfg.audioSource == AudioSourceMode::SelectedApp) {
-        std::cout << " (PID=" << initStats.audioTargetPid << ")";
+    const bool audioFallback = !initStats.loopbackFallbackReason.empty();
+    if (audioFallback) {
+        std::cout << "Audio: Source=" << ToString(AudioSourceMode::System)
+                  << " (fallback from " << ToString(cfg.audioSource) << ")"
+                  << " | FallbackReason=" << initStats.loopbackFallbackReason;
+    } else {
+        std::cout << "Audio: Source=" << ToString(cfg.audioSource);
+        if (cfg.audioSource == AudioSourceMode::SelectedApp) {
+            std::cout << " (PID=" << initStats.audioTargetPid << ")";
+        }
     }
     std::cout << " | System=" << (initStats.loopbackActive ? initStats.loopbackDevice : initStats.loopbackStatus)
               << " | Mic=" << (initStats.micActive ? initStats.micDevice : initStats.micStatus)
@@ -816,13 +844,23 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     std::cout << "Quality:          " << ToString(cfg.quality)
               << " | GOP=" << res.stats.gopSize
-              << " | AudioSource=" << ToString(res.stats.audioSource)
-              << " | TargetPID=" << res.stats.audioTargetPid
+              << " | AudioSource=";
+    if (!res.stats.loopbackFallbackReason.empty()) {
+        std::cout << ToString(AudioSourceMode::System)
+                  << " (fallback from " << ToString(res.stats.audioSource) << ")";
+    } else {
+        std::cout << ToString(res.stats.audioSource);
+    }
+    std::cout << " | TargetPID=" << res.stats.audioTargetPid
               << " | TargetExited=" << (res.stats.audioTargetExited ? "yes" : "no") << "\n";
     std::cout << "Audio Written:    chunks=" << res.stats.audioChunksWritten
               << " frames=" << res.stats.audioFramesWritten
               << " | LoopbackStatus=" << res.stats.loopbackStatus
-              << " | MicStatus=" << res.stats.micStatus << "\n";
+              << " | MicStatus=" << res.stats.micStatus;
+    if (!res.stats.loopbackFallbackReason.empty()) {
+        std::cout << " | FallbackReason=" << res.stats.loopbackFallbackReason;
+    }
+    std::cout << "\n";
     if (cfg.mode == CaptureMode::Camera) {
         std::cout << "Camera Only:      device=" << res.stats.cameraDevice
                   << " source=" << res.stats.cameraSourceWidth << "x" << res.stats.cameraSourceHeight

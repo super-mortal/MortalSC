@@ -53,12 +53,17 @@ public:
     // Returns true when the request was applied (or was a no-op).
     bool Activate(bool hideIcons, bool experimentalTaskbarAutoHide);
 
-    // Restores icons/taskbar and removes the marker. Safe to call repeatedly.
-    void Restore();
+    // Restores icons/taskbar and removes the marker only after every required
+    // backend restore succeeds. On failure the marker is kept, LastError()
+    // describes the cause, and a later call may retry. Safe to call repeatedly.
+    // Returns true when nothing remains to restore (or restoration succeeded).
+    bool Restore();
 
-    // Startup crash recovery: if a marker exists, restores icons (always),
-    // restores taskbar auto-hide when it was changed, and clears the marker.
-    // Returns true if a stale marker was found and recovered.
+    // Startup crash recovery: if a valid marker exists, restores icons and
+    // (only when the marker records it) taskbar auto-hide. A corrupted or
+    // partially-written marker restores icons but never touches taskbar state.
+    // The marker is removed only after all restore steps succeed; failures keep
+    // it for retry. Returns true when a stale marker was found and recovered.
     bool RecoverIfNeeded();
 
     bool IsActive() const noexcept { return state_.active; }
