@@ -118,4 +118,66 @@ int64_t RecordingTimeline::WallDuration100ns(int64_t nowQpc100ns) const {
     return std::max<int64_t>(0, nowQpc100ns - startQpc100ns_);
 }
 
+int64_t TrackClockModel::MapTrackTime100ns(int64_t trackMediaTime100ns) const noexcept {
+    const double scale = (sourceTimeScale > 0.0 && std::isfinite(sourceTimeScale)) ? sourceTimeScale : 1.0;
+    return static_cast<int64_t>(std::llround(static_cast<double>(trackMediaTime100ns) * scale)) + offset100ns;
+}
+
+int64_t TrackClockModel::InverseMapTrackTime100ns(int64_t referenceTime100ns) const noexcept {
+    const double scale = (sourceTimeScale > 0.0 && std::isfinite(sourceTimeScale)) ? sourceTimeScale : 1.0;
+    return static_cast<int64_t>(std::llround(static_cast<double>(referenceTime100ns - offset100ns) / scale));
+}
+
+double ComputeSourceTimeScale(int64_t sourceDuration100ns, int64_t referenceDuration100ns) noexcept {
+    if (sourceDuration100ns <= 0 || referenceDuration100ns <= 0) {
+        return 1.0;
+    }
+    const double scale = static_cast<double>(referenceDuration100ns) / static_cast<double>(sourceDuration100ns);
+    return (scale > 0.0 && std::isfinite(scale)) ? scale : 1.0;
+}
+
+double ComputeBoundedTrackTimeScale(
+    int64_t sourceDuration100ns,
+    int64_t referenceDuration100ns,
+    double minScale,
+    double maxScale,
+    int64_t minDuration100ns) noexcept
+{
+    if (sourceDuration100ns < minDuration100ns || referenceDuration100ns < minDuration100ns) {
+        return 1.0;
+    }
+    double lo = minScale;
+    double hi = maxScale;
+    if (!(lo > 0.0) || !std::isfinite(lo)) lo = 0.98;
+    if (!(hi > 0.0) || !std::isfinite(hi) || hi < lo) hi = std::max(lo, 1.02);
+    const double scale = ComputeSourceTimeScale(sourceDuration100ns, referenceDuration100ns);
+    if (!(scale > 0.0) || !std::isfinite(scale)) return 1.0;
+    return std::clamp(scale, lo, hi);
+}
+
+double ComputeQpcCalibrationRatio(int64_t referenceQpcElapsed100ns, int64_t sourceElapsed100ns) noexcept {
+    if (referenceQpcElapsed100ns <= 0 || sourceElapsed100ns <= 0) {
+        return 1.0;
+    }
+    // Ratio converts source-clock elapsed time back to reference-clock time:
+    // referenceDuration = sourceDuration * ratio.
+    const double ratio = static_cast<double>(referenceQpcElapsed100ns) / static_cast<double>(sourceElapsed100ns);
+    return (ratio > 0.0 && std::isfinite(ratio)) ? ratio : 1.0;
+}
+
+int64_t ApplyQpcCalibration(int64_t sourceElapsed100ns, double calibrationRatio) noexcept {
+    const double ratio = (calibrationRatio > 0.0 && std::isfinite(calibrationRatio)) ? calibrationRatio : 1.0;
+    return static_cast<int64_t>(std::llround(static_cast<double>(sourceElapsed100ns) * ratio));
+}
+
+int64_t ComputeTrackDriftOffset100ns(
+    int64_t trackStartQpc100ns,
+    int64_t referenceStartQpc100ns,
+    double calibrationRatio) noexcept
+{
+    // A track that started later than the reference must be shifted earlier on
+    // the reference timeline (TrackClockModel adds offset100ns to track time).
+    return -ApplyQpcCalibration(trackStartQpc100ns - referenceStartQpc100ns, calibrationRatio);
+}
+
 } // namespace mortalsc

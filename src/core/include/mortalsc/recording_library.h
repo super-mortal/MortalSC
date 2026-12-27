@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mortalsc {
@@ -31,6 +32,14 @@ struct RecordingLibraryEntry {
 
     size_t markerCount = 0;
     std::string probeError;
+
+    // v0.6 .mortalsc project package cards
+    bool isProject = false;
+    std::string projectPath;
+    uint32_t trackCount = 0;
+    bool newerSchema = false;
+    bool recovered = false;
+    bool keyHintsEnabled = false;
 };
 
 struct RecordingLibraryScanOptions {
@@ -48,6 +57,9 @@ struct RecordingLibraryScanResult {
     bool cancelled = false;
     // True when the target directory does not exist (distinct from an existing empty directory).
     bool directoryMissing = false;
+    // Number of stale ".mortalsc_undo_*" staging entries from earlier runs that
+    // were cleaned up during this scan.
+    size_t cleanedStaleStagingCount = 0;
     std::vector<RecordingLibraryEntry> entries;
     uint64_t totalSizeBytes = 0;
     double totalDurationSeconds = 0.0;
@@ -99,5 +111,42 @@ std::string CompactVideoCodecLabel(const std::string& rawCodec);
 
 // Formats resolution / FPS / codec summary, or "媒体信息不可用" when mediaInfoValid is false.
 std::string FormatLibraryVideoSpec(const RecordingLibraryEntry& entry);
+
+// Renames a library entry (.mp4 + sidecar markers, or a .mortalsc project package).
+// newNameUtf8 is a plain file/project name; extensions are normalized. Returns
+// the new UTF-8 path. Refuses overwriting existing files/packages.
+Result<std::string> RenameRecordingLibraryEntry(
+    const std::string& entryPathUtf8,
+    const std::string& newNameUtf8);
+
+// 5-second undo-delete staging. Moving to the staging name happens immediately;
+// the UI presenters a 5s undo toast. After 5s ExpireStagedDelete removes the
+// staging data (the UI may first send stagedPath to the Recycle Bin).
+constexpr int64_t kLibraryUndoDeleteWindowMs = 5000;
+
+struct StagedLibraryDelete {
+    std::string originalPath;
+    std::string stagedPath;
+    std::string displayName;
+    int64_t deletedAtUnixMs = 0;
+    bool isProject = false;
+    bool active = false;
+    std::vector<std::pair<std::string, std::string>> movedPairs;
+};
+
+int64_t NowUnixMillis();
+
+ErrorInfo StageLibraryDeleteForUndo(
+    const std::string& entryPathUtf8,
+    int64_t nowUnixMs,
+    StagedLibraryDelete& out);
+
+bool CanUndoStagedDelete(const StagedLibraryDelete& staged, int64_t nowUnixMs) noexcept;
+
+ErrorInfo UndoStagedDelete(StagedLibraryDelete& staged);
+
+// Removes staged temporary data without restoring it (call after the undo
+// window expired; the UI may move staged paths to the Recycle Bin first).
+ErrorInfo ExpireStagedDelete(StagedLibraryDelete& staged);
 
 } // namespace mortalsc

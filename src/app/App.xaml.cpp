@@ -5,6 +5,7 @@
 #include "mortalsc/app_paths.h"
 #include "mortalsc/logger.h"
 
+#include <atomic>
 #include <filesystem>
 
 using namespace winrt;
@@ -106,7 +107,8 @@ namespace winrt::MortalSC::implementation
             (cmdLine.find(L"--smoke-exit") != std::wstring::npos) ||
             (cmdLine.find(L"--smoke-record") != std::wstring::npos) ||
             (cmdLine.find(L"--smoke-library") != std::wstring::npos) ||
-            (cmdLine.find(L"--smoke-overlay") != std::wstring::npos);
+            (cmdLine.find(L"--smoke-overlay") != std::wstring::npos) ||
+            (cmdLine.find(L"--smoke-v06") != std::wstring::npos);
 
         if (!isAutomationSmoke)
         {
@@ -136,4 +138,31 @@ namespace winrt::MortalSC::implementation
         window = make<MainWindow>();
         window.Activate();
     }
+
+    namespace
+    {
+        std::atomic<int> g_processExitCode{ 0 };
+    }
+
+    void App::SetExitCode(int code) noexcept
+    {
+        g_processExitCode.store(code);
+    }
+
+    int App::GetExitCode() noexcept
+    {
+        return g_processExitCode.load();
+    }
+}
+
+int __stdcall wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
+{
+    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    ::winrt::Microsoft::UI::Xaml::Application::Start(
+        [](auto&&)
+        {
+            ::winrt::make<::winrt::MortalSC::implementation::App>();
+        });
+
+    return ::winrt::MortalSC::implementation::App::GetExitCode();
 }

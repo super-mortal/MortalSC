@@ -384,7 +384,9 @@ ProcessLoopbackFailureDecision DecideProcessLoopbackFailure(
 }
 
 AudioCaptureMixer::AudioCaptureMixer()
-    : accumRing_(static_cast<size_t>(kRingFrames * kOutChannels), 0.0f) {}
+    : accumRing_(static_cast<size_t>(kRingFrames * kOutChannels), 0.0f),
+      systemTapRing_(static_cast<size_t>(kRingFrames * kOutChannels), 0.0f),
+      micTapRing_(static_cast<size_t>(kRingFrames * kOutChannels), 0.0f) {}
 
 AudioCaptureMixer::~AudioCaptureMixer() {
     Stop();
@@ -411,7 +413,11 @@ bool AudioCaptureMixer::Start(
     {
         std::lock_guard<std::mutex> lk(mixMutex_);
         std::fill(accumRing_.begin(), accumRing_.end(), 0.0f);
+        std::fill(systemTapRing_.begin(), systemTapRing_.end(), 0.0f);
+        std::fill(micTapRing_.begin(), micTapRing_.end(), 0.0f);
         nextDrainFrame_ = 0;
+        firstPlacedSystemFrame_ = -1;
+        firstPlacedMicFrame_ = -1;
     }
     {
         std::lock_guard<std::mutex> lk(statsMutex_);
@@ -478,12 +484,21 @@ AudioLevels AudioCaptureMixer::GetLevels() const noexcept {
     return levels;
 }
 
+bool AudioCaptureMixer::GetFirstPlacedFrame(bool loopback, int64_t& outFrame) const {
+    std::lock_guard<std::mutex> lk(mixMutex_);
+    const int64_t v = loopback ? firstPlacedSystemFrame_ : firstPlacedMicFrame_;
+    if (v < 0) return false;
+    outFrame = v;
+    return true;
+}
+
 void AudioCaptureMixer::MixResampled(
     const std::vector<float>& stereo48k,
     int64_t packetQpc100ns,
     float gain,
     int64_t& expectedFrame,
-    bool& hasExpected)
+    bool& hasExpected,
+    bool isLoopback)
 {
     const int64_t outFrames = static_cast<int64_t>(stereo48k.size() / 2);
     if (outFrames <= 0 || !timeline_) {
@@ -505,14 +520,26 @@ void AudioCaptureMixer::MixResampled(
     hasExpected = true;
 
     std::lock_guard<std::mutex> lk(mixMutex_);
+    const bool hasTap = static_cast<bool>(config_.sourceTapCallback);
+    std::vector<float>& tapRing = isLoopback ? systemTapRing_ : micTapRing_;
+    int64_t& firstPlaced = isLoopback ? firstPlacedSystemFrame_ : firstPlacedMicFrame_;
     for (int64_t i = 0; i < outFrames; ++i) {
         const int64_t f = targetFrame + i;
         if (f < 0 || f < nextDrainFrame_ || f >= nextDrainFrame_ + kRingFrames) {
             continue;
         }
+        if (firstPlaced < 0) {
+            firstPlaced = f;
+        }
         const size_t idx = static_cast<size_t>((f % kRingFrames) * 2);
-        accumRing_[idx + 0] += stereo48k[static_cast<size_t>(i) * 2 + 0] * gain;
-        accumRing_[idx + 1] += stereo48k[static_cast<size_t>(i) * 2 + 1] * gain;
+        const float l = stereo48k[static_cast<size_t>(i) * 2 + 0] * gain;
+        const float r = stereo48k[static_cast<size_t>(i) * 2 + 1] * gain;
+        accumRing_[idx + 0] += l;
+        accumRing_[idx + 1] += r;
+        if (hasTap) {
+            tapRing[idx + 0] += l;
+            tapRing[idx + 1] += r;
+        }
     }
 }
 
@@ -944,8 +971,25 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
             }
 
             if (timeline_ && !timeline_->IsPaused()) {
-                MixResampled(resampled, packetQpc, gain, expectedFrame, hasExpected);
+                MixResampled(resampled, packetQpc, gain, expectedFrame, hasExpected, isLoopback);
+                const int64_t activeStart100ns = timeline_->ActiveDuration100ns(packetQpc);
+                const int64_t pktDur100ns = mixFmt->nSamplesPerSec > 0
+                    ? static_cast<int64_t>(std::llround(
+                          static_cast<double>(numFrames) * 1e7 / static_cast<double>(mixFmt->nSamplesPerSec)))
+                    : 0;
+                const int64_t pktEnd100ns = activeStart100ns + std::max<int64_t>(0, pktDur100ns);
                 std::lock_guard<std::mutex> lk(statsMutex_);
+                AudioStreamClock& clock = isLoopback ? stats_.loopbackClock : stats_.micClock;
+                if (!clock.valid) {
+                    clock.valid = true;
+                    clock.firstPacketQpc100ns = activeStart100ns;
+                    clock.lastPacketEndQpc100ns = pktEnd100ns;
+                    clock.deviceSampleRate = mixFmt->nSamplesPerSec;
+                } else if (pktEnd100ns > clock.lastPacketEndQpc100ns) {
+                    clock.lastPacketEndQpc100ns = pktEnd100ns;
+                }
+                clock.deviceFrames += numFrames;
+                clock.packets++;
                 if (isLoopback) {
                     stats_.loopbackPackets++;
                     stats_.loopbackFrames += numFrames;
@@ -1008,6 +1052,8 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
 
 void AudioCaptureMixer::DrainLoop() {
     std::vector<int16_t> pcmChunk(kChunkFrames * kOutChannels);
+    std::vector<int16_t> systemTapChunk(kChunkFrames * kOutChannels);
+    std::vector<int16_t> micTapChunk(kChunkFrames * kOutChannels);
     constexpr int64_t kLookbehindFrames = 2880; // 60ms convergence window for dual streams
 
     while (running_.load()) {
@@ -1019,6 +1065,7 @@ void AudioCaptureMixer::DrainLoop() {
         const int64_t active100ns = timeline_->ActiveDuration100ns(NowQpc100ns());
         const int64_t nowFrame = static_cast<int64_t>(
             std::llround(static_cast<double>(active100ns) * kOutSampleRate / 1e7));
+        const bool hasTap = static_cast<bool>(config_.sourceTapCallback);
 
         bool emitted = false;
         while (running_.load() && !timeline_->IsPaused() &&
@@ -1035,6 +1082,20 @@ void AudioCaptureMixer::DrainLoop() {
                     accumRing_[idx + 1] = 0.0f;
                     pcmChunk[static_cast<size_t>(i) * 2 + 0] = static_cast<int16_t>(std::lrintf(l * 32767.0f));
                     pcmChunk[static_cast<size_t>(i) * 2 + 1] = static_cast<int16_t>(std::lrintf(r * 32767.0f));
+                    if (hasTap) {
+                        const float sl = std::clamp(systemTapRing_[idx + 0], -1.0f, 1.0f);
+                        const float sr = std::clamp(systemTapRing_[idx + 1], -1.0f, 1.0f);
+                        const float ml = std::clamp(micTapRing_[idx + 0], -1.0f, 1.0f);
+                        const float mr = std::clamp(micTapRing_[idx + 1], -1.0f, 1.0f);
+                        systemTapRing_[idx + 0] = 0.0f;
+                        systemTapRing_[idx + 1] = 0.0f;
+                        micTapRing_[idx + 0] = 0.0f;
+                        micTapRing_[idx + 1] = 0.0f;
+                        systemTapChunk[static_cast<size_t>(i) * 2 + 0] = static_cast<int16_t>(std::lrintf(sl * 32767.0f));
+                        systemTapChunk[static_cast<size_t>(i) * 2 + 1] = static_cast<int16_t>(std::lrintf(sr * 32767.0f));
+                        micTapChunk[static_cast<size_t>(i) * 2 + 0] = static_cast<int16_t>(std::lrintf(ml * 32767.0f));
+                        micTapChunk[static_cast<size_t>(i) * 2 + 1] = static_cast<int16_t>(std::lrintf(mr * 32767.0f));
+                    }
                 }
                 nextDrainFrame_ += kChunkFrames;
             }
@@ -1043,6 +1104,14 @@ void AudioCaptureMixer::DrainLoop() {
             const int64_t dur100ns = (static_cast<int64_t>(kChunkFrames) * 10'000'000LL) / kOutSampleRate;
             if (onChunk_) {
                 onChunk_(pcmChunk.data(), kChunkFrames, ts100ns, dur100ns);
+            }
+            if (hasTap && config_.sourceTapCallback) {
+                if (config_.enableLoopback) {
+                    config_.sourceTapCallback(true, systemTapChunk.data(), kChunkFrames, ts100ns, dur100ns);
+                }
+                if (config_.enableMic) {
+                    config_.sourceTapCallback(false, micTapChunk.data(), kChunkFrames, ts100ns, dur100ns);
+                }
             }
             {
                 std::lock_guard<std::mutex> lk(statsMutex_);

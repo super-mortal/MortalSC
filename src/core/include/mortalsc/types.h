@@ -23,7 +23,8 @@ enum class ErrorCode {
     Direct3DError,
     IoError,
     RuntimeError,
-    Cancelled
+    Cancelled,
+    SchemaUnsupported
 };
 
 struct ErrorInfo {
@@ -252,6 +253,17 @@ struct RecordingConfig {
 
     // Output MP4 path (UTF-8). Empty or directory path generates MortalSC_YYYYMMDD_HHMMSS.mp4
     std::string outputPath;
+
+    // v0.6 multi-track project mode (.mortalsc package). Legacy/CLI default is false
+    // so existing --output file.mp4 behavior remains compatible.
+    bool projectMode = false;
+    // "极简模式：仅直出单个 MP4" overrides projectMode and writes only one MP4.
+    bool minimalMode = false;
+    // Default-off privacy toggle: records only modifier combos + timestamps,
+    // skipping password fields and never storing typed text.
+    bool recordKeysAndHints = false;
+    // Project-mode mouse trajectory/button/cursor-shape track.
+    bool recordMouseEvents = true;
 };
 
 struct AudioLevels {
@@ -306,6 +318,25 @@ struct RecordingStats {
     bool hardwareAccelerated = false;
     int32_t adapterIndex = 0;
     std::string adapterName;
+
+    // v0.6 frame interval diagnostics (measured between encoded frames).
+    uint64_t frameIntervalSamples = 0;
+    double frameIntervalP50Ms = 0.0;
+    double frameIntervalP90Ms = 0.0;
+    double frameIntervalP95Ms = 0.0;
+    double frameIntervalP99Ms = 0.0;
+    double frameIntervalMaxMs = 0.0;
+    bool projectMode = false;
+    bool minimalMode = false;
+    bool keyHintsEnabled = false;
+    uint64_t mouseEventsWritten = 0;
+    uint64_t keyEventsWritten = 0;
+    uint64_t keyEventsSuppressed = 0;
+};
+
+struct RecorderMarker {
+    int64_t timeMs = 0;
+    std::string label;
 };
 
 struct RecordingResult {
@@ -315,6 +346,22 @@ struct RecordingResult {
     uint64_t fileSizeBytes = 0;
     RecordingStats stats{};
     std::vector<std::string> warnings;
+
+    // v0.6 outputs
+    bool projectMode = false;
+    bool minimalMode = false;
+    std::string projectPath;
+    std::string primaryMp4Path;
+    std::string screenTrackPath;
+    std::string mouseEventsPath;
+    std::string keyEventsPath;
+    std::string recoveryJournalId;
+    uint64_t projectSizeBytes = 0;
+    // Project-mode camera track (empty when no independent camera track was written).
+    std::string cameraTrackPath;
+    // Timeline markers captured during the session (also persisted in project.json
+    // for project-mode recordings).
+    std::vector<RecorderMarker> markers;
 };
 
 struct MediaVerificationResult {
@@ -347,6 +394,33 @@ struct MediaVerificationResult {
     uint64_t decodedAudioFrames = 0;
     double decodedAudioDurationSec = 0.0;
     double audioPeakAmplitude = 0.0;
+    // Waveform content diagnostics (decoded mono mix, 16-bit PCM normalized):
+    // a healthy sine has blockStdRatio ~= 1, small blockDcRatio, and a
+    // frequency close to the source tone. A 4096-frame staircase has a very
+    // small blockStdRatio and/or large blockDcRatio.
+    double audioRmsAmplitude = 0.0;
+    double audioBlockStdRatio = 0.0;
+    double audioBlockDcRatio = 0.0;
+    uint64_t audioZeroCrossings = 0;
+    double audioEstimatedFrequencyHz = 0.0;
+
+    // Per-track container durations from moov (tkhd relative to movie timescale,
+    // mdhd relative to media timescale). Used to detect container/track
+    // duration disagreements (e.g. audio track overwritten with video length).
+    bool hasVideoTrackDuration = false;
+    double videoTkhdDurationSec = 0.0;
+    double videoMdhdDurationSec = 0.0;
+    bool hasAudioTrackDuration = false;
+    double audioTkhdDurationSec = 0.0;
+    double audioMdhdDurationSec = 0.0;
+    double audioDurationDeviationSec = 0.0;
+
+    // Trailing mfra index diagnostics.
+    bool mfraPresent = false;
+    std::string mfraStatus;
+    bool mfraIndexValid = false;
+    double mfraLastTimeSec = 0.0;
+    std::string mfraReason;
 };
 
 // UTF-8 / UTF-16 & filesystem helpers (safe for Unicode / Chinese paths)

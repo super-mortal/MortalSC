@@ -210,6 +210,7 @@ const char* ToString(ErrorCode code) noexcept {
         case ErrorCode::IoError: return "io_error";
         case ErrorCode::RuntimeError: return "runtime_error";
         case ErrorCode::Cancelled: return "cancelled";
+        case ErrorCode::SchemaUnsupported: return "schema_unsupported";
         default: return "unknown";
     }
 }

@@ -46,6 +46,15 @@ struct AppConfig {
     int32_t countdownSeconds = 3; // 0 or 3
     bool captureCursor = true;
 
+    // v0.6 save format & privacy
+    // Desktop default save is a .mortalsc multi-track project package.
+    bool projectMode = true;
+    // "极简模式：仅直出单个 MP4" (overrides projectMode; no project package).
+    bool minimalMode = false;
+    // Default-off privacy toggle "记录快捷键与打字提示". Records only modifier
+    // combos/timestamps, skips password fields, never stores typed text.
+    bool recordKeysAndHints = false;
+
     int32_t floatingBarX = -1; // -1 means auto-position
     int32_t floatingBarY = -1;
     bool minimizeToTrayHintShown = false;

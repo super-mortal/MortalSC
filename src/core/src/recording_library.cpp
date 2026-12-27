@@ -3,6 +3,7 @@
 #include "mortalsc/app_paths.h"
 #include "mortalsc/clip_exporter.h"
 #include "mortalsc/markers.h"
+#include "mortalsc/project.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -19,8 +20,11 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <thread>
+#include <utility>
 
 namespace mortalsc {
 
@@ -100,6 +104,121 @@ bool QueryFileSizeAndMtime(const std::filesystem::path& fsPath, uint64_t& outSiz
     return true;
 }
 
+bool HasExtensionIgnoreCase(const std::filesystem::path& p, const std::wstring& extLower) {
+    std::wstring ext = p.extension().wstring();
+    for (auto& ch : ext) {
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    return ext == extLower;
+}
+
+bool DirectorySizeAndMtime(
+    const std::filesystem::path& dir,
+    uint64_t& outSize,
+    int64_t& outMtimeSec)
+{
+    outSize = 0;
+    outMtimeSec = 0;
+    std::error_code ec;
+    std::filesystem::recursive_directory_iterator it(
+        dir, std::filesystem::directory_options::skip_permission_denied, ec);
+    if (ec) {
+        return false;
+    }
+    std::filesystem::recursive_directory_iterator end;
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        std::error_code fEc;
+        if (!it->is_regular_file(fEc) || fEc) {
+            continue;
+        }
+        uint64_t sz = 0;
+        int64_t mt = 0;
+        if (QueryFileSizeAndMtime(it->path(), sz, mt)) {
+            outSize += sz;
+            if (mt > outMtimeSec) {
+                outMtimeSec = mt;
+            }
+        }
+    }
+    return true;
+}
+
+void PopulateProjectEntry(
+    const std::filesystem::path& dirPath,
+    const std::string& dirPathUtf8,
+    bool probeMedia,
+    RecordingLibraryEntry& item)
+{
+    item.isProject = true;
+    item.projectPath = dirPathUtf8;
+    item.filePath = dirPathUtf8;
+    item.fileName = PathToUtf8(dirPath.filename());
+
+    uint64_t dirSize = 0;
+    int64_t dirMtime = 0;
+    if (DirectorySizeAndMtime(dirPath, dirSize, dirMtime)) {
+        item.fileSizeBytes = dirSize;
+        item.modifiedTimeUnixSec = dirMtime;
+    }
+    uint64_t manifestSize = 0;
+    int64_t manifestMtime = 0;
+    if (QueryFileSizeAndMtime(dirPath / L"project.json", manifestSize, manifestMtime) &&
+        manifestMtime > item.modifiedTimeUnixSec) {
+        item.modifiedTimeUnixSec = manifestMtime;
+    }
+
+    auto manifestRes = ReadProjectManifest(dirPathUtf8);
+    if (!manifestRes.Ok()) {
+        item.mediaInfoValid = false;
+        if (manifestRes.error.code == ErrorCode::SchemaUnsupported) {
+            item.newerSchema = true;
+            item.probeError = "项目由较新版本 MortalSC 创建，当前客户端只读保护，拒绝覆盖。";
+        } else {
+            item.probeError = manifestRes.error.message;
+        }
+        return;
+    }
+    const ProjectManifest& m = manifestRes.value;
+    item.trackCount = static_cast<uint32_t>(m.tracks.size());
+    item.recovered = m.recovered;
+    item.keyHintsEnabled = m.keyHintsEnabled || m.recordKeysAndHints;
+    item.durationSeconds = m.durationSec;
+    item.videoWidth = m.width;
+    item.videoHeight = m.height;
+    item.fps = static_cast<double>(m.fps);
+    item.videoCodec = m.videoCodec;
+    item.markerCount = m.markers.size();
+    for (const auto& t : m.tracks) {
+        if (t.type == ProjectTrackType::SystemAudio || t.type == ProjectTrackType::Microphone) {
+            item.hasAudio = true;
+            item.audioCodec = "PCM";
+            item.audioSampleRate = t.sampleRate;
+            item.audioChannels = t.channels;
+        }
+    }
+    if (probeMedia) {
+        const std::filesystem::path screen = dirPath / L"tracks" / L"screen.mp4";
+        std::error_code ec;
+        const bool hasScreenFile = std::filesystem::exists(screen, ec);
+        if (m.schemaVersion <= kCurrentProjectSchemaVersion &&
+            (hasScreenFile || FindProjectTrack(m, ProjectTrackType::Screen) != nullptr)) {
+            item.mediaInfoValid = m.width > 0 && m.height > 0;
+            if (!item.mediaInfoValid) {
+                item.probeError = "工程缺少有效的视频轨元数据。";
+            }
+        } else {
+            item.mediaInfoValid = false;
+            item.probeError = "工程缺少视频轨或工程文件不完整。";
+        }
+    } else {
+        item.mediaInfoValid = true;
+    }
+}
+
 } // namespace
 
 bool IsMp4FilePath(const std::string& pathUtf8) noexcept {
@@ -177,12 +296,83 @@ Result<RecordingLibraryScanResult> ScanRecordingLibrary(
             }
 
             std::error_code typeEc;
-            if (!it->is_regular_file(typeEc) || typeEc) {
+            const std::filesystem::path entryPath = it->path();
+            const std::string entryPathUtf8 = PathToUtf8(entryPath);
+            const std::wstring entryNameW = entryPath.filename().wstring();
+            // 5s undo-delete staging entries left behind by a previous process
+            // (e.g. the app was closed or crashed during the undo window) are
+            // cleaned up here so they never become permanent hidden orphans.
+            if (entryNameW.rfind(L".mortalsc_undo_", 0) == 0)
+            {
+                bool sameProcess = false;
+                unsigned long stagingPid = 0;
+                const size_t pidStart = std::wstring(L".mortalsc_undo_").size();
+                const size_t pidEnd = entryNameW.find(L'_', pidStart);
+                if (pidEnd != std::wstring::npos && pidEnd > pidStart)
+                {
+                    stagingPid = wcstoul(entryNameW.substr(pidStart, pidEnd - pidStart).c_str(), nullptr, 10);
+                    sameProcess = stagingPid == GetCurrentProcessId();
+                }
+                if (!sameProcess)
+                {
+                    std::error_code ageEc;
+                    const auto mtime = std::filesystem::last_write_time(entryPath, ageEc);
+                    const int64_t ageSec = ageEc
+                        ? 0
+                        : std::chrono::duration_cast<std::chrono::seconds>(
+                              std::filesystem::file_time_type::clock::now() - mtime)
+                              .count();
+                    if (ageSec > 60)
+                    {
+                        std::error_code delEc;
+                        if (it->is_directory(typeEc) && !typeEc)
+                        {
+                            std::filesystem::remove_all(entryPath, delEc);
+                        }
+                        else
+                        {
+                            std::filesystem::remove(entryPath, delEc);
+                        }
+                        if (!delEc)
+                        {
+                            ++result.cleanedStaleStagingCount;
+                            continue;
+                        }
+                    }
+                }
+                continue;
+            }
+            // Skip temporary in-flight recording staging artifacts so they never
+            // appear as cards.
+            if (entryNameW.find(L".partial") != std::wstring::npos)
+            {
+                continue;
+            }
+            const bool isRegular = it->is_regular_file(typeEc) && !typeEc;
+            typeEc.clear();
+            const bool isDir = it->is_directory(typeEc) && !typeEc;
+
+            if (isDir && HasExtensionIgnoreCase(entryPath, L".mortalsc")) {
+                if (!options.excludePathUtf8.empty() && AreSameFilePath(entryPathUtf8, options.excludePathUtf8)) {
+                    continue;
+                }
+                if (isCancelled()) {
+                    result.cancelled = true;
+                    return Result<RecordingLibraryScanResult>::Success(std::move(result));
+                }
+                RecordingLibraryEntry item{};
+                PopulateProjectEntry(entryPath, entryPathUtf8, options.probeMedia, item);
+                result.totalSizeBytes += item.fileSizeBytes;
+                if (item.mediaInfoValid && item.durationSeconds > 0.0) {
+                    result.totalDurationSeconds += item.durationSeconds;
+                }
+                result.entries.push_back(std::move(item));
+                continue;
+            }
+            if (!isRegular) {
                 continue;
             }
 
-            const std::filesystem::path entryPath = it->path();
-            const std::string entryPathUtf8 = PathToUtf8(entryPath);
             if (!IsMp4FilePath(entryPathUtf8)) {
                 continue;
             }
@@ -302,6 +492,12 @@ std::vector<std::string> CollectRecordingDeleteTargets(const std::string& mp4Pat
         return targets;
     }
     targets.push_back(mp4PathUtf8);
+    {
+        std::error_code dirEc;
+        if (std::filesystem::is_directory(PathFromUtf8(mp4PathUtf8), dirEc) && !dirEc) {
+            return targets;
+        }
+    }
 
     const std::string sidecar = BuildMarkersSidecarPath(mp4PathUtf8);
     if (!sidecar.empty()) {
@@ -384,6 +580,38 @@ std::string CompactVideoCodecLabel(const std::string& rawCodec) {
 }
 
 std::string FormatLibraryVideoSpec(const RecordingLibraryEntry& entry) {
+    if (entry.isProject) {
+        if (entry.newerSchema) {
+            return "较新版本工程 · 只读保护";
+        }
+        if (!entry.mediaInfoValid || entry.videoWidth == 0 || entry.videoHeight == 0) {
+            return "工程 · 媒体信息不可用";
+        }
+        char buf[160];
+        const int roundedFps = static_cast<int>(std::lround(entry.fps));
+        const std::string codec = CompactVideoCodecLabel(entry.videoCodec);
+        if (roundedFps > 0) {
+            std::snprintf(
+                buf,
+                sizeof(buf),
+                "工程 · %u 轨 · %u×%u · %d FPS · %s",
+                entry.trackCount,
+                entry.videoWidth,
+                entry.videoHeight,
+                roundedFps,
+                codec.c_str());
+        } else {
+            std::snprintf(
+                buf,
+                sizeof(buf),
+                "工程 · %u 轨 · %u×%u · %s",
+                entry.trackCount,
+                entry.videoWidth,
+                entry.videoHeight,
+                codec.c_str());
+        }
+        return std::string(buf);
+    }
     if (!entry.mediaInfoValid || entry.videoWidth == 0 || entry.videoHeight == 0) {
         return "媒体信息不可用";
     }
@@ -414,6 +642,201 @@ std::string FormatLibraryVideoSpec(const RecordingLibraryEntry& entry) {
             codec.c_str());
     }
     return std::string(buf);
+}
+
+int64_t NowUnixMillis() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+Result<std::string> RenameRecordingLibraryEntry(
+    const std::string& entryPathUtf8,
+    const std::string& newNameUtf8)
+{
+    if (entryPathUtf8.empty() || newNameUtf8.empty()) {
+        return Result<std::string>::Failure(ErrorCode::InvalidArgument, "路径或新名称为空。");
+    }
+    std::string trimmed = newNameUtf8;
+    while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '.')) {
+        trimmed.pop_back();
+    }
+    if (trimmed.empty() || trimmed.find_first_of("<>:\"/\\|?*") != std::string::npos) {
+        return Result<std::string>::Failure(ErrorCode::InvalidArgument, "名称包含非法字符。");
+    }
+    const std::filesystem::path src = PathFromUtf8(entryPathUtf8);
+    std::error_code ec;
+    if (!std::filesystem::exists(src, ec)) {
+        return Result<std::string>::Failure(ErrorCode::IoError, "录制条目不存在。");
+    }
+    if (std::filesystem::is_directory(src, ec)) {
+        std::filesystem::path requestedName = PathFromUtf8(trimmed);
+        if (!HasExtensionIgnoreCase(requestedName, L".mortalsc")) {
+            requestedName += L".mortalsc";
+        }
+        const std::filesystem::path target = src.parent_path() / requestedName.filename();
+        if (AreSameFilePath(entryPathUtf8, PathToUtf8(target))) {
+            return Result<std::string>::Success(entryPathUtf8);
+        }
+        ErrorInfo renameErr = RenameProjectPackage(entryPathUtf8, PathToUtf8(target));
+        if (!renameErr.Ok()) {
+            return Result<std::string>::Failure(renameErr);
+        }
+        return Result<std::string>::Success(PathToUtf8(target));
+    }
+
+    std::filesystem::path newNameFs = PathFromUtf8(trimmed);
+    if (!HasExtensionIgnoreCase(newNameFs, L".mp4")) {
+        newNameFs += L".mp4";
+    }
+    const std::filesystem::path target = src.parent_path() / newNameFs.filename();
+    if (AreSameFilePath(entryPathUtf8, PathToUtf8(target))) {
+        return Result<std::string>::Success(entryPathUtf8);
+    }
+    ec.clear();
+    if (std::filesystem::exists(target, ec)) {
+        return Result<std::string>::Failure(ErrorCode::InvalidArgument, "目标名称已存在。");
+    }
+    std::filesystem::rename(src, target, ec);
+    if (ec) {
+        return Result<std::string>::Failure(ErrorCode::IoError, "重命名失败：" + ec.message());
+    }
+    const std::string oldSidecar = BuildMarkersSidecarPath(entryPathUtf8);
+    if (std::filesystem::exists(PathFromUtf8(oldSidecar), ec) && !ec) {
+        std::filesystem::path newSidecar = target;
+        newSidecar.replace_extension(L".markers.json");
+        std::error_code mkEc;
+        std::filesystem::rename(PathFromUtf8(oldSidecar), newSidecar, mkEc);
+    }
+    return Result<std::string>::Success(PathToUtf8(target));
+}
+
+ErrorInfo StageLibraryDeleteForUndo(
+    const std::string& entryPathUtf8,
+    int64_t nowUnixMs,
+    StagedLibraryDelete& out)
+{
+    out = StagedLibraryDelete{};
+    if (entryPathUtf8.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "待删除路径为空。");
+    }
+    const std::filesystem::path src = PathFromUtf8(entryPathUtf8);
+    std::error_code ec;
+    if (!std::filesystem::exists(src, ec)) {
+        return ErrorInfo::Make(ErrorCode::IoError, "待删除文件不存在。");
+    }
+    out.originalPath = entryPathUtf8;
+    out.displayName = PathToUtf8(src.filename());
+    out.deletedAtUnixMs = nowUnixMs;
+    out.isProject = std::filesystem::is_directory(src, ec) && HasExtensionIgnoreCase(src, L".mortalsc");
+
+    const std::wstring token = L".mortalsc_undo_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+                               std::to_wstring(GetTickCount64()) + L"_";
+    auto makeStaged = [&](const std::filesystem::path& original, bool isDir) -> std::filesystem::path {
+        std::filesystem::path staged = original.parent_path() / (token + original.filename().wstring());
+        if (isDir) {
+            staged += L".partial";
+        }
+        std::error_code existsEc;
+        int suffix = 1;
+        while (std::filesystem::exists(staged, existsEc)) {
+            staged = original.parent_path() /
+                     (token + std::to_wstring(suffix) + L"_" + original.filename().wstring());
+            ++suffix;
+        }
+        return staged;
+    };
+
+    std::vector<std::pair<std::string, std::string>> moves;
+    const std::filesystem::path stagedPrimary = makeStaged(src, out.isProject);
+    moves.emplace_back(entryPathUtf8, PathToUtf8(stagedPrimary));
+    if (!out.isProject) {
+        const std::string sidecar = BuildMarkersSidecarPath(entryPathUtf8);
+        const std::filesystem::path sidecarPath = PathFromUtf8(sidecar);
+        if (std::filesystem::exists(sidecarPath, ec) && !ec) {
+            const std::filesystem::path stagedSidecar = makeStaged(sidecarPath, false);
+            moves.emplace_back(sidecar, PathToUtf8(stagedSidecar));
+        }
+    }
+    for (const auto& pair : moves) {
+        std::error_code mvEc;
+        std::filesystem::rename(PathFromUtf8(pair.first), PathFromUtf8(pair.second), mvEc);
+        if (mvEc) {
+            for (auto it = out.movedPairs.rbegin(); it != out.movedPairs.rend(); ++it) {
+                std::error_code rbEc;
+                std::filesystem::rename(PathFromUtf8(it->second), PathFromUtf8(it->first), rbEc);
+            }
+            out.movedPairs.clear();
+            out.active = false;
+            return ErrorInfo::Make(ErrorCode::IoError, "暂存删除失败：" + mvEc.message());
+        }
+        out.movedPairs.push_back(pair);
+    }
+    out.stagedPath = moves.empty() ? std::string() : moves.front().second;
+    out.active = !out.movedPairs.empty();
+    return out.active ? ErrorInfo::Success()
+                      : ErrorInfo::Make(ErrorCode::IoError, "无法暂存删除条目。");
+}
+
+bool CanUndoStagedDelete(const StagedLibraryDelete& staged, int64_t nowUnixMs) noexcept {
+    return staged.active && nowUnixMs >= staged.deletedAtUnixMs &&
+           (nowUnixMs - staged.deletedAtUnixMs) <= kLibraryUndoDeleteWindowMs;
+}
+
+ErrorInfo UndoStagedDelete(StagedLibraryDelete& staged) {
+    if (!staged.active) {
+        return ErrorInfo::Make(ErrorCode::InvalidState, "没有可撤销的删除。");
+    }
+    for (const auto& pair : staged.movedPairs) {
+        std::error_code ec;
+        if (std::filesystem::exists(PathFromUtf8(pair.first), ec)) {
+            return ErrorInfo::Make(ErrorCode::InvalidArgument, "原路径已被占用，无法撤销删除。");
+        }
+    }
+    for (auto it = staged.movedPairs.rbegin(); it != staged.movedPairs.rend(); ++it) {
+        std::error_code ec;
+        std::filesystem::rename(PathFromUtf8(it->second), PathFromUtf8(it->first), ec);
+        if (ec) {
+            return ErrorInfo::Make(ErrorCode::IoError, "撤销删除失败：" + ec.message());
+        }
+    }
+    staged.movedPairs.clear();
+    staged.active = false;
+    return ErrorInfo::Success();
+}
+
+ErrorInfo ExpireStagedDelete(StagedLibraryDelete& staged) {
+    if (!staged.active) {
+        return ErrorInfo::Success();
+    }
+    std::vector<std::pair<std::string, std::string>> remaining;
+    std::string firstError;
+    for (const auto& pair : staged.movedPairs) {
+        const std::filesystem::path stagedPath = PathFromUtf8(pair.second);
+        std::error_code probeEc;
+        const bool isDir = std::filesystem::is_directory(stagedPath, probeEc);
+        std::error_code ec;
+        if (probeEc) {
+            ec = probeEc;
+        } else if (isDir) {
+            std::filesystem::remove_all(stagedPath, ec);
+        } else {
+            std::error_code existsEc;
+            if (std::filesystem::exists(stagedPath, existsEc) || existsEc) {
+                std::filesystem::remove(stagedPath, ec);
+            }
+        }
+        if (ec) {
+            if (firstError.empty()) firstError = ec.message();
+            remaining.push_back(pair);
+        }
+    }
+    staged.movedPairs = std::move(remaining);
+    staged.active = !staged.movedPairs.empty();
+    if (staged.active) {
+        return ErrorInfo::Make(ErrorCode::IoError, "暂存删除清理失败：" + firstError);
+    }
+    return ErrorInfo::Success();
 }
 
 } // namespace mortalsc

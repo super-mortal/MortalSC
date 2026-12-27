@@ -116,4 +116,14 @@ std::string ResolveOutputFilePath(
     const std::string& defaultDirUtf8,
     const std::tm* timeOverride = nullptr);
 
+// True when the config records a .mortalsc multi-track project package.
+// minimalMode ("仅直出单个 MP4") always overrides projectMode.
+bool IsProjectRecordingMode(const RecordingConfig& config) noexcept;
+
+// Resolves the .mortalsc output directory for project mode. Accepts .mortalsc,
+// directory, or .mp4 paths (extension is replaced with .mortalsc).
+std::string ResolveProjectOutputPath(
+    const std::string& requestedPathUtf8,
+    const std::string& defaultDirUtf8);
+
 } // namespace mortalsc

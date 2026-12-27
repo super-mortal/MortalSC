@@ -25,6 +25,9 @@ std::string GetLogsDirUtf8();
 std::string GetMemoFilePathUtf8();      // <UserProfile>\.mortalsc\memo.txt
 std::string GetPrompterFilePathUtf8();  // <UserProfile>\.mortalsc\prompter.txt
 
+// Crash-recovery journal directory: <UserProfile>\.mortalscecovery
+std::string GetRecoveryDirUtf8();
+
 // Crash-recovery marker used by the desktop icon guard.
 std::string GetDesktopGuardMarkerPathUtf8(); // <UserProfile>\.mortalsc\desktop_guard.json
 
@@ -53,6 +56,10 @@ std::string BuildTimestampedRecordingFilename(const std::tm& localTime);
 std::string BuildUniqueRecordingFilePath(
     const std::string& dirUtf8,
     const std::tm* timeOverride = nullptr);
+
+// Atomically replaces destPathUtf8 with tempPathUtf8 on the same volume.
+// On failure the existing destination is preserved untouched.
+ErrorInfo ReplaceFileAtomically(const std::string& tempPathUtf8, const std::string& destPathUtf8);
 
 // Compares two directory paths on Windows (normalizes separators and ASCII case).
 bool AreSameDirectory(const std::string& dirAUtf8, const std::string& dirBUtf8);

@@ -359,6 +359,9 @@ AppConfig MakeDefaultAppConfig() {
     cfg.cameraPreviewY = -1;
     cfg.countdownSeconds = 3;
     cfg.captureCursor = true;
+    cfg.projectMode = true;
+    cfg.minimalMode = false;
+    cfg.recordKeysAndHints = false;
     cfg.floatingBarX = -1;
     cfg.floatingBarY = -1;
     cfg.minimizeToTrayHintShown = false;
@@ -470,6 +473,9 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
     oss << "  \"cameraPreviewY\": " << config.cameraPreviewY << ",\n";
     oss << "  \"countdownSeconds\": " << config.countdownSeconds << ",\n";
     oss << "  \"captureCursor\": " << (config.captureCursor ? "true" : "false") << ",\n";
+    oss << "  \"projectMode\": " << (config.projectMode ? "true" : "false") << ",\n";
+    oss << "  \"minimalMode\": " << (config.minimalMode ? "true" : "false") << ",\n";
+    oss << "  \"recordKeysAndHints\": " << (config.recordKeysAndHints ? "true" : "false") << ",\n";
     oss << "  \"floatingBarX\": " << config.floatingBarX << ",\n";
     oss << "  \"floatingBarY\": " << config.floatingBarY << ",\n";
     oss << "  \"minimizeToTrayHintShown\": " << (config.minimizeToTrayHintShown ? "true" : "false") << ",\n";
@@ -605,6 +611,15 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
     }
 
     getBool("captureCursor", cfg.captureCursor);
+    getBool("projectMode", cfg.projectMode);
+    getBool("minimalMode", cfg.minimalMode);
+    getBool("recordKeysAndHints", cfg.recordKeysAndHints);
+    // Older configs have no new fields: defaults above keep projectMode=true,
+    // minimalMode=false, recordKeysAndHints=false for forward-compatible migration.
+    if (cfg.minimalMode) {
+        // Minimal mode is a single direct MP4 and never enables key hints implicitly.
+        cfg.projectMode = false;
+    }
 
     if (getInt("floatingBarX", num)) {
         cfg.floatingBarX = static_cast<int32_t>(num);

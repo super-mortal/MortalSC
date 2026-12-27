@@ -55,6 +55,25 @@ struct AudioMixerConfig {
     std::function<bool()> processLoopbackSupportedHook;
     // HRESULT is `long` on Windows; avoid pulling windows.h into this header.
     std::function<long(uint32_t)> processLoopbackActivateResultHook;
+    // Project mode optional pre-mix source tap: receives independent system
+    // (isLoopback=true) or microphone (isLoopback=false) PCM chunks aligned to
+    // the same drain timeline as the mixed output. Used for separate .wav tracks.
+    // Note: gains are applied so system+mic approximate the mixed output.
+    std::function<void(
+        bool isLoopback,
+        const int16_t* pcmStereo,
+        uint32_t frameCount,
+        int64_t timestamp100ns,
+        int64_t duration100ns)> sourceTapCallback;
+};
+
+struct AudioStreamClock {
+    bool valid = false;
+    int64_t firstPacketQpc100ns = 0;
+    int64_t lastPacketEndQpc100ns = 0;
+    uint64_t deviceFrames = 0;
+    uint32_t deviceSampleRate = 0;
+    uint64_t packets = 0;
 };
 
 struct AudioMixerStats {
@@ -69,6 +88,7 @@ struct AudioMixerStats {
     uint64_t loopbackPackets = 0;
     uint64_t loopbackFrames = 0;
     uint64_t loopbackNonSilentFrames = 0;
+    AudioStreamClock loopbackClock{};
 
     bool micOk = false;
     std::string micDevice;
@@ -76,6 +96,7 @@ struct AudioMixerStats {
     std::string micStatus;
     uint64_t micPackets = 0;
     uint64_t micFrames = 0;
+    AudioStreamClock micClock{};
 
     uint64_t mixedChunksEmitted = 0;
     uint64_t mixedFramesEmitted = 0;
@@ -114,6 +135,10 @@ public:
 
     AudioMixerStats GetStats() const;
     AudioLevels GetLevels() const noexcept;
+    // Returns the first ring frame index that was actually placed for the given
+    // source (loopback or mic). Used by the recorder to identify the first
+    // written sample of each separated track. Returns false when none yet.
+    bool GetFirstPlacedFrame(bool loopback, int64_t& outFrame) const;
 
 private:
     static constexpr int64_t kRingFrames = kOutSampleRate * 6; // 6-second ring buffer
@@ -125,7 +150,8 @@ private:
         int64_t packetQpc100ns,
         float gain,
         int64_t& expectedFrame,
-        bool& hasExpected);
+        bool& hasExpected,
+        bool isLoopback);
 
     const RecordingTimeline* timeline_ = nullptr;
     AudioMixerConfig config_{};
@@ -136,7 +162,11 @@ private:
 
     mutable std::mutex mixMutex_;
     std::vector<float> accumRing_;
+    std::vector<float> systemTapRing_;
+    std::vector<float> micTapRing_;
     int64_t nextDrainFrame_ = 0;
+    int64_t firstPlacedSystemFrame_ = -1;
+    int64_t firstPlacedMicFrame_ = -1;
 
     mutable std::mutex statsMutex_;
     AudioMixerStats stats_{};

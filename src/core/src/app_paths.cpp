@@ -102,6 +102,11 @@ std::string GetPrompterFilePathUtf8() {
     return PathToUtf8(p);
 }
 
+std::string GetRecoveryDirUtf8() {
+    std::filesystem::path p = PathFromUtf8(GetConfigDirUtf8()) / L"recovery";
+    return PathToUtf8(p);
+}
+
 std::string GetDesktopGuardMarkerPathUtf8() {
     std::filesystem::path p = PathFromUtf8(GetConfigDirUtf8()) / L"desktop_guard.json";
     return PathToUtf8(p);
@@ -260,6 +265,36 @@ std::string BuildUniqueRecordingFilePath(
         }
     }
     return PathToUtf8(candidate);
+}
+
+ErrorInfo ReplaceFileAtomically(const std::string& tempPathUtf8, const std::string& destPathUtf8) {
+    if (tempPathUtf8.empty() || destPathUtf8.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "Atomic replace path is empty.");
+    }
+    const std::filesystem::path temp = PathFromUtf8(tempPathUtf8);
+    const std::filesystem::path dest = PathFromUtf8(destPathUtf8);
+    std::error_code ec;
+    if (!std::filesystem::exists(temp, ec) || ec) {
+        return ErrorInfo::Make(ErrorCode::IoError, "Temporary file does not exist: " + tempPathUtf8);
+    }
+    if (dest.has_parent_path()) {
+        ErrorInfo dirErr = EnsureDirectoryExists(PathToUtf8(dest.parent_path()));
+        if (!dirErr.Ok()) return dirErr;
+    }
+    const bool destExists = std::filesystem::exists(dest, ec);
+    if (destExists) {
+        if (ReplaceFileW(dest.c_str(), temp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) {
+            return ErrorInfo::Success();
+        }
+    }
+    if (MoveFileExW(temp.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return ErrorInfo::Success();
+    }
+    const DWORD lastErr = GetLastError();
+    return ErrorInfo::Make(
+        ErrorCode::IoError,
+        "Failed to replace target file atomically (Win32 error " + std::to_string(lastErr) + ").",
+        static_cast<int32_t>(lastErr));
 }
 
 bool AreSameDirectory(const std::string& dirAUtf8, const std::string& dirBUtf8) {
