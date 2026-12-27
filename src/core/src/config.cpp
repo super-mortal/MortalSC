@@ -1,4 +1,5 @@
 #include "mortalsc/config.h"
+#include "mortalsc/project.h"
 
 #include <algorithm>
 #include <cctype>
@@ -414,6 +415,17 @@ std::string ResolveOutputFilePath(
         p += L".mp4";
     }
     return PathToUtf8(p);
+}
+
+bool IsProjectRecordingMode(const RecordingConfig& config) noexcept {
+    return config.projectMode && !config.minimalMode;
+}
+
+std::string ResolveProjectOutputPath(
+    const std::string& requestedPathUtf8,
+    const std::string& defaultDirUtf8)
+{
+    return ResolveProjectOutputDirectory(requestedPathUtf8, defaultDirUtf8);
 }
 
 } // namespace mortalsc

@@ -1,11 +1,16 @@
+#include "mortalsc/app_paths.h"
 #include "mortalsc/recorder.h"
 #include "mortalsc/audio_mixer.h"
 #include "mortalsc/camera_capture.h"
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/config.h"
 #include "mortalsc/device_enumerator.h"
+#include "mortalsc/project.h"
+#include "mortalsc/recording_events.h"
+#include "mortalsc/recovery.h"
 #include "mortalsc/state_machine.h"
 #include "mortalsc/timeline.h"
+#include "mortalsc/wav_writer.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -36,12 +41,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -53,6 +63,30 @@ namespace wgd3d = winrt::Windows::Graphics::DirectX::Direct3D11;
 namespace mortalsc {
 
 namespace {
+
+int64_t NowUnixSec() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string UtcNowIso8601() {
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    gmtime_s(&tm, &now);
+    char buf[40];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "%04d-%02d-%02dT%02d:%02d:%02dZ",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec);
+    return std::string(buf);
+}
 
 struct __declspec(uuid("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1")) IDirect3DDxgiInterfaceAccess : ::IUnknown {
     virtual HRESULT __stdcall GetInterface(REFIID iid, void** object) = 0;
@@ -132,16 +166,25 @@ ErrorInfo CreateSinkWriterPipeline(
     uint32_t bitrateMbps,
     uint32_t gopSize,
     bool enableAudioStream,
+    bool fragmentedMp4,
     SinkWriterBundle& outBundle)
 {
     outBundle = SinkWriterBundle{};
 
     ComPtr<IMFAttributes> swAttrs;
-    MFCreateAttributes(&swAttrs, 6);
+    MFCreateAttributes(&swAttrs, 8);
     swAttrs->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgiMgr);
     swAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
     swAttrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
-    swAttrs->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
+    if (fragmentedMp4) {
+        swAttrs->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_FMPEG4);
+        // Write moov before fragments so a truncated tail remains playable after crash recovery.
+        swAttrs->SetUINT32(MF_MPEG4SINK_MOOV_BEFORE_MDAT, TRUE);
+        // Emit ~1s fragments for bounded recovery loss.
+        swAttrs->SetUINT64(MF_MPEG4SINK_MIN_FRAGMENT_DURATION, 10'000'000ULL);
+    } else {
+        swAttrs->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
+    }
 
     HRESULT hr = MFCreateSinkWriterFromURL(wideOutputPath.c_str(), nullptr, swAttrs.Get(), &outBundle.sinkWriter);
     if (FAILED(hr)) {
@@ -354,6 +397,75 @@ struct ScreenRecorder::Impl {
     bool cameraEnabled = false;
     bool cameraOnly = false;
     std::thread videoWriterThread;
+
+    // v0.6 project package / fragmented MP4 / crash recovery state
+    bool projectRecording = false;
+    bool minimalRecording = false;
+    std::string sessionId;
+    std::string stagingPath;
+    std::string recoveryDir;
+    ProjectManifest projectManifest{};
+    bool projectManifestReady = false;
+    bool systemWavReady = false;
+    bool micWavReady = false;
+    std::string screenTrackFinalPath;
+    std::string screenTrackStagingPath;
+    std::string systemWavStagingPath;
+    std::string micWavStagingPath;
+    std::string mouseEventsStagingPath;
+    std::string keyEventsStagingPath;
+    WavWriter systemWav;
+    WavWriter micWav;
+    InputEventCapture eventCapture;
+    std::mutex journalMutex;
+    RecoveryJournal journal{};
+    std::atomic<bool> journalStop{false};
+    std::thread journalThread;
+    mutable std::mutex diagnosticsMutex;
+    FrameIntervalHistogram frameIntervals;
+    int64_t lastEncodedFrameTs = -1; // videoWriterThread only
+
+    void RefreshJournalSnapshot() {
+        const int64_t nowSec = NowUnixSec();
+        const int64_t active100ns = timeline.IsStarted()
+            ? timeline.ActiveDuration100ns(NowQpc100ns())
+            : 0;
+        FrameIntervalSummary fi{};
+        {
+            std::lock_guard<std::mutex> dlk(diagnosticsMutex);
+            fi = frameIntervals.Summarize();
+        }
+        std::lock_guard<std::mutex> jlk(journalMutex);
+        journal.updatedUnixSec = nowSec;
+        journal.heartbeatUnixSec = nowSec;
+        journal.activeDuration100ns = active100ns;
+        journal.framesArrived = framesArrived.load();
+        journal.framesEncoded = framesEncoded.load();
+        journal.framesDropped = framesDropped.load();
+        journal.frameIntervals = fi;
+    }
+
+    void WriteJournalSnapshot() {
+        RecoveryJournal copy{};
+        {
+            std::lock_guard<std::mutex> jlk(journalMutex);
+            copy = journal;
+        }
+        if (!recoveryDir.empty() && !copy.sessionId.empty()) {
+            WriteRecoveryJournal(recoveryDir, copy);
+        }
+    }
+
+    void JournalLoop() {
+        while (!journalStop.load()) {
+            for (int i = 0; i < 5 && !journalStop.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (journalStop.load()) break;
+            RefreshJournalSnapshot();
+            WriteJournalSnapshot();
+        }
+    }
 
     // Direct2D GPU compositor resources (only allocated when cameraEnabled == true)
     ComPtr<ID2D1Factory1> d2dFactory;
@@ -809,6 +921,11 @@ struct ScreenRecorder::Impl {
 
     void CleanupResources(bool finalizeWriter, HRESULT* outFinalizeHr = nullptr) {
         capturing.store(false);
+        journalStop.store(true);
+        if (journalThread.joinable()) {
+            journalThread.join();
+        }
+        eventCapture.Stop();
 
         if (framePool && hasFrameToken) {
             try { framePool.FrameArrived(frameArrivedToken); } catch (...) {}
@@ -830,6 +947,8 @@ struct ScreenRecorder::Impl {
         winrtDevice = nullptr;
 
         audioMixer.Stop();
+        systemWav.Finalize();
+        micWav.Finalize();
 
         queueCv.notify_all();
         if (videoWriterThread.joinable()) {
@@ -944,6 +1063,24 @@ struct ScreenRecorder::Impl {
         s.hardwareAccelerated = hardwareAccelerated;
         s.adapterIndex = adapterIndex;
         s.adapterName = adapterName;
+
+        {
+            std::lock_guard<std::mutex> dlk(diagnosticsMutex);
+            const FrameIntervalSummary fi = frameIntervals.Summarize();
+            s.frameIntervalSamples = fi.sampleCount;
+            s.frameIntervalP50Ms = fi.p50Ms;
+            s.frameIntervalP90Ms = fi.p90Ms;
+            s.frameIntervalP95Ms = fi.p95Ms;
+            s.frameIntervalP99Ms = fi.p99Ms;
+            s.frameIntervalMaxMs = fi.maxMs;
+        }
+        s.projectMode = projectRecording;
+        s.minimalMode = minimalRecording;
+        s.keyHintsEnabled = activeConfig.recordKeysAndHints;
+        const EventCaptureStats es = eventCapture.GetStats();
+        s.mouseEventsWritten = es.mouseEventsWritten;
+        s.keyEventsWritten = es.keyEventsWritten;
+        s.keyEventsSuppressed = es.keyEventsSuppressed;
         return s;
     }
 };
@@ -976,6 +1113,22 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
 
     auto failAndRollback = [&](ErrorInfo err) -> ErrorInfo {
         impl_->CleanupResources(false);
+        if (!impl_->sessionId.empty() && !impl_->recoveryDir.empty()) {
+            RemoveRecoveryJournal(impl_->recoveryDir, impl_->sessionId);
+        }
+        if (!impl_->stagingPath.empty()) {
+            std::error_code recEc;
+            if (impl_->projectRecording) {
+                std::filesystem::remove_all(PathFromUtf8(impl_->stagingPath), recEc);
+            } else {
+                std::filesystem::remove(PathFromUtf8(impl_->stagingPath), recEc);
+            }
+        }
+        impl_->sessionId.clear();
+        impl_->stagingPath.clear();
+        impl_->projectManifestReady = false;
+        impl_->systemWavReady = false;
+        impl_->micWavReady = false;
         impl_->timeline.Reset();
         impl_->stateMachine.Reset();
         impl_->EmitState(RecorderState::Idle);
@@ -1004,6 +1157,35 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
     impl_->cameraOnly = (config.mode == CaptureMode::Camera);
     impl_->cameraEnabled = config.enableCamera && !impl_->cameraOnly;
     const bool cameraOnly = impl_->cameraOnly;
+
+    impl_->projectRecording = IsProjectRecordingMode(config);
+    impl_->minimalRecording = config.minimalMode;
+    impl_->journalStop.store(false);
+    impl_->lastEncodedFrameTs = -1;
+    {
+        std::lock_guard<std::mutex> dlk(impl_->diagnosticsMutex);
+        impl_->frameIntervals.Reset();
+    }
+    impl_->projectManifest = ProjectManifest{};
+    impl_->projectManifestReady = false;
+    impl_->systemWavReady = false;
+    impl_->micWavReady = false;
+    impl_->sessionId.clear();
+    impl_->stagingPath.clear();
+    impl_->screenTrackFinalPath.clear();
+    impl_->screenTrackStagingPath.clear();
+    impl_->systemWavStagingPath.clear();
+    impl_->micWavStagingPath.clear();
+    impl_->mouseEventsStagingPath.clear();
+    impl_->keyEventsStagingPath.clear();
+    impl_->projectManifestReady = false;
+
+    // In v0.6 project mode the screen track stays pure screen (no PiP baked in,
+    // no hardware cursor); the camera is not composited into the screen track.
+    if (impl_->projectRecording && impl_->cameraEnabled) {
+        impl_->cameraEnabled = false;
+        impl_->EmitWarning("工程模式下屏幕轨保持纯净，暂未合成摄像头画中画（独立摄像头轨将在后续版本提供）。");
+    }
 
     // Initialize COM (tolerate existing STA on UI thread) & Media Foundation
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1244,8 +1426,10 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         }
     }
 
-    // 4. Resolve output MP4 path & ensure parent directory exists (UTF-8 / Unicode safe)
-    impl_->resolvedOutputPath = ResolveOutputFilePath(config.outputPath, "");
+    // 4. Resolve final output path, staging path, project layout & recovery journal
+    impl_->resolvedOutputPath = impl_->projectRecording
+        ? ResolveProjectOutputPath(config.outputPath, "")
+        : ResolveOutputFilePath(config.outputPath, "");
     const std::filesystem::path outFsPath = PathFromUtf8(impl_->resolvedOutputPath);
     std::error_code fsEc;
     if (outFsPath.has_parent_path()) {
@@ -1254,6 +1438,85 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
             return failAndRollback(ErrorInfo::Make(
                 ErrorCode::IoError,
                 "Failed to create output directory: " + PathToUtf8(outFsPath.parent_path())));
+        }
+    }
+
+    impl_->recoveryDir = GetRecoveryDirUtf8();
+    {
+        const std::time_t now = std::time(nullptr);
+        std::tm tm{};
+        localtime_s(&tm, &now);
+        char sid[96];
+        std::snprintf(
+            sid,
+            sizeof(sid),
+            "%04d%02d%02d_%02d%02d%02d_%lu_%llu",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+            static_cast<unsigned long>(GetCurrentProcessId()),
+            static_cast<unsigned long long>(GetTickCount64()));
+        impl_->sessionId = sid;
+    }
+    impl_->stagingPath = impl_->resolvedOutputPath + ".partial";
+    const std::filesystem::path stagingFs = PathFromUtf8(impl_->stagingPath);
+    if (impl_->projectRecording) {
+        std::filesystem::remove_all(stagingFs, fsEc);
+        ErrorInfo layoutErr = CreateProjectLayout(impl_->stagingPath);
+        if (!layoutErr.Ok()) {
+            return failAndRollback(layoutErr);
+        }
+        const std::filesystem::path tracksDir = stagingFs / L"tracks";
+        const std::filesystem::path eventsDir = stagingFs / L"events";
+        impl_->screenTrackStagingPath = PathToUtf8(tracksDir / L"screen.mp4");
+        impl_->screenTrackFinalPath = PathToUtf8(outFsPath / L"tracks" / L"screen.mp4");
+        impl_->systemWavStagingPath = PathToUtf8(tracksDir / L"system_audio.wav");
+        impl_->micWavStagingPath = PathToUtf8(tracksDir / L"microphone.wav");
+        impl_->mouseEventsStagingPath = PathToUtf8(eventsDir / L"mouse.jsonl");
+        impl_->keyEventsStagingPath = PathToUtf8(eventsDir / L"keys.jsonl");
+    } else {
+        std::filesystem::remove(stagingFs, fsEc);
+    }
+    const std::string& writerOutputPath = impl_->projectRecording
+        ? impl_->screenTrackStagingPath
+        : impl_->stagingPath;
+    const std::filesystem::path writerFsPath = PathFromUtf8(writerOutputPath);
+    if (writerFsPath.has_parent_path()) {
+        std::filesystem::create_directories(writerFsPath.parent_path(), fsEc);
+        if (fsEc) {
+            return failAndRollback(ErrorInfo::Make(
+                ErrorCode::IoError,
+                "Failed to create staging directory: " + PathToUtf8(writerFsPath.parent_path())));
+        }
+    }
+
+    // Open independent project WAV tracks before starting WASAPI taps.
+    if (impl_->projectRecording) {
+        if (config.enableSystemAudio) {
+            ErrorInfo wErr = impl_->systemWav.Open(impl_->systemWavStagingPath);
+            if (wErr.Ok()) {
+                impl_->systemWavReady = true;
+            } else {
+                impl_->EmitWarning("系统音频轨初始化失败：" + wErr.message);
+            }
+        }
+        if (config.enableMicrophone) {
+            ErrorInfo wErr = impl_->micWav.Open(impl_->micWavStagingPath);
+            if (wErr.Ok()) {
+                impl_->micWavReady = true;
+            } else {
+                impl_->EmitWarning("麦克风轨初始化失败：" + wErr.message);
+            }
+        }
+        // Ensure event track files exist even if no events are observed.
+        if (config.recordMouseEvents) {
+            std::ofstream mf(PathFromUtf8(impl_->mouseEventsStagingPath), std::ios::binary | std::ios::trunc);
+        }
+        if (config.recordKeysAndHints) {
+            std::ofstream kf(PathFromUtf8(impl_->keyEventsStagingPath), std::ios::binary | std::ios::trunc);
         }
     }
 
@@ -1271,6 +1534,8 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
     }
 
     const bool wantAudio = config.enableSystemAudio || config.enableMicrophone;
+    // Project screen track is pure video-only; system/mic audio live in separate WAV tracks.
+    const bool wantAudioInSink = wantAudio && !impl_->projectRecording;
     impl_->activeCodec = config.codec;
     impl_->gopSize = ComputeGopSize(config.fps, config.quality);
     impl_->targetBitrateMbps = ComputeTargetBitrateMbps(
@@ -1278,7 +1543,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
 
     SinkWriterBundle swBundle;
     ErrorInfo swErr = CreateSinkWriterPipeline(
-        outFsPath.wstring(),
+        writerFsPath.wstring(),
         impl_->dxgiMgr.Get(),
         impl_->outW,
         impl_->outH,
@@ -1286,7 +1551,8 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         impl_->activeCodec,
         impl_->targetBitrateMbps,
         impl_->gopSize,
-        wantAudio,
+        wantAudioInSink,
+        true,
         swBundle);
 
     if (!swErr.Ok() && impl_->activeCodec == VideoCodec::Hevc && config.allowHevcFallbackToH264) {
@@ -1295,7 +1561,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         impl_->targetBitrateMbps = ComputeTargetBitrateMbps(
             impl_->outW, impl_->outH, config.fps, config.quality, impl_->activeCodec, config.bitrateMbpsOverride, config.compactHevc);
         swErr = CreateSinkWriterPipeline(
-            outFsPath.wstring(),
+            writerFsPath.wstring(),
             impl_->dxgiMgr.Get(),
             impl_->outW,
             impl_->outH,
@@ -1303,7 +1569,8 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
             impl_->activeCodec,
             impl_->targetBitrateMbps,
             impl_->gopSize,
-            wantAudio,
+            wantAudioInSink,
+            true,
             swBundle);
     }
     if (!swErr.Ok()) {
@@ -1321,7 +1588,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
             impl_->targetBitrateMbps = ComputeTargetBitrateMbps(
                 impl_->outW, impl_->outH, config.fps, config.quality, impl_->activeCodec, config.bitrateMbpsOverride, config.compactHevc);
             swErr = CreateSinkWriterPipeline(
-                outFsPath.wstring(),
+                writerFsPath.wstring(),
                 impl_->dxgiMgr.Get(),
                 impl_->outW,
                 impl_->outH,
@@ -1329,14 +1596,15 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
                 impl_->activeCodec,
                 impl_->targetBitrateMbps,
                 impl_->gopSize,
-                wantAudio,
+                wantAudioInSink,
+                true,
                 swBundle);
             if (!swErr.Ok()) {
                 return failAndRollback(swErr);
             }
         } else {
             swBundle.sinkWriter.Reset();
-            std::filesystem::remove(outFsPath, fsEc);
+            std::filesystem::remove(writerFsPath, fsEc);
             return failAndRollback(ErrorInfo::Make(
                 ErrorCode::EncoderUnavailable,
                 "HEVC hardware D3D11-aware encoder is not available on GPU '" + impl_->adapterName +
@@ -1363,6 +1631,105 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
             hr));
     }
 
+    // 5b. Project manifest + initial recovery journal (before capture starts)
+    if (impl_->projectRecording) {
+        ProjectManifest& m = impl_->projectManifest;
+        m = ProjectManifest{};
+        m.schemaVersion = kCurrentProjectSchemaVersion;
+        m.projectId = impl_->sessionId;
+        m.name = PathToUtf8(outFsPath.stem());
+        m.createdAtUtc = UtcNowIso8601();
+        m.createdAtUnixSec = NowUnixSec();
+        m.durationSec = 0.0;
+        m.width = impl_->outW;
+        m.height = impl_->outH;
+        m.fps = config.fps;
+        m.videoCodec = ToString(impl_->activeCodec);
+        m.recovered = false;
+        m.minimalMode = false;
+        m.keyHintsEnabled = config.recordKeysAndHints;
+        m.recordKeysAndHints = config.recordKeysAndHints;
+        m.mouseTrackEnabled = config.recordMouseEvents;
+        m.sourceClientVersion = "0.6.0";
+
+        ProjectTrack screen{};
+        screen.id = "screen";
+        screen.type = ProjectTrackType::Screen;
+        screen.path = "tracks/screen.mp4";
+        screen.codec = ToString(impl_->activeCodec);
+        screen.width = impl_->outW;
+        screen.height = impl_->outH;
+        screen.fps = static_cast<double>(config.fps);
+        screen.cursorMode = "none";
+        screen.enabled = true;
+        m.tracks.push_back(screen);
+
+        auto addAudioTrack = [&](const char* id, ProjectTrackType type, const std::string& relPath, const char* codec) {
+            ProjectTrack t{};
+            t.id = id;
+            t.type = type;
+            t.path = relPath;
+            t.codec = codec;
+            t.sampleRate = AudioCaptureMixer::kOutSampleRate;
+            t.channels = AudioCaptureMixer::kOutChannels;
+            t.sourceTimeScale = 1.0;
+            t.offset100ns = 0;
+            t.enabled = true;
+            m.tracks.push_back(t);
+        };
+        if (impl_->systemWavReady) {
+            addAudioTrack("system_audio", ProjectTrackType::SystemAudio, "tracks/system_audio.wav", "pcm_s16le");
+        }
+        if (impl_->micWavReady) {
+            addAudioTrack("microphone", ProjectTrackType::Microphone, "tracks/microphone.wav", "pcm_s16le");
+        }
+        if (config.recordMouseEvents) {
+            ProjectTrack t{};
+            t.id = "mouse_events";
+            t.type = ProjectTrackType::MouseEvents;
+            t.path = "events/mouse.jsonl";
+            t.codec = "jsonl";
+            t.enabled = true;
+            m.tracks.push_back(t);
+        }
+        if (config.recordKeysAndHints) {
+            ProjectTrack t{};
+            t.id = "key_events";
+            t.type = ProjectTrackType::KeyEvents;
+            t.path = "events/keys.jsonl";
+            t.codec = "jsonl";
+            t.enabled = true;
+            m.tracks.push_back(t);
+        }
+        ErrorInfo manifestErr = SaveProjectManifest(impl_->stagingPath, m, true);
+        if (!manifestErr.Ok()) {
+            return failAndRollback(manifestErr);
+        }
+        impl_->projectManifestReady = true;
+    }
+
+    {
+        const int64_t nowSec = NowUnixSec();
+        std::lock_guard<std::mutex> jlk(impl_->journalMutex);
+        impl_->journal = RecoveryJournal{};
+        impl_->journal.schemaVersion = 1;
+        impl_->journal.sessionId = impl_->sessionId;
+        impl_->journal.state = RecoveryJournalState::Recording;
+        impl_->journal.projectMode = impl_->projectRecording;
+        impl_->journal.minimalMode = impl_->minimalRecording;
+        impl_->journal.outputPath = impl_->resolvedOutputPath;
+        impl_->journal.stagingPath = impl_->stagingPath;
+        impl_->journal.startedUnixSec = nowSec;
+        impl_->journal.updatedUnixSec = nowSec;
+        impl_->journal.heartbeatUnixSec = nowSec;
+        impl_->journal.width = impl_->outW;
+        impl_->journal.height = impl_->outH;
+        impl_->journal.fps = config.fps;
+        impl_->journal.codec = ToString(impl_->activeCodec);
+    }
+    impl_->RefreshJournalSnapshot();
+    impl_->WriteJournalSnapshot();
+
     // 6. Setup WGC Direct3D11CaptureFramePool & Session (screen/window/region modes only)
     if (!cameraOnly) {
         ComPtr<IDXGIDevice> dxgiDevice;
@@ -1387,7 +1754,9 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
             impl_->captureSession = impl_->framePool.CreateCaptureSession(impl_->captureItem);
 
             try {
-                impl_->captureSession.IsCursorCaptureEnabled(config.captureCursor);
+                // Project mode: pure screen track, disable WGC hardware cursor to avoid ghosting.
+                impl_->captureSession.IsCursorCaptureEnabled(
+                    impl_->projectRecording ? false : config.captureCursor);
             } catch (...) {
                 impl_->EmitWarning("Unable to configure WGC cursor capture property on this Windows build.");
             }
@@ -1415,6 +1784,21 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
     // 7. Start timeline, video writer thread, WGC callbacks, and WASAPI audio mixer
     const int64_t frameDur100ns = 10'000'000LL / static_cast<int64_t>(config.fps);
     impl_->timeline.Start(NowQpc100ns(), config.audioOffsetMs);
+    if (impl_->projectRecording) {
+        EventCaptureConfig ecfg{};
+        ecfg.eventsDirUtf8 = PathToUtf8(stagingFs / L"events");
+        ecfg.timeline = &impl_->timeline;
+        ecfg.captureMouse = config.recordMouseEvents;
+        ecfg.captureKeys = config.recordKeysAndHints;
+        ErrorInfo evErr = impl_->eventCapture.Start(ecfg);
+        if (!evErr.Ok()) {
+            impl_->EmitWarning("输入事件轨初始化失败：" + evErr.message);
+        }
+    }
+    impl_->journalStop.store(false);
+    impl_->RefreshJournalSnapshot();
+    impl_->WriteJournalSnapshot();
+    impl_->journalThread = std::thread([self = impl_.get()]() { self->JournalLoop(); });
     impl_->capturing.store(true);
 
     Impl* self = impl_.get();
@@ -1456,6 +1840,13 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
                 }
             }
             if (SUCCEEDED(whr)) {
+                if (self->lastEncodedFrameTs >= 0 && ts100ns > self->lastEncodedFrameTs) {
+                    const double intervalMs =
+                        static_cast<double>(ts100ns - self->lastEncodedFrameTs) / 10000.0;
+                    std::lock_guard<std::mutex> dlk(self->diagnosticsMutex);
+                    self->frameIntervals.AddIntervalMs(intervalMs);
+                }
+                self->lastEncodedFrameTs = ts100ns;
                 lastEmittedTs = ts100ns;
                 self->framesEncoded.fetch_add(1);
                 if (isDup) {
@@ -1707,7 +2098,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
     impl_->hasFrameToken = true;
     }
 
-    if (impl_->hasAudioStream) {
+    if (wantAudio && (impl_->hasAudioStream || impl_->projectRecording)) {
         AudioMixerConfig acfg{};
         acfg.enableLoopback = config.enableSystemAudio;
         acfg.enableMic = config.enableMicrophone;
@@ -1717,12 +2108,26 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         acfg.micDeviceNameQuery = config.microphoneDeviceNameQuery;
         acfg.loopbackGain = config.systemAudioGain;
         acfg.micGain = config.microphoneGain;
+        if (impl_->projectRecording) {
+            acfg.sourceTapCallback = [self](
+                bool isLoopback,
+                const int16_t* pcm,
+                uint32_t frameCount,
+                int64_t /*ts100ns*/,
+                int64_t /*dur100ns*/) {
+                WavWriter& wav = isLoopback ? self->systemWav : self->micWav;
+                if (wav.IsOpen()) {
+                    wav.WritePcm16(pcm, frameCount);
+                }
+            };
+        }
 
         impl_->audioMixer.Start(
             &impl_->timeline,
             acfg,
             [self](const int16_t* pcm, uint32_t frameCount, int64_t ts100ns, int64_t dur100ns) {
                 if (!self->capturing.load()) return;
+                if (!self->hasAudioStream) return;
                 const DWORD byteLen = frameCount * AudioCaptureMixer::kOutChannels * sizeof(int16_t);
                 ComPtr<IMFMediaBuffer> buf;
                 if (FAILED(MFCreateMemoryBuffer(byteLen, &buf))) return;
@@ -1826,19 +2231,40 @@ RecordingResult ScreenRecorder::Stop() {
     result.stats.cameraSourceWidth = finalCamStats.width;
     result.stats.cameraSourceHeight = finalCamStats.height;
     result.stats.cameraTier = finalCamStats.actualTier;
+    result.stats.projectMode = impl_->projectRecording;
+    result.stats.minimalMode = impl_->minimalRecording;
+    result.projectMode = impl_->projectRecording;
+    result.minimalMode = impl_->minimalRecording;
+    result.recoveryJournalId = impl_->sessionId;
 
     {
         std::lock_guard<std::mutex> lk(impl_->warningsMutex);
         result.warnings = impl_->warnings;
     }
 
-    std::error_code ec;
     const std::filesystem::path outPath = PathFromUtf8(impl_->resolvedOutputPath);
-    if (std::filesystem::exists(outPath, ec)) {
-        result.fileSizeBytes = std::filesystem::file_size(outPath, ec);
-    }
+    const std::filesystem::path stagingPath = PathFromUtf8(impl_->stagingPath);
+    std::error_code ec;
 
-    if (FAILED(finalizeHr)) {
+    auto directorySizeBytes = [](const std::filesystem::path& dir) -> uint64_t {
+        uint64_t total = 0;
+        std::error_code dEc;
+        std::filesystem::recursive_directory_iterator it(
+            dir, std::filesystem::directory_options::skip_permission_denied, dEc);
+        if (dEc) return 0;
+        std::filesystem::recursive_directory_iterator end;
+        for (; it != end; it.increment(dEc)) {
+            if (dEc) { dEc.clear(); continue; }
+            std::error_code fEc;
+            if (!it->is_regular_file(fEc) || fEc) continue;
+            const auto sz = std::filesystem::file_size(it->path(), fEc);
+            if (!fEc) total += static_cast<uint64_t>(sz);
+        }
+        return total;
+    };
+
+    bool finalizeOk = SUCCEEDED(finalizeHr);
+    if (!finalizeOk) {
         result.success = false;
         result.error = ErrorInfo::Make(
             ErrorCode::MediaFoundationError,
@@ -1849,9 +2275,78 @@ RecordingResult ScreenRecorder::Stop() {
         result.error = ErrorInfo::Make(
             ErrorCode::RuntimeError,
             "Recording completed with 0 encoded video frames.");
+        // Clean stop with no frames: discard staging and journal.
+        if (impl_->projectRecording) {
+            std::filesystem::remove_all(stagingPath, ec);
+        } else {
+            std::filesystem::remove(stagingPath, ec);
+        }
+        if (!impl_->recoveryDir.empty() && !impl_->sessionId.empty()) {
+            RemoveRecoveryJournal(impl_->recoveryDir, impl_->sessionId);
+        }
+    } else if (impl_->projectRecording) {
+        ProjectManifest& m = impl_->projectManifest;
+        m.durationSec = finalActiveSec;
+        m.recovered = false;
+        m.keyHintsEnabled = impl_->activeConfig.recordKeysAndHints;
+        m.recordKeysAndHints = impl_->activeConfig.recordKeysAndHints;
+        m.mouseTrackEnabled = impl_->activeConfig.recordMouseEvents;
+        ErrorInfo manifestErr = SaveProjectManifest(impl_->stagingPath, m, true);
+        ErrorInfo packErr = manifestErr.Ok()
+            ? PackProjectPackage(impl_->stagingPath, impl_->resolvedOutputPath)
+            : ErrorInfo::Success();
+        if (!manifestErr.Ok()) {
+            result.success = false;
+            result.error = manifestErr;
+        } else if (!packErr.Ok()) {
+            result.success = false;
+            result.error = packErr;
+        } else {
+            result.success = true;
+            result.error = ErrorInfo::Success();
+            result.outputPath = impl_->resolvedOutputPath;
+            result.projectPath = impl_->resolvedOutputPath;
+            result.primaryMp4Path = "";
+            result.screenTrackPath = PathToUtf8(outPath / L"tracks" / L"screen.mp4");
+            if (impl_->activeConfig.recordMouseEvents) {
+                result.mouseEventsPath = PathToUtf8(outPath / L"events" / L"mouse.jsonl");
+            }
+            if (impl_->activeConfig.recordKeysAndHints) {
+                result.keyEventsPath = PathToUtf8(outPath / L"events" / L"keys.jsonl");
+            }
+            result.projectSizeBytes = directorySizeBytes(outPath);
+            result.fileSizeBytes = result.projectSizeBytes;
+            if (!impl_->recoveryDir.empty() && !impl_->sessionId.empty()) {
+                RemoveRecoveryJournal(impl_->recoveryDir, impl_->sessionId);
+            }
+        }
     } else {
-        result.success = true;
-        result.error = ErrorInfo::Success();
+        // Legacy / minimal single-MP4 delivery: promote the truncated-safe fMP4 staging file.
+        std::error_code mvEc;
+        std::filesystem::remove(outPath, mvEc);
+        mvEc.clear();
+        std::filesystem::rename(stagingPath, outPath, mvEc);
+        if (mvEc) {
+            result.success = false;
+            result.error = ErrorInfo::Make(
+                ErrorCode::IoError,
+                "Failed to finalize MP4 output: " + mvEc.message());
+        } else {
+            result.success = true;
+            result.error = ErrorInfo::Success();
+            result.outputPath = impl_->resolvedOutputPath;
+            result.primaryMp4Path = impl_->resolvedOutputPath;
+            const auto sz = std::filesystem::file_size(outPath, ec);
+            if (!ec) result.fileSizeBytes = static_cast<uint64_t>(sz);
+            if (!impl_->recoveryDir.empty() && !impl_->sessionId.empty()) {
+                RemoveRecoveryJournal(impl_->recoveryDir, impl_->sessionId);
+            }
+        }
+    }
+
+    if (!result.success && SUCCEEDED(finalizeHr) && result.stats.framesEncoded > 0) {
+        // Keep journal + staging on pack/rename failure so next launch can recover.
+        result.error.message += "（未完成的暂存文件已保留，可在下次启动时恢复）";
     }
 
     impl_->timeline.Reset();

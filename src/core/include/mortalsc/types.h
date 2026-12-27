@@ -23,7 +23,8 @@ enum class ErrorCode {
     Direct3DError,
     IoError,
     RuntimeError,
-    Cancelled
+    Cancelled,
+    SchemaUnsupported
 };
 
 struct ErrorInfo {
@@ -252,6 +253,17 @@ struct RecordingConfig {
 
     // Output MP4 path (UTF-8). Empty or directory path generates MortalSC_YYYYMMDD_HHMMSS.mp4
     std::string outputPath;
+
+    // v0.6 multi-track project mode (.mortalsc package). Legacy/CLI default is false
+    // so existing --output file.mp4 behavior remains compatible.
+    bool projectMode = false;
+    // "极简模式：仅直出单个 MP4" overrides projectMode and writes only one MP4.
+    bool minimalMode = false;
+    // Default-off privacy toggle: records only modifier combos + timestamps,
+    // skipping password fields and never storing typed text.
+    bool recordKeysAndHints = false;
+    // Project-mode mouse trajectory/button/cursor-shape track.
+    bool recordMouseEvents = true;
 };
 
 struct AudioLevels {
@@ -306,6 +318,20 @@ struct RecordingStats {
     bool hardwareAccelerated = false;
     int32_t adapterIndex = 0;
     std::string adapterName;
+
+    // v0.6 frame interval diagnostics (measured between encoded frames).
+    uint64_t frameIntervalSamples = 0;
+    double frameIntervalP50Ms = 0.0;
+    double frameIntervalP90Ms = 0.0;
+    double frameIntervalP95Ms = 0.0;
+    double frameIntervalP99Ms = 0.0;
+    double frameIntervalMaxMs = 0.0;
+    bool projectMode = false;
+    bool minimalMode = false;
+    bool keyHintsEnabled = false;
+    uint64_t mouseEventsWritten = 0;
+    uint64_t keyEventsWritten = 0;
+    uint64_t keyEventsSuppressed = 0;
 };
 
 struct RecordingResult {
@@ -315,6 +341,17 @@ struct RecordingResult {
     uint64_t fileSizeBytes = 0;
     RecordingStats stats{};
     std::vector<std::string> warnings;
+
+    // v0.6 outputs
+    bool projectMode = false;
+    bool minimalMode = false;
+    std::string projectPath;
+    std::string primaryMp4Path;
+    std::string screenTrackPath;
+    std::string mouseEventsPath;
+    std::string keyEventsPath;
+    std::string recoveryJournalId;
+    uint64_t projectSizeBytes = 0;
 };
 
 struct MediaVerificationResult {

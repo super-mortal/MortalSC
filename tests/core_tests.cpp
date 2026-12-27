@@ -12,7 +12,11 @@
 #include "mortalsc/hotkeys.h"
 #include "mortalsc/logger.h"
 #include "mortalsc/markers.h"
+#include "mortalsc/project.h"
+#include "mortalsc/recovery.h"
+#include "mortalsc/recording_events.h"
 #include "mortalsc/recording_library.h"
+#include "mortalsc/wav_writer.h"
 #include "mortalsc/selection_geometry.h"
 #include "mortalsc/space_estimate.h"
 #include "mortalsc/state_machine.h"
@@ -30,13 +34,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace mortalsc;
@@ -56,6 +63,7 @@ void Check(bool cond, const char* expr, const char* file, int line) {
 }
 
 #define EXPECT_TRUE(x) Check((x), #x, __FILE__, __LINE__)
+#define EXPECT_FALSE(x) Check(!(x), "!(" #x ")", __FILE__, __LINE__)
 #define EXPECT_EQ(a, b) Check(((a) == (b)), #a " == " #b, __FILE__, __LINE__)
 
 void TestUtf8RoundtripAndPaths() {
@@ -2951,6 +2959,947 @@ void TestLocalMemoFilesAndLocalOnlyPaths() {
     EXPECT_TRUE(!WriteLocalTextFileUtf8("", "x").Ok());
     std::filesystem::remove_all(tempRoot, ec);
 }
+void AppendTestBox(std::vector<uint8_t>& out, const char type[4], uint32_t payloadSize) {
+    const uint32_t boxSize = 8 + payloadSize;
+    out.push_back(static_cast<uint8_t>((boxSize >> 24) & 0xFF));
+    out.push_back(static_cast<uint8_t>((boxSize >> 16) & 0xFF));
+    out.push_back(static_cast<uint8_t>((boxSize >> 8) & 0xFF));
+    out.push_back(static_cast<uint8_t>(boxSize & 0xFF));
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(type[i]));
+    out.insert(out.end(), payloadSize, 0);
+}
+
+void WriteBinaryFile(const std::filesystem::path& p, const std::vector<uint8_t>& bytes) {
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    if (!bytes.empty()) {
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+}
+
+std::vector<uint8_t> MakeSampleFmp4Bytes(uint32_t fragments = 2, size_t trailingPartialBytes = 0) {
+    std::vector<uint8_t> b;
+    AppendTestBox(b, "ftyp", 4);
+    AppendTestBox(b, "moov", 4);
+    for (uint32_t i = 0; i < fragments; ++i) {
+        AppendTestBox(b, "moof", 0);
+        AppendTestBox(b, "mdat", 4);
+    }
+    if (trailingPartialBytes > 0) {
+        // Partial box header declaring more bytes than actually present.
+        b.push_back(0);
+        b.push_back(0);
+        b.push_back(0x10);
+        b.push_back(0);
+        b.push_back('m');
+        b.push_back('o');
+        b.push_back('o');
+        b.push_back('f');
+        for (size_t i = 8; i < trailingPartialBytes; ++i) b.push_back(0xAB);
+    }
+    return b;
+}
+
+void TestV06ProjectManifestSchemaGuardAndPackage() {
+    // Missing/unsupported schema versions are rejected strictly.
+    auto missing = ParseProjectManifestJson("{}");
+    EXPECT_TRUE(!missing.Ok());
+    EXPECT_EQ(missing.error.code, ErrorCode::InvalidArgument);
+    auto newer = ParseProjectManifestJson("{\"schemaVersion\": 2}");
+    EXPECT_TRUE(!newer.Ok());
+    EXPECT_EQ(newer.error.code, ErrorCode::SchemaUnsupported);
+    auto older = ParseProjectManifestJson("{\"schemaVersion\": 0}");
+    EXPECT_TRUE(!older.Ok());
+    auto negative = ParseProjectManifestJson("{\"schemaVersion\": -3}");
+    EXPECT_TRUE(!negative.Ok());
+    auto badType = ParseProjectManifestJson(
+        "{\"schemaVersion\": 1, \"tracks\": [{\"id\":\"x\",\"type\":\"bogus\",\"path\":\"tracks/x.bin\"}]}");
+    EXPECT_TRUE(!badType.Ok());
+    auto traversal = ParseProjectManifestJson(
+        "{\"schemaVersion\": 1, \"tracks\": [{\"id\":\"x\",\"type\":\"screen\",\"path\":\"../evil.mp4\"}]}");
+    EXPECT_TRUE(!traversal.Ok());
+
+    // Backward compatibility: older v1 manifests without optional fields get defaults.
+    auto minimal = ParseProjectManifestJson("{\"schemaVersion\": 1, \"name\": \"old\"}");
+    EXPECT_TRUE(minimal.Ok());
+    EXPECT_EQ(minimal.value.schemaVersion, 1);
+    EXPECT_EQ(minimal.value.name, std::string("old"));
+    EXPECT_EQ(minimal.value.recovered, false);
+    EXPECT_EQ(minimal.value.mouseTrackEnabled, true);
+    EXPECT_EQ(minimal.value.recordKeysAndHints, false);
+    EXPECT_EQ(minimal.value.sourceClientVersion, std::string("0.6.0"));
+
+    ProjectManifest full;
+    full.projectId = "pid-1";
+    full.name = "Demo";
+    full.createdAtUtc = "2026-01-02T03:04:05Z";
+    full.createdAtUnixSec = 1767323045;
+    full.durationSec = 12.5;
+    full.width = 1920;
+    full.height = 1080;
+    full.fps = 60;
+    full.videoCodec = "h264";
+    full.recovered = true;
+    full.minimalMode = false;
+    full.keyHintsEnabled = true;
+    full.recordKeysAndHints = true;
+    full.mouseTrackEnabled = true;
+    ProjectTrack screen;
+    screen.id = "screen";
+    screen.type = ProjectTrackType::Screen;
+    screen.path = "tracks/screen.mp4";
+    screen.codec = "h264";
+    screen.width = 1920;
+    screen.height = 1080;
+    screen.fps = 60.0;
+    screen.cursorMode = "none";
+    full.tracks.push_back(screen);
+    ProjectTrack audio;
+    audio.id = "system_audio";
+    audio.type = ProjectTrackType::SystemAudio;
+    audio.path = "tracks/system_audio.wav";
+    audio.codec = "pcm_s16le";
+    audio.sampleRate = 48000;
+    audio.channels = 2;
+    audio.sourceTimeScale = 0.99973;
+    audio.offset100ns = -123456;
+    full.tracks.push_back(audio);
+    ProjectTrack keys;
+    keys.id = "key_events";
+    keys.type = ProjectTrackType::KeyEvents;
+    keys.path = "events/keys.jsonl";
+    keys.codec = "jsonl";
+    keys.enabled = false;
+    full.tracks.push_back(keys);
+    full.markers.push_back(ProjectMarker{1500, "intro"});
+    full.markers.push_back(ProjectMarker{9000, "outro"});
+
+    const std::string json = SerializeProjectManifestJson(full);
+    auto round = ParseProjectManifestJson(json);
+    EXPECT_TRUE(round.Ok());
+    EXPECT_EQ(round.value.schemaVersion, 1);
+    EXPECT_EQ(round.value.projectId, std::string("pid-1"));
+    EXPECT_EQ(round.value.name, std::string("Demo"));
+    EXPECT_EQ(round.value.durationSec, 12.5);
+    EXPECT_EQ(round.value.width, 1920u);
+    EXPECT_EQ(round.value.height, 1080u);
+    EXPECT_EQ(round.value.fps, 60u);
+    EXPECT_EQ(round.value.videoCodec, std::string("h264"));
+    EXPECT_EQ(round.value.recovered, true);
+    EXPECT_EQ(round.value.keyHintsEnabled, true);
+    EXPECT_EQ(round.value.recordKeysAndHints, true);
+    EXPECT_EQ(round.value.tracks.size(), static_cast<size_t>(3));
+    EXPECT_EQ(round.value.tracks[0].cursorMode, std::string("none"));
+    EXPECT_EQ(round.value.tracks[1].type, ProjectTrackType::SystemAudio);
+    EXPECT_TRUE(std::fabs(round.value.tracks[1].sourceTimeScale - 0.99973) < 1e-6);
+    EXPECT_EQ(round.value.tracks[1].offset100ns, static_cast<int64_t>(-123456));
+    EXPECT_EQ(round.value.tracks[2].enabled, false);
+    EXPECT_EQ(round.value.markers.size(), static_cast<size_t>(2));
+    EXPECT_EQ(round.value.markers[0].label, std::string("intro"));
+
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / L"mortalsc_v06_project_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    // Refuse writing newer schema; refuse overwriting a newer on-disk project.json.
+    const std::filesystem::path guardDir = root / L"Guard.mortalsc";
+    std::filesystem::create_directories(guardDir, ec);
+    ProjectManifest newerWrite = full;
+    newerWrite.schemaVersion = 2;
+    ErrorInfo newerErr = SaveProjectManifest(PathToUtf8(guardDir), newerWrite, true);
+    EXPECT_TRUE(!newerErr.Ok());
+    EXPECT_EQ(newerErr.code, ErrorCode::SchemaUnsupported);
+
+    EXPECT_TRUE(WriteLocalTextFileUtf8(
+        PathToUtf8(guardDir / L"project.json"),
+        "{\"schemaVersion\": 2, \"name\": \"FromFuture\"}").Ok());
+    ErrorInfo overwriteErr = SaveProjectManifest(PathToUtf8(guardDir), full, true);
+    EXPECT_TRUE(!overwriteErr.Ok());
+    EXPECT_EQ(overwriteErr.code, ErrorCode::SchemaUnsupported);
+    auto kept = ReadLocalTextFileUtf8(PathToUtf8(guardDir / L"project.json"));
+    EXPECT_TRUE(kept.Ok());
+    EXPECT_TRUE(kept.value.find("FromFuture") != std::string::npos);
+
+    // Full create/open/pack/rename lifecycle.
+    const std::filesystem::path staging = root / L"Stage.mortalsc.partial";
+    EXPECT_TRUE(CreateProjectLayout(PathToUtf8(staging)).Ok());
+    EXPECT_TRUE(std::filesystem::is_directory(staging / L"tracks", ec));
+    EXPECT_TRUE(std::filesystem::is_directory(staging / L"events", ec));
+    ProjectManifest packManifest;
+    packManifest.name = "Stage";
+    packManifest.width = 1280;
+    packManifest.height = 720;
+    packManifest.fps = 30;
+    packManifest.videoCodec = "h264";
+    ProjectTrack st;
+    st.id = "screen";
+    st.type = ProjectTrackType::Screen;
+    st.path = "tracks/screen.mp4";
+    st.codec = "h264";
+    packManifest.tracks.push_back(st);
+    EXPECT_TRUE(SaveProjectManifest(PathToUtf8(staging), packManifest, true).Ok());
+    auto openMissing = OpenProjectPackage(PathToUtf8(staging));
+    EXPECT_TRUE(!openMissing.Ok());
+    EXPECT_EQ(openMissing.error.code, ErrorCode::IoError);
+    WriteBinaryFile(staging / L"tracks" / L"screen.mp4", MakeSampleFmp4Bytes(1));
+    auto opened = OpenProjectPackage(PathToUtf8(staging));
+    EXPECT_TRUE(opened.Ok());
+    EXPECT_EQ(opened.value.tracks.size(), static_cast<size_t>(1));
+
+    const std::filesystem::path finalDir = root / L"Stage.mortalsc";
+    EXPECT_TRUE(PackProjectPackage(PathToUtf8(staging), PathToUtf8(finalDir)).Ok());
+    EXPECT_TRUE(std::filesystem::exists(finalDir / L"project.json", ec));
+    EXPECT_TRUE(!std::filesystem::exists(staging, ec));
+    EXPECT_TRUE(!PackProjectPackage(PathToUtf8(staging), PathToUtf8(finalDir)).Ok());
+
+    ErrorInfo renameErr = RenameProjectPackage(PathToUtf8(finalDir), "Renamed");
+    EXPECT_TRUE(renameErr.Ok());
+    const std::filesystem::path renamedDir = root / L"Renamed.mortalsc";
+    EXPECT_TRUE(std::filesystem::exists(renamedDir / L"project.json", ec));
+    auto renamedManifest = ReadProjectManifest(PathToUtf8(renamedDir));
+    EXPECT_TRUE(renamedManifest.Ok());
+    EXPECT_EQ(renamedManifest.value.name, std::string("Renamed"));
+
+    // ResolveProjectOutputPath accepts .mp4 / .mortalsc / directory forms.
+    const std::string fromMp4 = ResolveProjectOutputPath("C:/tmp/demo.mp4", "");
+    EXPECT_TRUE(fromMp4.size() >= 9 && fromMp4.substr(fromMp4.size() - 9) == ".mortalsc");
+    const std::string fromPackage = ResolveProjectOutputPath("C:/tmp/demo.mortalsc", "");
+    EXPECT_EQ(fromPackage, std::string("C:/tmp/demo.mortalsc"));
+
+    // Upsert / find helpers.
+    auto findScreen = FindProjectTrack(packManifest, ProjectTrackType::Screen);
+    EXPECT_TRUE(findScreen != nullptr);
+    EXPECT_EQ(findScreen->id, std::string("screen"));
+    EXPECT_TRUE(FindProjectTrack(packManifest, ProjectTrackType::Microphone) == nullptr);
+    ProjectTrack update = st;
+    update.codec = "hevc";
+    UpsertProjectTrack(packManifest, update);
+    EXPECT_EQ(packManifest.tracks.size(), static_cast<size_t>(1));
+    EXPECT_EQ(packManifest.tracks[0].codec, std::string("hevc"));
+
+    std::filesystem::remove_all(root, ec);
+}
+
+void TestV06TrackClockOffsetAndDriftMath() {
+    TrackClockModel m;
+    m.sourceTimeScale = 0.9995;
+    m.offset100ns = -200000;
+    EXPECT_EQ(m.MapTrackTime100ns(10'000'000), static_cast<int64_t>(9995000 - 200000));
+    EXPECT_EQ(m.InverseMapTrackTime100ns(9'795'000), static_cast<int64_t>(10000000));
+    EXPECT_EQ(m.ApplyOffset(500), static_cast<int64_t>(-199500));
+
+    // Invalid scales fall back to 1.0 instead of dividing by zero.
+    TrackClockModel invalid;
+    invalid.sourceTimeScale = 0.0;
+    EXPECT_EQ(invalid.MapTrackTime100ns(123456), static_cast<int64_t>(123456));
+    invalid.sourceTimeScale = -2.0;
+    EXPECT_EQ(invalid.MapTrackTime100ns(123456), static_cast<int64_t>(123456));
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    invalid.sourceTimeScale = nan;
+    EXPECT_EQ(invalid.MapTrackTime100ns(123456), static_cast<int64_t>(123456));
+
+    EXPECT_TRUE(std::fabs(ComputeSourceTimeScale(0, 100) - 1.0) < 1e-9);
+    EXPECT_TRUE(std::fabs(ComputeSourceTimeScale(100, 0) - 1.0) < 1e-9);
+    EXPECT_TRUE(std::fabs(ComputeSourceTimeScale(1000, 995) - 0.995) < 1e-9);
+
+    // >1h lip-sync drift: audio clock is 0.02% fast, so calibration maps it back.
+    const int64_t refElapsed = 3600LL * 10'000'000LL;
+    const int64_t sourceElapsed = static_cast<int64_t>(refElapsed * 0.9998);
+    const double ratio = ComputeQpcCalibrationRatio(refElapsed, sourceElapsed);
+    EXPECT_TRUE(std::fabs(ratio - (1.0 / 0.9998)) < 1e-9);
+    const int64_t calibrated = ApplyQpcCalibration(sourceElapsed, ratio);
+    EXPECT_TRUE(std::llabs(calibrated - refElapsed) <= 100);
+    // Without calibration the drift would be >700ms after one hour.
+    EXPECT_TRUE(std::llabs(sourceElapsed - refElapsed) > 7000000);
+    EXPECT_TRUE(std::fabs(ComputeQpcCalibrationRatio(0, 100) - 1.0) < 1e-9);
+    EXPECT_TRUE(std::fabs(ComputeQpcCalibrationRatio(100, -5) - 1.0) < 1e-9);
+    EXPECT_EQ(ApplyQpcCalibration(1000, 0.0), static_cast<int64_t>(1000));
+
+    // Device offset for a track that started 50ms late.
+    const int64_t offset = ComputeTrackDriftOffset100ns(1'050'0000LL, 1'000'0000LL, 1.0);
+    EXPECT_EQ(offset, static_cast<int64_t>(-500000));
+
+    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path() / L"mortalsc_v06_clock_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+
+    // Timeline QPC map stays continuous across pause/resume and applies audio offset.
+    RecordingTimeline tl;
+    tl.Start(1'000'0000LL, -20);
+    EXPECT_EQ(tl.MapVideoTimestamp100ns(1'000'0000LL), static_cast<int64_t>(0));
+    int64_t frameIndex = -1;
+    EXPECT_TRUE(tl.MapAudioFrameIndex(1'000'0000LL, 48000, frameIndex));
+    EXPECT_EQ(frameIndex, static_cast<int64_t>(-960)); // -20ms at 48kHz
+    tl.Pause(1'100'0000LL); // paused after 100ms
+    EXPECT_TRUE(tl.IsPaused());
+    EXPECT_EQ(tl.MapVideoTimestamp100ns(1'150'0000LL), static_cast<int64_t>(-1));
+    tl.Resume(1'600'0000LL); // 500ms pause
+    EXPECT_EQ(tl.MapVideoTimestamp100ns(1'700'0000LL), static_cast<int64_t>(2000000));
+    EXPECT_EQ(tl.ActiveDuration100ns(1'700'0000LL), static_cast<int64_t>(2000000));
+    EXPECT_EQ(tl.WallDuration100ns(1'700'0000LL), static_cast<int64_t>(7000000));
+    int64_t frameIndexAfterResume = -1;
+    EXPECT_TRUE(tl.MapAudioFrameIndex(1'700'0000LL, 48000, frameIndexAfterResume));
+    EXPECT_EQ(frameIndexAfterResume, static_cast<int64_t>(2000000LL * 48000 / 10'000'000LL - 960));
+    tl.Reset();
+    EXPECT_TRUE(!tl.MapAudioFrameIndex(1'000'0000LL, 48000, frameIndex));
+}
+
+void TestV06RecoveryJournalAndFmp4Scan() {
+    // Percentile histogram / summary sanity.
+    FrameIntervalHistogram hist;
+    hist.Reset();
+    for (int i = 1; i <= 100; ++i) hist.AddIntervalMs(static_cast<double>(i));
+    const FrameIntervalSummary sum = hist.Summarize();
+    EXPECT_EQ(sum.sampleCount, static_cast<uint64_t>(100));
+    EXPECT_TRUE(sum.p50Ms >= 49.0 && sum.p50Ms <= 51.0);
+    EXPECT_TRUE(sum.p90Ms >= 89.0 && sum.p90Ms <= 91.0);
+    EXPECT_TRUE(sum.p95Ms >= 94.0 && sum.p95Ms <= 96.0);
+    EXPECT_TRUE(sum.p99Ms >= 98.0 && sum.p99Ms <= 100.0);
+    EXPECT_TRUE(sum.maxMs >= 99.0 && sum.maxMs <= 100.0);
+    EXPECT_TRUE(std::fabs(sum.avgMs - 50.5) < 1e-6);
+    FrameIntervalHistogram emptyHist;
+    const FrameIntervalSummary emptySum = emptyHist.Summarize();
+    EXPECT_EQ(emptySum.sampleCount, static_cast<uint64_t>(0));
+    EXPECT_EQ(emptySum.p99Ms, 0.0);
+    // Bounded reservoir: more samples than capacity do not grow memory linearly.
+    FrameIntervalHistogram bounded;
+    for (int i = 0; i < 40000; ++i) bounded.AddIntervalMs(16.6);
+    EXPECT_EQ(bounded.TotalSamples(), static_cast<uint64_t>(40000));
+    EXPECT_EQ(bounded.Summarize().sampleCount, static_cast<uint64_t>(FrameIntervalHistogram::kMaxSamples));
+
+    // ISO BMFF box scan / truncation.
+    std::vector<uint8_t> boxes = MakeSampleFmp4Bytes(2, 0);
+    const size_t validBytes = boxes.size();
+    auto scanBuf = ScanFmp4CompleteFragmentsBuffer(boxes.data(), boxes.size());
+    EXPECT_EQ(scanBuf.completeFragments, 2u);
+    EXPECT_EQ(scanBuf.moofCount, 2u);
+    EXPECT_FALSE(scanBuf.needsTruncation);
+    EXPECT_EQ(scanBuf.validEndBytes, static_cast<uint64_t>(validBytes));
+    EXPECT_FALSE(scanBuf.parseError);
+
+    std::vector<uint8_t> withTail = MakeSampleFmp4Bytes(2, 12);
+    auto scanTail = ScanFmp4CompleteFragmentsBuffer(withTail.data(), withTail.size());
+    EXPECT_EQ(scanTail.completeFragments, 2u);
+    EXPECT_EQ(scanTail.validEndBytes, static_cast<uint64_t>(validBytes));
+    EXPECT_TRUE(scanTail.needsTruncation);
+    EXPECT_EQ(scanTail.fileSizeBytes, static_cast<uint64_t>(withTail.size()));
+
+    std::vector<uint8_t> corrupt{0, 0, 0, 3, 'm', 'o', 'o', 'f'};
+    auto scanCorrupt = ScanFmp4CompleteFragmentsBuffer(corrupt.data(), corrupt.size());
+    EXPECT_TRUE(scanCorrupt.parseError);
+
+    auto emptyScan = ScanFmp4CompleteFragmentsBuffer(nullptr, 0);
+    EXPECT_EQ(emptyScan.validEndBytes, static_cast<uint64_t>(0));
+
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / L"mortalsc_v06_recovery_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    // File scan + truncation keeps only complete fragments.
+    const std::filesystem::path fmp4Path = root / L"clip.mp4.partial";
+    WriteBinaryFile(fmp4Path, withTail);
+    auto fileScan = ScanFmp4CompleteFragments(PathToUtf8(fmp4Path));
+    EXPECT_TRUE(fileScan.Ok());
+    EXPECT_EQ(fileScan.value.completeFragments, 2u);
+    EXPECT_TRUE(fileScan.value.needsTruncation);
+    auto trunc = TruncateFmp4ToLastCompleteFragment(PathToUtf8(fmp4Path));
+    EXPECT_TRUE(trunc.Ok());
+    EXPECT_EQ(std::filesystem::file_size(fmp4Path, ec), static_cast<uintmax_t>(validBytes));
+    auto rescan = ScanFmp4CompleteFragments(PathToUtf8(fmp4Path));
+    EXPECT_TRUE(rescan.Ok());
+    EXPECT_FALSE(rescan.value.needsTruncation);
+
+    // Journal JSON roundtrip + state helpers.
+    RecoveryJournal j;
+    j.sessionId = "sess-a";
+    j.state = RecoveryJournalState::Recording;
+    j.projectMode = true;
+    j.outputPath = PathToUtf8(root / L"Proj.mortalsc");
+    j.stagingPath = PathToUtf8(root / L"Proj.mortalsc.partial");
+    j.startedUnixSec = 100;
+    j.updatedUnixSec = 101;
+    j.heartbeatUnixSec = 101;
+    j.activeDuration100ns = 15'000'000;
+    j.framesArrived = 120;
+    j.framesEncoded = 118;
+    j.framesDropped = 2;
+    j.width = 1920;
+    j.height = 1080;
+    j.fps = 60;
+    j.codec = "h264";
+    j.frameIntervals.sampleCount = 3;
+    j.frameIntervals.p50Ms = 16.6;
+    j.frameIntervals.p90Ms = 17.2;
+    j.frameIntervals.p95Ms = 17.5;
+    j.frameIntervals.p99Ms = 18.0;
+    j.frameIntervals.maxMs = 20.0;
+    j.frameIntervals.avgMs = 16.8;
+    const std::string journalJson = SerializeRecoveryJournalJson(j);
+    auto parsedJournal = ParseRecoveryJournalJson(journalJson);
+    EXPECT_TRUE(parsedJournal.Ok());
+    EXPECT_EQ(parsedJournal.value.sessionId, std::string("sess-a"));
+    EXPECT_EQ(parsedJournal.value.state, RecoveryJournalState::Recording);
+    EXPECT_EQ(parsedJournal.value.projectMode, true);
+    EXPECT_EQ(parsedJournal.value.outputPath, j.outputPath);
+    EXPECT_EQ(parsedJournal.value.framesEncoded, static_cast<uint64_t>(118));
+    EXPECT_EQ(parsedJournal.value.frameIntervals.p99Ms, 18.0);
+    EXPECT_TRUE(IsUnfinishedRecoveryJournal(parsedJournal.value));
+    RecoveryJournal finalized = j;
+    finalized.state = RecoveryJournalState::Finalized;
+    EXPECT_FALSE(IsUnfinishedRecoveryJournal(finalized));
+    RecoveryJournal recovering = j;
+    recovering.state = RecoveryJournalState::Recovering;
+    EXPECT_TRUE(IsUnfinishedRecoveryJournal(recovering));
+    RecoveryJournalState parsedState{};
+    EXPECT_TRUE(ParseRecoveryJournalState("recovered", parsedState));
+    EXPECT_EQ(parsedState, RecoveryJournalState::Recovered);
+    EXPECT_FALSE(ParseRecoveryJournalState("bogus", parsedState));
+    EXPECT_EQ(std::string(ToString(RecoveryJournalState::Failed)), std::string("failed"));
+
+    const std::filesystem::path recoveryDir = root / L"recovery";
+    EXPECT_TRUE(WriteRecoveryJournal(PathToUtf8(recoveryDir), j).Ok());
+    auto readBack = ReadRecoveryJournal(MakeRecoveryJournalPath(PathToUtf8(recoveryDir), "sess-a"));
+    EXPECT_TRUE(readBack.Ok());
+    EXPECT_EQ(readBack.value.sessionId, std::string("sess-a"));
+    auto scanned = ScanUnfinishedSessions(PathToUtf8(recoveryDir));
+    EXPECT_TRUE(scanned.Ok());
+    EXPECT_EQ(scanned.value.size(), static_cast<size_t>(1));
+    RecoveryJournal done = j;
+    done.state = RecoveryJournalState::Recovered;
+    EXPECT_TRUE(WriteRecoveryJournal(PathToUtf8(recoveryDir), done).Ok());
+    auto scannedAfter = ScanUnfinishedSessions(PathToUtf8(recoveryDir));
+    EXPECT_TRUE(scannedAfter.Ok());
+    EXPECT_EQ(scannedAfter.value.size(), static_cast<size_t>(0));
+    EXPECT_TRUE(RemoveRecoveryJournal(PathToUtf8(recoveryDir), "sess-a").Ok());
+    EXPECT_TRUE(!std::filesystem::exists(
+        PathFromUtf8(MakeRecoveryJournalPath(PathToUtf8(recoveryDir), "sess-a")), ec));
+
+    // Project recovery: truncate fragmented screen track, mark recovered, move package.
+    const std::filesystem::path projStaging = root / L"Proj.mortalsc.partial";
+    EXPECT_TRUE(CreateProjectLayout(PathToUtf8(projStaging)).Ok());
+    WriteBinaryFile(projStaging / L"tracks" / L"screen.mp4", MakeSampleFmp4Bytes(2, 9));
+    ProjectManifest pm;
+    pm.projectId = "sess-proj";
+    pm.name = "Proj";
+    pm.width = 1920;
+    pm.height = 1080;
+    pm.fps = 60;
+    pm.videoCodec = "h264";
+    ProjectTrack pt;
+    pt.id = "screen";
+    pt.type = ProjectTrackType::Screen;
+    pt.path = "tracks/screen.mp4";
+    pt.codec = "h264";
+    pt.width = 1920;
+    pt.height = 1080;
+    pt.fps = 60.0;
+    pm.tracks.push_back(pt);
+    EXPECT_TRUE(SaveProjectManifest(PathToUtf8(projStaging), pm, true).Ok());
+    RecoveryJournal pj = j;
+    pj.sessionId = "sess-proj";
+    pj.outputPath = PathToUtf8(root / L"Proj.mortalsc");
+    pj.stagingPath = PathToUtf8(projStaging);
+    pj.activeDuration100ns = 12'000'000; // 1.2s
+    EXPECT_TRUE(WriteRecoveryJournal(PathToUtf8(recoveryDir), pj).Ok());
+    auto recScan = ScanUnfinishedSessions(PathToUtf8(recoveryDir));
+    EXPECT_TRUE(recScan.Ok());
+    EXPECT_EQ(recScan.value.size(), static_cast<size_t>(1));
+
+    RecoverSessionResult rr = RecoverUnfinishedSession(PathToUtf8(recoveryDir), pj);
+    EXPECT_TRUE(rr.success);
+    EXPECT_FALSE(rr.alreadyFinalized);
+    EXPECT_EQ(rr.completeFragments, 2u);
+    EXPECT_EQ(rr.truncatedBytes, static_cast<uint64_t>(9));
+    EXPECT_EQ(rr.keptBytes, static_cast<uint64_t>(MakeSampleFmp4Bytes(2, 0).size()));
+    EXPECT_EQ(rr.journal.state, RecoveryJournalState::Recovered);
+    EXPECT_TRUE(std::filesystem::exists(PathFromUtf8(rr.finalPath) / L"project.json", ec));
+    EXPECT_TRUE(!std::filesystem::exists(projStaging, ec));
+    auto recoveredManifest = OpenProjectPackage(rr.finalPath);
+    EXPECT_TRUE(recoveredManifest.Ok());
+    EXPECT_EQ(recoveredManifest.value.recovered, true);
+    EXPECT_TRUE(std::fabs(recoveredManifest.value.durationSec - 1.2) < 1e-6);
+    const auto screenFinalSize = std::filesystem::file_size(
+        PathFromUtf8(rr.finalPath) / L"tracks" / L"screen.mp4", ec);
+    EXPECT_EQ(screenFinalSize, static_cast<uintmax_t>(MakeSampleFmp4Bytes(2, 0).size()));
+    auto unfinishedAfter = ScanUnfinishedSessions(PathToUtf8(recoveryDir));
+    EXPECT_TRUE(unfinishedAfter.Ok());
+    EXPECT_EQ(unfinishedAfter.value.size(), static_cast<size_t>(0));
+
+    // Already finalized: staging gone but final exists -> idempotent success.
+    RecoverSessionResult again = RecoverUnfinishedSession(PathToUtf8(recoveryDir), pj);
+    EXPECT_TRUE(again.success);
+    EXPECT_TRUE(again.alreadyFinalized);
+    // Finalized-state journals are not recoverable.
+    RecoverSessionResult notUnfinished = RecoverUnfinishedSession(PathToUtf8(recoveryDir), done);
+    EXPECT_FALSE(notUnfinished.success);
+    EXPECT_EQ(notUnfinished.error.code, ErrorCode::InvalidState);
+
+    // Minimal/legacy single MP4 recovery.
+    const std::filesystem::path mp4Staging = root / L"Clip.mp4.partial";
+    WriteBinaryFile(mp4Staging, MakeSampleFmp4Bytes(2, 8));
+    RecoveryJournal mj = j;
+    mj.sessionId = "sess-mp4";
+    mj.projectMode = false;
+    mj.minimalMode = true;
+    mj.outputPath = PathToUtf8(root / L"Clip.mp4");
+    mj.stagingPath = PathToUtf8(mp4Staging);
+    RecoverSessionResult mr = RecoverUnfinishedSession(PathToUtf8(recoveryDir), mj);
+    EXPECT_TRUE(mr.success);
+    EXPECT_EQ(mr.completeFragments, 2u);
+    EXPECT_EQ(mr.truncatedBytes, static_cast<uint64_t>(8));
+    EXPECT_EQ(mr.finalPath, mj.outputPath);
+    EXPECT_TRUE(std::filesystem::exists(PathFromUtf8(mj.outputPath), ec));
+    EXPECT_EQ(std::filesystem::file_size(PathFromUtf8(mj.outputPath), ec),
+              static_cast<uintmax_t>(MakeSampleFmp4Bytes(2, 0).size()));
+
+    // Missing staging and missing final -> failure.
+    RecoveryJournal missingJ = mj;
+    missingJ.sessionId = "sess-missing";
+    missingJ.outputPath = PathToUtf8(root / L"Missing.mp4");
+    missingJ.stagingPath = PathToUtf8(root / L"Missing.mp4.partial");
+    RecoverSessionResult missRes = RecoverUnfinishedSession(PathToUtf8(recoveryDir), missingJ);
+    EXPECT_FALSE(missRes.success);
+
+    std::filesystem::remove_all(root, ec);
+}
+
+void TestV06InputEventsPrivacyAndCapture() {
+    InputModifiers mods;
+    EXPECT_EQ(FormatInputModifiers(mods), std::string(""));
+    mods.ctrl = true;
+    mods.alt = true;
+    mods.shift = true;
+    mods.win = true;
+    EXPECT_EQ(FormatInputModifiers(mods), std::string("Ctrl+Alt+Shift+Win"));
+
+    MouseEventRecord mouse;
+    mouse.tMs = 1234;
+    mouse.type = "down";
+    mouse.x = 640;
+    mouse.y = 360;
+    mouse.button = "left";
+    mouse.mods = "Ctrl";
+    mouse.cursorShapeId = 12;
+    mouse.visible = true;
+    const std::string mouseLine = FormatMouseEventJsonLine(mouse);
+    EXPECT_TRUE(mouseLine.find("\"t\":1234") != std::string::npos);
+    EXPECT_TRUE(mouseLine.find("\"type\":\"down\"") != std::string::npos);
+    EXPECT_TRUE(mouseLine.find("\"x\":640") != std::string::npos);
+    EXPECT_TRUE(mouseLine.find("\"y\":360") != std::string::npos);
+    EXPECT_TRUE(mouseLine.find("\"button\":\"left\"") != std::string::npos);
+    EXPECT_TRUE(mouseLine.find("\"mods\":\"Ctrl\"") != std::string::npos);
+    EXPECT_TRUE(mouseLine.find("\"cursor\":12") != std::string::npos);
+    EXPECT_TRUE(mouseLine.find("\"visible\":true") != std::string::npos);
+
+    KeyEventRecord key;
+    key.tMs = 2500;
+    key.kind = "combo";
+    key.mods = "Ctrl+Shift";
+    key.combo = "Ctrl+Shift+K";
+    const std::string keyLine = FormatKeyEventJsonLine(key);
+    EXPECT_TRUE(keyLine.find("\"t\":2500") != std::string::npos);
+    EXPECT_TRUE(keyLine.find("\"kind\":\"combo\"") != std::string::npos);
+    EXPECT_TRUE(keyLine.find("\"mods\":\"Ctrl+Shift\"") != std::string::npos);
+    EXPECT_TRUE(keyLine.find("\"combo\":\"Ctrl+Shift+K\"") != std::string::npos);
+    // Schema has no field capable of storing typed text / VK / window content.
+    EXPECT_TRUE(keyLine.find("text") == std::string::npos);
+    EXPECT_TRUE(keyLine.find("vk") == std::string::npos);
+    EXPECT_TRUE(keyLine.find("window") == std::string::npos);
+    // Only 4 fields: t, kind, mods, combo.
+    size_t colonCount = 0;
+    for (char ch : keyLine) {
+        if (ch == ':') ++colonCount;
+    }
+    EXPECT_EQ(colonCount, static_cast<size_t>(4));
+
+    EXPECT_EQ(CursorShapeIdForHandle(nullptr), 0);
+    EXPECT_EQ(CursorShapeIdForHandle(LoadCursorW(nullptr, IDC_ARROW)), 1);
+    EXPECT_EQ(CursorShapeIdForHandle(LoadCursorW(nullptr, IDC_IBEAM)), 2);
+    EXPECT_EQ(CursorShapeIdForHandle(LoadCursorW(nullptr, IDC_HAND)), 12);
+    EXPECT_TRUE(std::string(CursorShapeName(1)) == "arrow");
+    EXPECT_TRUE(std::string(CursorShapeName(0)).size() > 0);
+
+    // Password / secure desktop suppression is fail-closed.
+    EXPECT_FALSE(ShouldSuppressKeyCapture(false, false, false));
+    EXPECT_TRUE(ShouldSuppressKeyCapture(true, false, false));
+    EXPECT_TRUE(ShouldSuppressKeyCapture(false, true, false));
+    EXPECT_TRUE(ShouldSuppressKeyCapture(false, false, true));
+    EXPECT_TRUE(ShouldSuppressKeyCapture(true, true, true));
+    EXPECT_TRUE(IsPasswordControlStyle(ES_PASSWORD));
+    EXPECT_TRUE(IsPasswordControlStyle(WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL));
+    EXPECT_FALSE(IsPasswordControlStyle(0));
+    EXPECT_FALSE(IsPasswordControlStyle(WS_VISIBLE | ES_AUTOHSCROLL));
+    EXPECT_FALSE(IsSecureDesktopName("Default"));
+    EXPECT_FALSE(IsSecureDesktopName("default"));
+    EXPECT_TRUE(IsSecureDesktopName("Winlogon"));
+    EXPECT_TRUE(IsSecureDesktopName(""));
+    EXPECT_TRUE(IsSecureDesktopName("Screen-saver"));
+    EXPECT_TRUE(IsSecureDesktopName("UAC"));
+
+    // Combo tokens never include typed-text payload; keys remain canonical tokens.
+    EXPECT_EQ(VirtualKeyComboToken('A'), std::string("A"));
+    EXPECT_EQ(VirtualKeyComboToken('9'), std::string("9"));
+    EXPECT_EQ(VirtualKeyComboToken(VK_F5), std::string("F5"));
+    EXPECT_EQ(VirtualKeyComboToken(VK_RETURN), std::string("Enter"));
+    EXPECT_EQ(VirtualKeyComboToken(VK_ESCAPE), std::string("Esc"));
+    EXPECT_EQ(VirtualKeyComboToken(VK_SPACE), std::string("Space"));
+    EXPECT_TRUE(VirtualKeyComboToken(0xDEAD).empty());
+
+    // Default-off key capture: starting capture with keys disabled creates no keys.jsonl.
+    const std::filesystem::path tempRoot = std::filesystem::temp_directory_path() / L"mortalsc_v06_events_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    RecordingTimeline tl;
+    tl.Start(NowQpc100ns(), 0);
+    EventCaptureConfig cfg;
+    cfg.eventsDirUtf8 = PathToUtf8(tempRoot / L"events");
+    cfg.timeline = &tl;
+    cfg.captureMouse = false;
+    cfg.captureKeys = false;
+    InputEventCapture cap;
+    ErrorInfo startErr = cap.Start(cfg);
+    EXPECT_TRUE(startErr.Ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    cap.Stop();
+    EventCaptureStats stats = cap.GetStats();
+    EXPECT_FALSE(stats.keyCaptureEnabled);
+    EXPECT_FALSE(stats.mouseCaptureEnabled);
+    EXPECT_EQ(stats.keyEventsWritten, static_cast<uint64_t>(0));
+    EXPECT_FALSE(std::filesystem::exists(tempRoot / L"events" / L"keys.jsonl", ec));
+    EXPECT_FALSE(std::filesystem::exists(tempRoot / L"events" / L"mouse.jsonl", ec));
+    // Missing events dir is rejected.
+    EventCaptureConfig badCfg;
+    badCfg.eventsDirUtf8 = "";
+    InputEventCapture badCap;
+    EXPECT_FALSE(badCap.Start(badCfg).Ok());
+    std::filesystem::remove_all(tempRoot, ec);
+}
+
+void TestV06WavWriter() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / L"mortalsc_v06_wav_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path wavPath = root / L"tracks" / L"system_audio.wav";
+    WavWriter writer;
+    EXPECT_TRUE(writer.Open(PathToUtf8(wavPath)).Ok());
+    EXPECT_TRUE(writer.IsOpen());
+    std::vector<int16_t> pcm(480 * 2);
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        pcm[i] = static_cast<int16_t>((i % 2 == 0) ? 1234 : -5678);
+    }
+    EXPECT_TRUE(writer.WritePcm16(pcm.data(), 480).Ok());
+    EXPECT_EQ(writer.FramesWritten(), static_cast<uint64_t>(480));
+    EXPECT_TRUE(writer.Finalize().Ok());
+    EXPECT_FALSE(writer.IsOpen());
+    EXPECT_TRUE(!writer.WritePcm16(pcm.data(), 480).Ok());
+    const uint64_t expectedSize = 44 + 480ULL * 2ULL * 2ULL;
+    EXPECT_EQ(static_cast<uint64_t>(std::filesystem::file_size(wavPath, ec)), expectedSize);
+    EXPECT_EQ(writer.FileSizeBytes(), expectedSize);
+
+    std::ifstream ifs(wavPath, std::ios::binary);
+    char header[44]{};
+    ifs.read(header, 44);
+    EXPECT_TRUE(std::memcmp(header, "RIFF", 4) == 0);
+    EXPECT_TRUE(std::memcmp(header + 8, "WAVE", 4) == 0);
+    EXPECT_TRUE(std::memcmp(header + 36, "data", 4) == 0);
+    const uint32_t dataBytes =
+        static_cast<uint32_t>(static_cast<uint8_t>(header[40])) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(header[41])) << 8) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(header[42])) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(header[43])) << 24);
+    EXPECT_EQ(dataBytes, static_cast<uint32_t>(480U * 4U));
+    int16_t sample = 0;
+    ifs.read(reinterpret_cast<char*>(&sample), sizeof(sample));
+    EXPECT_EQ(sample, static_cast<int16_t>(1234));
+
+    // Invalid parameters and overflow guard.
+    WavWriter bad;
+    EXPECT_FALSE(bad.Open(PathToUtf8(root / L"x.wav"), 48000, 2, 8).Ok());
+    EXPECT_FALSE(bad.Open("", 48000, 2, 16).Ok());
+    std::filesystem::remove_all(root, ec);
+}
+
+void TestV06LibraryProjectCardsAndManagement() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / L"mortalsc_v06_library_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    // Build a valid .mortalsc project fixture.
+    const std::filesystem::path projDir = root / L"DemoProject.mortalsc";
+    EXPECT_TRUE(CreateProjectLayout(PathToUtf8(projDir)).Ok());
+    WriteBinaryFile(projDir / L"tracks" / L"screen.mp4", MakeSampleFmp4Bytes(1));
+    WriteBinaryFile(projDir / L"tracks" / L"system_audio.wav", std::vector<uint8_t>(44, 0));
+    ProjectManifest pm;
+    pm.projectId = "pid-demo";
+    pm.name = "DemoProject";
+    pm.durationSec = 8.0;
+    pm.width = 1920;
+    pm.height = 1080;
+    pm.fps = 60;
+    pm.videoCodec = "h264";
+    pm.recovered = true;
+    pm.keyHintsEnabled = true;
+    ProjectTrack screen;
+    screen.id = "screen";
+    screen.type = ProjectTrackType::Screen;
+    screen.path = "tracks/screen.mp4";
+    screen.codec = "h264";
+    screen.width = 1920;
+    screen.height = 1080;
+    screen.fps = 60.0;
+    screen.cursorMode = "none";
+    pm.tracks.push_back(screen);
+    ProjectTrack sys;
+    sys.id = "system_audio";
+    sys.type = ProjectTrackType::SystemAudio;
+    sys.path = "tracks/system_audio.wav";
+    sys.codec = "pcm_s16le";
+    sys.sampleRate = 48000;
+    sys.channels = 2;
+    pm.tracks.push_back(sys);
+    pm.markers.push_back(ProjectMarker{1000, "m1"});
+    EXPECT_TRUE(SaveProjectManifest(PathToUtf8(projDir), pm, true).Ok());
+
+    // Newer-schema project must be recognized as read-only protected.
+    const std::filesystem::path futureDir = root / L"FutureProject.mortalsc";
+    std::filesystem::create_directories(futureDir, ec);
+    EXPECT_TRUE(WriteLocalTextFileUtf8(
+        PathToUtf8(futureDir / L"project.json"),
+        "{\"schemaVersion\": 99, \"name\": \"Future\"}").Ok());
+    // Plain MP4 entry stays supported in the same library.
+    WriteBinaryFile(root / L"clip.mp4", MakeSampleFmp4Bytes(1));
+
+    RecordingLibraryScanOptions opts;
+    opts.probeMedia = false;
+    auto scanRes = ScanRecordingLibrary(PathToUtf8(root), opts);
+    EXPECT_TRUE(scanRes.Ok());
+    EXPECT_EQ(scanRes.value.entries.size(), static_cast<size_t>(3));
+    uint64_t totalSize = 0;
+    const RecordingLibraryEntry* demoEntry = nullptr;
+    const RecordingLibraryEntry* futureEntry = nullptr;
+    bool sawMp4 = false;
+    for (const auto& e : scanRes.value.entries) {
+        totalSize += e.fileSizeBytes;
+        if (e.fileName == "DemoProject.mortalsc") demoEntry = &e;
+        if (e.fileName == "FutureProject.mortalsc") futureEntry = &e;
+        if (e.fileName == "clip.mp4") {
+            sawMp4 = true;
+            EXPECT_FALSE(e.isProject);
+        }
+    }
+    EXPECT_EQ(scanRes.value.totalSizeBytes, totalSize);
+    EXPECT_TRUE(demoEntry != nullptr);
+    EXPECT_TRUE(futureEntry != nullptr);
+    EXPECT_TRUE(sawMp4);
+    if (demoEntry) {
+        EXPECT_TRUE(demoEntry->isProject);
+        EXPECT_TRUE(demoEntry->mediaInfoValid);
+        EXPECT_EQ(demoEntry->projectPath, PathToUtf8(projDir));
+        EXPECT_EQ(demoEntry->trackCount, 2u);
+        EXPECT_EQ(demoEntry->recovered, true);
+        EXPECT_EQ(demoEntry->keyHintsEnabled, true);
+        EXPECT_EQ(demoEntry->markerCount, static_cast<size_t>(1));
+        EXPECT_TRUE(demoEntry->hasAudio);
+        EXPECT_EQ(demoEntry->videoWidth, 1920u);
+        EXPECT_EQ(demoEntry->videoHeight, 1080u);
+        EXPECT_EQ(demoEntry->fps, 60.0);
+        EXPECT_TRUE(demoEntry->fileSizeBytes > 0);
+        const std::string spec = FormatLibraryVideoSpec(*demoEntry);
+        EXPECT_TRUE(spec.find("工程") != std::string::npos);
+        EXPECT_TRUE(spec.find("2 轨") != std::string::npos);
+        EXPECT_TRUE(spec.find("1920×1080") != std::string::npos);
+        EXPECT_TRUE(spec.find("60 FPS") != std::string::npos);
+    }
+    if (futureEntry) {
+        EXPECT_TRUE(futureEntry->isProject);
+        EXPECT_TRUE(futureEntry->newerSchema);
+        EXPECT_FALSE(futureEntry->mediaInfoValid);
+        const std::string spec = FormatLibraryVideoSpec(*futureEntry);
+        EXPECT_TRUE(spec.find("只读保护") != std::string::npos);
+    }
+
+    // Rename project (updates directory + manifest name) and MP4 (with sidecar).
+    auto renameRes = RenameRecordingLibraryEntry(PathToUtf8(projDir), "RenamedProj");
+    EXPECT_TRUE(renameRes.Ok());
+    const std::string renamedPath = renameRes.Ok() ? renameRes.value : std::string();
+    EXPECT_TRUE(renamedPath.size() >= 9 && renamedPath.substr(renamedPath.size() - 9) == ".mortalsc");
+    EXPECT_TRUE(std::filesystem::exists(PathFromUtf8(renamedPath) / L"project.json", ec));
+    auto renamedManifest = ReadProjectManifest(renamedPath);
+    EXPECT_TRUE(renamedManifest.Ok());
+    EXPECT_EQ(renamedManifest.value.name, std::string("RenamedProj"));
+    // Conflict with existing project name refused.
+    auto conflict = RenameRecordingLibraryEntry(renamedPath, "FutureProject");
+    EXPECT_FALSE(conflict.Ok());
+    // Invalid name characters refused.
+    auto badName = RenameRecordingLibraryEntry(renamedPath, "bad/name");
+    EXPECT_FALSE(badName.Ok());
+
+    // Collect delete targets returns the directory itself only for projects.
+    auto projTargets = CollectRecordingDeleteTargets(renamedPath);
+    EXPECT_EQ(projTargets.size(), static_cast<size_t>(1));
+    EXPECT_EQ(projTargets[0], renamedPath);
+
+    // Staged delete + 5s undo window for project package.
+    const int64_t baseMs = NowUnixMillis();
+    StagedLibraryDelete staged;
+    EXPECT_TRUE(StageLibraryDeleteForUndo(renamedPath, baseMs, staged).Ok());
+    EXPECT_TRUE(staged.active);
+    EXPECT_TRUE(staged.isProject);
+    EXPECT_FALSE(std::filesystem::exists(PathFromUtf8(renamedPath), ec));
+    EXPECT_TRUE(std::filesystem::exists(PathFromUtf8(staged.stagedPath) / L"project.json", ec));
+    EXPECT_TRUE(CanUndoStagedDelete(staged, baseMs));
+    EXPECT_TRUE(CanUndoStagedDelete(staged, baseMs + 2500));
+    EXPECT_TRUE(CanUndoStagedDelete(staged, baseMs + kLibraryUndoDeleteWindowMs));
+    EXPECT_FALSE(CanUndoStagedDelete(staged, baseMs + kLibraryUndoDeleteWindowMs + 1));
+    EXPECT_TRUE(UndoStagedDelete(staged).Ok());
+    EXPECT_TRUE(std::filesystem::exists(PathFromUtf8(renamedPath) / L"project.json", ec));
+    EXPECT_FALSE(staged.active);
+    // Undo again fails cleanly.
+    EXPECT_FALSE(UndoStagedDelete(staged).Ok());
+
+    // Stage again and expire -> staged data removed permanently.
+    StagedLibraryDelete staged2;
+    EXPECT_TRUE(StageLibraryDeleteForUndo(renamedPath, baseMs, staged2).Ok());
+    EXPECT_TRUE(ExpireStagedDelete(staged2).Ok());
+    EXPECT_FALSE(std::filesystem::exists(PathFromUtf8(renamedPath), ec));
+    EXPECT_FALSE(std::filesystem::exists(PathFromUtf8(staged2.stagedPath), ec));
+    EXPECT_TRUE(ExpireStagedDelete(staged2).Ok()); // idempotent success
+
+    // MP4 staged delete moves both file and sidecar, undo restores both.
+    const std::filesystem::path mp4 = root / L"clip.mp4";
+    EXPECT_TRUE(WriteLocalTextFileUtf8(PathToUtf8(root / L"clip.markers.json"), "{}").Ok());
+    StagedLibraryDelete mp4Staged;
+    EXPECT_TRUE(StageLibraryDeleteForUndo(PathToUtf8(mp4), baseMs, mp4Staged).Ok());
+    EXPECT_TRUE(mp4Staged.active);
+    EXPECT_FALSE(mp4Staged.isProject);
+    EXPECT_FALSE(std::filesystem::exists(mp4, ec));
+    EXPECT_FALSE(std::filesystem::exists(root / L"clip.markers.json", ec));
+    EXPECT_TRUE(UndoStagedDelete(mp4Staged).Ok());
+    EXPECT_TRUE(std::filesystem::exists(mp4, ec));
+    EXPECT_TRUE(std::filesystem::exists(root / L"clip.markers.json", ec));
+
+    // One-click direct export to standard MP4 for a video-only project copies the screen track.
+    const std::filesystem::path exportProj = root / L"ExportMe.mortalsc";
+    EXPECT_TRUE(CreateProjectLayout(PathToUtf8(exportProj)).Ok());
+    const std::vector<uint8_t> screenBytes = MakeSampleFmp4Bytes(2);
+    WriteBinaryFile(exportProj / L"tracks" / L"screen.mp4", screenBytes);
+    ProjectManifest ex;
+    ex.projectId = "pid-export";
+    ex.name = "ExportMe";
+    ex.width = 1280;
+    ex.height = 720;
+    ex.fps = 30;
+    ex.videoCodec = "h264";
+    ProjectTrack exScreen;
+    exScreen.id = "screen";
+    exScreen.type = ProjectTrackType::Screen;
+    exScreen.path = "tracks/screen.mp4";
+    exScreen.codec = "h264";
+    exScreen.width = 1280;
+    exScreen.height = 720;
+    exScreen.fps = 30.0;
+    exScreen.cursorMode = "none";
+    ex.tracks.push_back(exScreen);
+    EXPECT_TRUE(SaveProjectManifest(PathToUtf8(exportProj), ex, true).Ok());
+    const std::filesystem::path exportOut = root / L"direct_export.mp4";
+    ProjectExportResult exp = ExportProjectToMp4(PathToUtf8(exportProj), PathToUtf8(exportOut));
+    EXPECT_TRUE(exp.success);
+    EXPECT_TRUE(exp.videoCopiedOnly);
+    EXPECT_EQ(exp.outputPath, PathToUtf8(exportOut));
+    EXPECT_TRUE(std::filesystem::exists(exportOut, ec));
+    EXPECT_EQ(static_cast<uint64_t>(std::filesystem::file_size(exportOut, ec)),
+              static_cast<uint64_t>(screenBytes.size()));
+    const std::vector<uint8_t> expBytes = [&]() {
+        std::ifstream ifs2(exportOut, std::ios::binary);
+        return std::vector<uint8_t>(std::istreambuf_iterator<char>(ifs2), {});
+    }();
+    EXPECT_TRUE(expBytes == screenBytes);
+    // Export of missing project fails cleanly.
+    ProjectExportResult badExp = ExportProjectToMp4(PathToUtf8(root / L"Nope.mortalsc"), PathToUtf8(root / L"x.mp4"));
+    EXPECT_FALSE(badExp.success);
+
+    std::filesystem::remove_all(root, ec);
+}
+
+void TestV06ConfigCompatibilityAndIsolation() {
+    // RecordingConfig legacy default remains single-MP4 for CLI compatibility.
+    RecordingConfig rc;
+    EXPECT_FALSE(rc.projectMode);
+    EXPECT_FALSE(rc.minimalMode);
+    EXPECT_FALSE(rc.recordKeysAndHints);
+    EXPECT_TRUE(rc.recordMouseEvents);
+    EXPECT_FALSE(IsProjectRecordingMode(rc));
+    rc.projectMode = true;
+    EXPECT_TRUE(IsProjectRecordingMode(rc));
+    rc.minimalMode = true;
+    EXPECT_FALSE(IsProjectRecordingMode(rc)); // minimal overrides project
+    rc.projectMode = false;
+    rc.minimalMode = false;
+    EXPECT_FALSE(IsProjectRecordingMode(rc));
+
+    // AppConfig desktop defaults: project mode ON, minimal OFF, key hints OFF (privacy).
+    const AppConfig defaults = MakeDefaultAppConfig();
+    EXPECT_TRUE(defaults.projectMode);
+    EXPECT_FALSE(defaults.minimalMode);
+    EXPECT_FALSE(defaults.recordKeysAndHints);
+
+    const std::string defaultJson = SerializeAppConfigToJson(defaults);
+    EXPECT_TRUE(defaultJson.find("\"projectMode\": true") != std::string::npos);
+    EXPECT_TRUE(defaultJson.find("\"minimalMode\": false") != std::string::npos);
+    EXPECT_TRUE(defaultJson.find("\"recordKeysAndHints\": false") != std::string::npos);
+    // Legacy v0.5 config JSON without v0.6 keys migrates to project default, keys off.
+    const std::string legacyJson =
+        "{\"version\": 1, \"fps\": 30, \"quality\": \"high\", \"enableSystemAudio\": true}";
+    const AppConfig migrated = ParseAppConfigFromJson(legacyJson, MakeDefaultAppConfig());
+    EXPECT_TRUE(migrated.projectMode);
+    EXPECT_FALSE(migrated.minimalMode);
+    EXPECT_FALSE(migrated.recordKeysAndHints);
+
+    AppConfig custom = MakeDefaultAppConfig();
+    custom.projectMode = false;
+    custom.minimalMode = true;
+    custom.recordKeysAndHints = true;
+    const std::string customJson = SerializeAppConfigToJson(custom);
+    EXPECT_TRUE(customJson.find("\"projectMode\": false") != std::string::npos);
+    EXPECT_TRUE(customJson.find("\"minimalMode\": true") != std::string::npos);
+    EXPECT_TRUE(customJson.find("\"recordKeysAndHints\": true") != std::string::npos);
+    const AppConfig parsed = ParseAppConfigFromJson(customJson, MakeDefaultAppConfig());
+    EXPECT_FALSE(parsed.projectMode);
+    EXPECT_TRUE(parsed.minimalMode);
+    EXPECT_TRUE(parsed.recordKeysAndHints);
+    // minimalMode forces projectMode false after parse.
+    const AppConfig minimalForced = ParseAppConfigFromJson(
+        "{\"projectMode\": true, \"minimalMode\": true}", MakeDefaultAppConfig());
+    EXPECT_FALSE(minimalForced.projectMode);
+    EXPECT_TRUE(minimalForced.minimalMode);
+
+    // Profile root isolation via MORTALSC_PROFILE_ROOT (must not touch real profile).
+    const std::wstring oldEnv = []() {
+        wchar_t buf[1024]{};
+        const DWORD n = GetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", buf, 1024);
+        return n > 0 && n < 1024 ? std::wstring(buf, n) : std::wstring();
+    }();
+    const std::filesystem::path tempProfile =
+        std::filesystem::temp_directory_path() / L"mortalsc_v06_profile_root_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempProfile, ec);
+    SetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", tempProfile.wstring().c_str());
+    const std::string profileDir = GetUserProfileDirUtf8();
+    const std::string recoveryDir = GetRecoveryDirUtf8();
+    EXPECT_TRUE(profileDir.find("mortalsc_v06_profile_root_test") != std::string::npos);
+    EXPECT_TRUE(recoveryDir.find("mortalsc_v06_profile_root_test") != std::string::npos);
+    EXPECT_TRUE(recoveryDir.find("recovery") != std::string::npos);
+    if (oldEnv.empty()) {
+        SetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", nullptr);
+    } else {
+        SetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", oldEnv.c_str());
+    }
+    std::filesystem::remove_all(tempProfile, ec);
+}
 } // namespace
 
 int main() {
@@ -2994,6 +3943,13 @@ int main() {
     TestAudioMixerProcessLoopbackFallbackIntegration();
     TestAppConfigV05FieldsRoundtripAndClamps();
     TestLocalMemoFilesAndLocalOnlyPaths();
+    TestV06ProjectManifestSchemaGuardAndPackage();
+    TestV06TrackClockOffsetAndDriftMath();
+    TestV06RecoveryJournalAndFmp4Scan();
+    TestV06InputEventsPrivacyAndCapture();
+    TestV06WavWriter();
+    TestV06LibraryProjectCardsAndManagement();
+    TestV06ConfigCompatibilityAndIsolation();
 
     std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
     return (g_failed == 0) ? 0 : 1;

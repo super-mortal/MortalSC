@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(MortalSC VERSION 0.5.0 LANGUAGES CXX)
+project(MortalSC VERSION 0.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,6 +33,12 @@ add_library(mortal_core STATIC
     src/core/src/mp4_verifier.cpp
     src/core/src/clip_exporter.cpp
     src/core/src/recording_library.cpp
+    src/core/src/json_lite.cpp
+    src/core/src/project.cpp
+    src/core/src/project_export.cpp
+    src/core/src/recording_events.cpp
+    src/core/src/wav_writer.cpp
+    src/core/src/recovery.cpp
     src/core/src/file_uri.cpp
 )
 
@@ -80,6 +86,7 @@ target_link_libraries(mortal_core
         shell32
         propsys
         strmiids
+        uiautomationcore
 )
 
 # ---------------------------------------------------------------------------

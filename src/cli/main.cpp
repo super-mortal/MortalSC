@@ -1,10 +1,13 @@
+#include "mortalsc/app_paths.h"
 #include "mortalsc/camera_capture.h"
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
 #include "mortalsc/config.h"
 #include "mortalsc/device_enumerator.h"
 #include "mortalsc/mp4_verifier.h"
+#include "mortalsc/project.h"
 #include "mortalsc/recorder.h"
+#include "mortalsc/recovery.h"
 #include "mortalsc/space_estimate.h"
 #include "mortalsc/types.h"
 
@@ -53,8 +56,17 @@ void PrintUsage() {
         << "  mortalsc-cli --verify <path.mp4>\n"
         << "  mortalsc-cli --extract-frame <path.mp4> <out.png> [--at-sec <sec>]\n"
         << "  mortalsc-cli --clip-probe <input.mp4>\n"
-        << "  mortalsc-cli --clip <input.mp4> <output.mp4> --start <sec> --end <sec>\n\n"
+        << "  mortalsc-cli --clip <input.mp4> <output.mp4> --start <sec> --end <sec>\n"
+        << "  mortalsc-cli --export-project <project.mortalsc> <output.mp4>\n"
+        << "  mortalsc-cli --project-info <project.mortalsc>\n"
+        << "  mortalsc-cli --recover-list [--recovery-dir <dir>]\n"
+        << "  mortalsc-cli --recover-session <sessionId> [--recovery-dir <dir>]\n"
+        << "  mortalsc-cli --recover-all [--recovery-dir <dir>]\n\n"
         << "Recording Options:\n"
+        << "  --project                       Record a v0.6 .mortalsc multi-track project package\n"
+        << "  --minimal-mode                  Record only a single MP4 (overrides --project)\n"
+        << "  --record-keys [0|1]             Default OFF; record modifier shortcuts only (no typed text)\n"
+        << "  --record-mouse [0|1]            Project mouse track (default 1)\n"
         << "  --mode <screen|window|region|camera> Capture source mode (default: screen)\n"
         << "  --display <idx|name>            Target display index or device name\n"
         << "  --window-title <substr>         Target window title substring (UTF-8)\n"
@@ -379,6 +391,13 @@ int wmain(int argc, wchar_t* argv[]) {
     std::string clipProbePath;
     std::string clipInputPath;
     std::string clipOutputPath;
+    std::string exportProjectPath;
+    std::string exportMp4Path;
+    std::string projectInfoPath;
+    std::string recoveryDirOverride;
+    std::string recoverSessionId;
+    bool recoverList = false;
+    bool recoverAll = false;
     double clipStartSec = 0.0;
     double clipEndSec = 0.0;
     bool hasClipStart = false;
@@ -428,6 +447,41 @@ int wmain(int argc, wchar_t* argv[]) {
             if (!needVal(clipProbePath)) return 1;
         } else if (a == "--clip") {
             if (!needVal(clipInputPath) || !needVal(clipOutputPath)) return 1;
+        } else if (a == "--export-project") {
+            if (!needVal(exportProjectPath) || !needVal(exportMp4Path)) return 1;
+        } else if (a == "--project-info") {
+            if (!needVal(projectInfoPath)) return 1;
+        } else if (a == "--recover-list") {
+            recoverList = true;
+        } else if (a == "--recover-all") {
+            recoverAll = true;
+        } else if (a == "--recover-session") {
+            if (!needVal(recoverSessionId)) return 1;
+        } else if (a == "--recovery-dir") {
+            if (!needVal(recoveryDirOverride)) return 1;
+        } else if (a == "--project") {
+            cfg.projectMode = true;
+        } else if (a == "--minimal-mode") {
+            cfg.minimalMode = true;
+            cfg.projectMode = false;
+        } else if (a == "--record-keys") {
+            bool enabled = true;
+            if (i + 1 < args.size() && !args[i + 1].empty() && args[i + 1][0] != '-') {
+                if (!ParseBoolFlag(args[++i], enabled)) {
+                    std::cerr << "Invalid --record-keys flag (expected 0|1)\n";
+                    return 1;
+                }
+            }
+            cfg.recordKeysAndHints = enabled;
+        } else if (a == "--record-mouse") {
+            bool enabled = true;
+            if (i + 1 < args.size() && !args[i + 1].empty() && args[i + 1][0] != '-') {
+                if (!ParseBoolFlag(args[++i], enabled)) {
+                    std::cerr << "Invalid --record-mouse flag (expected 0|1)\n";
+                    return 1;
+                }
+            }
+            cfg.recordMouseEvents = enabled;
         } else if (a == "--start") {
             if (!needVal(val)) return 1;
             char* endp = nullptr;
@@ -663,6 +717,92 @@ int wmain(int argc, wchar_t* argv[]) {
     if (!clipInputPath.empty()) {
         return RunClipExportCommand(clipInputPath, clipOutputPath, clipStartSec, clipEndSec, hasClipStart, hasClipEnd);
     }
+    if (!exportProjectPath.empty()) {
+        ProjectExportResult exp = ExportProjectToMp4(exportProjectPath, exportMp4Path);
+        if (!exp.success) {
+            std::cerr << "Export project failed [" << ToString(exp.error.code) << "]: " << exp.error.message << "\n";
+            return 1;
+        }
+        std::cout << "EXPORT_MP4 success=1 path=" << exp.outputPath
+                  << " size=" << exp.fileSizeBytes
+                  << " copiedOnly=" << (exp.videoCopiedOnly ? 1 : 0) << "\n";
+        for (const auto& w : exp.warnings) {
+            std::cout << "EXPORT_WARNING " << w << "\n";
+        }
+        return 0;
+    }
+    if (!projectInfoPath.empty()) {
+        auto openRes = OpenProjectPackage(projectInfoPath);
+        if (!openRes.Ok()) {
+            std::cerr << "Project info failed [" << ToString(openRes.error.code) << "]: " << openRes.error.message << "\n";
+            return 1;
+        }
+        const ProjectManifest& m = openRes.value;
+        std::cout << "PROJECT_INFO schema=" << m.schemaVersion
+                  << " name=" << m.name
+                  << " width=" << m.width
+                  << " height=" << m.height
+                  << " fps=" << m.fps
+                  << " codec=" << m.videoCodec
+                  << " tracks=" << m.tracks.size()
+                  << " markers=" << m.markers.size()
+                  << " recovered=" << (m.recovered ? 1 : 0)
+                  << " keyHints=" << ((m.keyHintsEnabled || m.recordKeysAndHints) ? 1 : 0) << "\n";
+        for (const auto& t : m.tracks) {
+            std::cout << "PROJECT_TRACK id=" << t.id
+                      << " type=" << ToString(t.type)
+                      << " path=" << t.path
+                      << " codec=" << t.codec
+                      << " enabled=" << (t.enabled ? 1 : 0)
+                      << " cursorMode=" << t.cursorMode << "\n";
+        }
+        return 0;
+    }
+    if (recoverList || recoverAll || !recoverSessionId.empty()) {
+        const std::string recoveryDir = recoveryDirOverride.empty()
+            ? GetRecoveryDirUtf8()
+            : recoveryDirOverride;
+        auto scanRes = ScanUnfinishedSessions(recoveryDir);
+        if (!scanRes.Ok()) {
+            std::cerr << "Recovery scan failed [" << ToString(scanRes.error.code) << "]: " << scanRes.error.message << "\n";
+            return 1;
+        }
+        if (recoverList) {
+            std::cout << "RECOVERY_FOUND count=" << scanRes.value.size() << "\n";
+            for (const auto& j : scanRes.value) {
+                std::cout << "RECOVERY_SESSION id=" << j.sessionId
+                          << " project=" << (j.projectMode ? 1 : 0)
+                          << " state=" << ToString(j.state)
+                          << " output=" << j.outputPath << "\n";
+            }
+            return 0;
+        }
+        bool anyFailed = false;
+        bool foundRequested = recoverSessionId.empty();
+        for (const auto& j : scanRes.value) {
+            if (!recoverSessionId.empty() && j.sessionId != recoverSessionId) {
+                continue;
+            }
+            foundRequested = true;
+            RecoverSessionResult rr = RecoverUnfinishedSession(recoveryDir, j);
+            std::cout << "RECOVERY_RESULT id=" << j.sessionId
+                      << " success=" << (rr.success ? 1 : 0)
+                      << " final=" << rr.finalPath
+                      << " truncatedBytes=" << rr.truncatedBytes
+                      << " keptBytes=" << rr.keptBytes
+                      << " fragments=" << rr.completeFragments;
+            if (!rr.success) {
+                std::cout << " error=" << rr.error.message;
+                anyFailed = true;
+            }
+            std::cout << "\n";
+        }
+        if (!foundRequested) {
+            std::cerr << "Recovery session not found: " << recoverSessionId << "\n";
+            return 1;
+        }
+        return anyFailed ? 1 : 0;
+    }
     if (!extractMp4Path.empty()) {
         ErrorInfo err = ExtractMp4FrameToPng(extractMp4Path, extractPngPath, extractAtSec);
         if (!err.Ok()) {
@@ -703,7 +843,9 @@ int wmain(int argc, wchar_t* argv[]) {
 
     // Reject duplicate output paths instead of silently overwriting an existing clip.
     {
-        const std::string resolvedOut = ResolveOutputFilePath(cfg.outputPath, "");
+        const std::string resolvedOut = IsProjectRecordingMode(cfg)
+            ? ResolveProjectOutputPath(cfg.outputPath, "")
+            : ResolveOutputFilePath(cfg.outputPath, "");
         ErrorInfo pathErr = ValidateOutputPathAvailable(resolvedOut, false);
         if (!pathErr.Ok()) {
             std::cerr << "Invalid --output: " << pathErr.message << "\n";
@@ -832,6 +974,27 @@ int wmain(int argc, wchar_t* argv[]) {
     std::cout << "Output File:      " << res.outputPath << "\n";
     std::cout << "File Size:        " << res.fileSizeBytes << " bytes ("
               << (static_cast<double>(res.fileSizeBytes) / (1024.0 * 1024.0)) << " MB)\n";
+    std::cout << "Recording Mode:   project=" << (res.projectMode ? 1 : 0)
+              << " minimal=" << (res.minimalMode ? 1 : 0)
+              << " journal=" << res.recoveryJournalId << "\n";
+    if (res.projectMode) {
+        std::cout << "Project Path:     " << res.projectPath << "\n";
+        std::cout << "Screen Track:     " << res.screenTrackPath << "\n";
+        std::cout << "Mouse Events:     " << res.mouseEventsPath << "\n";
+        std::cout << "Key Events:       " << (res.keyEventsPath.empty() ? "(disabled)" : res.keyEventsPath) << "\n";
+    } else if (!res.primaryMp4Path.empty()) {
+        std::cout << "Primary MP4:      " << res.primaryMp4Path << "\n";
+    }
+    std::cout << "Frame Intervals:  samples=" << res.stats.frameIntervalSamples
+              << " P50=" << res.stats.frameIntervalP50Ms << "ms"
+              << " P90=" << res.stats.frameIntervalP90Ms << "ms"
+              << " P95=" << res.stats.frameIntervalP95Ms << "ms"
+              << " P99=" << res.stats.frameIntervalP99Ms << "ms"
+              << " max=" << res.stats.frameIntervalMaxMs << "ms\n";
+    std::cout << "Input Events:     mouse=" << res.stats.mouseEventsWritten
+              << " keys=" << res.stats.keyEventsWritten
+              << " suppressed=" << res.stats.keyEventsSuppressed
+              << " keyHints=" << (res.stats.keyHintsEnabled ? 1 : 0) << "\n";
     std::cout << "Active Duration:  " << res.stats.activeDurationSec << " s (Wall: " << res.stats.wallDurationSec << " s)\n";
     std::cout << "Video Frames:     arrived=" << res.stats.framesArrived
               << " encoded=" << res.stats.framesEncoded

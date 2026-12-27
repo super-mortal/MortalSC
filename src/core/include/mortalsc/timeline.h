@@ -48,4 +48,31 @@ private:
     int64_t lastVideoTs100ns_ = -1;
 };
 
+struct TrackClockModel {
+    // sourceTimeScale maps a track's native media duration to reference time:
+    // referenceDuration = sourceDuration * sourceTimeScale.
+    double sourceTimeScale = 1.0;
+    int64_t offset100ns = 0;
+
+    // Maps track-local media time (100ns) to reference timeline time (100ns).
+    int64_t MapTrackTime100ns(int64_t trackMediaTime100ns) const noexcept;
+    // Maps reference timeline time back into the track's native media time.
+    int64_t InverseMapTrackTime100ns(int64_t referenceTime100ns) const noexcept;
+    // Applies only the device offset (for tracks already in reference timebase).
+    int64_t ApplyOffset(int64_t referenceTime100ns) const noexcept { return referenceTime100ns + offset100ns; }
+};
+
+// Computes sourceTimeScale = referenceDuration / sourceDuration (1.0 when invalid).
+double ComputeSourceTimeScale(int64_t sourceDuration100ns, int64_t referenceDuration100ns) noexcept;
+
+// QPC calibration helpers for long recordings (>1h): compares the audio
+// endpoint clock elapsed time against the reference QPC elapsed time.
+double ComputeQpcCalibrationRatio(int64_t referenceQpcElapsed100ns, int64_t sourceElapsed100ns) noexcept;
+int64_t ApplyQpcCalibration(int64_t sourceElapsed100ns, double calibrationRatio) noexcept;
+// Device offset to align a track to the reference clock, accounting for drift.
+int64_t ComputeTrackDriftOffset100ns(
+    int64_t trackStartQpc100ns,
+    int64_t referenceStartQpc100ns,
+    double calibrationRatio) noexcept;
+
 } // namespace mortalsc

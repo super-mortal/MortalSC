@@ -25,6 +25,9 @@ std::string GetLogsDirUtf8();
 std::string GetMemoFilePathUtf8();      // <UserProfile>\.mortalsc\memo.txt
 std::string GetPrompterFilePathUtf8();  // <UserProfile>\.mortalsc\prompter.txt
 
+// Crash-recovery journal directory: <UserProfile>\.mortalscecovery
+std::string GetRecoveryDirUtf8();
+
 // Crash-recovery marker used by the desktop icon guard.
 std::string GetDesktopGuardMarkerPathUtf8(); // <UserProfile>\.mortalsc\desktop_guard.json
 

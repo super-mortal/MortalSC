@@ -16,7 +16,10 @@
 #include "mortalsc/hotkeys.h"
 #include "mortalsc/markers.h"
 #include "mortalsc/recorder.h"
+#include "mortalsc/recording_events.h"
 #include "mortalsc/recording_library.h"
+#include "mortalsc/recovery.h"
+#include "mortalsc/project.h"
 #include "mortalsc/space_estimate.h"
 #include "mortalsc/types.h"
 
@@ -131,6 +134,11 @@ namespace winrt::MortalSC::implementation
 
         // Settings
         void SettingsCursorToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsMinimalModeToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsRecordKeysToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void ExportProjectMp4Button_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OpenProjectFolderButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void LibraryUndoDeleteButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void SettingsMicCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
         void ThemeDarkBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void ThemeLightBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -238,7 +246,12 @@ namespace winrt::MortalSC::implementation
             std::wstring message;
             std::wstring primaryButtonText;
             std::wstring closeButtonText;
+            bool showTextInput{ false };
+            std::wstring initialInput;
+            std::wstring inputPlaceholder;
+            std::wstring inputResult;
             std::function<void()> onPrimary;
+            std::function<void(const std::wstring&)> onPrimaryInput;
             std::function<void()> onDismissed;
             std::function<void()> onFailed;
         };
@@ -261,6 +274,15 @@ namespace winrt::MortalSC::implementation
         void RebuildLibraryListUi();
         void OpenLibraryEntryInCompleteView(const mortalsc::RecordingLibraryEntry& entry);
         void ConfirmDeleteLibraryEntry(std::string mp4Path, std::string fileName);
+        void RenameLibraryEntry(const mortalsc::RecordingLibraryEntry& entry);
+        void FinalizeStagedLibraryDelete();
+        void UndoStagedLibraryDelete();
+
+        // v0.6 crash recovery / project helpers
+        std::string BuildUniqueProjectOutputPath(const std::string& dirUtf8) const;
+        void PopulateCompleteProjectView(const std::string& projectPath, CompleteSource source, bool recovered);
+        void PromptRecoverUnfinishedSessions();
+        void ExportCurrentProjectToMp4();
 
         // Recording lifecycle
         void BeginRecordingWorkflow();
@@ -304,6 +326,7 @@ namespace winrt::MortalSC::implementation
         void StartSmokeRecordMode(const std::wstring& cmdLine);
         void StartSmokeLibraryMode(const std::wstring& cmdLine);
         void StartSmokeOverlayMode(const std::wstring& cmdLine);
+        void StartSmokeV06Mode(const std::wstring& cmdLine);
         void CompleteSmokeLibraryVerification();
 
         static LRESULT CALLBACK WindowSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR subclassId, DWORD_PTR refData);
@@ -317,10 +340,12 @@ namespace winrt::MortalSC::implementation
         bool m_smokeRecordMode{ false };
         bool m_smokeLibraryMode{ false };
         bool m_smokeOverlayMode{ false };
+        bool m_smokeV06Mode{ false };
         bool m_smokeHotkeyExitCleanupLogged{ false };
         bool m_stoppingInProgress{ false };
         ActiveView m_activeView{ ActiveView::Studio };
         CompleteSource m_completeSource{ CompleteSource::Recording };
+        bool m_completeIsProject{ false };
 
         mortalsc::AppConfig m_config{};
         mortalsc::CaptureMode m_captureMode{ mortalsc::CaptureMode::Screen };
@@ -341,10 +366,12 @@ namespace winrt::MortalSC::implementation
         mortalsc::MarkerSession m_markers;
         std::string m_currentOutputPath;
         std::string m_lastCompletedMp4Path;
+        std::string m_lastCompletedProjectPath;
         std::string m_lastCompletedMarkersPath;
         std::string m_lastExportedMp4Path;
         std::string m_lastClipExportedMp4Path;
         std::thread m_stopRecordThread;
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_startupRecoveryTimer{ nullptr };
 
         // Recording library state
         std::string m_libraryOverrideDir;
@@ -366,8 +393,13 @@ namespace winrt::MortalSC::implementation
         bool m_dialogOpen{ false };
         uint64_t m_dialogSequence{ 0 };
         winrt::Microsoft::UI::Xaml::Controls::ContentDialog m_activeDialog{ nullptr };
+        winrt::Microsoft::UI::Xaml::Controls::TextBox m_dialogTextBox{ nullptr };
         std::deque<DialogRequest> m_dialogQueue;
         bool m_exitConfirmPending{ false };
+
+        // v0.6 library 5s undo-delete staging state
+        mortalsc::StagedLibraryDelete m_stagedLibraryDelete{};
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_libraryUndoTimer{ nullptr };
 
         // Lightweight clip trimming state
         double m_clipSourceDurationSec{ 0.0 };

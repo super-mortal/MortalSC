@@ -102,6 +102,11 @@ std::string GetPrompterFilePathUtf8() {
     return PathToUtf8(p);
 }
 
+std::string GetRecoveryDirUtf8() {
+    std::filesystem::path p = PathFromUtf8(GetConfigDirUtf8()) / L"recovery";
+    return PathToUtf8(p);
+}
+
 std::string GetDesktopGuardMarkerPathUtf8() {
     std::filesystem::path p = PathFromUtf8(GetConfigDirUtf8()) / L"desktop_guard.json";
     return PathToUtf8(p);

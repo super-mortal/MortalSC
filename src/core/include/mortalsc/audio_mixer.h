@@ -55,6 +55,16 @@ struct AudioMixerConfig {
     std::function<bool()> processLoopbackSupportedHook;
     // HRESULT is `long` on Windows; avoid pulling windows.h into this header.
     std::function<long(uint32_t)> processLoopbackActivateResultHook;
+    // Project mode optional pre-mix source tap: receives independent system
+    // (isLoopback=true) or microphone (isLoopback=false) PCM chunks aligned to
+    // the same drain timeline as the mixed output. Used for separate .wav tracks.
+    // Note: gains are applied so system+mic approximate the mixed output.
+    std::function<void(
+        bool isLoopback,
+        const int16_t* pcmStereo,
+        uint32_t frameCount,
+        int64_t timestamp100ns,
+        int64_t duration100ns)> sourceTapCallback;
 };
 
 struct AudioMixerStats {
@@ -125,7 +135,8 @@ private:
         int64_t packetQpc100ns,
         float gain,
         int64_t& expectedFrame,
-        bool& hasExpected);
+        bool& hasExpected,
+        bool isLoopback);
 
     const RecordingTimeline* timeline_ = nullptr;
     AudioMixerConfig config_{};
@@ -136,6 +147,8 @@ private:
 
     mutable std::mutex mixMutex_;
     std::vector<float> accumRing_;
+    std::vector<float> systemTapRing_;
+    std::vector<float> micTapRing_;
     int64_t nextDrainFrame_ = 0;
 
     mutable std::mutex statsMutex_;
