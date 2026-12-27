@@ -423,6 +423,8 @@ namespace winrt::MortalSC::implementation
             std::atomic<int> lastPercent{ -1 };
             uint64_t generation{ 0 };
             std::string outputPath;
+            std::string tempFileTag;
+            std::string tempPath;
             bool existedBefore{ false };
             std::weak_ptr<ProjectExportUiToken> uiToken;
         };

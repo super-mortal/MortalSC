@@ -4,6 +4,7 @@
 #include "MainWindow.g.cpp"
 #endif
 
+#include "App.xaml.h"
 #include "AppIcon.h"
 #include "mortalsc/app_paths.h"
 #include "mortalsc/camera_capture.h"
@@ -549,7 +550,7 @@ namespace winrt::MortalSC::implementation
         {
             appWin.Closing([this](auto&&, winrt::Microsoft::UI::Windowing::AppWindowClosingEventArgs const& args)
             {
-                if (!m_allowTrueClose && !m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode)
+                if (!m_allowTrueClose && !m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode)
                 {
                     args.Cancel(true);
                     HideMainWindowToTray();
@@ -4776,6 +4777,10 @@ namespace winrt::MortalSC::implementation
             // sure neither a partially promoted file nor temp copy remains.
             std::error_code rmEc;
             std::filesystem::remove(mortalsc::PathFromUtf8(job->outputPath), rmEc);
+            if (!job->tempPath.empty())
+            {
+                std::filesystem::remove(mortalsc::PathFromUtf8(job->tempPath), rmEc);
+            }
             std::filesystem::remove(mortalsc::PathFromUtf8(job->outputPath + ".partial.mp4"), rmEc);
         }
         m_projectExportInProgress = false;
@@ -4845,6 +4850,8 @@ namespace winrt::MortalSC::implementation
         auto job = std::make_shared<ProjectExportJob>();
         job->generation = exportGen;
         job->outputPath = outputPath;
+        job->tempFileTag = "job" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(exportGen);
+        job->tempPath = outputPath + "." + job->tempFileTag + ".partial.mp4";
         {
             std::error_code exEc;
             job->existedBefore = std::filesystem::exists(mortalsc::PathFromUtf8(outputPath), exEc);
@@ -4868,6 +4875,7 @@ namespace winrt::MortalSC::implementation
         {
             mortalsc::ProjectExportOptions opts{};
             opts.cancelFlag = &job->cancel;
+            opts.tempFileTag = job->tempFileTag;
             opts.progressCallback = [this, dq, job](double p)
             {
                 const int pct = std::clamp(
@@ -4890,13 +4898,24 @@ namespace winrt::MortalSC::implementation
                 });
             };
             auto res = mortalsc::ExportProjectToMp4(projectPath, outputPath, &opts);
-            if (job->cancel.load() && !job->existedBefore)
+            auto removeJobArtifacts = [&]()
+            {
+                std::error_code rmEc;
+                if (!job->tempPath.empty())
+                {
+                    std::filesystem::remove(mortalsc::PathFromUtf8(job->tempPath), rmEc);
+                }
+                std::filesystem::remove(mortalsc::PathFromUtf8(outputPath + ".partial.mp4"), rmEc);
+                if (!job->existedBefore)
+                {
+                    std::filesystem::remove(mortalsc::PathFromUtf8(outputPath), rmEc);
+                }
+            };
+            if (job->cancel.load())
             {
                 // Cancellation raced with the final atomic replace: clean up the
-                // unique destination ourselves, never a pre-existing file.
-                std::error_code rmEc;
-                std::filesystem::remove(mortalsc::PathFromUtf8(outputPath), rmEc);
-                std::filesystem::remove(mortalsc::PathFromUtf8(outputPath + ".partial.mp4"), rmEc);
+                // job's staging temp and any non-preexisting destination.
+                removeJobArtifacts();
             }
             job->finished.store(true);
             auto tok = job->uiToken.lock();
@@ -4915,26 +4934,29 @@ namespace winrt::MortalSC::implementation
                 SetClipControlsEnabled(true);
 
                 if (m_projectExportJob == job) m_projectExportJob.reset();
-                if (res.cancelled || job->cancel.load())
+                auto cleanupFailedJob = [&]()
                 {
+                    std::error_code rmEc;
+                    if (!job->tempPath.empty())
+                    {
+                        std::filesystem::remove(mortalsc::PathFromUtf8(job->tempPath), rmEc);
+                    }
+                    std::filesystem::remove(mortalsc::PathFromUtf8(outputPath + ".partial.mp4"), rmEc);
                     if (!job->existedBefore)
                     {
-                        std::error_code rmEc;
                         std::filesystem::remove(mortalsc::PathFromUtf8(outputPath), rmEc);
-                        std::filesystem::remove(mortalsc::PathFromUtf8(outputPath + ".partial.mp4"), rmEc);
                     }
+                };
+                if (res.cancelled || job->cancel.load())
+                {
+                    cleanupFailedJob();
                     mortalsc::LogInfo("Project MP4 export cancelled by user.");
                     ShowWarningBanner(L"已取消一键直出 MP4，未生成导出文件。");
                     return;
                 }
                 if (!res.success)
                 {
-                    if (!job->existedBefore)
-                    {
-                        std::error_code rmEc;
-                        std::filesystem::remove(mortalsc::PathFromUtf8(outputPath), rmEc);
-                        std::filesystem::remove(mortalsc::PathFromUtf8(outputPath + ".partial.mp4"), rmEc);
-                    }
+                    cleanupFailedJob();
                     mortalsc::LogError("Export project to MP4 failed: " + res.error.message);
                     ShowMessageDialogAsync(
                         L"直出 MP4 失败",
@@ -6973,9 +6995,20 @@ namespace winrt::MortalSC::implementation
 
         auto finish = [this, st, logLine, boolStr]()
         {
+            const bool allChecksOk = st->failure.empty() &&
+                st->projectOk && st->exportOk && st->audioExportOk && st->minimalOk &&
+                st->keysDefaultOff && st->passwordRuleChecks && !st->keysFileCreated &&
+                st->recoveryOk && st->libraryOk && st->projectFound &&
+                st->progressOk && st->cancelOk && st->uiCancelOk &&
+                st->waveformOk && st->recoveryAudioOk;
+            if (!allChecksOk && st->failure.empty())
+            {
+                st->failure = "smoke_v06_assertion_failed";
+            }
             if (!st->failure.empty())
             {
                 logLine("SMOKE_V06_FAILED reason=" + st->failure);
+                App::SetExitCode(1);
             }
             logLine("SMOKE_V06_PROJECT ok=" + boolStr(st->projectOk) +
                     " path=" + st->projectPath +

@@ -133,6 +133,10 @@ struct ProjectExportOptions {
     // Optional progress callback (monotonic 0.0 .. 1.0) invoked from the
     // exporting thread. May be called from any thread.
     std::function<void(double)> progressCallback;
+    // Optional job identifier embedded into the staging temp filename
+    // (`<output>.<tempFileTag>.partial.mp4` when non-empty; `<output>.partial.mp4`
+    // otherwise) so a previously detached worker cannot collide with a new job.
+    std::string tempFileTag;
 };
 
 struct ProjectExportResult {

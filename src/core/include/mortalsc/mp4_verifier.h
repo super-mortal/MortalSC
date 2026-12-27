@@ -2,9 +2,74 @@
 
 #include "mortalsc/types.h"
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace mortalsc {
+
+struct AudioWaveformDiagnostics {
+    uint64_t decodedFrames = 0;
+    double durationSec = 0.0;
+    double peakAmplitude = 0.0;
+    double rmsAmplitude = 0.0;
+    double blockStdRatio = 0.0;
+    double blockDcRatio = 0.0;
+    uint64_t zeroCrossings = 0;
+    double estimatedFrequencyHz = 0.0;
+};
+
+// Streaming PCM16 waveform and fundamental-frequency analyzer used by
+// VerifyMp4File. Excludes leading/trailing silence and low-level AAC
+// priming/padding noise via per-window RMS gating, applies Schmitt-trigger
+// hysteresis around each window's mean to suppress 8-bit/MDCT zero-crossing
+// ripple, and takes the median interpolated zero-crossing frequency across
+// active windows while keeping staircase/DC-corruption sensitivity.
+class AudioWaveformAnalyzer {
+public:
+    AudioWaveformAnalyzer(uint32_t sampleRate, uint32_t channels);
+
+    void FeedPcm16(const int16_t* interleavedPcm, uint32_t frameCount);
+    AudioWaveformDiagnostics Finish();
+
+private:
+    struct WindowSummary {
+        double rms = 0.0;
+        double freqHz = 0.0;
+        uint64_t crossings = 0;
+        uint32_t frameCount = 0;
+        int firstArmedSign = 0;
+        int lastArmedSign = 0;
+    };
+
+    void FinalizeStatsBlock();
+    void FinalizeFreqWindow();
+
+    uint32_t sampleRate_ = 0;
+    uint32_t channels_ = 0;
+    uint32_t freqWindowFrames_ = 2048;
+    uint32_t minFreqWindowFrames_ = 1024;
+
+    uint64_t decodedFrames_ = 0;
+    double peakAmplitude_ = 0.0;
+    double globalSumSq_ = 0.0;
+
+    uint64_t blockCount_ = 0;
+    double blockSum_ = 0.0;
+    double blockSumSq_ = 0.0;
+    uint64_t numBlocks_ = 0;
+    double sumBlockStd_ = 0.0;
+    double sumAbsBlockMean_ = 0.0;
+
+    std::vector<double> freqWinBuf_;
+    std::vector<WindowSummary> freqWindows_;
+};
+
+AudioWaveformDiagnostics AnalyzePcm16AudioWaveform(
+    const int16_t* interleavedPcm,
+    uint64_t frameCount,
+    uint32_t sampleRate,
+    uint32_t channels);
 
 // Validates container and per-track duration metadata against decoded media
 // timelines (video span ignoring isolated timestamp spikes, decoded audio

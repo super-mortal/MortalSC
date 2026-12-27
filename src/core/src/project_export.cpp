@@ -1110,7 +1110,20 @@ ProjectExportResult ExportProjectToMp4(
         }
     }
 
-    const std::filesystem::path tempPath = PathFromUtf8(outRes.value + ".partial.mp4");
+    std::string sanitizedTempTag;
+    if (opts && !opts->tempFileTag.empty()) {
+        sanitizedTempTag.reserve(opts->tempFileTag.size());
+        for (unsigned char ch : opts->tempFileTag) {
+            if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= 'a' && ch <= 'z') || ch == '_' || ch == '-') {
+                sanitizedTempTag.push_back(static_cast<char>(ch));
+            }
+        }
+    }
+    const std::string tempSuffix = sanitizedTempTag.empty()
+        ? std::string(".partial.mp4")
+        : ("." + sanitizedTempTag + ".partial.mp4");
+    const std::filesystem::path tempPath = PathFromUtf8(outRes.value + tempSuffix);
     std::filesystem::remove(tempPath, ec);
 
     auto finishAtomicReplace = [&]() -> bool {

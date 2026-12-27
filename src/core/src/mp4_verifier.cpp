@@ -38,6 +38,236 @@ std::string GuidToCodecName(const GUID& g) {
 
 } // namespace
 
+AudioWaveformAnalyzer::AudioWaveformAnalyzer(uint32_t sampleRate, uint32_t channels)
+    : sampleRate_(sampleRate),
+      channels_(channels),
+      freqWindowFrames_(sampleRate > 0 ? std::clamp<uint32_t>(sampleRate / 20u, 256u, 8192u) : 2048u),
+      minFreqWindowFrames_(std::max<uint32_t>(64u, freqWindowFrames_ / 2u))
+{
+    freqWinBuf_.reserve(freqWindowFrames_);
+}
+
+void AudioWaveformAnalyzer::FinalizeStatsBlock()
+{
+    if (blockCount_ == 0) return;
+    const double mean = blockSum_ / static_cast<double>(blockCount_);
+    const double var = std::max(0.0, blockSumSq_ / static_cast<double>(blockCount_) - mean * mean);
+    sumBlockStd_ += std::sqrt(var);
+    sumAbsBlockMean_ += std::fabs(mean);
+    ++numBlocks_;
+    blockCount_ = 0;
+    blockSum_ = 0.0;
+    blockSumSq_ = 0.0;
+}
+
+void AudioWaveformAnalyzer::FinalizeFreqWindow()
+{
+    const size_t n = freqWinBuf_.size();
+    if (n == 0) return;
+
+    double sum = 0.0;
+    double sumSq = 0.0;
+    for (double v : freqWinBuf_) {
+        sum += v;
+        sumSq += v * v;
+    }
+    const double mean = sum / static_cast<double>(n);
+    const double rms = std::sqrt(sumSq / static_cast<double>(n));
+
+    constexpr double kAbsSilenceRmsFloor = 0.002;
+    constexpr double kMinHysteresis = 0.003;
+    const double hyst = std::max(kMinHysteresis, 0.10 * rms);
+
+    uint64_t crossings = 0;
+    double tFirst = 0.0;
+    double tLast = 0.0;
+    int firstArmedSign = 0;
+    int state = 0;
+    if (rms >= kAbsSilenceRmsFloor && sampleRate_ > 0) {
+        double prevCentered = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double x = freqWinBuf_[i] - mean;
+            if (state == 0) {
+                if (x >= hyst) {
+                    state = 1;
+                    firstArmedSign = 1;
+                } else if (x <= -hyst) {
+                    state = -1;
+                    firstArmedSign = -1;
+                }
+            } else if (state == -1 && x >= hyst) {
+                const double denom = x - prevCentered;
+                const double frac = (denom > 1e-12)
+                    ? std::clamp((hyst - prevCentered) / denom, 0.0, 1.0)
+                    : 1.0;
+                const double tCross = static_cast<double>(i - 1) + frac;
+                if (crossings == 0) tFirst = tCross;
+                tLast = tCross;
+                ++crossings;
+                state = 1;
+            } else if (state == 1 && x <= -hyst) {
+                const double denom = prevCentered - x;
+                const double frac = (denom > 1e-12)
+                    ? std::clamp((prevCentered + hyst) / denom, 0.0, 1.0)
+                    : 1.0;
+                const double tCross = static_cast<double>(i - 1) + frac;
+                if (crossings == 0) tFirst = tCross;
+                tLast = tCross;
+                ++crossings;
+                state = -1;
+            }
+            prevCentered = x;
+        }
+    }
+
+    double winFreqHz = 0.0;
+    if (crossings >= 2 && tLast > tFirst && sampleRate_ > 0) {
+        winFreqHz = (static_cast<double>(crossings - 1) * static_cast<double>(sampleRate_)) /
+                    (2.0 * (tLast - tFirst));
+    }
+
+    WindowSummary ws{};
+    ws.rms = rms;
+    ws.freqHz = winFreqHz;
+    ws.crossings = crossings;
+    ws.frameCount = static_cast<uint32_t>(n);
+    ws.firstArmedSign = firstArmedSign;
+    ws.lastArmedSign = state;
+    freqWindows_.push_back(ws);
+    freqWinBuf_.clear();
+}
+
+void AudioWaveformAnalyzer::FeedPcm16(const int16_t* interleavedPcm, uint32_t frameCount)
+{
+    if (!interleavedPcm || frameCount == 0 || channels_ == 0) return;
+    constexpr uint64_t kStatsBlockFrames = 4096;
+
+    for (uint32_t i = 0; i < frameCount; ++i) {
+        double mono = 0.0;
+        for (uint32_t c = 0; c < channels_; ++c) {
+            const double s = interleavedPcm[static_cast<size_t>(i) * channels_ + c] / 32768.0;
+            const double a = std::fabs(s);
+            if (a > peakAmplitude_) {
+                peakAmplitude_ = a;
+            }
+            mono += s;
+        }
+        mono /= static_cast<double>(channels_);
+        globalSumSq_ += mono * mono;
+        ++decodedFrames_;
+
+        blockSum_ += mono;
+        blockSumSq_ += mono * mono;
+        ++blockCount_;
+        if (blockCount_ >= kStatsBlockFrames) {
+            FinalizeStatsBlock();
+        }
+
+        freqWinBuf_.push_back(mono);
+        if (freqWinBuf_.size() >= freqWindowFrames_) {
+            FinalizeFreqWindow();
+        }
+    }
+}
+
+AudioWaveformDiagnostics AudioWaveformAnalyzer::Finish()
+{
+    FinalizeStatsBlock();
+    FinalizeFreqWindow();
+
+    AudioWaveformDiagnostics out{};
+    out.decodedFrames = decodedFrames_;
+    out.peakAmplitude = peakAmplitude_;
+    out.durationSec = (sampleRate_ > 0)
+        ? static_cast<double>(decodedFrames_) / static_cast<double>(sampleRate_)
+        : 0.0;
+    out.rmsAmplitude = (decodedFrames_ > 0)
+        ? std::sqrt(globalSumSq_ / static_cast<double>(decodedFrames_))
+        : 0.0;
+    if (out.rmsAmplitude > 1e-9 && numBlocks_ > 0) {
+        out.blockStdRatio =
+            (sumBlockStd_ / static_cast<double>(numBlocks_)) / out.rmsAmplitude;
+        out.blockDcRatio =
+            (sumAbsBlockMean_ / static_cast<double>(numBlocks_)) / out.rmsAmplitude;
+    }
+
+    constexpr double kAbsSilenceRmsFloor = 0.002;
+    double maxWinRms = 0.0;
+    bool hasFullOrHalfWindow = false;
+    for (const auto& w : freqWindows_) {
+        if (w.rms > maxWinRms) maxWinRms = w.rms;
+        if (w.frameCount >= minFreqWindowFrames_) hasFullOrHalfWindow = true;
+    }
+
+    if (maxWinRms >= kAbsSilenceRmsFloor && sampleRate_ > 0) {
+        // Count active zero crossings across non-silent windows (excludes AAC
+        // priming/padding near-zero dither and leading/trailing silence) and
+        // stitch sign transitions across contiguous active windows.
+        const double activeCountFloor = std::max(kAbsSilenceRmsFloor, 0.10 * maxWinRms);
+        // Use higher-energy active windows for the median frequency estimate so
+        // tiny edge slivers at silence transitions cannot bias the median,
+        // while full DC/staircase windows (high RMS, 0 crossings -> 0 Hz) remain
+        // included and flagged.
+        const double activeFreqFloor = std::max(kAbsSilenceRmsFloor, 0.30 * maxWinRms);
+
+        uint64_t totalCrossings = 0;
+        int prevEndSign = 0;
+        std::vector<double> activeFreqs;
+        activeFreqs.reserve(freqWindows_.size());
+
+        for (const auto& w : freqWindows_) {
+            if (w.rms >= activeCountFloor) {
+                totalCrossings += w.crossings;
+                if (prevEndSign != 0 && w.firstArmedSign != 0 && prevEndSign != w.firstArmedSign) {
+                    ++totalCrossings;
+                }
+                prevEndSign = w.lastArmedSign;
+            } else {
+                prevEndSign = 0;
+            }
+
+            const bool lengthEligible = hasFullOrHalfWindow
+                ? (w.frameCount >= minFreqWindowFrames_)
+                : (w.frameCount >= 8u);
+            if (lengthEligible && w.rms >= activeFreqFloor) {
+                activeFreqs.push_back(w.freqHz);
+            }
+        }
+
+        out.zeroCrossings = totalCrossings;
+        if (!activeFreqs.empty()) {
+            std::sort(activeFreqs.begin(), activeFreqs.end());
+            const size_t mid = activeFreqs.size() / 2;
+            if ((activeFreqs.size() & 1u) != 0u) {
+                out.estimatedFrequencyHz = activeFreqs[mid];
+            } else {
+                out.estimatedFrequencyHz = 0.5 * (activeFreqs[mid - 1] + activeFreqs[mid]);
+            }
+        }
+    }
+
+    return out;
+}
+
+AudioWaveformDiagnostics AnalyzePcm16AudioWaveform(
+    const int16_t* interleavedPcm,
+    uint64_t frameCount,
+    uint32_t sampleRate,
+    uint32_t channels)
+{
+    AudioWaveformAnalyzer analyzer(sampleRate, channels);
+    uint64_t offset = 0;
+    while (offset < frameCount) {
+        const uint32_t chunk = static_cast<uint32_t>(
+            std::min<uint64_t>(frameCount - offset, 65536ull));
+        analyzer.FeedPcm16(
+            interleavedPcm + static_cast<size_t>(offset) * channels,
+            chunk);
+        offset += chunk;
+    }
+    return analyzer.Finish();
+}
+
 MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
     MediaVerificationResult res{};
     res.filePath = mp4PathUtf8;
@@ -205,31 +435,7 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
 
     // Decode audio frames
     if (res.hasAudio && res.audioSampleRate > 0 && res.audioChannels > 0) {
-        // Waveform diagnostics are computed online from a mono mix downmix
-        // (average of channel amplitudes normalized to [-1, 1]).
-        constexpr uint64_t kBlockFrames = 4096;
-        double globalSumSq = 0.0;
-        uint64_t globalMonoSamples = 0;
-        uint64_t zeroCrossings = 0;
-        bool havePrev = false;
-        double prevMono = 0.0;
-        uint64_t blockCount = 0;
-        double blockSum = 0.0;
-        double blockSumSq = 0.0;
-        uint64_t numBlocks = 0;
-        double sumBlockStd = 0.0;
-        double sumAbsBlockMean = 0.0;
-        auto finalizeBlock = [&]() {
-            if (blockCount == 0) return;
-            const double mean = blockSum / static_cast<double>(blockCount);
-            const double var = std::max(0.0, blockSumSq / static_cast<double>(blockCount) - mean * mean);
-            sumBlockStd += std::sqrt(var);
-            sumAbsBlockMean += std::fabs(mean);
-            ++numBlocks;
-            blockCount = 0;
-            blockSum = 0.0;
-            blockSumSq = 0.0;
-        };
+        AudioWaveformAnalyzer analyzer(res.audioSampleRate, res.audioChannels);
         while (true) {
             DWORD flags = 0;
             LONGLONG ts = 0;
@@ -247,52 +453,20 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
                 if (SUCCEEDED(buf->Lock(&ptr, nullptr, &curLen)) && ptr) {
                     const auto* pcm = reinterpret_cast<const int16_t*>(ptr);
                     const uint32_t nFrames = curLen / (res.audioChannels * sizeof(int16_t));
-                    for (uint32_t i = 0; i < nFrames; ++i) {
-                        double mono = 0.0;
-                        for (uint32_t c = 0; c < res.audioChannels; ++c) {
-                            const double s = pcm[static_cast<size_t>(i) * res.audioChannels + c] / 32768.0;
-                            const double a = std::fabs(s);
-                            if (a > res.audioPeakAmplitude) {
-                                res.audioPeakAmplitude = a;
-                            }
-                            mono += s;
-                        }
-                        mono /= static_cast<double>(res.audioChannels);
-                        globalSumSq += mono * mono;
-                        ++globalMonoSamples;
-                        if (havePrev) {
-                            if ((prevMono <= 0.0 && mono > 0.0) || (prevMono >= 0.0 && mono < 0.0)) {
-                                ++zeroCrossings;
-                            }
-                        }
-                        prevMono = mono;
-                        havePrev = true;
-                        blockSum += mono;
-                        blockSumSq += mono * mono;
-                        ++blockCount;
-                        if (blockCount >= kBlockFrames) finalizeBlock();
-                    }
-                    res.decodedAudioFrames += nFrames;
+                    analyzer.FeedPcm16(pcm, nFrames);
                     buf->Unlock();
                 }
             }
         }
-        finalizeBlock();
-        res.decodedAudioDurationSec = static_cast<double>(res.decodedAudioFrames) / res.audioSampleRate;
-        res.audioRmsAmplitude = globalMonoSamples > 0
-            ? std::sqrt(globalSumSq / static_cast<double>(globalMonoSamples))
-            : 0.0;
-        if (res.audioRmsAmplitude > 1e-9 && numBlocks > 0) {
-            res.audioBlockStdRatio =
-                (sumBlockStd / static_cast<double>(numBlocks)) / res.audioRmsAmplitude;
-            res.audioBlockDcRatio =
-                (sumAbsBlockMean / static_cast<double>(numBlocks)) / res.audioRmsAmplitude;
-        }
-        res.audioZeroCrossings = zeroCrossings;
-        if (res.decodedAudioDurationSec > 0.0) {
-            res.audioEstimatedFrequencyHz =
-                static_cast<double>(zeroCrossings) / (2.0 * res.decodedAudioDurationSec);
-        }
+        const AudioWaveformDiagnostics diag = analyzer.Finish();
+        res.decodedAudioFrames = diag.decodedFrames;
+        res.decodedAudioDurationSec = diag.durationSec;
+        res.audioPeakAmplitude = diag.peakAmplitude;
+        res.audioRmsAmplitude = diag.rmsAmplitude;
+        res.audioBlockStdRatio = diag.blockStdRatio;
+        res.audioBlockDcRatio = diag.blockDcRatio;
+        res.audioZeroCrossings = diag.zeroCrossings;
+        res.audioEstimatedFrequencyHz = diag.estimatedFrequencyHz;
     }
 
     reader.Reset();
@@ -301,7 +475,13 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
     // Per-track container durations from moov.
     {
         const Mp4DurationInfo di = InspectMp4Durations(mp4PathUtf8);
+        double moovDurationSec = -1.0;
         if (di.hasMvhd && di.movieTimescale > 0) {
+            if (di.movieDurationTicks > 0) {
+                moovDurationSec =
+                    static_cast<double>(di.movieDurationTicks) /
+                    static_cast<double>(di.movieTimescale);
+            }
             for (const auto& t : di.tracks) {
                 if (t.handlerType == "vide" && !res.hasVideoTrackDuration && t.hasTkhd) {
                     res.hasVideoTrackDuration = true;
@@ -327,8 +507,10 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
             }
         }
 
-        const Mp4MfraAnalysis mfra = AnalyzeMp4TrailingMfra(
-            mp4PathUtf8, res.containerDurationSec > 0.0 ? res.containerDurationSec : -1.0);
+        const double expectedMfraSec = moovDurationSec > 0.0
+            ? moovDurationSec
+            : (res.containerDurationSec > 0.0 ? res.containerDurationSec : -1.0);
+        const Mp4MfraAnalysis mfra = AnalyzeMp4TrailingMfra(mp4PathUtf8, expectedMfraSec);
         res.mfraPresent = mfra.present;
         res.mfraIndexValid = mfra.indexValid;
         res.mfraLastTimeSec = mfra.lastIndexTimeSec;

@@ -54,6 +54,11 @@ struct Mp4DurationFinalizeResult {
     Mp4MfraAnalysis mfra{};
 };
 
+// Maximum allowed discrepancy (seconds) between a trailing `mfra` random-access
+// index's final timestamp and the finalized container duration before the
+// index is classified as stale and stripped (~3-4 video frames at 24-30 fps).
+constexpr double kMfraDurationToleranceSec = 0.15;
+
 // Reads mvhd/tkhd/mdhd/mehd durations from the moov box without modifying the file.
 Mp4DurationInfo InspectMp4Durations(const std::string& mp4PathUtf8);
 

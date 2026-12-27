@@ -807,8 +807,8 @@ Mp4MfraAnalysis AnalyzeMp4TrailingMfra(const std::string& mp4PathUtf8, double ex
     a.indexValid = true;
     a.lastIndexTimeSec = lastTimeSec;
     if (std::isfinite(expectedDurationSec) && expectedDurationSec > 0.0) {
-        const double tolerance = std::max(1.0, expectedDurationSec * 0.25);
-        a.durationConsistent = std::fabs(lastTimeSec - expectedDurationSec) <= tolerance;
+        a.durationConsistent =
+            std::fabs(lastTimeSec - expectedDurationSec) <= kMfraDurationToleranceSec;
         if (!a.durationConsistent) {
             a.status = Mp4MfraStatus::StaleIndex;
             a.reason = "Trailing mfra index time disagrees with final duration.";

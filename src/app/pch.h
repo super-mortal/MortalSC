@@ -1,4 +1,7 @@
 #pragma once
+#ifndef DISABLE_XAML_GENERATED_MAIN
+#define DISABLE_XAML_GENERATED_MAIN
+#endif
 #include <windows.h>
 #include <unknwn.h>
 #include <restrictederrorinfo.h>

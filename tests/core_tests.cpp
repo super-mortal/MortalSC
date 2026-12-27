@@ -5848,6 +5848,353 @@ void TestV06VerifierDurationConsistency() {
     }
 }
 
+void TestV06Round3FrequencyAndMfraFixes() {
+    constexpr uint32_t kSr = 48000;
+    constexpr double kTwoPi = 6.28318530717958647692;
+
+    // Naive zero-crossing counter to confirm synthetic fixtures actually
+    // reproduce the pre-fix frequency distortion before checking the robust
+    // analyzer.
+    auto naiveFreqHz = [](const std::vector<int16_t>& pcm, uint32_t channels, uint32_t sr) -> double {
+        const size_t frames = channels > 0 ? pcm.size() / channels : 0;
+        if (frames == 0 || sr == 0) return 0.0;
+        uint64_t zc = 0;
+        double prev = 0.0;
+        for (size_t i = 0; i < frames; ++i) {
+            double mono = 0.0;
+            for (uint32_t c = 0; c < channels; ++c) {
+                mono += pcm[i * channels + c] / 32768.0;
+            }
+            mono /= static_cast<double>(channels);
+            if (i > 0 && ((prev <= 0.0 && mono > 0.0) || (prev >= 0.0 && mono < 0.0))) {
+                ++zc;
+            }
+            prev = mono;
+        }
+        const double dur = static_cast<double>(frames) / static_cast<double>(sr);
+        return static_cast<double>(zc) / (2.0 * dur);
+    };
+
+    // 1. Short ~1.56s 440 Hz clip with AAC encoder priming silence (1024 frames)
+    // and trailing AAC padding near-zero dither (~2700 frames alternating +/-6 LSB),
+    // reproducing the exact 487.7 Hz smoke failure under the old formula.
+    {
+        const uint32_t totalFrames = 74752; // 1.557333 s @ 48 kHz
+        const uint32_t primingFrames = 1024;
+        const uint32_t activeEndFrame = 72000; // 1.50 s active end
+        std::vector<int16_t> pcm(static_cast<size_t>(totalFrames) * 2, 0);
+        for (uint32_t i = primingFrames; i < activeEndFrame; ++i) {
+            const double t = static_cast<double>(i - primingFrames) / static_cast<double>(kSr);
+            const int16_t s = static_cast<int16_t>(std::llround(std::sin(kTwoPi * 440.0 * t) * 8000.0));
+            pcm[static_cast<size_t>(i) * 2] = s;
+            pcm[static_cast<size_t>(i) * 2 + 1] = s;
+        }
+        for (uint32_t i = activeEndFrame; i < totalFrames; ++i) {
+            // High-rate near-zero MDCT padding dither (+/-6 LSB ~= 0.00018).
+            const int16_t dither = ((i % 13u) < 6u) ? static_cast<int16_t>(6) : static_cast<int16_t>(-6);
+            pcm[static_cast<size_t>(i) * 2] = dither;
+            pcm[static_cast<size_t>(i) * 2 + 1] = dither;
+        }
+        const double oldEst = naiveFreqHz(pcm, 2, kSr);
+        EXPECT_TRUE(oldEst > 480.0); // Confirms fixture reproduces >480 Hz failure.
+
+        const AudioWaveformDiagnostics d = AnalyzePcm16AudioWaveform(pcm.data(), totalFrames, kSr, 2);
+        EXPECT_EQ(d.decodedFrames, static_cast<uint64_t>(totalFrames));
+        EXPECT_TRUE(d.rmsAmplitude > 0.15 && d.rmsAmplitude < 0.20);
+        EXPECT_TRUE(d.peakAmplitude > 0.23 && d.peakAmplitude < 0.26);
+        EXPECT_TRUE(d.blockStdRatio > 0.85 && d.blockStdRatio < 1.15);
+        EXPECT_TRUE(d.blockDcRatio < 0.05);
+        EXPECT_TRUE(d.zeroCrossings >= 1250 && d.zeroCrossings <= 1360);
+        EXPECT_TRUE(std::fabs(d.estimatedFrequencyHz - 440.0) < 1.0);
+    }
+
+    // 2. Positive offset (+0.25s leading silence + 2.0s 440 Hz tone + AAC tail padding),
+    // reproducing the old 397.33 Hz underestimate.
+    {
+        const uint32_t leadFrames = 12000;  // 0.25 s
+        const uint32_t toneFrames = 96000;  // 2.00 s
+        const uint32_t tailFrames = 1024;   // AAC tail frame
+        const uint32_t totalFrames = leadFrames + toneFrames + tailFrames;
+        std::vector<int16_t> pcm(static_cast<size_t>(totalFrames) * 2, 0);
+        for (uint32_t i = 0; i < toneFrames; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(kSr);
+            const int16_t s = static_cast<int16_t>(std::llround(std::sin(kTwoPi * 440.0 * t) * 9000.0));
+            const size_t idx = static_cast<size_t>(leadFrames + i) * 2;
+            pcm[idx] = s;
+            pcm[idx + 1] = s;
+        }
+        EXPECT_TRUE(naiveFreqHz(pcm, 2, kSr) < 400.0);
+
+        const AudioWaveformDiagnostics d = AnalyzePcm16AudioWaveform(pcm.data(), totalFrames, kSr, 2);
+        EXPECT_TRUE(std::fabs(d.estimatedFrequencyHz - 440.0) < 1.0);
+        EXPECT_TRUE(d.zeroCrossings >= 1720 && d.zeroCrossings <= 1790);
+    }
+
+    // 3. Forced-kill recovery style clip (~1.73s total with silent startup/tail
+    // leaving ~1.51s of 440 Hz audio, reproducing the old 385.42 Hz distortion).
+    {
+        const uint32_t totalFrames = 82944; // 1.728 s
+        const uint32_t startFrame = 6400;
+        const uint32_t endFrame = 79000;
+        std::vector<int16_t> pcm(static_cast<size_t>(totalFrames) * 2, 0);
+        for (uint32_t i = startFrame; i < endFrame; ++i) {
+            const double t = static_cast<double>(i - startFrame) / static_cast<double>(kSr);
+            const int16_t s = static_cast<int16_t>(std::llround(std::sin(kTwoPi * 440.0 * t) * 8500.0));
+            pcm[static_cast<size_t>(i) * 2] = s;
+            pcm[static_cast<size_t>(i) * 2 + 1] = s;
+        }
+        EXPECT_TRUE(naiveFreqHz(pcm, 2, kSr) < 390.0);
+
+        const AudioWaveformDiagnostics d = AnalyzePcm16AudioWaveform(pcm.data(), totalFrames, kSr, 2);
+        EXPECT_TRUE(std::fabs(d.estimatedFrequencyHz - 440.0) < 1.0);
+    }
+
+    // 4. 8-bit quantized 440 Hz waveform with post-AAC zero-crossing ripple
+    // (+/-1.5 8-bit steps ~= +/-384 int16 units), reproducing the old 457+ Hz bias.
+    {
+        const uint32_t totalFrames = 96000; // 2.0 s
+        std::vector<int16_t> pcm(static_cast<size_t>(totalFrames) * 2, 0);
+        for (uint32_t i = 0; i < totalFrames; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(kSr);
+            const double clean = 0.30 * std::sin(kTwoPi * 440.0 * t);
+            // Quantize to 8-bit unsigned step (1/128) + high-frequency ripple smaller than hysteresis.
+            const double q8 = std::round(clean * 127.0) / 127.0;
+            const double ripple = ((i & 1u) ? 1.0 : -1.0) * 0.0085;
+            const int32_t v = static_cast<int32_t>(std::llround((q8 + ripple) * 32767.0));
+            const int16_t s = static_cast<int16_t>(std::clamp(v, -32768, 32767));
+            pcm[static_cast<size_t>(i) * 2] = s;
+            pcm[static_cast<size_t>(i) * 2 + 1] = s;
+        }
+        EXPECT_TRUE(naiveFreqHz(pcm, 2, kSr) > 455.0);
+
+        const AudioWaveformDiagnostics d = AnalyzePcm16AudioWaveform(pcm.data(), totalFrames, kSr, 2);
+        EXPECT_TRUE(std::fabs(d.estimatedFrequencyHz - 440.0) < 1.5);
+    }
+
+    // 5. Pitch discrimination & DC bias resilience: scale=1.02 (~431.37 Hz),
+    // scale=0.98 (~448.98 Hz), 220 Hz, 750 Hz, 880 Hz, and 440 Hz + DC offset.
+    {
+        auto testTone = [&](double freqHz, double dcOffset) {
+            const uint32_t frames = 72000;
+            std::vector<int16_t> pcm(static_cast<size_t>(frames), 0);
+            for (uint32_t i = 0; i < frames; ++i) {
+                const double t = static_cast<double>(i) / static_cast<double>(kSr);
+                const double v = std::clamp(dcOffset + 0.25 * std::sin(kTwoPi * freqHz * t), -1.0, 1.0);
+                pcm[i] = static_cast<int16_t>(std::llround(v * 32767.0));
+            }
+            return AnalyzePcm16AudioWaveform(pcm.data(), frames, kSr, 1);
+        };
+        EXPECT_TRUE(std::fabs(testTone(440.0 / 1.02, 0.0).estimatedFrequencyHz - (440.0 / 1.02)) < 1.0);
+        EXPECT_TRUE(std::fabs(testTone(440.0 / 0.98, 0.0).estimatedFrequencyHz - (440.0 / 0.98)) < 1.0);
+        EXPECT_TRUE(std::fabs(testTone(220.0, 0.0).estimatedFrequencyHz - 220.0) < 1.0);
+        EXPECT_TRUE(std::fabs(testTone(750.0, 0.0).estimatedFrequencyHz - 750.0) < 1.5);
+        EXPECT_TRUE(std::fabs(testTone(880.0, 0.0).estimatedFrequencyHz - 880.0) < 1.5);
+        EXPECT_TRUE(std::fabs(testTone(440.0, 0.04).estimatedFrequencyHz - 440.0) < 1.0);
+    }
+
+    // 6. Pure silence / near-zero dither -> 0 crossings and 0 Hz.
+    {
+        const uint32_t frames = 48000;
+        std::vector<int16_t> silence(static_cast<size_t>(frames) * 2, 0);
+        for (uint32_t i = 0; i < frames; ++i) {
+            const int16_t dither = (i & 1u) ? static_cast<int16_t>(4) : static_cast<int16_t>(-4);
+            silence[static_cast<size_t>(i) * 2] = dither;
+            silence[static_cast<size_t>(i) * 2 + 1] = dither;
+        }
+        const AudioWaveformDiagnostics d = AnalyzePcm16AudioWaveform(silence.data(), frames, kSr, 2);
+        EXPECT_EQ(d.zeroCrossings, static_cast<uint64_t>(0));
+        EXPECT_TRUE(d.estimatedFrequencyHz == 0.0);
+    }
+
+    // 7. 4096-frame staircase corruption remains clearly rejected (Freq == 0 Hz,
+    // tiny BlockStdRatio, high BlockDcRatio).
+    {
+        const uint32_t frames = 4096 * 18;
+        std::vector<int16_t> stair(static_cast<size_t>(frames) * 2, 0);
+        for (uint32_t b = 0; b < 18; ++b) {
+            const int16_t val = (b & 1u) ? static_cast<int16_t>(7500) : static_cast<int16_t>(-7200);
+            for (uint32_t i = 0; i < 4096; ++i) {
+                const int16_t noisy = static_cast<int16_t>(val + ((i & 1u) ? 2 : -2));
+                const size_t idx = static_cast<size_t>(b * 4096 + i) * 2;
+                stair[idx] = noisy;
+                stair[idx + 1] = noisy;
+            }
+        }
+        const AudioWaveformDiagnostics d = AnalyzePcm16AudioWaveform(stair.data(), frames, kSr, 2);
+        EXPECT_TRUE(d.rmsAmplitude > 0.15);
+        EXPECT_TRUE(d.blockStdRatio < 0.05);
+        EXPECT_TRUE(d.blockDcRatio > 0.90);
+        EXPECT_TRUE(d.estimatedFrequencyHz == 0.0);
+    }
+
+    // 8. P3-2: tightened mfra duration tolerance (0.15 s) strips 1.47 s vs 2.01 s
+    // stale index while retaining exact/near-exact (<= 0.15 s) valid indices.
+    {
+        const std::filesystem::path root = std::filesystem::temp_directory_path() / L"mortalsc_v06_round3_test";
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+        std::filesystem::create_directories(root, ec);
+
+        auto appendBox = [](std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& payload) {
+            const size_t start = out.size();
+            out.insert(out.end(), {0, 0, 0, 0});
+            out.insert(out.end(), type, type + 4);
+            out.insert(out.end(), payload.begin(), payload.end());
+            const uint32_t sz = static_cast<uint32_t>(out.size() - start);
+            out[start] = static_cast<uint8_t>((sz >> 24) & 0xFF);
+            out[start + 1] = static_cast<uint8_t>((sz >> 16) & 0xFF);
+            out[start + 2] = static_cast<uint8_t>((sz >> 8) & 0xFF);
+            out[start + 3] = static_cast<uint8_t>(sz & 0xFF);
+        };
+        auto writeBe32 = [](std::vector<uint8_t>& v, size_t off, uint32_t val) {
+            v[off + 0] = static_cast<uint8_t>((val >> 24) & 0xFF);
+            v[off + 1] = static_cast<uint8_t>((val >> 16) & 0xFF);
+            v[off + 2] = static_cast<uint8_t>((val >> 8) & 0xFF);
+            v[off + 3] = static_cast<uint8_t>(val & 0xFF);
+        };
+        auto buildVideoMp4WithMfra = [&](uint32_t entryTimeTicks30k, size_t* mfraOffsetOut) {
+            std::vector<uint8_t> out;
+            appendBox(out, "ftyp", {0x69, 0x73, 0x6F, 0x6D, 0, 0, 0, 1});
+            std::vector<uint8_t> moov;
+            std::vector<uint8_t> mvhd(100, 0);
+            writeBe32(mvhd, 12, 1000);
+            appendBox(moov, "mvhd", mvhd);
+            std::vector<uint8_t> trak;
+            std::vector<uint8_t> tkhd(84, 0);
+            writeBe32(tkhd, 12, 1);
+            appendBox(trak, "tkhd", tkhd);
+            std::vector<uint8_t> mdia;
+            std::vector<uint8_t> mdhd(24, 0);
+            writeBe32(mdhd, 12, 30000);
+            appendBox(mdia, "mdhd", mdhd);
+            std::vector<uint8_t> hdlr(24, 0);
+            hdlr[8] = 'v'; hdlr[9] = 'i'; hdlr[10] = 'd'; hdlr[11] = 'e';
+            appendBox(mdia, "hdlr", hdlr);
+            appendBox(trak, "mdia", mdia);
+            appendBox(moov, "trak", trak);
+            appendBox(out, "moov", moov);
+            const size_t moofOff = out.size();
+            appendBox(out, "moof", {});
+            appendBox(out, "mdat", {1, 2, 3, 4});
+
+            std::vector<uint8_t> tfraPayload(16 + 11, 0);
+            writeBe32(tfraPayload, 4, 1); // trackId = 1
+            writeBe32(tfraPayload, 12, 1); // entryCount = 1
+            writeBe32(tfraPayload, 16, entryTimeTicks30k);
+            writeBe32(tfraPayload, 20, static_cast<uint32_t>(moofOff));
+            std::vector<uint8_t> tfra;
+            appendBox(tfra, "tfra", tfraPayload);
+            const uint32_t mfraSize = static_cast<uint32_t>(8 + tfra.size() + 16);
+            std::vector<uint8_t> mfroPayload(8, 0);
+            writeBe32(mfroPayload, 4, mfraSize);
+            std::vector<uint8_t> mfro;
+            appendBox(mfro, "mfro", mfroPayload);
+            std::vector<uint8_t> mfraPayload;
+            mfraPayload.insert(mfraPayload.end(), tfra.begin(), tfra.end());
+            mfraPayload.insert(mfraPayload.end(), mfro.begin(), mfro.end());
+            if (mfraOffsetOut) *mfraOffsetOut = out.size();
+            appendBox(out, "mfra", mfraPayload);
+            return out;
+        };
+
+        // 1.47 s mfra vs 2.01 s container (0.54 s lag > 0.15 s) -> StaleIndex & stripped.
+        {
+            size_t mfraOff = 0;
+            const auto bytes = buildVideoMp4WithMfra(44100, &mfraOff); // 1.47 s @ 30000
+            const std::filesystem::path p = root / L"mfra_147_vs_201.mp4";
+            WriteBinaryFile(p, bytes);
+            const Mp4MfraAnalysis pre = AnalyzeMp4TrailingMfra(PathToUtf8(p), 2.01);
+            EXPECT_TRUE(pre.present && pre.indexValid);
+            EXPECT_FALSE(pre.durationConsistent);
+            EXPECT_EQ(pre.status, Mp4MfraStatus::StaleIndex);
+
+            const Mp4DurationFinalizeResult fin = FinalizeMp4ContainerDurations(PathToUtf8(p), 2.01, false);
+            EXPECT_TRUE(fin.success);
+            EXPECT_TRUE(fin.mfraPresent);
+            EXPECT_TRUE(fin.mfraStripped);
+            EXPECT_EQ(static_cast<uint64_t>(std::filesystem::file_size(p, ec)), static_cast<uint64_t>(mfraOff));
+            EXPECT_EQ(AnalyzeMp4TrailingMfra(PathToUtf8(p), 2.01).status, Mp4MfraStatus::NotPresent);
+        }
+
+        // 1.91 s mfra vs 2.01 s container (0.10 s lag <= 0.15 s) -> Valid & retained.
+        {
+            size_t mfraOff = 0;
+            const auto bytes = buildVideoMp4WithMfra(57300, &mfraOff); // 1.91 s @ 30000
+            const std::filesystem::path p = root / L"mfra_191_vs_201.mp4";
+            WriteBinaryFile(p, bytes);
+            const Mp4MfraAnalysis pre = AnalyzeMp4TrailingMfra(PathToUtf8(p), 2.01);
+            EXPECT_TRUE(pre.present && pre.indexValid && pre.durationConsistent);
+            EXPECT_EQ(pre.status, Mp4MfraStatus::Valid);
+
+            const Mp4DurationFinalizeResult fin = FinalizeMp4ContainerDurations(PathToUtf8(p), 2.01, false);
+            EXPECT_TRUE(fin.success);
+            EXPECT_TRUE(fin.mfraPresent);
+            EXPECT_FALSE(fin.mfraStripped);
+            EXPECT_EQ(static_cast<uint64_t>(std::filesystem::file_size(p, ec)), static_cast<uint64_t>(bytes.size()));
+            EXPECT_EQ(AnalyzeMp4TrailingMfra(PathToUtf8(p), 2.01).status, Mp4MfraStatus::Valid);
+        }
+
+        // 9. P3-4: per-job tempFileTag uses an isolated .<tag>.partial.mp4 staging
+        // path without touching a sibling job's staging file.
+        {
+            const std::filesystem::path proj = root / L"job_tag.mortalsc";
+            EXPECT_TRUE(CreateProjectLayout(PathToUtf8(proj)).Ok());
+            std::vector<uint8_t> big = MakeSampleFmp4Bytes(1);
+            const uint32_t padSize = 5u * 1024u * 1024u + 8u;
+            std::vector<uint8_t> pad(padSize, 0);
+            pad[0] = static_cast<uint8_t>((padSize >> 24) & 0xFF);
+            pad[1] = static_cast<uint8_t>((padSize >> 16) & 0xFF);
+            pad[2] = static_cast<uint8_t>((padSize >> 8) & 0xFF);
+            pad[3] = static_cast<uint8_t>(padSize & 0xFF);
+            pad[4] = 'f'; pad[5] = 'r'; pad[6] = 'e'; pad[7] = 'e';
+            big.insert(big.end(), pad.begin(), pad.end());
+            WriteBinaryFile(proj / L"tracks" / L"screen.mp4", big);
+            ProjectManifest pm;
+            pm.schemaVersion = 1;
+            pm.projectId = "job-tag-proj";
+            pm.name = "JobTagProj";
+            pm.width = 1280;
+            pm.height = 720;
+            pm.fps = 30;
+            pm.videoCodec = "h264";
+            pm.durationSec = 2.0;
+            ProjectTrack screen;
+            screen.id = "screen";
+            screen.type = ProjectTrackType::Screen;
+            screen.path = "tracks/screen.mp4";
+            screen.codec = "h264";
+            pm.tracks.push_back(screen);
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(proj), pm, true).Ok());
+
+            const std::filesystem::path out = root / L"job_tag_out.mp4";
+            const std::filesystem::path otherJobTemp = root / L"job_tag_out.mp4.job_old.partial.mp4";
+            const std::filesystem::path activeJobTemp = root / L"job_tag_out.mp4.job_new.partial.mp4";
+            WriteBinaryFile(otherJobTemp, {1, 2, 3, 4});
+
+            std::atomic<bool> cancel{false};
+            bool sawActiveTemp = false;
+            ProjectExportOptions opts{};
+            opts.cancelFlag = &cancel;
+            opts.tempFileTag = "job_new";
+            opts.progressCallback = [&](double p) {
+                if (p > 0.05 && p < 0.95) {
+                    std::error_code tec;
+                    if (std::filesystem::exists(activeJobTemp, tec)) sawActiveTemp = true;
+                    cancel.store(true);
+                }
+            };
+            const ProjectExportResult r = ExportProjectToMp4(PathToUtf8(proj), PathToUtf8(out), &opts);
+            EXPECT_FALSE(r.success);
+            EXPECT_TRUE(r.cancelled);
+            EXPECT_TRUE(sawActiveTemp);
+            EXPECT_FALSE(std::filesystem::exists(activeJobTemp, ec));
+            EXPECT_TRUE(std::filesystem::exists(otherJobTemp, ec));
+        }
+
+        std::filesystem::remove_all(root, ec);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -5901,6 +6248,7 @@ int main() {
     TestV06FixHardening();
     TestV06Round2Fixes();
     TestV06VerifierDurationConsistency();
+    TestV06Round3FrequencyAndMfraFixes();
 
     std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
     return (g_failed == 0) ? 0 : 1;
