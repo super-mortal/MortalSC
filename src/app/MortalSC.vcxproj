@@ -101,6 +101,7 @@
     <ClInclude Include="CountdownOverlay.h" />
     <ClInclude Include="FloatingRecordingBar.h" />
     <ClInclude Include="CameraPreviewWindow.h" />
+    <ClInclude Include="MemoPrompterOverlay.h" />
     <ClInclude Include="App.xaml.h">
       <DependentUpon>App.xaml</DependentUpon>
     </ClInclude>
@@ -128,6 +129,7 @@
     <ClCompile Include="CountdownOverlay.cpp" />
     <ClCompile Include="FloatingRecordingBar.cpp" />
     <ClCompile Include="CameraPreviewWindow.cpp" />
+    <ClCompile Include="MemoPrompterOverlay.cpp" />
     <ClCompile Include="App.xaml.cpp">
       <DependentUpon>App.xaml</DependentUpon>
     </ClCompile>

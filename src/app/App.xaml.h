@@ -1,5 +1,6 @@
 #pragma once
 #include "App.xaml.g.h"
+#include <string>
 
 namespace winrt::MortalSC::implementation
 {
@@ -12,5 +13,8 @@ namespace winrt::MortalSC::implementation
     private:
         winrt::Microsoft::UI::Xaml::Window window{ nullptr };
         bool m_ownsSingleInstance{ false };
+        // Temporary profile root created for an isolated automation smoke run
+        // (empty when MORTALSC_PROFILE_ROOT was supplied by the caller).
+        std::wstring m_tempSmokeProfileRoot;
     };
 }

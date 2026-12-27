@@ -1,6 +1,6 @@
 # MortalSC
 
-MortalSC 是一款面向 Windows 11 的原生高性能录屏工具，采用 C++20、WinUI 3（Windows App SDK 1.8）与 Win32/Direct2D 自绘浮层构建，提供低开销、高帧率的屏幕、窗口、区域与仅摄像头录制体验，并支持全局快捷键、区域精调与摄像头实时预览。
+MortalSC 是一款面向 Windows 11 的原生高性能录屏工具，采用 C++20、WinUI 3（Windows App SDK 1.8）与 Win32/Direct2D 自绘浮层构建，提供低开销、高帧率的屏幕、窗口、区域与仅摄像头录制体验，并支持全局快捷键、区域精调、摄像头实时预览、单应用独立音频、录制备忘提词与防干扰桌面。
 
 ## 核心功能
 - **核心录制引擎 `mortal_core`**（独立 C++20 静态库，供 CLI 与桌面客户端共用）：
@@ -8,40 +8,42 @@ MortalSC 是一款面向 Windows 11 的原生高性能录屏工具，采用 C++2
   - Media Foundation 异步摄像头采集（`IMFSourceReader` 独立异步回调，不阻塞屏幕采集与编码）与 Direct2D GPU 圆形画中画（PiP）合成（cover 居中裁剪、四角定位、小/中/大三档尺寸、可选水平镜像、细描边与柔和投影，整屏/窗口/区域录制均生效；关闭摄像头时零额外开销）；支持摄像头原生分辨率档位（720p / 1080p / 1440p / 4K）枚举与自动协商回退：仅当原生格式匹配标准档位分辨率时才列入档位列表，非标准分辨率仅作为回退并在警告中如实显示实际分辨率
   - **仅摄像头录制模式（口播模式）**：不启动 WGC 屏幕捕获，直接以 `IMFSourceReader` 采集摄像头原生画面并按目标帧率编码，支持麦克风人声与水平镜像
   - Direct3D 11 `ID3D11VideoProcessor` GPU 色彩空间转换（BGRA -> NV12 BT.709）与等比缩放/黑边适配
-  - WASAPI 系统音频回环与麦克风双路采集、48 kHz 立体声混音、实时电平监测与缺失设备优雅降级
-  - Media Foundation `IMFSinkWriter` 硬件编码封装（默认 H.264 硬件 MFT，HEVC 经 `D3D11_AWARE` 能力检测后启用，系统硬件 HEVC 缺失时自动回退 H.264）
-  - 纯逻辑模块：全局快捷键解析/序列化/冲突检测（`hotkeys`）、选区比例钳制/偶数对齐/八向手柄与微调几何（`selection_geometry`）、每分钟磁盘占用估算（`space_estimate`）、摄像头原生档位选择（`camera_tiers`）
+  - WASAPI 系统音频回环与麦克风双路采集、48 kHz 立体声混音、实时电平监测与缺失设备优雅降级；支持**单应用独立音频**（WASAPI Process Loopback，按目标 PID 仅采集所选应用及其子进程声音；目标进程提前退出时自动停止该路音频并提示，继续完成视频录制；旧版 Windows 或进程回环激活/初始化/启动失败时，只要系统音频开启即自动回退采集全部系统声音，并在警告、状态字段 `LoopbackStatus=fallback (system loopback)`、`FallbackReason` 与界面提示中明确说明，避免静默无声）、**麦克风增益**（核心与界面统一 0–400%，滑块步进 5%）与**麦克风断开检测**（录制中拔出麦克风时继续采集系统声音并触发提示回调）
+  - Media Foundation `IMFSinkWriter` 硬件编码封装（默认 H.264 硬件 MFT，HEVC 经 `D3D11_AWARE` 能力检测后启用，系统硬件 HEVC 缺失时自动回退 H.264）；**大师画质**档位提供更高码率上限与 0.5 秒短 GOP
+  - 纯逻辑模块：全局快捷键解析/序列化/冲突检测（`hotkeys`）、选区比例钳制/偶数对齐/八向手柄与微调几何（`selection_geometry`）、每分钟磁盘占用估算（`space_estimate`）、摄像头原生档位选择（`camera_tiers`）、备忘/提词文本规范化与滚动状态机（`prompter`）以及进程回环能力检测（`feature_support`）
   - 窗口/整屏/区域/仅摄像头均支持 HEVC 紧凑码率省空间选项（仅 HEVC 生效，H.264 自动忽略），并同步影响码率、容量估算与 CLI 校验
   - 五态录制状态机、暂停/继续连续时间轴、时间轴标记旁路元数据（`.markers.json`）、使用 Media Foundation 的轻量片段裁剪转码导出（硬件 H.264 MFT 优先并自动软件回退 + AAC 48 kHz 立体声，支持非 48 kHz / 非立体声音频重采样与声道转换、旋转元数据去重、进度回调、安全取消与半成品清理）、**录制库扫描与媒体探测模块 `recording_library`**（顶层 `.mp4` 枚举、确定性倒序排序、标记计数、损坏文件降级、排除当前正在写入文件）、完整视频导出目录复制与防重名处理、UTF-8 配置持久化与每日日志
 - **WinUI 3 桌面客户端 `MortalSC.exe`**（无打包自包含部署 + 原生多分辨率应用图标）：
   - 深色创作者工作台（支持浅色/跟随系统切换）、温暖橙强调色与全套定制控件样式、自定义无边框标题栏与 100%–175% DPI 自适应
-  - 录制源卡片（整屏显示器选择、指定窗口选择与刷新、自定义区域框选、**仅摄像头**口播模式）、系统声音/麦克风开关与设备下拉、帧率/画质/编码/倒计时分段配置
+  - 录制源卡片（整屏显示器选择、指定窗口选择与刷新、自定义区域框选、**仅摄像头**口播模式）、系统声音/麦克风开关与设备下拉、**系统声音范围（全部系统声音 / 仅所选应用）与应用下拉选择**（选中应用后持久化 PID 及可执行路径/映像名/创建时间身份信息，录制前校验进程身份；PID 被复用或应用已变化时要求重新选择，旧配置缺少身份字段时兼容按存活校验）、**麦克风增益滑块（0–400%，步进 5%）**、**麦克风断开横幅与托盘气泡提示**、帧率/画质（低/中/高/大师）/编码/倒计时分段配置
   - **区域框选微调**：原生 Direct2D 选区浮层支持 8 个缩放手柄（4 边 + 4 角）、拖拽整体移动、方向键 1px / Shift+方向键 10px 微调、自由 / 16:9 / 9:16 / 4:3 / 1:1 比例胶囊与双击确认；比例锚点对单显示器保留任务栏避让工作区，跨显示器选区按相交显示器工作区并集钳制并保持偶数编码对齐，完整支持多显示器与高 DPI 物理坐标映射
   - **摄像头实时预览悬浮窗**：无边框置顶可拖动 Direct2D 浮窗，支持圆形 / 圆角方形 / 原始比例三种形态、镜像与位置形态持久化，启用 `WDA_EXCLUDEFROMCAPTURE` 防自录，录制中可选择隐藏或保持监看，并在空闲预览与录制器之间通过 `IMFSourceReader` 会话平滑交接避免摄像头独占冲突
   - 摄像头画中画与仅摄像头配置卡片（总开关、自动设备枚举与刷新、无摄像头自动禁用提示、720p/1080p/1440p/4K 原生档位选择与不支持档位自动回退提示、右下/左下/右上/左上四角定位、小/中/大尺寸档位、画面镜像开关；即时落盘并在录制中自动锁定）
   - **全局快捷键系统**：通过 Win32 `RegisterHotKey` 注册的 4 组全局热键——开始/停止录制、暂停/继续、添加时间轴标记、显示/隐藏主窗口（默认 `Ctrl+Alt+R` / `Ctrl+Alt+P` / `Ctrl+Alt+M` / `Ctrl+Alt+H`），在设置页支持按键捕获重映射、恢复默认与实时冲突/占用提示，持久化至 `config.json` 且兼容旧配置；捕获期间暂挂全部全局热键并忽略残留 `WM_HOTKEY`，按下已有组合键会进入冲突提示而不触发原动作，候选组合键先试探注册以拒绝被其他程序占用的组合并保留旧绑定，取消/提交/恢复默认/退出时恢复或清理注册；全屏应用下仍可靠触发，空闲时按暂停/标记给出无害提示，注册失败时提示并保留悬浮录制条与界面按钮降级操作
   - **空间预估与紧凑码率**：工作台实时显示“预计每分钟约占 XX MB”（随分辨率/帧率/画质/编码/音频/摄像头档位实时更新）；HEVC 硬件编码可用时可开启紧凑码率省空间模式，估算、CLI 参数与配置校验保持一致
+  - **备忘记事与提词悬浮窗**：置顶、点击不抢焦点的轻量悬浮窗，可从工作台底栏或偏好设置一键打开；支持「备忘 / 提词」双标签页与内置编辑模式（500 ms 防抖自动保存）、拖动与缩放、快捷键 `Ctrl+Alt+Shift+↑/↓` 切换提词行、`Ctrl+Alt+Shift+Enter` 从光标行开始、`Ctrl+Alt+Shift+P` 暂停/继续、`Ctrl+Alt+Shift+R` 重播/回到开头（避免与全局录制热键冲突）、字体大小/透明度/显示行数/滚动速度调节与当前行高亮；可选**语音跟随**（默认关闭，开启后仅调用 Windows 自带离线 `Windows.Media.SpeechRecognition` 本机识别，不联网、不上传麦克风音频、不下载模型；异步启动避免阻塞界面，纯逻辑行匹配状态机支持标点/同音/部分识别并前向单调推进当前行与自动滚动；缺少识别语言包、初始化失败、启动超时（6 秒）或无匹配（8 秒）时明确提示并自动降级为按速度滚动；暂停/继续、切换标签、隐藏、关闭与销毁时停止识别会话并释放资源）；备忘与提词文本及识别文本仅保存在内存/本地 `%USERPROFILE%\.mortalsc\memo.txt` 与 `prompter.txt`，绝不写入日志、配置或上传
+  - **防干扰桌面模式**：录制期间可自动隐藏桌面图标（可选实验性自动隐藏任务栏），正常停止、窗口关闭、系统关机与会话结束等退出路径均显式恢复原状态；激活时写入 `%USERPROFILE%\.mortalsc\desktop_guard.json` 崩溃恢复标记；标记采用严格 JSON 校验（要求 `version=1` 与全部必需布尔字段完整、无重复键、无截断或尾随内容），残缺/损坏标记按损坏处理：仅恢复桌面图标而不触碰任务栏；恢复动作逐项检查后端返回值，仅在所有应恢复项成功后删除标记，失败时保留标记与原因以便重试，下次启动自动恢复并给出提示
   - Win32/Direct2D 全虚拟桌面透明区域框选浮层、3-2-1 居中倒计时浮层（支持 Esc/点击取消）、可拖动毛玻璃悬浮录制条（带计时、双轨音频电平、暂停/继续、打点标记与结束按钮）
-  - 浮层窗口全面启用 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 防自录保护（区域选区、倒计时、悬浮录制条与摄像头实时预览窗）
+  - 浮层窗口全面启用 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 防自录保护（区域选区、倒计时、悬浮录制条、摄像头实时预览窗与备忘/提词悬浮窗）
   - 全局打点快捷键自动将有效录制时间点写入同目录 `<视频名>.markers.json`，并同步更新悬浮录制条标记计数
   - **录制库视图**：标题栏一键进入，后台异步扫描录制目录（自动排除正在录制中的文件，不阻塞 UI），展示文件名、修改时间、时长、视频规格、文件大小与标记数徽标；支持损坏文件降级显示、直接打开进入内置预览与轻量剪辑、在资源管理器定位以及二次确认移至回收站（联动清理同名 `.markers.json`）
   - 录制完成预览与剪辑视图（内置本地视频播放预览、元数据概览、**轻量剪辑与标记导出**——支持预览位置与滑块 0.1 秒精度设置入点/出点、加载 `.markers.json` 标记点击跳转与快捷设点、后台导出进度条与随时取消、打开视频、**复制完整视频到导出目录**与打开导出文件夹、定位所在文件夹、开始新录制、二次确认移至回收站；同时支持从录制库直接打开已有视频进行预览与剪辑）
   - 系统托盘图标与动态菜单、关闭最小化至托盘与单实例唤醒；响应 `WM_QUERYENDSESSION` / `WM_ENDSESSION` 优雅退出（若正在录制则同步停止并封口保存 MP4）
-  - 偏好设置面板：独立配置录制保存目录与导出目录、全局快捷键重映射/重置与冲突提示、快捷打开配置/日志文件夹、改动即时写入 `%USERPROFILE%\.mortalsc\config.json`
-- **自包含分发与 Windows 安装程序（v0.4.0）**：
-  - 发布打包流程一键构建 Release、收集 Windows App SDK 1.8 与 Microsoft Visual C++ CRT 运行库并校验依赖完整度，调用 Inno Setup 6 生成 `dist/MortalSC-Setup-0.4.0.exe`（本地打包脚本不随仓库分发；Inno Setup 商业分发许可与代码签名状态见「第三方依赖与发布合规」）
+  - 偏好设置面板：独立配置录制保存目录与导出目录、默认画质（含大师档）、防干扰桌面（隐藏桌面图标 / 自动隐藏任务栏）、备忘记事与提词器（字体、透明度、显示行数、滚动速度、语音跟随）、全局快捷键重映射/重置与冲突提示、快捷打开配置/日志文件夹、改动即时写入 `%USERPROFILE%\.mortalsc\config.json`
+- **自包含分发与 Windows 安装程序（v0.5.0）**：
+  - 发布打包流程一键构建 Release、收集 Windows App SDK 1.8 与 Microsoft Visual C++ CRT 运行库并校验依赖完整度，调用 Inno Setup 6 生成 `dist/MortalSC-Setup-0.5.0.exe`（本地打包脚本不随仓库分发；Inno Setup 商业分发许可与代码签名状态见「第三方依赖与发布合规」）
   - 支持标准安装向导（默认 `Program Files\MortalSC`，可选目录、开始菜单与可选桌面快捷方式）、升级前仅匹配当前安装目录下的 `MortalSC.exe` 进程并先尝试优雅关闭（等待其保存并封口当前录制，超时后经用户确认才按精确 PID 强制结束，不误杀其他路径的同名进程）、静默安装仅尝试优雅关闭且失败即安全中止、卸载不删除 `%USERPROFILE%\.mortalsc` 用户配置
 - **命令行工具与自动化校验**：
-  - `mortalsc-cli.exe`（无界面录制、摄像头画中画与 `--mode camera` 纯摄像头口播录制、摄像头档位 `--camera-tier` 与 `--compact-hevc` 紧凑码率、每分钟空间估算输出、设备/编码器探测、使用 `IMFSourceReader` 的原生 MP4 校验与媒体探测、原生 WIC 抽帧 PNG、以及 `--clip` 片段裁剪导出；启动前校验输出路径防覆盖、极短时长与参数冲突）
-  - `mortal_core_tests.exe` 核心单元测试（753 项断言）
+  - `mortalsc-cli.exe`（无界面录制、摄像头画中画与 `--mode camera` 纯摄像头口播录制、摄像头档位 `--camera-tier` 与 `--compact-hevc` 紧凑码率、每分钟空间估算输出、`--quality master`、`--bitrate <1-200>`（省略使用默认码率，拒绝 0/越界）、`--audio-app-pid <pid>`（隐含 `--audio-source app`，与 `--audio-source system` 或 `--system-audio 0` 冲突时明确拒绝）、`--audio-source <system|app>`（`app` 必须指定 PID）、`--mic-gain <0..4>`（对应 0–400%）等录制参数；单应用音频回退时输出 `Source=system (fallback from selectedApp)`、`FallbackReason` 与警告；设备/编码器探测、使用 `IMFSourceReader` 的原生 MP4 校验与媒体探测、原生 WIC 抽帧 PNG、以及 `--clip` 片段裁剪导出；启动前校验输出路径防覆盖、极短时长与参数冲突）
+  - `mortal_core_tests.exe` 核心单元测试（1443 项断言）
 
 ## 技术栈
 
 - **语言标准**：C++20（MSVC x64）
 - **视频采集与处理**：Windows Graphics Capture（WGC）、DXGI 1.6、Direct3D 11（`ID3D11VideoProcessor`）
-- **音频采集与混音**：WASAPI（Loopback + Capture）、MMCSS（Pro Audio）
+- **音频采集与混音**：WASAPI（Loopback + Process Loopback + Capture）、MMCSS（Pro Audio）、Windows 原生语音识别（可选，`Windows.Media.SpeechRecognition`，默认关闭）
 - **编码与封装**：Windows Media Foundation（`IMFSinkWriter` / 硬件 H.264 & HEVC MFT / AAC 编码 / MP4 封装）
-- **桌面界面与浮层**：WinUI 3（Windows App SDK 1.8，unpackaged self-contained）+ Win32 / Direct2D / DirectWrite
+- **桌面界面与浮层**：WinUI 3（Windows App SDK 1.8，unpackaged self-contained）+ Win32 / Direct2D / DirectWrite（含备忘与提词透明悬浮窗）
 - **字体与图标**：Windows 系统字体（Segoe UI Variable / Segoe UI / Microsoft YaHei UI / Consolas）与系统矢量图标字体（Segoe Fluent Icons）+ 代码自绘几何图形，不引入外部素材
 - **第三方依赖与发布合规**：
   - 运行时仅使用 Windows 系统 API/系统组件（Windows App SDK 1.8 与 Microsoft Visual C++ 运行库随安装包自包含分发）及微软官方可商用 NuGet 包（`Microsoft.WindowsAppSDK`、`Microsoft.Windows.CppWinRT`），无 GPL 或其他未知许可的运行时依赖
@@ -52,7 +54,9 @@ MortalSC 是一款面向 Windows 11 的原生高性能录屏工具，采用 C++2
 
 - **配置目录**：`%USERPROFILE%\.mortalsc`（使用 Windows Known Folder API 解析，完整支持中文用户名与路径）
   - 配置文件：`%USERPROFILE%\.mortalsc\config.json`
-  - 运行日志：`%USERPROFILE%\.mortalsc\logs\mortalsc_YYYY-MM-DD.log`
+  - 运行日志：`%USERPROFILE%\.mortalsc\logs\mortalsc_YYYY-MM-DD.log`（备忘与提词内容不会写入日志；自动化 smoke 模式默认重定向到临时隔离 profile，不会写入真实用户配置或日志）
+  - 本地备忘记事与提词文本：`%USERPROFILE%\.mortalsc\memo.txt`、`%USERPROFILE%\.mortalsc\prompter.txt`（仅保存在本机，不上传）
+  - 防干扰桌面崩溃恢复标记：`%USERPROFILE%\.mortalsc\desktop_guard.json`（正常退出时自动清除）
 - **默认录制与导出目录**：`%USERPROFILE%\Videos\MortalSC`（通过 `FOLDERID_Videos` 获取，支持视频库重定向与中文显示名，不存在自动创建）
 - **默认文件命名**：`MortalSC_YYYY-MM-DD_HH-mm-ss.mp4`（重名自动追加 `_2`、`_3` 避免覆盖）；若录制期间添加了标记，自动生成同名 `.markers.json`；裁剪导出的片段默认命名为 `<源文件名>_clip_<mmss>-<mmss>.mp4`（同样支持防重名后缀）
 - **默认全局快捷键**：开始/停止 `Ctrl+Alt+R`、暂停/继续 `Ctrl+Alt+P`、添加标记 `Ctrl+Alt+M`、显示/隐藏主窗口 `Ctrl+Alt+H`；可在设置页重映射或恢复默认，旧版 `config.json` 缺少新字段时自动回退默认值
@@ -89,8 +93,9 @@ MortalSC/
 
 ### 终端用户运行要求（安装包分发）
 - Windows 11 64 位（推荐 22H2 / Build 22621 及以上，最低支持 Windows 10 2004 / Build 19041）
+- 单应用独立音频需要 Windows 11 或 Windows Server 2022 及以上（WASAPI Process Loopback）；在更低版本系统上会自动回退为采集全部系统声音并给出提示
 - 安装包已自包含 Windows App SDK 1.8 与 Microsoft Visual C++ 运行库，无需预装额外运行时
-- 可选：支持硬件 H.264 / HEVC 编码的 GPU 与 USB/内置摄像头
+- 可选：支持硬件 H.264 / HEVC 编码的 GPU、USB/内置摄像头、麦克风；提词器语音跟随为可选项，缺少对应语言包时自动降级为按速度滚动
 
 ### 开发与打包环境要求
 - Windows 11（已在 Build 26200 验证）
@@ -135,7 +140,7 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
 
 ### 4. 本地发布与安装包
 
-发布打包与端到端集成验证由本地开发脚本完成（不随仓库分发）；安装包通过 Inno Setup 6 读取 `installer\MortalSC.iss` 生成 `dist/MortalSC-Setup-0.4.0.exe`（默认安装至 `Program Files\MortalSC`；升级安装前仅匹配当前安装目录下的 `MortalSC.exe` 进程，先尝试优雅关闭并等待录制封口，交互模式超时经确认后只按精确 PID 强制结束，静默模式仅优雅关闭并在失败时安全中止；卸载不删除 `%USERPROFILE%\.mortalsc` 用户配置）。
+发布打包与端到端集成验证由本地开发脚本完成（不随仓库分发）；安装包通过 Inno Setup 6 读取 `installer\MortalSC.iss` 生成 `dist\MortalSC-Setup-0.5.0.exe`（默认安装至 `Program Files\MortalSC`；升级安装前仅匹配当前安装目录下的 `MortalSC.exe` 进程，先尝试优雅关闭并等待录制封口，交互模式超时经确认后只按精确 PID 强制结束，静默模式仅优雅关闭并在失败时安全中止；卸载不删除 `%USERPROFILE%\.mortalsc` 用户配置）。
 
 ### 启动桌面客户端
 
@@ -151,6 +156,10 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
 
 # 自动化 UI 录制库扫描与预览打开冒烟测试
 .\build\app\Release\MortalSC.exe --smoke-library .\build\test-output
+
+# 自动化 UI 备忘记事与提词悬浮窗冒烟测试（异步等待语音跟随就绪/降级，最长约 25 秒）
+# 无需手动设置 MORTALSC_PROFILE_ROOT：自动化 smoke 模式会自动使用临时隔离 profile 并在退出时清理
+.\build\app\Release\MortalSC.exe --smoke-overlay
 ```
 
 ### CLI 常用命令
@@ -171,6 +180,17 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
     --system-audio 1 --mic 0 --camera 0 --camera-position br --camera-size medium --camera-mirror 1 `
     --duration 8 --output .\build\test-output\demo_1080p60_pip.mp4
 
+# 录制整屏 1080p60 大师画质（高码率 + 0.5 秒短 GOP）并仅采集指定 PID 应用的声音
+.\build\cmake\Release\mortalsc-cli.exe `
+    --mode screen --resolution 1080p --fps 60 --codec h264 --quality master `
+    --audio-app-pid 1234 --mic 0 --mic-gain 0.85 `
+    --duration 8 --output .\build\test-output\demo_master_app_audio.mp4
+
+# 指定目标码率（1-200 Mbps；省略则使用档位默认码率）
+.\build\cmake\Release\mortalsc-cli.exe `
+    --mode screen --resolution 1080p --fps 60 --codec h264 --quality high `
+    --bitrate 12 --system-audio 1 --mic 0 --duration 5 --output .\build\test-output\demo_bitrate12.mp4
+
 # 使用原生 Media Foundation 校验 MP4 流信息与帧率稳定性，并导出指定时间点预览帧 PNG
 .\build\cmake\Release\mortalsc-cli.exe --verify .\build\test-output\demo_1080p60_pip.mp4
 .\build\cmake\Release\mortalsc-cli.exe --extract-frame .\build\test-output\demo_1080p60_pip.mp4 .\build\test-output\frame.png --at-sec 2.0
@@ -190,11 +210,15 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
 .\build\cmake\Release\mortalsc-cli.exe --clip .\build\test-output\demo_1080p60_pip.mp4 .\build\test-output\demo_clip.mp4 --start 1.5 --end 4.0
 ```
 
-## 已知限制（v0.4.0）
+## 已知限制（v0.5.0）
 
 - 摄像头实时预览当前每帧执行一次 CPU 全量拷贝并在 UI 线程重绘，高分辨率/高帧率下仍有优化空间（后续迁移到 GPU 纹理直通与局部更新）。
 - 现有整屏 WGC 捕获在 `--fps 30` 下仍按约 60 fps 接收输入帧，导致 `--verify` 中 `NominalFPS` 与 `EffectiveFPS` 与目标帧率存在偏差；编码实际按目标帧率写入，后续统一输入帧节流与时间戳策略。
 - 自定义分辨率仅做基础边界校验，极端大分辨率依赖编码器/系统资源自行失败并返回错误，尚未设置更严格的自定义上限。
+- 单应用独立音频依赖 WASAPI Process Loopback，仅支持 Windows 11 或 Windows Server 2022 及以上；旧版系统或进程回环激活/初始化/启动失败时会明确警告并回退为采集全部系统声音（`LoopbackStatus=fallback (system loopback)` 与 `FallbackReason`）。鼠标/键盘全局热键与目标应用退出后的成片听感仍需在真实多应用并发场景下进行人工验收。
+- 提词器语音跟随仅调用 Windows 自带离线识别，需要系统已安装对应识别语言包；未安装、初始化失败、6 秒内启动超时或 8 秒内无匹配时会明确提示并自动降级为按速度滚动。真实环境下的中文连续识别准确度与降级提示仍需人工验收；备忘记事/提词的显示效果与防自录需在真实多显示器/高 DPI 场景下人工验收。
+- 防干扰桌面中的“自动隐藏任务栏”为实验性功能，不同 Windows 版本与多任务栏配置下表现可能不同；异常退出恢复机制（含恢复失败保留标记重试）需结合强退场景人工验收。
+- 本机构建的应用与安装包未进行 Authenticode 代码签名，对外分发前需配置代码签名；Inno Setup 商业分发许可需按发布场景确认。
 
 ## 许可证
 

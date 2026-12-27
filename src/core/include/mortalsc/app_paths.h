@@ -21,6 +21,19 @@ std::string GetConfigFilePathUtf8();
 // Returns the MortalSC logs directory: <UserProfile>\.mortalsc\logs
 std::string GetLogsDirUtf8();
 
+// Local-only note/prompt document paths inside <UserProfile>\.mortalsc (never uploaded/logged).
+std::string GetMemoFilePathUtf8();      // <UserProfile>\.mortalsc\memo.txt
+std::string GetPrompterFilePathUtf8();  // <UserProfile>\.mortalsc\prompter.txt
+
+// Crash-recovery marker used by the desktop icon guard.
+std::string GetDesktopGuardMarkerPathUtf8(); // <UserProfile>\.mortalsc\desktop_guard.json
+
+// Reads a local UTF-8 text file. Returns empty string when missing/unreadable.
+Result<std::string> ReadLocalTextFileUtf8(const std::string& pathUtf8);
+
+// Atomically writes UTF-8 text to a local file, creating parent directories.
+ErrorInfo WriteLocalTextFileUtf8(const std::string& pathUtf8, const std::string& contentUtf8);
+
 // Returns the default recording/export directory: <KnownFolder Videos>\MortalSC
 // Supports redirected Videos libraries and localized/Unicode display names; when
 // MORTALSC_PROFILE_ROOT is set, uses <profile root>\Videos\MortalSC for isolation.

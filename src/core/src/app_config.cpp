@@ -4,10 +4,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <locale>
 #include <sstream>
 #include <unordered_map>
 
@@ -124,6 +127,7 @@ struct JsonFlatValue {
     enum class Kind { String, Number, Bool, Null } kind = Kind::Null;
     std::string strVal;
     int64_t intVal = 0;
+    double doubleVal = 0.0;
     bool boolVal = false;
 };
 
@@ -216,6 +220,11 @@ std::unordered_map<std::string, JsonFlatValue> ParseTopLevelObject(const std::st
             } catch (...) {
                 val.intVal = 0;
             }
+            try {
+                val.doubleVal = std::stod(val.strVal);
+            } catch (...) {
+                val.doubleVal = 0.0;
+            }
             map[key] = std::move(val);
         } else {
             break;
@@ -236,6 +245,7 @@ std::string QualityToString(QualityPreset q) {
         case QualityPreset::Low: return "low";
         case QualityPreset::Medium: return "medium";
         case QualityPreset::High: return "high";
+        case QualityPreset::Master: return "master";
     }
     return "high";
 }
@@ -244,6 +254,17 @@ QualityPreset QualityFromString(const std::string& s, QualityPreset fallback) {
     if (s == "low") return QualityPreset::Low;
     if (s == "medium") return QualityPreset::Medium;
     if (s == "high") return QualityPreset::High;
+    if (s == "master") return QualityPreset::Master;
+    return fallback;
+}
+
+std::string AudioSourceToString(AudioSourceMode source) {
+    return (source == AudioSourceMode::SelectedApp) ? "selectedApp" : "system";
+}
+
+AudioSourceMode AudioSourceFromString(const std::string& s, AudioSourceMode fallback) {
+    if (s == "system") return AudioSourceMode::System;
+    if (s == "selectedApp" || s == "app" || s == "selected-app") return AudioSourceMode::SelectedApp;
     return fallback;
 }
 
@@ -320,7 +341,10 @@ AppConfig MakeDefaultAppConfig() {
     cfg.resolutionPreset = ResolutionPreset::Original;
     cfg.enableSystemAudio = true;
     cfg.enableMicrophone = false;
+    cfg.audioSource = AudioSourceMode::System;
+    cfg.audioAppPid = 0;
     cfg.microphoneDeviceId.clear();
+    cfg.microphoneGain = 0.85f;
     cfg.enableCamera = false;
     cfg.cameraDeviceId.clear();
     cfg.cameraPosition = CameraPosition::BottomRight;
@@ -343,7 +367,73 @@ AppConfig MakeDefaultAppConfig() {
     cfg.hotkeyPauseResume = SerializeHotkey(defaults[HotkeyAction::PauseResume]);
     cfg.hotkeyAddMarker = SerializeHotkey(defaults[HotkeyAction::AddMarker]);
     cfg.hotkeyToggleMainWindow = SerializeHotkey(defaults[HotkeyAction::ToggleMainWindow]);
+    cfg.hideDesktopIcons = false;
+    cfg.experimentalAutoHideTaskbar = false;
+    cfg.prompterFontSize = 28.0f;
+    cfg.prompterOpacity = 0.86f;
+    cfg.prompterVisibleLines = 3;
+    cfg.prompterScrollSpeed = 45;
+    cfg.prompterSpeechFollow = false;
+    cfg.memoX = -1;
+    cfg.memoY = -1;
+    cfg.memoWidth = 420;
+    cfg.memoHeight = 260;
     return cfg;
+}
+
+std::string AudioAppImageNameFromPath(const std::string& pathUtf8) {
+    const size_t slash = pathUtf8.find_last_of("\\/");
+    return slash == std::string::npos ? pathUtf8 : pathUtf8.substr(slash + 1);
+}
+
+namespace {
+
+bool EqualsIgnoreCaseAscii(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca - 'A' + 'a') : ca;
+        const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb - 'A' + 'a') : cb;
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+AudioAppIdentityMatch CompareAudioAppIdentity(
+    const std::string& expectedPath,
+    const std::string& expectedImageName,
+    const std::string& expectedCreateTime,
+    const std::string& currentPath,
+    const std::string& currentImageName,
+    const std::string& currentCreateTime)
+{
+    const bool hasExpected = !expectedPath.empty() || !expectedImageName.empty() || !expectedCreateTime.empty();
+    if (!hasExpected) {
+        return AudioAppIdentityMatch::LegacyUnverified;
+    }
+    if (!expectedPath.empty()) {
+        if (currentPath.empty() || !EqualsIgnoreCaseAscii(expectedPath, currentPath)) {
+            return AudioAppIdentityMatch::Mismatch;
+        }
+    }
+    if (!expectedImageName.empty()) {
+        if (currentImageName.empty() || !EqualsIgnoreCaseAscii(expectedImageName, currentImageName)) {
+            return AudioAppIdentityMatch::Mismatch;
+        }
+    }
+    if (!expectedCreateTime.empty()) {
+        if (currentCreateTime != expectedCreateTime) {
+            return AudioAppIdentityMatch::Mismatch;
+        }
+    }
+    return AudioAppIdentityMatch::Verified;
 }
 
 std::string SerializeAppConfigToJson(const AppConfig& config) {
@@ -359,7 +449,13 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
     oss << "  \"resolutionPreset\": \"" << ResolutionToString(config.resolutionPreset) << "\",\n";
     oss << "  \"enableSystemAudio\": " << (config.enableSystemAudio ? "true" : "false") << ",\n";
     oss << "  \"enableMicrophone\": " << (config.enableMicrophone ? "true" : "false") << ",\n";
+    oss << "  \"audioSource\": \"" << AudioSourceToString(config.audioSource) << "\",\n";
+    oss << "  \"audioAppPid\": " << config.audioAppPid << ",\n";
+    oss << "  \"audioAppPath\": \"" << EscapeJsonString(config.audioAppPath) << "\",\n";
+    oss << "  \"audioAppImageName\": \"" << EscapeJsonString(config.audioAppImageName) << "\",\n";
+    oss << "  \"audioAppCreateTime\": \"" << EscapeJsonString(config.audioAppCreateTime) << "\",\n";
     oss << "  \"microphoneDeviceId\": \"" << EscapeJsonString(config.microphoneDeviceId) << "\",\n";
+    oss << "  \"microphoneGain\": " << std::setprecision(6) << config.microphoneGain << ",\n";
     oss << "  \"enableCamera\": " << (config.enableCamera ? "true" : "false") << ",\n";
     oss << "  \"cameraDeviceId\": \"" << EscapeJsonString(config.cameraDeviceId) << "\",\n";
     oss << "  \"cameraPosition\": \"" << ToString(config.cameraPosition) << "\",\n";
@@ -380,7 +476,18 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
     oss << "  \"hotkeyStartStop\": \"" << EscapeJsonString(SanitizeHotkeyString(config.hotkeyStartStop, HotkeyAction::StartStopRecording)) << "\",\n";
     oss << "  \"hotkeyPauseResume\": \"" << EscapeJsonString(SanitizeHotkeyString(config.hotkeyPauseResume, HotkeyAction::PauseResume)) << "\",\n";
     oss << "  \"hotkeyAddMarker\": \"" << EscapeJsonString(SanitizeHotkeyString(config.hotkeyAddMarker, HotkeyAction::AddMarker)) << "\",\n";
-    oss << "  \"hotkeyToggleMainWindow\": \"" << EscapeJsonString(SanitizeHotkeyString(config.hotkeyToggleMainWindow, HotkeyAction::ToggleMainWindow)) << "\"\n";
+    oss << "  \"hotkeyToggleMainWindow\": \"" << EscapeJsonString(SanitizeHotkeyString(config.hotkeyToggleMainWindow, HotkeyAction::ToggleMainWindow)) << "\",\n";
+    oss << "  \"hideDesktopIcons\": " << (config.hideDesktopIcons ? "true" : "false") << ",\n";
+    oss << "  \"experimentalAutoHideTaskbar\": " << (config.experimentalAutoHideTaskbar ? "true" : "false") << ",\n";
+    oss << "  \"prompterFontSize\": " << std::setprecision(6) << config.prompterFontSize << ",\n";
+    oss << "  \"prompterOpacity\": " << std::setprecision(6) << config.prompterOpacity << ",\n";
+    oss << "  \"prompterVisibleLines\": " << config.prompterVisibleLines << ",\n";
+    oss << "  \"prompterScrollSpeed\": " << config.prompterScrollSpeed << ",\n";
+    oss << "  \"prompterSpeechFollow\": " << (config.prompterSpeechFollow ? "true" : "false") << ",\n";
+    oss << "  \"memoX\": " << config.memoX << ",\n";
+    oss << "  \"memoY\": " << config.memoY << ",\n";
+    oss << "  \"memoWidth\": " << config.memoWidth << ",\n";
+    oss << "  \"memoHeight\": " << config.memoHeight << "\n";
     oss << "}\n";
     return oss.str();
 }
@@ -407,6 +514,14 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
         auto it = kv.find(key);
         if (it != kv.end() && it->second.kind == JsonFlatValue::Kind::Number) {
             out = it->second.intVal;
+            return true;
+        }
+        return false;
+    };
+    auto getDouble = [&](const char* key, double& out) -> bool {
+        auto it = kv.find(key);
+        if (it != kv.end() && it->second.kind == JsonFlatValue::Kind::Number) {
+            out = it->second.doubleVal;
             return true;
         }
         return false;
@@ -440,7 +555,20 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
 
     getBool("enableSystemAudio", cfg.enableSystemAudio);
     getBool("enableMicrophone", cfg.enableMicrophone);
+    std::string audioSourceStr;
+    getStr("audioSource", audioSourceStr, false);
+    cfg.audioSource = AudioSourceFromString(audioSourceStr, cfg.audioSource);
+    if (getInt("audioAppPid", num) && num >= 0 && num <= 0xFFFFFFFFLL) {
+        cfg.audioAppPid = static_cast<uint32_t>(num);
+    }
+    getStr("audioAppPath", cfg.audioAppPath, true);
+    getStr("audioAppImageName", cfg.audioAppImageName, true);
+    getStr("audioAppCreateTime", cfg.audioAppCreateTime, true);
     getStr("microphoneDeviceId", cfg.microphoneDeviceId, true);
+    double dbl = 0.0;
+    if (getDouble("microphoneGain", dbl) && std::isfinite(dbl)) {
+        cfg.microphoneGain = static_cast<float>(std::clamp(dbl, 0.0, 4.0));
+    }
 
     getBool("enableCamera", cfg.enableCamera);
     getStr("cameraDeviceId", cfg.cameraDeviceId, true);
@@ -503,6 +631,35 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
     getHotkey("hotkeyPauseResume", cfg.hotkeyPauseResume, HotkeyAction::PauseResume);
     getHotkey("hotkeyAddMarker", cfg.hotkeyAddMarker, HotkeyAction::AddMarker);
     getHotkey("hotkeyToggleMainWindow", cfg.hotkeyToggleMainWindow, HotkeyAction::ToggleMainWindow);
+
+    getBool("hideDesktopIcons", cfg.hideDesktopIcons);
+    getBool("experimentalAutoHideTaskbar", cfg.experimentalAutoHideTaskbar);
+
+    if (getDouble("prompterFontSize", dbl) && std::isfinite(dbl)) {
+        cfg.prompterFontSize = static_cast<float>(std::clamp(dbl, 16.0, 40.0));
+    }
+    if (getDouble("prompterOpacity", dbl) && std::isfinite(dbl)) {
+        cfg.prompterOpacity = static_cast<float>(std::clamp(dbl, 0.25, 1.0));
+    }
+    if (getInt("prompterVisibleLines", num)) {
+        cfg.prompterVisibleLines = static_cast<int32_t>(std::clamp<int64_t>(num, 1, 3));
+    }
+    if (getInt("prompterScrollSpeed", num)) {
+        cfg.prompterScrollSpeed = static_cast<int32_t>(std::clamp<int64_t>(num, 10, 180));
+    }
+    getBool("prompterSpeechFollow", cfg.prompterSpeechFollow);
+    if (getInt("memoX", num) && num >= -32000 && num <= 32000) {
+        cfg.memoX = static_cast<int32_t>(num);
+    }
+    if (getInt("memoY", num) && num >= -32000 && num <= 32000) {
+        cfg.memoY = static_cast<int32_t>(num);
+    }
+    if (getInt("memoWidth", num)) {
+        cfg.memoWidth = static_cast<int32_t>(std::clamp<int64_t>(num, 220, 1600));
+    }
+    if (getInt("memoHeight", num)) {
+        cfg.memoHeight = static_cast<int32_t>(std::clamp<int64_t>(num, 120, 1200));
+    }
 
     // Compact HEVC only applies to HEVC; ignore stale true value saved with H.264.
     if (cfg.codec != VideoCodec::Hevc) {

@@ -20,7 +20,13 @@ struct AppConfig {
 
     bool enableSystemAudio = true;
     bool enableMicrophone = false;
+    AudioSourceMode audioSource = AudioSourceMode::System; // "system" or "selectedApp"
+    uint32_t audioAppPid = 0;                              // target PID for per-app audio
+    std::string audioAppPath;                              // persisted target executable path (identity check)
+    std::string audioAppImageName;                         // persisted target image file name
+    std::string audioAppCreateTime;                        // persisted target creation time (hex FILETIME)
     std::string microphoneDeviceId;
+    float microphoneGain = 0.85f;                          // 0.0..4.0
 
     bool enableCamera = false;
     std::string cameraDeviceId;
@@ -49,10 +55,48 @@ struct AppConfig {
     std::string hotkeyPauseResume = "Ctrl+Alt+P";
     std::string hotkeyAddMarker = "Ctrl+Alt+M";
     std::string hotkeyToggleMainWindow = "Ctrl+Alt+H";
+
+    // Anti-distraction desktop mode (guard restores on all exit paths)
+    bool hideDesktopIcons = false;
+    bool experimentalAutoHideTaskbar = false;
+
+    // Memo overlay / teleprompter preferences
+    float prompterFontSize = 28.0f;   // 16..40
+    float prompterOpacity = 0.86f;    // 0.25..1.0
+    int32_t prompterVisibleLines = 3; // 1..3
+    int32_t prompterScrollSpeed = 45; // 10..180 lines/min
+    bool prompterSpeechFollow = false;
+    int32_t memoX = -1;               // -1 = auto position
+    int32_t memoY = -1;
+    int32_t memoWidth = 420;
+    int32_t memoHeight = 260;
 };
 
 // Resolves persisted hotkey strings into validated bindings, falling back to defaults per action.
 HotkeySettings ResolveHotkeySettings(const AppConfig& config);
+
+// Outcome of comparing a freshly queried process identity against the
+// identity persisted with a selected-app PID.
+enum class AudioAppIdentityMatch {
+    LegacyUnverified, // config has no recorded identity; PID liveness is all we can check
+    Verified,         // recorded identity matches the running process
+    Mismatch          // PID was reused or the recorded executable no longer matches
+};
+
+// Extracts the file name portion of a Windows or POSIX path (UTF-8).
+std::string AudioAppImageNameFromPath(const std::string& pathUtf8);
+
+// Pure identity comparison. Any non-empty recorded field must match the
+// current value (case-insensitive for paths/names); empty recorded fields are
+// ignored so older config files remain usable. A non-empty recorded creation
+// time requires an exact match.
+AudioAppIdentityMatch CompareAudioAppIdentity(
+    const std::string& expectedPath,
+    const std::string& expectedImageName,
+    const std::string& expectedCreateTime,
+    const std::string& currentPath,
+    const std::string& currentImageName,
+    const std::string& currentCreateTime);
 
 // Writes canonical hotkey strings back into AppConfig.
 void ApplyHotkeySettingsToAppConfig(AppConfig& config, const HotkeySettings& settings);

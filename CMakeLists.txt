@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(MortalSC VERSION 0.4.0 LANGUAGES CXX)
+project(MortalSC VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,6 +19,9 @@ add_library(mortal_core STATIC
     src/core/src/selection_geometry.cpp
     src/core/src/space_estimate.cpp
     src/core/src/camera_tiers.cpp
+    src/core/src/feature_support.cpp
+    src/core/src/prompter.cpp
+    src/core/src/desktop_guard.cpp
     src/core/src/app_paths.cpp
     src/core/src/app_config.cpp
     src/core/src/markers.cpp

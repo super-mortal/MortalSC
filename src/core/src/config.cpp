@@ -48,6 +48,16 @@ ErrorInfo ValidateRecordingConfig(const RecordingConfig& config) {
     if (config.bitrateMbpsOverride > 200) {
         return ErrorInfo::Make(ErrorCode::InvalidArgument, "Bitrate override exceeds 200 Mbps limit.");
     }
+    const int audioSourceVal = static_cast<int>(config.audioSource);
+    if (audioSourceVal < static_cast<int>(AudioSourceMode::System) ||
+        audioSourceVal > static_cast<int>(AudioSourceMode::SelectedApp)) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "Invalid audio source mode.");
+    }
+    if (config.audioSource == AudioSourceMode::SelectedApp && config.audioAppPid == 0) {
+        return ErrorInfo::Make(
+            ErrorCode::InvalidArgument,
+            "Selected-app audio capture requires a valid target process ID.");
+    }
     const int posVal = static_cast<int>(config.cameraPosition);
     if (posVal < static_cast<int>(CameraPosition::BottomRight) ||
         posVal > static_cast<int>(CameraPosition::TopLeft)) {
@@ -327,7 +337,7 @@ uint32_t ComputeTargetBitrateMbps(
         return std::clamp<uint32_t>(overrideMbps, 1u, 200u);
     }
 
-    // Reference: 1920x1080 @ 60fps H.264 -> Low=6, Medium=10, High=16 Mbps
+    // Reference: 1920x1080 @ 60fps H.264 -> Low=6, Medium=10, High=16, Master=40 Mbps
     const double pixelRatio = (static_cast<double>(width) * static_cast<double>(height)) / (1920.0 * 1080.0);
     const double fpsRatio = (fps >= 45) ? 1.0 : 0.68;
 
@@ -336,6 +346,7 @@ uint32_t ComputeTargetBitrateMbps(
         case QualityPreset::Low:    base1080p60 = 6.0;  break;
         case QualityPreset::Medium: base1080p60 = 10.0; break;
         case QualityPreset::High:   base1080p60 = 16.0; break;
+        case QualityPreset::Master: base1080p60 = 40.0; break;
     }
 
     // HEVC normal = 0.72x of H.264; HEVC compact space-saving = 0.55x (~24% lower than normal HEVC).
@@ -346,7 +357,18 @@ uint32_t ComputeTargetBitrateMbps(
     // Sublinear scaling with pixel count (pixels^0.85) so 4K is reasonable without exploding file size
     const double scaled = base1080p60 * std::pow(std::max(0.25, pixelRatio), 0.85) * fpsRatio * codecFactor;
     const uint32_t mbps = static_cast<uint32_t>(std::llround(scaled));
-    return std::clamp<uint32_t>(mbps, 2u, 80u);
+    const uint32_t maxMbps = (quality == QualityPreset::Master) ? 200u : 80u;
+    return std::clamp<uint32_t>(mbps, 2u, maxMbps);
+}
+
+uint32_t ComputeGopSize(uint32_t fps, QualityPreset quality) noexcept {
+    if (fps == 0) {
+        return 1;
+    }
+    if (quality == QualityPreset::Master) {
+        return std::max<uint32_t>(1u, fps / 2);
+    }
+    return std::max<uint32_t>(1u, fps * 2);
 }
 
 std::string BuildDefaultRecordingFilename(const std::tm& localTime) {

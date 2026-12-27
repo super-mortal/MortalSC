@@ -130,6 +130,7 @@ ErrorInfo CreateSinkWriterPipeline(
     uint32_t fps,
     VideoCodec codec,
     uint32_t bitrateMbps,
+    uint32_t gopSize,
     bool enableAudioStream,
     SinkWriterBundle& outBundle)
 {
@@ -247,7 +248,7 @@ ErrorInfo CreateSinkWriterPipeline(
             codecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
             v.ulVal = bitrateMbps * 1'000'000u;
             codecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-            v.ulVal = fps * 2; // 2-second GOP
+            v.ulVal = std::max<uint32_t>(1u, gopSize); // short 0.5s GOP for Master, 2s otherwise
             codecApi->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
         }
     }
@@ -304,6 +305,7 @@ struct ScreenRecorder::Impl {
     uint32_t outW = 0;
     uint32_t outH = 0;
     uint32_t targetBitrateMbps = 0;
+    uint32_t gopSize = 0;
     VideoCodec activeCodec = VideoCodec::H264;
     std::string encoderName;
     bool hardwareAccelerated = false;
@@ -423,6 +425,15 @@ struct ScreenRecorder::Impl {
             cb = callbacks.onSourceClosed;
         }
         if (cb) cb(reason);
+    }
+
+    void EmitMicDisconnected() {
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lk(callbackMutex);
+            cb = callbacks.onMicDisconnected;
+        }
+        if (cb) cb();
     }
 
     bool SetupVideoProcessorLocked(uint32_t inputW, uint32_t inputH) {
@@ -903,6 +914,10 @@ struct ScreenRecorder::Impl {
         s.loopbackActive = as.loopbackOk;
         s.loopbackDevice = as.loopbackDevice;
         s.loopbackStatus = as.loopbackStatus;
+        s.loopbackFallbackReason = as.loopbackFallbackReason;
+        s.audioSource = activeConfig.audioSource;
+        s.audioTargetPid = as.loopbackIsProcessScoped ? as.loopbackTargetPid : 0;
+        s.audioTargetExited = as.loopbackTargetExited;
         s.micActive = as.micOk;
         s.micDevice = as.micDevice;
         s.micStatus = as.micStatus;
@@ -923,6 +938,7 @@ struct ScreenRecorder::Impl {
         s.outputHeight = outH;
         s.fps = activeConfig.fps;
         s.targetBitrateMbps = targetBitrateMbps;
+        s.gopSize = gopSize;
         s.activeCodec = activeCodec;
         s.encoderName = encoderName;
         s.hardwareAccelerated = hardwareAccelerated;
@@ -1256,6 +1272,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
 
     const bool wantAudio = config.enableSystemAudio || config.enableMicrophone;
     impl_->activeCodec = config.codec;
+    impl_->gopSize = ComputeGopSize(config.fps, config.quality);
     impl_->targetBitrateMbps = ComputeTargetBitrateMbps(
         impl_->outW, impl_->outH, config.fps, config.quality, impl_->activeCodec, config.bitrateMbpsOverride, config.compactHevc);
 
@@ -1268,6 +1285,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         config.fps,
         impl_->activeCodec,
         impl_->targetBitrateMbps,
+        impl_->gopSize,
         wantAudio,
         swBundle);
 
@@ -1284,6 +1302,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
             config.fps,
             impl_->activeCodec,
             impl_->targetBitrateMbps,
+            impl_->gopSize,
             wantAudio,
             swBundle);
     }
@@ -1309,6 +1328,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
                 config.fps,
                 impl_->activeCodec,
                 impl_->targetBitrateMbps,
+                impl_->gopSize,
                 wantAudio,
                 swBundle);
             if (!swErr.Ok()) {
@@ -1691,6 +1711,8 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         AudioMixerConfig acfg{};
         acfg.enableLoopback = config.enableSystemAudio;
         acfg.enableMic = config.enableMicrophone;
+        acfg.audioSource = config.enableSystemAudio ? config.audioSource : AudioSourceMode::System;
+        acfg.appProcessId = config.audioAppPid;
         acfg.micDeviceId = config.microphoneDeviceId;
         acfg.micDeviceNameQuery = config.microphoneDeviceNameQuery;
         acfg.loopbackGain = config.systemAudioGain;
@@ -1724,6 +1746,9 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
             },
             [self](const std::string& warn) {
                 self->EmitWarning(warn);
+            },
+            [self]() {
+                self->EmitMicDisconnected();
             });
     }
 

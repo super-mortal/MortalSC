@@ -9,6 +9,7 @@
 #include "mortalsc/camera_capture.h"
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/config.h"
+#include "mortalsc/feature_support.h"
 #include "mortalsc/file_uri.h"
 #include "mortalsc/hotkeys.h"
 #include "mortalsc/logger.h"
@@ -107,6 +108,66 @@ namespace winrt::MortalSC::implementation
 
         constexpr int kHotkeyBaseId = 0x4D50;
         constexpr int kHotkeyProbeId = 0x4D5F;
+
+        struct ProcessIdentityInfo
+        {
+            bool alive = false;
+            std::string imagePath;
+            std::string imageName;
+            std::string createTime;
+        };
+
+        // Queries liveness plus the path/image name/creation FILETIME used to
+        // detect persisted-PID reuse before recording a selected app.
+        ProcessIdentityInfo QueryProcessIdentity(uint32_t pid)
+        {
+            ProcessIdentityInfo info{};
+            if (pid == 0) return info;
+            HANDLE hProc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (!hProc) return info;
+            info.alive = (WaitForSingleObject(hProc, 0) == WAIT_TIMEOUT);
+            wchar_t pathBuf[32768]{};
+            DWORD pathLen = static_cast<DWORD>(sizeof(pathBuf) / sizeof(pathBuf[0]));
+            if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &pathLen))
+            {
+                info.imagePath = mortalsc::WideToUtf8(std::wstring(pathBuf, pathLen));
+                info.imageName = mortalsc::AudioAppImageNameFromPath(info.imagePath);
+            }
+            FILETIME createTime{};
+            FILETIME exitTime{};
+            FILETIME kernelTime{};
+            FILETIME userTime{};
+            if (GetProcessTimes(hProc, &createTime, &exitTime, &kernelTime, &userTime))
+            {
+                char buf[32]{};
+                std::snprintf(buf, sizeof(buf), "%08lX%08lX",
+                    static_cast<unsigned long>(createTime.dwHighDateTime),
+                    static_cast<unsigned long>(createTime.dwLowDateTime));
+                info.createTime = buf;
+            }
+            CloseHandle(hProc);
+            return info;
+        }
+
+        bool HasPersistedAudioAppIdentity(const mortalsc::AppConfig& config)
+        {
+            return !config.audioAppPath.empty() ||
+                   !config.audioAppImageName.empty() ||
+                   !config.audioAppCreateTime.empty();
+        }
+
+        void StoreAudioAppIdentity(mortalsc::AppConfig& config, const ProcessIdentityInfo& info)
+        {
+            config.audioAppPath = info.imagePath;
+            config.audioAppImageName = info.imageName;
+            config.audioAppCreateTime = info.createTime;
+        }
+
+        struct SmokeOverlaySpeechState
+        {
+            bool sessionStarted = false;
+            std::chrono::steady_clock::time_point pollStart{};
+        };
 
         const wchar_t* HotkeyActionLabel(mortalsc::HotkeyAction action)
         {
@@ -235,7 +296,11 @@ namespace winrt::MortalSC::implementation
 
     MainWindow::MainWindow()
     {
+        // Suppress control change handlers while XAML loads (Sliders/Toggles can raise
+        // ValueChanged/Toggled before all named elements are connected).
+        m_suppressUiEvents = true;
         InitializeComponent();
+        m_suppressUiEvents = false;
 
         auto windowNative = this->try_as<::IWindowNative>();
         if (windowNative)
@@ -249,11 +314,12 @@ namespace winrt::MortalSC::implementation
             (cmdLine.find(L"--smoke-exit") != std::wstring::npos);
         m_smokeRecordMode = (cmdLine.find(L"--smoke-record") != std::wstring::npos);
         m_smokeLibraryMode = (cmdLine.find(L"--smoke-library") != std::wstring::npos);
+        m_smokeOverlayMode = (cmdLine.find(L"--smoke-overlay") != std::wstring::npos);
 
-        // Load persistent config & ensure default folders exist (avoid mutating user files during library smoke)
+        // Load persistent config & ensure default folders exist (avoid mutating user files during smoke runs)
         auto cfgRes = mortalsc::LoadAppConfig();
         m_config = cfgRes.value;
-        if (!m_smokeLibraryMode)
+        if (!m_smokeLibraryMode && !m_smokeOverlayMode)
         {
             mortalsc::EnsureDirectoryExists(mortalsc::GetConfigDirUtf8());
             mortalsc::EnsureDirectoryExists(mortalsc::GetLogsDirUtf8());
@@ -262,6 +328,16 @@ namespace winrt::MortalSC::implementation
             if (!std::filesystem::exists(mortalsc::PathFromUtf8(mortalsc::GetConfigFilePathUtf8())))
             {
                 mortalsc::SaveAppConfig(m_config);
+            }
+        }
+
+        // Crash recovery for the anti-distraction desktop guard (skipped in automated smoke runs).
+        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode)
+        {
+            if (m_desktopGuard.RecoverIfNeeded())
+            {
+                mortalsc::LogWarn("Recovered stale desktop guard marker from a previous session.");
+                ShowWarningBanner(L"检测到上次异常退出，已自动恢复桌面图标与任务栏设置。");
             }
         }
 
@@ -290,7 +366,12 @@ namespace winrt::MortalSC::implementation
             {
                 dq.TryEnqueue([this, warn]()
                 {
-                    ShowWarningBanner(mortalsc::Utf8ToWide(warn));
+                    std::wstring text = mortalsc::Utf8ToWide(warn);
+                    if (warn.find("fell back to full system audio capture") != std::string::npos)
+                    {
+                        text = L"所选应用音频不可用，已回退全部系统声音继续录制。详情：" + text;
+                    }
+                    ShowWarningBanner(text);
                 });
             }
         };
@@ -322,6 +403,32 @@ namespace winrt::MortalSC::implementation
                 });
             }
         };
+        recCbs.onMicDisconnected = [this]()
+        {
+            mortalsc::LogWarn("Microphone endpoint disconnected during recording.");
+            auto dq = DispatcherQueue();
+            if (dq)
+            {
+                dq.TryEnqueue([this]()
+                {
+                    ShowWarningBanner(L"麦克风已断开：录制继续，当前仅采集系统声音；请检查麦克风连接后重新开始录制。");
+                    MicStatusCaption().Text(L"麦克风已断开，请检查设备连接");
+                    const bool automated = m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode || m_smokeOverlayMode;
+                    if (!automated)
+                    {
+                        bool mainVisible = false;
+                        if (auto appWin = AppWindow())
+                        {
+                            mainVisible = appWin.IsVisible();
+                        }
+                        if (!mainVisible)
+                        {
+                            m_tray.ShowBalloonHint(L"麦克风已断开", L"录制继续，当前仅采集系统声音。");
+                        }
+                    }
+                });
+            }
+        };
         m_recorder.SetCallbacks(std::move(recCbs));
 
         // Probe hardware & populate lists
@@ -342,8 +449,8 @@ namespace winrt::MortalSC::implementation
         m_cameraPreviewTimer.IsRepeating(true);
         m_cameraPreviewTimer.Tick([this](auto&&, auto&&) { OnCameraPreviewTick(); });
 
-        // Initialize system tray icon (skipped during --smoke-test / --smoke-library automation runs).
-        if (!m_smokeMode && !m_smokeLibraryMode)
+        // Initialize system tray icon (skipped during automation smoke runs).
+        if (!m_smokeMode && !m_smokeLibraryMode && !m_smokeOverlayMode)
         {
             mortalsc::ui::TrayCallbacks trayCbs{};
             trayCbs.onShowMainWindow = [this]()
@@ -433,13 +540,15 @@ namespace winrt::MortalSC::implementation
         {
             appWin.Closing([this](auto&&, winrt::Microsoft::UI::Windowing::AppWindowClosingEventArgs const& args)
             {
-                if (!m_allowTrueClose && !m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode)
+                if (!m_allowTrueClose && !m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode)
                 {
                     args.Cancel(true);
                     HideMainWindowToTray();
                     return;
                 }
                 m_windowClosing.store(true);
+                RestoreDesktopGuard("window-closing");
+                m_memoOverlay.Hide();
                 CancelActiveDialogForShutdown();
                 CancelHotkeyCapture();
                 UnregisterGlobalHotkeys();
@@ -484,6 +593,10 @@ namespace winrt::MortalSC::implementation
         {
             StartSmokeLibraryMode(cmdLine);
         }
+        else if (m_smokeOverlayMode)
+        {
+            StartSmokeOverlayMode(cmdLine);
+        }
         else
         {
             // Bring up the live camera preview float window when enabled in persisted config.
@@ -494,6 +607,8 @@ namespace winrt::MortalSC::implementation
     MainWindow::~MainWindow()
     {
         m_windowClosing.store(true);
+        RestoreDesktopGuard("destructor");
+        m_memoOverlay.Hide();
         CancelActiveDialogForShutdown();
         CancelHotkeyCapture();
         if (m_previewPosTimer) m_previewPosTimer.Stop();
@@ -770,6 +885,71 @@ namespace winrt::MortalSC::implementation
             ModeWindowSubtext().Text(L"暂无可选窗口");
         }
         m_suppressUiEvents = false;
+        RefreshAudioApps();
+    }
+
+    void MainWindow::RefreshAudioApps()
+    {
+        m_suppressUiEvents = true;
+        const uint32_t myPid = GetCurrentProcessId();
+        m_audioApps.clear();
+        m_audioAppIdentityMismatch = false;
+        AudioAppCombo().Items().Clear();
+
+        auto rawWindows = mortalsc::EnumerateWindows();
+        for (auto& w : rawWindows)
+        {
+            if (w.processId == 0 || w.processId == myPid) continue;
+            if (w.title.empty()) continue;
+            if (w.className == "Progman" || w.className == "WorkerW" || w.className == "Shell_TrayWnd") continue;
+            const bool seen = std::any_of(
+                m_audioApps.begin(), m_audioApps.end(),
+                [&](const AudioAppEntry& entry) { return entry.pid == w.processId; });
+            if (seen) continue;
+            m_audioApps.push_back(AudioAppEntry{ w.processId, w.title });
+        }
+
+        int selectedIdx = -1;
+        for (size_t i = 0; i < m_audioApps.size(); ++i)
+        {
+            std::ostringstream label;
+            label << m_audioApps[i].title << " (PID " << m_audioApps[i].pid << ")";
+            AudioAppCombo().Items().Append(box_value(mortalsc::Utf8ToWide(label.str())));
+            if (m_config.audioAppPid != 0 && m_audioApps[i].pid == m_config.audioAppPid)
+            {
+                bool identityOk = true;
+                if (HasPersistedAudioAppIdentity(m_config))
+                {
+                    const ProcessIdentityInfo cur = QueryProcessIdentity(m_config.audioAppPid);
+                    identityOk = cur.alive &&
+                        mortalsc::CompareAudioAppIdentity(
+                            m_config.audioAppPath,
+                            m_config.audioAppImageName,
+                            m_config.audioAppCreateTime,
+                            cur.imagePath,
+                            cur.imageName,
+                            cur.createTime) == mortalsc::AudioAppIdentityMatch::Verified;
+                    if (!identityOk)
+                    {
+                        m_audioAppIdentityMismatch = true;
+                    }
+                }
+                if (identityOk)
+                {
+                    selectedIdx = static_cast<int>(i);
+                }
+            }
+        }
+        if (m_audioApps.empty())
+        {
+            AudioAppCombo().Items().Append(box_value(L"未检测到可选择的应用程序"));
+            AudioAppCombo().SelectedIndex(0);
+        }
+        else if (selectedIdx >= 0)
+        {
+            AudioAppCombo().SelectedIndex(selectedIdx);
+        }
+        m_suppressUiEvents = false;
     }
 
     void MainWindow::RefreshAudioDevices()
@@ -896,6 +1076,17 @@ namespace winrt::MortalSC::implementation
     {
         m_suppressUiEvents = true;
 
+        // Gracefully fall back to full system audio when per-process loopback is unavailable.
+        if (m_config.audioSource == mortalsc::AudioSourceMode::SelectedApp && !mortalsc::IsProcessLoopbackSupported())
+        {
+            m_config.audioSource = mortalsc::AudioSourceMode::System;
+            m_config.audioAppPid = 0;
+            m_config.audioAppPath.clear();
+            m_config.audioAppImageName.clear();
+            m_config.audioAppCreateTime.clear();
+            m_audioAppIdentityMismatch = false;
+        }
+
         SystemAudioToggle().IsOn(m_config.enableSystemAudio);
         MicAudioToggle().IsOn(m_config.enableMicrophone);
         CameraToggle().IsOn(m_config.enableCamera && !m_cameras.empty());
@@ -903,6 +1094,13 @@ namespace winrt::MortalSC::implementation
         CameraPreviewToggle().IsOn(m_config.cameraPreviewVisible);
         CameraPreviewRecordToggle().IsOn(m_config.cameraPreviewShowWhileRecording);
         SettingsCursorToggle().IsOn(m_config.captureCursor);
+        MicGainSlider().Value(std::clamp(static_cast<double>(m_config.microphoneGain), 0.0, 4.0));
+        SettingsHideDesktopIconsToggle().IsOn(m_config.hideDesktopIcons);
+        SettingsHideTaskbarToggle().IsOn(m_config.hideDesktopIcons && m_config.experimentalAutoHideTaskbar);
+        PrompterFontSizeSlider().Value(std::clamp(static_cast<double>(m_config.prompterFontSize), 16.0, 40.0));
+        PrompterOpacitySlider().Value(std::clamp(static_cast<double>(m_config.prompterOpacity), 0.25, 1.0));
+        PrompterScrollSpeedSlider().Value(std::clamp(static_cast<double>(m_config.prompterScrollSpeed), 10.0, 180.0));
+        PrompterSpeechFollowToggle().IsOn(m_config.prompterSpeechFollow);
 
         const std::wstring recDirW = mortalsc::Utf8ToWide(m_config.recordingDir);
         const std::wstring expDirW = mortalsc::Utf8ToWide(m_config.exportDir);
@@ -920,6 +1118,9 @@ namespace winrt::MortalSC::implementation
         ApplyPreviewShapeVisuals();
         UpdateCameraControlsVisuals();
         UpdateCameraModeSummaryUi();
+        UpdateAudioControlsVisuals();
+        UpdateDesktopGuardVisuals();
+        UpdatePrompterControlsVisuals();
         UpdateSpaceEstimateUi();
         UpdateHotkeyStatusUi();
 
@@ -928,6 +1129,10 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::PersistConfig()
     {
+        if (m_smokeOverlayMode || m_smokeLibraryMode)
+        {
+            return;
+        }
         auto err = mortalsc::SaveAppConfig(m_config);
         if (!err.Ok())
         {
@@ -1011,9 +1216,11 @@ namespace winrt::MortalSC::implementation
         QualLowBtn().Style(m_config.quality == mortalsc::QualityPreset::Low ? activeStyle : normalStyle);
         QualMedBtn().Style(m_config.quality == mortalsc::QualityPreset::Medium ? activeStyle : normalStyle);
         QualHighBtn().Style(m_config.quality == mortalsc::QualityPreset::High ? activeStyle : normalStyle);
+        QualMasterBtn().Style(m_config.quality == mortalsc::QualityPreset::Master ? activeStyle : normalStyle);
         SetQualLowBtn().Style(m_config.quality == mortalsc::QualityPreset::Low ? activeStyle : normalStyle);
         SetQualMedBtn().Style(m_config.quality == mortalsc::QualityPreset::Medium ? activeStyle : normalStyle);
         SetQualHighBtn().Style(m_config.quality == mortalsc::QualityPreset::High ? activeStyle : normalStyle);
+        SetQualMasterBtn().Style(m_config.quality == mortalsc::QualityPreset::Master ? activeStyle : normalStyle);
 
         CodecH264Btn().Style(m_config.codec == mortalsc::VideoCodec::H264 ? activeStyle : normalStyle);
         CodecHevcBtn().Style(m_config.codec == mortalsc::VideoCodec::Hevc ? activeStyle : normalStyle);
@@ -1101,6 +1308,178 @@ namespace winrt::MortalSC::implementation
         CamSizeSmallBtn().IsEnabled(subEnabled);
         CamSizeMedBtn().IsEnabled(subEnabled);
         CamSizeLargeBtn().IsEnabled(subEnabled);
+    }
+
+    void MainWindow::UpdateAudioControlsVisuals()
+    {
+        // Defensive: handlers may fire during XAML load before named controls are connected.
+        if (!MicGainValueText() || !AudioAppHintText() || !AudioSourcePanel())
+        {
+            return;
+        }
+        auto activeStyle = LookupStyle(L"SegmentOptionActiveStyle");
+        auto normalStyle = LookupStyle(L"SegmentOptionStyle");
+        const bool idle = (m_recorder.GetState() == mortalsc::RecorderState::Idle);
+        const bool supported = mortalsc::IsProcessLoopbackSupported();
+        const bool appMode = (m_config.audioSource == mortalsc::AudioSourceMode::SelectedApp);
+        const bool panelEnabled = idle && m_config.enableSystemAudio;
+
+        if (activeStyle && normalStyle)
+        {
+            AudioSourceSystemBtn().Style(!appMode ? activeStyle : normalStyle);
+            AudioSourceAppBtn().Style(appMode ? activeStyle : normalStyle);
+        }
+        AudioSourcePanel().Opacity(panelEnabled ? 1.0 : 0.55);
+        AudioSourceSystemBtn().IsEnabled(panelEnabled && supported);
+        AudioSourceAppBtn().IsEnabled(panelEnabled && supported);
+        AudioAppCombo().IsEnabled(panelEnabled && supported && appMode);
+        RefreshAudioAppsButton().IsEnabled(panelEnabled && supported && appMode);
+
+        if (!supported)
+        {
+            AudioAppHintText().Text(
+                L"当前系统不支持按应用单独采集声音（需要 Windows 11 或 Windows Server 2022 及以上），已自动回退为全部系统声音。");
+        }
+        else if (!m_config.enableSystemAudio)
+        {
+            AudioAppHintText().Text(L"系统声音总开关已关闭；开启后可选择「全部系统声音」或「仅所选应用」。");
+        }
+        else if (appMode)
+        {
+            const bool hasSelection = AudioAppCombo().SelectedIndex() >= 0 &&
+                static_cast<size_t>(AudioAppCombo().SelectedIndex()) < m_audioApps.size();
+            if (!hasSelection)
+            {
+                if (m_audioAppIdentityMismatch)
+                {
+                    AudioAppHintText().Text(L"所选应用的进程身份与已保存记录不一致（PID 可能已被其他程序复用），已取消自动选中，请重新选择目标应用。");
+                }
+                else
+                {
+                    AudioAppHintText().Text(m_config.audioAppPid != 0
+                        ? L"上次选择的应用（PID " + std::to_wstring(m_config.audioAppPid) + L"）当前未运行，请重新选择或刷新应用列表。"
+                        : L"请选择要单独采集声音的应用；开始录制前会检查目标进程是否仍在运行。");
+                }
+            }
+            else
+            {
+                AudioAppHintText().Text(L"仅采集所选应用及其子进程的声音；开始录制前会校验目标进程身份；目标进程退出后会停止该应用音频采集并给出提示。");
+            }
+        }
+        else
+        {
+            AudioAppHintText().Text(L"默认采集全部系统声音；切换到「仅所选应用」可只录制单个应用及其子进程的声音。");
+        }
+
+        wchar_t gainBuf[32]{};
+        const int gainPercent = static_cast<int>(std::lround(std::clamp(static_cast<double>(m_config.microphoneGain), 0.0, 4.0) * 100.0));
+        swprintf_s(gainBuf, L"%d%%", gainPercent);
+        MicGainValueText().Text(gainBuf);
+        MicGainSlider().IsEnabled(idle);
+    }
+
+    void MainWindow::UpdateDesktopGuardVisuals()
+    {
+        const bool idle = (m_recorder.GetState() == mortalsc::RecorderState::Idle);
+        SettingsHideDesktopIconsToggle().IsEnabled(idle);
+        SettingsHideTaskbarToggle().IsEnabled(idle && m_config.hideDesktopIcons);
+    }
+
+    void MainWindow::UpdatePrompterControlsVisuals()
+    {
+        auto activeStyle = LookupStyle(L"SegmentOptionActiveStyle");
+        auto normalStyle = LookupStyle(L"SegmentOptionStyle");
+        const int lines = std::clamp<int>(m_config.prompterVisibleLines, 1, 3);
+        if (activeStyle && normalStyle)
+        {
+            PrompterLines1Btn().Style(lines == 1 ? activeStyle : normalStyle);
+            PrompterLines2Btn().Style(lines == 2 ? activeStyle : normalStyle);
+            PrompterLines3Btn().Style(lines == 3 ? activeStyle : normalStyle);
+        }
+
+        wchar_t buf[64]{};
+        swprintf_s(buf, L"%d", static_cast<int>(std::lround(std::clamp(static_cast<double>(m_config.prompterFontSize), 16.0, 40.0))));
+        PrompterFontSizeValueText().Text(buf);
+
+        swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(std::clamp(static_cast<double>(m_config.prompterOpacity), 0.25, 1.0) * 100.0)));
+        PrompterOpacityValueText().Text(buf);
+
+        swprintf_s(buf, L"%d", std::clamp<int>(m_config.prompterScrollSpeed, 10, 180));
+        PrompterScrollSpeedValueText().Text(buf);
+
+        PrompterSpeechHintText().Text(m_config.prompterSpeechFollow
+            ? L"已开启语音跟随：打开提词悬浮窗后会异步启动 Windows 自带离线语音识别，仅在本机识别并跟随当前提词行滚动；若缺少语言包、启动超时（约 6 秒）或无匹配语音（约 8 秒）将自动降级为按速度滚动并在悬浮窗状态栏提示。"
+            : L"语音跟随默认关闭，不会下载任何外部模型或联网上传音频。");
+    }
+
+    mortalsc::ui::MemoOverlayOptions MainWindow::BuildMemoOverlayOptions() const
+    {
+        mortalsc::ui::MemoOverlayOptions opts{};
+        opts.fontSize = m_config.prompterFontSize;
+        opts.opacity = m_config.prompterOpacity;
+        opts.visibleLines = m_config.prompterVisibleLines;
+        opts.scrollSpeed = m_config.prompterScrollSpeed;
+        opts.speechFollow = m_config.prompterSpeechFollow;
+        opts.x = m_config.memoX;
+        opts.y = m_config.memoY;
+        opts.width = m_config.memoWidth > 0 ? m_config.memoWidth : 460;
+        opts.height = m_config.memoHeight > 0 ? m_config.memoHeight : 280;
+        opts.memoPath = m_memoPathOverride;
+        opts.prompterPath = m_prompterPathOverride;
+        return opts;
+    }
+
+    void MainWindow::ShowMemoOverlay()
+    {
+        if (!m_memoOverlay.IsVisible())
+        {
+            mortalsc::ui::MemoOverlayCallbacks cbs{};
+            cbs.onGeometryChanged = [this](int32_t x, int32_t y, int32_t width, int32_t height)
+            {
+                m_config.memoX = x;
+                m_config.memoY = y;
+                m_config.memoWidth = width;
+                m_config.memoHeight = height;
+                PersistConfig();
+            };
+            cbs.onSpeechFollowChanged = [this](bool requested)
+            {
+                m_config.prompterSpeechFollow = requested;
+                if (!m_suppressUiEvents)
+                {
+                    m_suppressUiEvents = true;
+                    PrompterSpeechFollowToggle().IsOn(requested);
+                    m_suppressUiEvents = false;
+                }
+                UpdatePrompterControlsVisuals();
+                PersistConfig();
+            };
+            cbs.onStatusMessage = [this](const std::wstring& status)
+            {
+                if (!status.empty())
+                {
+                    ShowWarningBanner(status);
+                }
+            };
+            if (!m_memoOverlay.Show(BuildMemoOverlayOptions(), std::move(cbs)))
+            {
+                ShowWarningBanner(L"无法打开备忘 / 提词悬浮窗，请重试。");
+            }
+        }
+        else
+        {
+            m_memoOverlay.UpdateOptions(BuildMemoOverlayOptions());
+        }
+    }
+
+    void MainWindow::RestoreDesktopGuard(const char* reason)
+    {
+        const bool wasActive = m_desktopGuard.IsActive();
+        m_desktopGuard.Restore();
+        if (wasActive)
+        {
+            mortalsc::LogInfo(std::string("Desktop guard restored (") + (reason ? reason : "unknown") + ").");
+        }
     }
 
     // ==================== v0.4.0: Space Estimate, Camera Modes, Preview, Hotkeys ====================
@@ -2113,6 +2492,8 @@ namespace winrt::MortalSC::implementation
                 break;
         }
         UpdateCameraControlsVisuals();
+        UpdateDesktopGuardVisuals();
+        UpdateAudioControlsVisuals();
     }
 
     void MainWindow::ShowWarningBanner(const std::wstring& message)
@@ -2761,6 +3142,64 @@ namespace winrt::MortalSC::implementation
         RefreshAudioDevices();
     }
 
+    void MainWindow::AudioSourceSystemBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_config.audioSource = mortalsc::AudioSourceMode::System;
+        UpdateAudioControlsVisuals();
+        PersistConfig();
+    }
+
+    void MainWindow::AudioSourceAppBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (!mortalsc::IsProcessLoopbackSupported())
+        {
+            m_config.audioSource = mortalsc::AudioSourceMode::System;
+            m_config.audioAppPid = 0;
+            m_config.audioAppPath.clear();
+            m_config.audioAppImageName.clear();
+            m_config.audioAppCreateTime.clear();
+            m_audioAppIdentityMismatch = false;
+            UpdateAudioControlsVisuals();
+            PersistConfig();
+            ShowWarningBanner(L"当前系统不支持按应用单独采集声音，已自动回退为全部系统声音。");
+            return;
+        }
+        m_config.audioSource = mortalsc::AudioSourceMode::SelectedApp;
+        UpdateAudioControlsVisuals();
+        PersistConfig();
+    }
+
+    void MainWindow::AudioAppCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    {
+        if (m_suppressUiEvents) return;
+        const int idx = AudioAppCombo().SelectedIndex();
+        if (idx >= 0 && static_cast<size_t>(idx) < m_audioApps.size())
+        {
+            const uint32_t pid = m_audioApps[idx].pid;
+            m_config.audioAppPid = pid;
+            const ProcessIdentityInfo info = QueryProcessIdentity(pid);
+            StoreAudioAppIdentity(m_config, info);
+            m_audioAppIdentityMismatch = false;
+        }
+        UpdateAudioControlsVisuals();
+        PersistConfig();
+    }
+
+    void MainWindow::RefreshAudioAppsButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        RefreshAudioApps();
+        UpdateAudioControlsVisuals();
+    }
+
+    void MainWindow::MicGainSlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& args)
+    {
+        if (m_suppressUiEvents) return;
+        const double value = std::clamp(args.NewValue(), 0.0, 4.0);
+        m_config.microphoneGain = static_cast<float>(value);
+        UpdateAudioControlsVisuals();
+        PersistConfig();
+    }
+
     void MainWindow::CameraToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
     {
         if (m_suppressUiEvents) return;
@@ -2915,6 +3354,13 @@ namespace winrt::MortalSC::implementation
         PersistConfig();
     }
 
+    void MainWindow::QualMasterBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_config.quality = mortalsc::QualityPreset::Master;
+        UpdateOptionButtonsVisuals();
+        PersistConfig();
+    }
+
     void MainWindow::CodecH264Btn_Click(IInspectable const&, RoutedEventArgs const&)
     {
         m_config.codec = mortalsc::VideoCodec::H264;
@@ -2970,6 +3416,105 @@ namespace winrt::MortalSC::implementation
     {
         m_config.theme = "system";
         ApplyTheme(m_config.theme);
+        PersistConfig();
+    }
+
+    void MainWindow::SettingsHideDesktopIconsToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressUiEvents) return;
+        m_config.hideDesktopIcons = SettingsHideDesktopIconsToggle().IsOn();
+        if (!m_config.hideDesktopIcons)
+        {
+            m_config.experimentalAutoHideTaskbar = false;
+            m_suppressUiEvents = true;
+            SettingsHideTaskbarToggle().IsOn(false);
+            m_suppressUiEvents = false;
+        }
+        UpdateDesktopGuardVisuals();
+        PersistConfig();
+    }
+
+    void MainWindow::SettingsHideTaskbarToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressUiEvents) return;
+        if (!m_config.hideDesktopIcons)
+        {
+            m_suppressUiEvents = true;
+            SettingsHideTaskbarToggle().IsOn(false);
+            m_suppressUiEvents = false;
+            return;
+        }
+        m_config.experimentalAutoHideTaskbar = SettingsHideTaskbarToggle().IsOn();
+        PersistConfig();
+    }
+
+    void MainWindow::OpenMemoOverlayButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        ShowMemoOverlay();
+    }
+
+    void MainWindow::SettingsOpenMemoOverlayButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        ShowMemoOverlay();
+    }
+
+    void MainWindow::PrompterFontSizeSlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& args)
+    {
+        if (m_suppressUiEvents) return;
+        m_config.prompterFontSize = static_cast<float>(std::clamp(args.NewValue(), 16.0, 40.0));
+        UpdatePrompterControlsVisuals();
+        if (m_memoOverlay.IsVisible()) m_memoOverlay.UpdateOptions(BuildMemoOverlayOptions());
+        PersistConfig();
+    }
+
+    void MainWindow::PrompterOpacitySlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& args)
+    {
+        if (m_suppressUiEvents) return;
+        m_config.prompterOpacity = static_cast<float>(std::clamp(args.NewValue(), 0.25, 1.0));
+        UpdatePrompterControlsVisuals();
+        if (m_memoOverlay.IsVisible()) m_memoOverlay.UpdateOptions(BuildMemoOverlayOptions());
+        PersistConfig();
+    }
+
+    void MainWindow::PrompterScrollSpeedSlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& args)
+    {
+        if (m_suppressUiEvents) return;
+        m_config.prompterScrollSpeed = static_cast<int32_t>(std::lround(std::clamp(args.NewValue(), 10.0, 180.0)));
+        UpdatePrompterControlsVisuals();
+        if (m_memoOverlay.IsVisible()) m_memoOverlay.UpdateOptions(BuildMemoOverlayOptions());
+        PersistConfig();
+    }
+
+    void MainWindow::PrompterSpeechFollowToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressUiEvents) return;
+        m_config.prompterSpeechFollow = PrompterSpeechFollowToggle().IsOn();
+        UpdatePrompterControlsVisuals();
+        if (m_memoOverlay.IsVisible()) m_memoOverlay.UpdateOptions(BuildMemoOverlayOptions());
+        PersistConfig();
+    }
+
+    void MainWindow::PrompterLines1Btn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_config.prompterVisibleLines = 1;
+        UpdatePrompterControlsVisuals();
+        if (m_memoOverlay.IsVisible()) m_memoOverlay.UpdateOptions(BuildMemoOverlayOptions());
+        PersistConfig();
+    }
+
+    void MainWindow::PrompterLines2Btn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_config.prompterVisibleLines = 2;
+        UpdatePrompterControlsVisuals();
+        if (m_memoOverlay.IsVisible()) m_memoOverlay.UpdateOptions(BuildMemoOverlayOptions());
+        PersistConfig();
+    }
+
+    void MainWindow::PrompterLines3Btn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_config.prompterVisibleLines = 3;
+        UpdatePrompterControlsVisuals();
+        if (m_memoOverlay.IsVisible()) m_memoOverlay.UpdateOptions(BuildMemoOverlayOptions());
         PersistConfig();
     }
 
@@ -3144,6 +3689,73 @@ namespace winrt::MortalSC::implementation
             return;
         }
 
+        // 5. Validate per-app audio target when selected
+        if (m_config.enableSystemAudio && m_config.audioSource == mortalsc::AudioSourceMode::SelectedApp)
+        {
+            if (!mortalsc::IsProcessLoopbackSupported())
+            {
+                // P2-1: unsupported builds fall back to full system loopback instead of
+                // blocking or silently recording without audio.
+                m_config.audioSource = mortalsc::AudioSourceMode::System;
+                m_config.audioAppPid = 0;
+                m_config.audioAppPath.clear();
+                m_config.audioAppImageName.clear();
+                m_config.audioAppCreateTime.clear();
+                m_audioAppIdentityMismatch = false;
+                UpdateAudioControlsVisuals();
+                PersistConfig();
+                mortalsc::LogWarn("Selected-app loopback unsupported; falling back to full system audio capture.");
+                ShowWarningBanner(L"当前系统不支持按应用单独采集声音，已自动回退为全部系统声音继续录制。");
+            }
+            else
+            {
+                const uint32_t targetPid = m_config.audioAppPid;
+                const ProcessIdentityInfo cur = QueryProcessIdentity(targetPid);
+                if (targetPid == 0 || !cur.alive)
+                {
+                    RefreshAudioApps();
+                    UpdateAudioControlsVisuals();
+                    std::wstring message = targetPid == 0
+                        ? std::wstring(L"已启用「仅所选应用」音频，请先在「音频采集」中选择要录制的应用，或点击刷新应用列表。")
+                        : (L"所选应用（PID " + std::to_wstring(targetPid) + L"）当前未运行或无法访问，请重新选择或刷新应用列表。");
+                    ShowMessageDialogAsync(L"目标应用未运行", message);
+                    return;
+                }
+                if (!HasPersistedAudioAppIdentity(m_config))
+                {
+                    // Older configs only stored the PID: liveness is enough, and we
+                    // backfill the process identity when it is queryable.
+                    if (!cur.imagePath.empty() && !cur.createTime.empty())
+                    {
+                        StoreAudioAppIdentity(m_config, cur);
+                        PersistConfig();
+                    }
+                }
+                else
+                {
+                    const auto identityMatch = mortalsc::CompareAudioAppIdentity(
+                        m_config.audioAppPath,
+                        m_config.audioAppImageName,
+                        m_config.audioAppCreateTime,
+                        cur.imagePath,
+                        cur.imageName,
+                        cur.createTime);
+                    if (identityMatch != mortalsc::AudioAppIdentityMatch::Verified)
+                    {
+                        RefreshAudioApps();
+                        m_audioAppIdentityMismatch = true;
+                        UpdateAudioControlsVisuals();
+                        PersistConfig();
+                        mortalsc::LogWarn("Selected-app PID identity mismatch; reselection required.");
+                        ShowMessageDialogAsync(
+                            L"所选应用已变化",
+                            L"所选应用已变化或无法验证进程身份，请重新选择应用。");
+                        return;
+                    }
+                }
+            }
+        }
+
         // Hide main window so it never leaks into screen/region capture
         if (!m_smokeRecordMode)
         {
@@ -3201,7 +3813,13 @@ namespace winrt::MortalSC::implementation
         const bool cameraOnlyMode = (m_captureMode == mortalsc::CaptureMode::Camera);
         recCfg.enableSystemAudio = cameraOnlyMode ? false : m_config.enableSystemAudio;
         recCfg.enableMicrophone = m_config.enableMicrophone;
+        recCfg.audioSource = (!cameraOnlyMode && m_config.enableSystemAudio && m_config.audioSource == mortalsc::AudioSourceMode::SelectedApp && mortalsc::IsProcessLoopbackSupported())
+            ? mortalsc::AudioSourceMode::SelectedApp
+            : mortalsc::AudioSourceMode::System;
+        recCfg.audioAppPid = (recCfg.audioSource == mortalsc::AudioSourceMode::SelectedApp) ? m_config.audioAppPid : 0;
         recCfg.microphoneDeviceId = m_config.microphoneDeviceId;
+        recCfg.systemAudioGain = 1.0f;
+        recCfg.microphoneGain = std::clamp(m_config.microphoneGain, 0.0f, 4.0f);
         recCfg.enableCamera = cameraOnlyMode ? false : (m_smokeRecordMode ? false : m_config.enableCamera);
         recCfg.cameraDeviceId = m_config.cameraDeviceId;
         recCfg.cameraPosition = m_config.cameraPosition;
@@ -3247,6 +3865,7 @@ namespace winrt::MortalSC::implementation
         if (!err.Ok())
         {
             mortalsc::LogError("ScreenRecorder::Start failed: " + err.message);
+            RestoreDesktopGuard("start-failed");
             UpdateHeaderStatus(mortalsc::RecorderState::Idle);
             m_previewUsingRecorder = false;
             m_previewFrameSeq = 0;
@@ -3265,6 +3884,17 @@ namespace winrt::MortalSC::implementation
                     L"录制引擎启动失败：\n" + mortalsc::Utf8ToWide(err.message));
             }
             return;
+        }
+
+        // Apply anti-distraction desktop mode during recording (restored on every stop/exit path).
+        if (!m_smokeRecordMode && !m_smokeOverlayMode && m_config.hideDesktopIcons)
+        {
+            if (!m_desktopGuard.Activate(true, m_config.experimentalAutoHideTaskbar))
+            {
+                const std::string reason = m_desktopGuard.LastError();
+                mortalsc::LogWarn("Desktop guard activate failed: " + reason);
+                ShowWarningBanner(L"防干扰桌面模式未能应用：" + mortalsc::Utf8ToWide(reason));
+            }
         }
 
         // Show floating recording control bar (with WDA_EXCLUDEFROMCAPTURE + Ctrl+Alt+M global hotkey)
@@ -3371,6 +4001,7 @@ namespace winrt::MortalSC::implementation
         const auto st = m_recorder.GetState();
         if (st == mortalsc::RecorderState::Idle)
         {
+            RestoreDesktopGuard("stop-idle");
             if (exitAfterStop)
             {
                 m_allowTrueClose = true;
@@ -3382,6 +4013,7 @@ namespace winrt::MortalSC::implementation
         m_stoppingInProgress = true;
         if (m_telemetryTimer) m_telemetryTimer.Stop();
         m_floatingBar.Hide();
+        RestoreDesktopGuard("recording-stopped");
         UpdateHeaderStatus(mortalsc::RecorderState::Stopping, L"正在封口");
         m_tray.UpdateRecorderState(mortalsc::RecorderState::Stopping);
 
@@ -3425,6 +4057,7 @@ namespace winrt::MortalSC::implementation
                 m_stoppingInProgress = false;
                 m_currentOutputPath.clear();
                 m_libraryDirty = true;
+                RestoreDesktopGuard("stop-complete");
                 UpdateHeaderStatus(mortalsc::RecorderState::Idle);
                 m_tray.UpdateRecorderState(mortalsc::RecorderState::Idle);
 
@@ -3446,6 +4079,12 @@ namespace winrt::MortalSC::implementation
                 {
                     PopulateCompleteView(result, markerCount, markersPath);
                     SwitchView(ActiveView::Complete);
+                    if (!result.stats.loopbackFallbackReason.empty())
+                    {
+                        ShowWarningBanner(
+                            L"所选应用音频不可用，已回退全部系统声音并继续录制。原因：" +
+                            mortalsc::Utf8ToWide(result.stats.loopbackFallbackReason));
+                    }
                 }
                 else
                 {
@@ -4403,6 +5042,8 @@ namespace winrt::MortalSC::implementation
 
         mortalsc::LogInfo("System end-session received; performing graceful shutdown.");
         m_windowClosing.store(true);
+        RestoreDesktopGuard("end-session");
+        m_memoOverlay.Hide();
         CancelActiveDialogForShutdown();
         CancelHotkeyCapture();
         UnregisterGlobalHotkeys();
@@ -4952,6 +5593,14 @@ namespace winrt::MortalSC::implementation
                 << " displays=" << m_displays.size()
                 << " config_exists=" << (std::filesystem::exists(mortalsc::PathFromUtf8(mortalsc::GetConfigFilePathUtf8())) ? "true" : "false")
                 << " smoke_mode=true\n";
+            log << "MORTALSC_V050_UI version=0.5.0"
+                << " qual_master=true audio_source_panel=true audio_app_combo=true mic_gain_slider=true"
+                << " desktop_guard_controls=true prompter_settings_controls=true open_memo_overlay=true"
+                << " mic_gain_max=400 mic_gain_step=5 mic_gain_slider_range=0-4"
+                << " loopback_supported=" << (mortalsc::IsProcessLoopbackSupported() ? "true" : "false")
+                << " overlay_visible=" << (m_memoOverlay.IsVisible() ? "true" : "false")
+                << " guard_active=" << (m_desktopGuard.IsActive() ? "true" : "false")
+                << " loopback_info=\"" << mortalsc::DescribeProcessLoopbackSupport() << "\"\n";
         }
 
         m_smokeTimer = DispatcherQueue().CreateTimer();
@@ -5282,6 +5931,183 @@ namespace winrt::MortalSC::implementation
         m_smokeTimer.Tick([this](auto&&, auto&&)
         {
             SwitchView(ActiveView::Library);
+        });
+        m_smokeTimer.Start();
+    }
+
+    void MainWindow::StartSmokeOverlayMode(const std::wstring&)
+    {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        const auto logPath = std::filesystem::path(exePath).parent_path() / L"mortalsc_smoke_overlay.log";
+        std::error_code ec;
+        const std::filesystem::path tempDir = std::filesystem::temp_directory_path() /
+            (L"mortalsc_smoke_overlay_" + std::to_wstring(GetCurrentProcessId()));
+        std::filesystem::create_directories(tempDir, ec);
+        m_memoPathOverride = mortalsc::PathToUtf8(tempDir / L"memo.txt");
+        m_prompterPathOverride = mortalsc::PathToUtf8(tempDir / L"prompter.txt");
+        mortalsc::WriteLocalTextFileUtf8(m_memoPathOverride, "初始备忘内容");
+        mortalsc::WriteLocalTextFileUtf8(m_prompterPathOverride, "第一行提词\n第二行提词\n第三行提词\n第四行提词");
+
+        {
+            std::ofstream log(logPath, std::ios::trunc);
+            log << "SMOKE_OVERLAY_START memo=" << m_memoPathOverride
+                << " prompter=" << m_prompterPathOverride << "\n";
+        }
+
+        m_smokeTimer = DispatcherQueue().CreateTimer();
+        m_smokeTimer.Interval(std::chrono::milliseconds(450));
+        m_smokeTimer.IsRepeating(false);
+        m_smokeTimer.Tick([this, logPath, tempDir](auto&&, auto&&)
+        {
+            std::ofstream log(logPath, std::ios::app);
+            const bool loopbackSupported = mortalsc::IsProcessLoopbackSupported();
+            log << "SMOKE_OVERLAY_LOOPBACK supported=" << (loopbackSupported ? "true" : "false") << "\n";
+
+            ShowMemoOverlay();
+            const bool shown = m_memoOverlay.IsVisible();
+            log << "SMOKE_OVERLAY_SHOWN visible=" << (shown ? "true" : "false")
+                << " tab=" << m_memoOverlay.CurrentTab()
+                << " memo_loaded=" << ((m_memoOverlay.MemoText() == L"初始备忘内容") ? "true" : "false")
+                << " lines=" << m_memoOverlay.LineCount() << "\n";
+            if (!shown)
+            {
+                std::error_code rmEc;
+                std::filesystem::remove_all(tempDir, rmEc);
+                log << "SMOKE_OVERLAY_FAILED\nSMOKE_OVERLAY_DONE\n";
+                m_allowTrueClose = true;
+                Close();
+                return;
+            }
+
+            m_memoOverlay.SelectTab(1);
+            const int lines = m_memoOverlay.LineCount();
+            m_memoOverlay.NextLine();
+            const int afterNext = m_memoOverlay.ActiveLine();
+            m_memoOverlay.PreviousLine();
+            const int afterPrev = m_memoOverlay.ActiveLine();
+            m_memoOverlay.StartFromCursor();
+            const int afterCursor = m_memoOverlay.ActiveLine();
+            m_memoOverlay.TogglePause();
+            const bool paused = m_memoOverlay.IsPaused();
+            m_memoOverlay.TogglePause();
+            m_memoOverlay.ToggleAutoScroll();
+            const bool autoOff = !m_memoOverlay.AutoScrollEnabled();
+            m_memoOverlay.ToggleAutoScroll();
+            log << "SMOKE_OVERLAY_CONTROLS lines=" << lines
+                << " after_next=" << afterNext
+                << " after_prev=" << afterPrev
+                << " after_cursor=" << afterCursor
+                << " paused=" << (paused ? "true" : "false")
+                << " autoscroll_toggled=" << (autoOff ? "true" : "false") << "\n";
+            log.flush();
+
+            // Speech follow is asynchronous: enable it, wait for startup to settle
+            // (active or degraded), and let an active session hit the no-match
+            // degradation timeout before asserting the fallback state.
+            m_memoOverlay.ToggleSpeechFollow();
+            auto speechState = std::make_shared<SmokeOverlaySpeechState>();
+            speechState->pollStart = std::chrono::steady_clock::now();
+
+            m_smokePollTimer = DispatcherQueue().CreateTimer();
+            m_smokePollTimer.Interval(std::chrono::milliseconds(100));
+            m_smokePollTimer.IsRepeating(true);
+            m_smokePollTimer.Tick([this, logPath, tempDir, speechState](auto&&, auto&&)
+            {
+                const auto now = std::chrono::steady_clock::now();
+                const double elapsed = std::chrono::duration<double>(now - speechState->pollStart).count();
+                const bool requested = m_memoOverlay.SpeechFollowRequested();
+                const bool starting = m_memoOverlay.SpeechFollowStarting();
+                const bool active = m_memoOverlay.SpeechFollowActive();
+                const bool degraded = m_memoOverlay.SpeechFollowDegraded();
+                if (active)
+                {
+                    speechState->sessionStarted = true;
+                }
+                const bool settledNow = requested && !starting && degraded;
+                if (!settledNow && elapsed < 25.0)
+                {
+                    return;
+                }
+                if (m_smokePollTimer)
+                {
+                    m_smokePollTimer.Stop();
+                }
+
+                std::ofstream log(logPath, std::ios::app);
+                const bool speechReq = m_memoOverlay.SpeechFollowRequested();
+                const bool speechActive = m_memoOverlay.SpeechFollowActive();
+                const bool speechStarting = m_memoOverlay.SpeechFollowStarting();
+                const bool speechDegraded = m_memoOverlay.SpeechFollowDegraded();
+                const bool speechSettled = speechReq && !speechStarting && speechDegraded;
+                const std::wstring speechHint = m_memoOverlay.SpeechHint();
+                const bool hintOk = !speechHint.empty() &&
+                    (speechHint.find(L"降级") != std::wstring::npos ||
+                     speechHint.find(L"匹配") != std::wstring::npos ||
+                     speechHint.find(L"切换") != std::wstring::npos);
+                m_memoOverlay.ToggleSpeechFollow();
+                const bool speechStoppedAfterToggle = !m_memoOverlay.SpeechFollowActive() &&
+                    !m_memoOverlay.SpeechFollowRequested();
+                log << "SMOKE_OVERLAY_SPEECH requested=" << (speechReq ? "true" : "false")
+                    << " settled=" << (speechSettled ? "true" : "false")
+                    << " session_started=" << (speechState->sessionStarted ? "true" : "false")
+                    << " active=" << (speechActive ? "true" : "false")
+                    << " degraded=" << (speechDegraded ? "true" : "false")
+                    << " session=" << (speechActive ? "running" : "stopped")
+                    << " hint_ok=" << (hintOk ? "true" : "false")
+                    << " hint=" << mortalsc::WideToUtf8(speechHint)
+                    << " restored=" << (m_memoOverlay.SpeechFollowRequested() ? "false" : "true")
+                    << " stopped=" << (speechStoppedAfterToggle ? "true" : "false") << "\n";
+
+                {
+                    const std::vector<std::string> smokeLines = {
+                        "\xE7\xAC\xAC\xE4\xB8\x80\xE8\xA1\x8C\xE6\x8F\x90\xE8\xAF\x8D",
+                        "\xE7\xAC\xAC\xE4\xBA\x8C\xE8\xA1\x8C\xE6\x8F\x90\xE8\xAF\x8D",
+                        "\xE7\xAC\xAC\xE4\xB8\x89\xE8\xA1\x8C\xE6\x8F\x90\xE8\xAF\x8D"};
+                    mortalsc::SpeechFollowProgress progress{};
+                    progress.currentLine = 0;
+                    progress = mortalsc::AdvanceSpeechFollow(progress, "\xE7\xAC\xAC\xE4\xBA\x8C\xE8\xA1\x8C\xE6\x8F\x90\xE8\xAF\x8D\xE3\x80\x82", smokeLines, 2);
+                    log << "SMOKE_OVERLAY_SPEECH_MATCH matched=" << (progress.matched ? "true" : "false")
+                        << " line=" << progress.currentLine
+                        << " matched_line=" << progress.matchedLine << "\n";
+                }
+
+                m_memoOverlay.SelectTab(0);
+                const bool memoEditOpened = m_memoOverlay.BeginEditMode();
+                m_memoOverlay.SetEditText(L"录制前检查清单\n第二行备忘");
+                const bool memoEditWasOpen = m_memoOverlay.IsEditMode();
+                m_memoOverlay.EndEditMode();
+                const std::string expectedMemo = mortalsc::WideToUtf8(L"录制前检查清单\n第二行备忘");
+                const std::string savedMemo = mortalsc::ReadLocalTextFileUtf8(m_memoPathOverride).value;
+
+                m_memoOverlay.SelectTab(1);
+                const bool prompterEditOpened = m_memoOverlay.BeginEditMode();
+                m_memoOverlay.SetEditText(L"提词第一句\n提词第二句\n提词第三句");
+                m_memoOverlay.EndEditMode();
+                const std::string expectedPrompter = mortalsc::WideToUtf8(L"提词第一句\n提词第二句\n提词第三句");
+                const std::string savedPrompter = mortalsc::ReadLocalTextFileUtf8(m_prompterPathOverride).value;
+
+                log << "SMOKE_OVERLAY_EDIT memo_edit_opened=" << (memoEditOpened ? "true" : "false")
+                    << " memo_edit_mode=" << (memoEditWasOpen ? "true" : "false")
+                    << " prompter_edit_opened=" << (prompterEditOpened ? "true" : "false")
+                    << " memo_match=" << (savedMemo == expectedMemo ? "true" : "false")
+                    << " prompter_match=" << (savedPrompter == expectedPrompter ? "true" : "false")
+                    << " prompter_lines=" << m_memoOverlay.LineCount() << "\n";
+
+                m_memoOverlay.UpdateOptions(BuildMemoOverlayOptions());
+                m_memoOverlay.Hide();
+                log << "SMOKE_OVERLAY_HIDDEN visible=" << (m_memoOverlay.IsVisible() ? "true" : "false")
+                    << " edit_mode=" << (m_memoOverlay.IsEditMode() ? "true" : "false") << "\n";
+
+                m_memoPathOverride.clear();
+                m_prompterPathOverride.clear();
+                std::error_code rmEc;
+                std::filesystem::remove_all(tempDir, rmEc);
+                log << "SMOKE_OVERLAY_DONE\n";
+                m_allowTrueClose = true;
+                Close();
+            });
+            m_smokePollTimer.Start();
         });
         m_smokeTimer.Start();
     }

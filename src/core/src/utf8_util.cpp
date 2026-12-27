@@ -141,6 +141,15 @@ const char* ToString(QualityPreset quality) noexcept {
         case QualityPreset::Low: return "low";
         case QualityPreset::Medium: return "medium";
         case QualityPreset::High: return "high";
+        case QualityPreset::Master: return "master";
+        default: return "unknown";
+    }
+}
+
+const char* ToString(AudioSourceMode source) noexcept {
+    switch (source) {
+        case AudioSourceMode::System: return "system";
+        case AudioSourceMode::SelectedApp: return "selectedApp";
         default: return "unknown";
     }
 }

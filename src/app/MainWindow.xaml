@@ -525,6 +525,51 @@
 
                             <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
 
+                            <!-- Audio Source Scope: full system mix or a single application -->
+                            <StackPanel x:Name="AudioSourcePanel" Spacing="7">
+                                <Border Background="{ThemeResource SegmentTrackBrush}"
+                                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="9"
+                                        Padding="3">
+                                    <Grid ColumnSpacing="3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button x:Name="AudioSourceSystemBtn" Grid.Column="0" Content="全部系统声音" Style="{StaticResource SegmentOptionActiveStyle}" Click="AudioSourceSystemBtn_Click" />
+                                        <Button x:Name="AudioSourceAppBtn" Grid.Column="1" Content="仅所选应用" Style="{StaticResource SegmentOptionStyle}" Click="AudioSourceAppBtn_Click" />
+                                    </Grid>
+                                </Border>
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox x:Name="AudioAppCombo"
+                                              Grid.Column="0"
+                                              Style="{StaticResource StudioComboBoxStyle}"
+                                              PlaceholderText="选择要单独采集声音的应用"
+                                              SelectionChanged="AudioAppCombo_SelectionChanged" />
+                                    <Button x:Name="RefreshAudioAppsButton"
+                                            Grid.Column="1"
+                                            Style="{StaticResource SecondaryButtonStyle}"
+                                            Padding="10,7"
+                                            Click="RefreshAudioAppsButton_Click"
+                                            ToolTipService.ToolTip="刷新正在运行的应用列表">
+                                        <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72C;" FontSize="12.5" />
+                                    </Button>
+                                </Grid>
+                                <TextBlock x:Name="AudioAppHintText"
+                                           Text="默认采集全部系统声音；切换到「仅所选应用」可只录制单个应用及其子进程的声音。"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="11.5"
+                                           Foreground="{ThemeResource TextMutedBrush}"
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
+
+                            <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
+
                             <!-- Microphone Row -->
                             <Grid>
                                 <Grid.ColumnDefinitions>
@@ -570,6 +615,36 @@
                                         ToolTipService.ToolTip="刷新音频输入设备">
                                     <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE72C;" FontSize="12.5" />
                                 </Button>
+                            </Grid>
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0"
+                                           Text="麦克风增益"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="12.5"
+                                           Foreground="{ThemeResource TextSecondaryBrush}"
+                                           VerticalAlignment="Center" />
+                                <Slider x:Name="MicGainSlider"
+                                        Grid.Column="1"
+                                        Minimum="0"
+                                        Maximum="4"
+                                        StepFrequency="0.05"
+                                        Value="0.85"
+                                        ValueChanged="MicGainSlider_ValueChanged"
+                                        VerticalAlignment="Center" />
+                                <TextBlock x:Name="MicGainValueText"
+                                           Grid.Column="2"
+                                           Text="85%"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="12"
+                                           Foreground="{ThemeResource TextPrimaryBrush}"
+                                           MinWidth="42"
+                                           TextAlignment="Right"
+                                           VerticalAlignment="Center" />
                             </Grid>
                         </StackPanel>
                     </Border>
@@ -620,10 +695,12 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
                                         <Button x:Name="QualLowBtn" Grid.Column="0" Content="低" Style="{StaticResource SegmentOptionStyle}" Click="QualLowBtn_Click" />
                                         <Button x:Name="QualMedBtn" Grid.Column="1" Content="中" Style="{StaticResource SegmentOptionStyle}" Click="QualMedBtn_Click" />
                                         <Button x:Name="QualHighBtn" Grid.Column="2" Content="高" Style="{StaticResource SegmentOptionActiveStyle}" Click="QualHighBtn_Click" />
+                                        <Button x:Name="QualMasterBtn" Grid.Column="3" Content="大师" Style="{StaticResource SegmentOptionStyle}" Click="QualMasterBtn_Click" ToolTipService.ToolTip="大师画质：高码率 + 0.5 秒短 GOP，适合高动态画面与后期剪辑" />
                                     </Grid>
                                 </Border>
                             </Grid>
@@ -1104,10 +1181,12 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
                                     <Button x:Name="SetQualLowBtn" Grid.Column="0" Content="低" Style="{StaticResource SegmentOptionStyle}" Click="QualLowBtn_Click" />
                                     <Button x:Name="SetQualMedBtn" Grid.Column="1" Content="中" Style="{StaticResource SegmentOptionStyle}" Click="QualMedBtn_Click" />
                                     <Button x:Name="SetQualHighBtn" Grid.Column="2" Content="高" Style="{StaticResource SegmentOptionActiveStyle}" Click="QualHighBtn_Click" />
+                                    <Button x:Name="SetQualMasterBtn" Grid.Column="3" Content="大师" Style="{StaticResource SegmentOptionStyle}" Click="QualMasterBtn_Click" ToolTipService.ToolTip="大师画质：高码率 + 0.5 秒短 GOP，适合高动态画面与后期剪辑" />
                                 </Grid>
                             </Border>
                         </Grid>
@@ -1317,6 +1396,181 @@
                         <TextBlock x:Name="HotkeyRegistrationSummary"
                                    FontSize="11.5"
                                    Foreground="{ThemeResource TextMutedBrush}"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Anti-Distraction Desktop Card -->
+                <Border Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="18,16">
+                    <StackPanel Spacing="12">
+                        <TextBlock Text="防干扰桌面"
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource TextSecondaryBrush}" />
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Spacing="2">
+                                <TextBlock Text="录制时隐藏桌面图标" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                <TextBlock Text="开始录制后自动隐藏桌面图标，停止录制、退出程序或异常退出后再次启动时自动恢复。"
+                                           FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="SettingsHideDesktopIconsToggle"
+                                          Grid.Column="1"
+                                          Style="{StaticResource StudioToggleStyle}"
+                                          Toggled="SettingsHideDesktopIconsToggle_Toggled" />
+                        </Grid>
+
+                        <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Spacing="2">
+                                <TextBlock Text="录制时自动隐藏任务栏（实验性）" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                <TextBlock Text="仅在开启隐藏桌面图标时可用；录制期间将任务栏切换为自动隐藏，停止录制或退出时恢复为原设置。"
+                                           FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="SettingsHideTaskbarToggle"
+                                          Grid.Column="1"
+                                          Style="{StaticResource StudioToggleStyle}"
+                                          Toggled="SettingsHideTaskbarToggle_Toggled" />
+                        </Grid>
+
+                        <TextBlock Text="若程序异常退出，恢复标记会保存在本机配置目录，下次启动时自动还原桌面图标与任务栏设置。"
+                                   FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Memo Note & Teleprompter Card -->
+                <Border Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="18,16">
+                    <StackPanel Spacing="12">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="备忘记事与提词器"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="13"
+                                           FontWeight="SemiBold"
+                                           Foreground="{ThemeResource TextSecondaryBrush}" />
+                                <TextBlock Text="悬浮于其他窗口之上并排除在画面捕获之外，适合录制前梳理要点与录制中口播提词。"
+                                           FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <Button x:Name="SettingsOpenMemoOverlayButton"
+                                    Grid.Column="1"
+                                    Style="{StaticResource SecondaryButtonStyle}"
+                                    Click="SettingsOpenMemoOverlayButton_Click"
+                                    VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="7">
+                                    <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE8A5;" FontSize="13" Foreground="{ThemeResource AccentPrimaryBrush}" />
+                                    <TextBlock Text="打开备忘 / 提词" />
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+
+                        <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
+
+                        <!-- Font Size -->
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="220" />
+                                <ColumnDefinition Width="64" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="提词字号" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                            <Slider x:Name="PrompterFontSizeSlider" Grid.Column="1" Minimum="16" Maximum="40" StepFrequency="1" Value="28" ValueChanged="PrompterFontSizeSlider_ValueChanged" VerticalAlignment="Center" />
+                            <TextBlock x:Name="PrompterFontSizeValueText" Grid.Column="2" Text="28" FontSize="12.5" Foreground="{ThemeResource TextSecondaryBrush}" TextAlignment="Right" VerticalAlignment="Center" />
+                        </Grid>
+
+                        <!-- Background Opacity -->
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="220" />
+                                <ColumnDefinition Width="64" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="背景不透明度" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                            <Slider x:Name="PrompterOpacitySlider" Grid.Column="1" Minimum="0.25" Maximum="1" StepFrequency="0.01" Value="0.86" ValueChanged="PrompterOpacitySlider_ValueChanged" VerticalAlignment="Center" />
+                            <TextBlock x:Name="PrompterOpacityValueText" Grid.Column="2" Text="86%" FontSize="12.5" Foreground="{ThemeResource TextSecondaryBrush}" TextAlignment="Right" VerticalAlignment="Center" />
+                        </Grid>
+
+                        <!-- Scroll Speed -->
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="220" />
+                                <ColumnDefinition Width="64" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="自动滚动速度" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                            <Slider x:Name="PrompterScrollSpeedSlider" Grid.Column="1" Minimum="10" Maximum="180" StepFrequency="5" Value="45" ValueChanged="PrompterScrollSpeedSlider_ValueChanged" VerticalAlignment="Center" />
+                            <TextBlock x:Name="PrompterScrollSpeedValueText" Grid.Column="2" Text="45" FontSize="12.5" Foreground="{ThemeResource TextSecondaryBrush}" TextAlignment="Right" VerticalAlignment="Center" />
+                        </Grid>
+
+                        <!-- Visible Lines -->
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="260" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="同时显示行数" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                            <Border Grid.Column="1" Background="{ThemeResource SegmentTrackBrush}" BorderBrush="{ThemeResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="9" Padding="3">
+                                <Grid ColumnSpacing="3">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name="PrompterLines1Btn" Grid.Column="0" Content="1 行" Style="{StaticResource SegmentOptionStyle}" Click="PrompterLines1Btn_Click" />
+                                    <Button x:Name="PrompterLines2Btn" Grid.Column="1" Content="2 行" Style="{StaticResource SegmentOptionStyle}" Click="PrompterLines2Btn_Click" />
+                                    <Button x:Name="PrompterLines3Btn" Grid.Column="2" Content="3 行" Style="{StaticResource SegmentOptionActiveStyle}" Click="PrompterLines3Btn_Click" />
+                                </Grid>
+                            </Border>
+                        </Grid>
+
+                        <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Spacing="2">
+                                <TextBlock Text="语音跟随（可选，实验性）" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                <TextBlock Text="使用 Windows 自带离线语音识别尝试跟随朗读进度；若系统未安装识别语言包则自动降级为按速度滚动。"
+                                           FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="PrompterSpeechFollowToggle"
+                                          Grid.Column="1"
+                                          Style="{StaticResource StudioToggleStyle}"
+                                          Toggled="PrompterSpeechFollowToggle_Toggled" />
+                        </Grid>
+
+                        <TextBlock x:Name="PrompterSpeechHintText"
+                                   Text="语音跟随默认关闭，不会下载任何外部模型或联网上传音频。"
+                                   FontSize="11.5"
+                                   Foreground="{ThemeResource TextMutedBrush}"
+                                   TextWrapping="Wrap" />
+
+                        <TextBlock Text="隐私说明：备忘与提词内容仅保存在本机 .mortalsc 目录下的 memo.txt / prompter.txt，不会写入日志，也不会上传。"
+                                   FontSize="11.5"
+                                   Foreground="{ThemeResource SuccessEmeraldBrush}"
                                    TextWrapping="Wrap" />
                     </StackPanel>
                 </Border>
@@ -2046,9 +2300,10 @@
                 BorderBrush="{ThemeResource BorderSubtleBrush}"
                 BorderThickness="0,1,0,0"
                 Padding="22,13">
-            <Grid ColumnSpacing="16">
+            <Grid ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
@@ -2085,9 +2340,24 @@
                             VerticalAlignment="Center" />
                 </StackPanel>
 
+                <!-- Memo / Prompter Overlay Launcher -->
+                <Button x:Name="OpenMemoOverlayButton"
+                        Grid.Column="1"
+                        Style="{StaticResource SecondaryButtonStyle}"
+                        Height="44"
+                        Padding="14,0"
+                        Click="OpenMemoOverlayButton_Click"
+                        ToolTipService.ToolTip="打开本地备忘记事 / 提词悬浮窗（快捷键 Ctrl+Alt+Shift+↑↓ / Enter / P / R）"
+                        VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                        <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE8A5;" FontSize="14" Foreground="{ThemeResource AccentPrimaryBrush}" />
+                        <TextBlock Text="备忘 / 提词" FontSize="13.5" FontWeight="SemiBold" />
+                    </StackPanel>
+                </Button>
+
                 <!-- Primary Start Recording CTA -->
                 <Button x:Name="StartRecordButton"
-                        Grid.Column="1"
+                        Grid.Column="2"
                         Style="{StaticResource PrimaryAccentButtonStyle}"
                         Height="44"
                         MinWidth="168"
