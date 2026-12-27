@@ -85,6 +85,9 @@ v0.6.0 新增 fMP4 流式落盘与异步恢复日志（崩溃/断电后自动发
 MortalSC/
 ├── .editorconfig               # 编辑器编码、缩进与换行约定
 ├── .gitattributes              # 行尾规范化与二进制资源属性
+├── .github/
+│   ├── scripts/                # CI 辅助脚本（版本一致性检查）
+│   └── workflows/ci.yml        # GitHub Actions 构建与测试工作流
 ├── .gitignore                  # 构建产物与本地目录忽略规则
 ├── CMakeLists.txt              # 核心库、CLI 与单元测试构建配置
 ├── LICENSE                     # MIT License 许可全文
@@ -104,6 +107,8 @@ MortalSC/
 ```
 
 构建与测试产物（`build/`、`dist/`）以及本地开发文档与辅助脚本目录均已由 `.gitignore` 忽略，不随源码仓库分发。
+
+GitHub Actions（`.github/workflows/ci.yml`）在 PR 与推送 `main` 时自动执行版本一致性检查（校验 `CMakeLists.txt`、`src/app/MortalSC.rc`、`installer/MortalSC.iss` 与 `README.md` 中的版本号及安装包名一致），随后执行 Release 构建、核心单元测试与 CLI `--help` 自检。更新版本号或用户可见行为时，请同步更新 `README.md` 中的版本标记（`vX.Y.Z`）、安装包名（`MortalSC-Setup-X.Y.Z.exe`）以及功能、CLI 与单测数说明，避免版本一致性检查失败；该检查为机械校验，不替代版本收尾的完整文档核对。
 
 ## 环境要求
 

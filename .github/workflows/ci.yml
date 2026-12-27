@@ -28,6 +28,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Check version consistency
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "$env:GITHUB_WORKSPACE\.github\scripts\check-version-consistency.ps1"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Version consistency check failed with exit code $LASTEXITCODE"
+          }
+
       - name: Locate Visual Studio toolchain
         id: vs
         shell: pwsh
