@@ -122,16 +122,35 @@ bool FilterZeroPhaseSpringAxis(
     return true;
 }
 
-// Validates that a shortcut combo token only contains safe keycap tokens
-// (modifiers + standard non-text key names) so arbitrary text is never rendered.
-bool IsSafeKeycapToken(const std::string& tok) {
-    if (tok.empty() || tok.size() > 16) return false;
-    for (unsigned char c : tok) {
-        if (!std::isalnum(c) && c != '_' && c != '-') {
-            return false;
-        }
+// Strict whitelist of allowed keycap tokens (modifiers + canonical VirtualKeyComboToken
+// names) so arbitrary English words or typed text can never pass through into key hints.
+bool IsAllowedKeycapToken(const std::string& tok) {
+    if (tok.empty() || tok.size() > 12) return false;
+    if (tok.size() == 1) {
+        const unsigned char c = static_cast<unsigned char>(tok[0]);
+        return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
     }
-    return true;
+    if (tok[0] == 'F' && tok.size() <= 3) {
+        int fn = 0;
+        bool allDigits = true;
+        for (size_t i = 1; i < tok.size(); ++i) {
+            if (tok[i] < '0' || tok[i] > '9') { allDigits = false; break; }
+            fn = fn * 10 + (tok[i] - '0');
+        }
+        if (allDigits && fn >= 1 && fn <= 24) return true;
+    }
+    static const char* const kAllowed[] = {
+        "Ctrl", "Alt", "Shift", "Win",
+        "Enter", "Esc", "Space", "Tab", "Backspace", "Delete", "Insert",
+        "Home", "End", "PageUp", "PageDown",
+        "Left", "Right", "Up", "Down",
+        "Plus", "Minus", "Comma", "Period", "Semicolon", "Slash",
+        "Backtick", "LBracket", "Backslash", "RBracket", "Quote"
+    };
+    for (const char* allowed : kAllowed) {
+        if (tok == allowed) return true;
+    }
+    return false;
 }
 
 bool SplitSafeComboTokens(const std::string& combo, std::vector<std::string>& outTokens) {
@@ -143,7 +162,7 @@ bool SplitSafeComboTokens(const std::string& combo, std::vector<std::string>& ou
         const std::string part = (plus == std::string::npos)
             ? combo.substr(start)
             : combo.substr(start, plus - start);
-        if (!IsSafeKeycapToken(part)) {
+        if (!IsAllowedKeycapToken(part)) {
             outTokens.clear();
             return false;
         }
@@ -261,10 +280,10 @@ const char* ToString(KeyHintPosition pos) noexcept {
 
 bool ParseKeyHintPosition(const std::string& text, KeyHintPosition& out) noexcept {
     const std::string l = ToLowerAscii(text);
-    if (l == "bottom-center" || l == "bottom_center" || l == "bottom") { out = KeyHintPosition::BottomCenter; return true; }
+    if (l == "bottom-center" || l == "bottom_center") { out = KeyHintPosition::BottomCenter; return true; }
     if (l == "bottom-left" || l == "bottom_left") { out = KeyHintPosition::BottomLeft; return true; }
     if (l == "bottom-right" || l == "bottom_right") { out = KeyHintPosition::BottomRight; return true; }
-    if (l == "top-center" || l == "top_center" || l == "top") { out = KeyHintPosition::TopCenter; return true; }
+    if (l == "top-center" || l == "top_center") { out = KeyHintPosition::TopCenter; return true; }
     return false;
 }
 
@@ -426,6 +445,13 @@ bool ParseKeyEventJsonLine(const std::string& line, KeyEventRecord& out) {
     const JsonValue* tVal = v.Find("t");
     if (!tVal || !tVal->IsNumber()) return false;
 
+    // Strict schema check: only allow the 4 privacy-safe keys (t, kind, mods, combo).
+    for (const auto& kv : v.objectVal) {
+        if (kv.first != "t" && kv.first != "kind" && kv.first != "mods" && kv.first != "combo") {
+            return false;
+        }
+    }
+
     const std::string kind = v.GetString("kind", {});
     if (kind != "combo" && kind != "typing") {
         return false;
@@ -435,7 +461,10 @@ bool ParseKeyEventJsonLine(const std::string& line, KeyEventRecord& out) {
     out.tMs = v.GetInt("t", 0);
     out.kind = kind;
     if (kind == "typing") {
-        // Privacy invariant: typing indicator never carries text or key tokens.
+        // Privacy invariant: typing indicator must never carry mods or combo text.
+        if (!v.GetString("mods", {}).empty() || !v.GetString("combo", {}).empty()) {
+            return false;
+        }
         out.mods.clear();
         out.combo.clear();
         return true;
@@ -445,7 +474,14 @@ bool ParseKeyEventJsonLine(const std::string& line, KeyEventRecord& out) {
     if (!SplitSafeComboTokens(combo, tokens)) {
         return false;
     }
-    out.mods = v.GetString("mods", {});
+    const std::string mods = v.GetString("mods", {});
+    if (!mods.empty()) {
+        std::vector<std::string> modTokens;
+        if (!SplitSafeComboTokens(mods, modTokens)) {
+            return false;
+        }
+    }
+    out.mods = mods;
     out.combo = combo;
     return true;
 }
@@ -537,11 +573,21 @@ ErrorInfo ZeroPhaseSpringTrack::Build(
     endTimeSec_ = 0.0;
     sampleRateHz_ = kDefaultSampleRateHz;
 
+    auto clearAllOnCancel = [&]() -> ErrorInfo {
+        posX_.clear();
+        posY_.clear();
+        clicks_.clear();
+        states_.clear();
+        startTimeSec_ = 0.0;
+        endTimeSec_ = 0.0;
+        return ErrorInfo::Make(ErrorCode::Cancelled, "轨迹平滑已取消。");
+    };
+
     if (rawEvents.empty()) {
         return ErrorInfo::Success();
     }
     if (cancelFlag && cancelFlag->load()) {
-        return ErrorInfo::Make(ErrorCode::Cancelled, "轨迹平滑已取消。");
+        return clearAllOnCancel();
     }
 
     // Map raw events to canvas coordinates and extract click anchors + state spans.
@@ -560,7 +606,7 @@ ErrorInfo ZeroPhaseSpringTrack::Build(
     mapped.reserve(rawEvents.size());
     for (size_t i = 0; i < rawEvents.size(); ++i) {
         if ((i & 4095u) == 0 && cancelFlag && cancelFlag->load()) {
-            return ErrorInfo::Make(ErrorCode::Cancelled, "轨迹平滑已取消。");
+            return clearAllOnCancel();
         }
         const auto& ev = rawEvents[i];
         MappedEv me{};
@@ -592,7 +638,7 @@ ErrorInfo ZeroPhaseSpringTrack::Build(
 
     for (size_t i = 0; i < mapped.size(); ++i) {
         if ((i & 4095u) == 0 && cancelFlag && cancelFlag->load()) {
-            return ErrorInfo::Make(ErrorCode::Cancelled, "轨迹平滑已取消。");
+            return clearAllOnCancel();
         }
         const auto& me = mapped[i];
         const float dx = me.x - lastActX;
@@ -658,7 +704,7 @@ ErrorInfo ZeroPhaseSpringTrack::Build(
     size_t evIdx = 0;
     for (size_t i = 0; i < sampleCount; ++i) {
         if ((i & 4095u) == 0 && cancelFlag && cancelFlag->load()) {
-            return ErrorInfo::Make(ErrorCode::Cancelled, "轨迹平滑已取消。");
+            return clearAllOnCancel();
         }
         const double t = static_cast<double>(i) * dt;
         while (evIdx + 1 < mapped.size() && mapped[evIdx + 1].tSec <= t) {
@@ -686,21 +732,21 @@ ErrorInfo ZeroPhaseSpringTrack::Build(
     const double omega = SpringOmegaRadPerSec(preset);
     if (!FilterZeroPhaseSpringAxis(rawX, omega, dt, cancelFlag, posX_) ||
         !FilterZeroPhaseSpringAxis(rawY, omega, dt, cancelFlag, posY_)) {
-        posX_.clear();
-        posY_.clear();
-        return ErrorInfo::Make(ErrorCode::Cancelled, "轨迹平滑已取消。");
+        return clearAllOnCancel();
     }
 
     // Exact Click-Moment Anchor Pinning:
-    // Add symmetric C^1 raised-cosine residual bumps centered at each unique click
-    // timestamp so every real click lands on its exact target pixel (0 px lag/offset)
-    // while preserving smooth zero-phase trajectory everywhere else.
+    // Compute residuals from the unmodified zero-phase filtered curve, then apply
+    // symmetric C^1 raised-cosine bumps with partition-of-unity normalization when
+    // ultra-rapid clicks (< 12 ms apart) have overlapping windows. This prevents
+    // over/under-correction spikes while landing on exact target pixels at click time.
     if (!clicks_.empty()) {
-        // Deduplicate clicks at identical timestamps (keep last anchor at that timestamp).
+        // Deduplicate clicks within half a sample period (keep last anchor).
         std::vector<ClickEventAnchor> uniqueClicks;
         uniqueClicks.reserve(clicks_.size());
+        const double dedupEps = std::max(1e-4, dt * 0.5);
         for (const auto& c : clicks_) {
-            if (!uniqueClicks.empty() && std::abs(uniqueClicks.back().timeSec - c.timeSec) < 1e-4) {
+            if (!uniqueClicks.empty() && std::abs(uniqueClicks.back().timeSec - c.timeSec) < dedupEps) {
                 uniqueClicks.back() = c;
             } else {
                 uniqueClicks.push_back(c);
@@ -708,21 +754,33 @@ ErrorInfo ZeroPhaseSpringTrack::Build(
         }
 
         const double baseHalfWidth = AnchorWindowSec(preset);
+        struct AnchorBump {
+            double timeSec = 0.0;
+            double halfW = 0.0;
+            double errX = 0.0;
+            double errY = 0.0;
+            size_t i0 = 0;
+            size_t i1 = 0;
+        };
+        std::vector<AnchorBump> bumps;
+        bumps.reserve(uniqueClicks.size());
+
         for (size_t cIdx = 0; cIdx < uniqueClicks.size(); ++cIdx) {
             if ((cIdx & 255u) == 0 && cancelFlag && cancelFlag->load()) {
-                posX_.clear();
-                posY_.clear();
-                return ErrorInfo::Make(ErrorCode::Cancelled, "轨迹平滑已取消。");
+                return clearAllOnCancel();
             }
             const auto& c = uniqueClicks[cIdx];
-            double halfW = baseHalfWidth;
+            double minGap = baseHalfWidth * 4.0;
             if (cIdx > 0) {
-                halfW = std::min(halfW, 0.45 * (c.timeSec - uniqueClicks[cIdx - 1].timeSec));
+                minGap = std::min(minGap, c.timeSec - uniqueClicks[cIdx - 1].timeSec);
             }
             if (cIdx + 1 < uniqueClicks.size()) {
-                halfW = std::min(halfW, 0.45 * (uniqueClicks[cIdx + 1].timeSec - c.timeSec));
+                minGap = std::min(minGap, uniqueClicks[cIdx + 1].timeSec - c.timeSec);
             }
-            halfW = std::max(halfW, dt * 1.5);
+            // Keep adjacent windows strictly non-overlapping when clicks are >= 3 samples
+            // apart, and smoothly shrunk for ultra-rapid clicks (< 12 ms).
+            const double maxNonOverlap = std::max(dt * 0.75, 0.48 * minGap);
+            const double halfW = std::min(baseHalfWidth, maxNonOverlap);
 
             float filteredX = 0.0f;
             float filteredY = 0.0f;
@@ -732,20 +790,58 @@ ErrorInfo ZeroPhaseSpringTrack::Build(
             if (std::abs(errX) < 1e-6 && std::abs(errY) < 1e-6) {
                 continue;
             }
-
             const double tMin = std::max(0.0, c.timeSec - halfW);
             const double tMax = std::min(endTimeSec_, c.timeSec + halfW);
-            const size_t i0 = static_cast<size_t>(std::floor(tMin * sampleRateHz_));
-            const size_t i1 = std::min(sampleCount - 1u, static_cast<size_t>(std::ceil(tMax * sampleRateHz_)));
-            for (size_t i = i0; i <= i1; ++i) {
-                const double t = static_cast<double>(i) * dt;
-                const double s = std::abs(t - c.timeSec) / halfW;
-                if (s < 1.0) {
-                    const double w = 0.5 * (1.0 + std::cos(kPi * s));
-                    posX_[i] = static_cast<float>(static_cast<double>(posX_[i]) + errX * w);
-                    posY_[i] = static_cast<float>(static_cast<double>(posY_[i]) + errY * w);
+            AnchorBump b{};
+            b.timeSec = c.timeSec;
+            b.halfW = halfW;
+            b.errX = errX;
+            b.errY = errY;
+            b.i0 = static_cast<size_t>(std::floor(tMin * sampleRateHz_));
+            b.i1 = std::min(sampleCount - 1u, static_cast<size_t>(std::ceil(tMax * sampleRateHz_)));
+            bumps.push_back(b);
+        }
+
+        // Apply bumps in a single sparse pass with weight normalization where windows overlap.
+        std::unordered_map<size_t, std::pair<double, std::pair<double, double>>> accum;
+        for (size_t bIdx = 0; bIdx < bumps.size(); ++bIdx) {
+            if ((bIdx & 255u) == 0 && cancelFlag && cancelFlag->load()) {
+                return clearAllOnCancel();
+            }
+            const auto& b = bumps[bIdx];
+            const bool mightOverlap =
+                (bIdx > 0 && bumps[bIdx - 1].i1 >= b.i0) ||
+                (bIdx + 1 < bumps.size() && bumps[bIdx + 1].i0 <= b.i1);
+            if (!mightOverlap) {
+                for (size_t i = b.i0; i <= b.i1; ++i) {
+                    const double t = static_cast<double>(i) * dt;
+                    const double s = std::abs(t - b.timeSec) / b.halfW;
+                    if (s < 1.0) {
+                        const double w = 0.5 * (1.0 + std::cos(kPi * s));
+                        posX_[i] = static_cast<float>(static_cast<double>(posX_[i]) + b.errX * w);
+                        posY_[i] = static_cast<float>(static_cast<double>(posY_[i]) + b.errY * w);
+                    }
+                }
+            } else {
+                for (size_t i = b.i0; i <= b.i1; ++i) {
+                    const double t = static_cast<double>(i) * dt;
+                    const double s = std::abs(t - b.timeSec) / b.halfW;
+                    if (s < 1.0) {
+                        const double w = 0.5 * (1.0 + std::cos(kPi * s));
+                        auto& entry = accum[i];
+                        entry.first += w;
+                        entry.second.first += b.errX * w;
+                        entry.second.second += b.errY * w;
+                    }
                 }
             }
+        }
+        for (const auto& kv : accum) {
+            const size_t i = kv.first;
+            const double sumW = kv.second.first;
+            const double norm = (sumW > 1.0) ? (1.0 / sumW) : 1.0;
+            posX_[i] = static_cast<float>(static_cast<double>(posX_[i]) + kv.second.second.first * norm);
+            posY_[i] = static_cast<float>(static_cast<double>(posY_[i]) + kv.second.second.second * norm);
         }
     }
 

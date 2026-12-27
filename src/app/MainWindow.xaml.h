@@ -27,11 +27,13 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -318,12 +320,22 @@ namespace winrt::MortalSC::implementation
         void SyncCompositorUiFromState();
         void ApplyCompositorSmoothButtonStyles();
         void ApplyCompositorClickColorButtonStyles();
-        void OnProjectCompositorSettingChanged(bool persistToManifest);
+        void OnProjectCompositorSettingChanged(bool persistToManifest, bool fromSlider = false);
         void PersistProjectCompositorSettings();
+        void ScheduleCompositorPersist(bool immediate);
+        void FlushPendingCompositorPersist();
+        void ScheduleCompositedPreviewRender(bool immediate);
         void RequestCompositedPreviewRender();
         void CancelCompositedPreview();
+        void StopPreviewWorker();
+        void PreviewWorkerLoop();
         void UpdatePreviewModeVisibility();
         void StartSmokeV07Mode(const std::wstring& cmdLine);
+        bool IsAutomationSmokeMode() const noexcept
+        {
+            return m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode ||
+                   m_smokeOverlayMode || m_smokeV06Mode || m_smokeV07Mode;
+        }
 
         // Recording lifecycle
         void BeginRecordingWorkflow();
@@ -479,14 +491,31 @@ namespace winrt::MortalSC::implementation
         std::thread m_clipExportThread;
         std::vector<mortalsc::RecordingMarker> m_completedMarkers;
 
-        // v0.7 Shared GPU Frame Compositor preview state (bounded & cancellable)
+        // v0.7 Shared GPU Frame Compositor preview state (bounded & cancellable, single worker)
+        struct PendingPreviewRequest {
+            uint64_t generation{ 0 };
+            std::string projectPath;
+            double timeSec{ 0.0 };
+            mortalsc::CompositorSettings settings{};
+            std::shared_ptr<std::atomic<bool>> cancelFlag;
+            bool closeSessionOnly{ false };
+        };
         mortalsc::CompositorSettings m_projectCompositor{};
         bool m_suppressCompositorEvents{ true };
         bool m_compositedPreviewActive{ true };
         double m_previewScrubTimeSec{ 0.0 };
-        std::shared_ptr<mortalsc::ProjectPreviewSession> m_previewSession;
+        bool m_compositorPersistDirty{ false };
+        bool m_compositorConfigDirty{ false };
         std::atomic<uint64_t> m_previewRenderGeneration{ 0 };
         std::shared_ptr<std::atomic<bool>> m_activePreviewCancel;
+        std::mutex m_previewReqMutex;
+        std::condition_variable m_previewReqCv;
+        bool m_previewWorkerStop{ false };
+        bool m_hasPendingPreviewReq{ false };
+        PendingPreviewRequest m_pendingPreviewReq{};
+        std::thread m_previewWorkerThread;
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_previewDebounceTimer{ nullptr };
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_compositorPersistTimer{ nullptr };
         winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap m_previewBitmap{ nullptr };
         uint32_t m_previewBitmapW{ 0 };
         uint32_t m_previewBitmapH{ 0 };

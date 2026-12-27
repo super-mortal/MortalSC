@@ -326,7 +326,7 @@ namespace winrt::MortalSC::implementation
         // Load persistent config & ensure default folders exist (avoid mutating user files during smoke runs)
         auto cfgRes = mortalsc::LoadAppConfig();
         m_config = cfgRes.value;
-        if (!m_smokeLibraryMode && !m_smokeOverlayMode)
+        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode)
         {
             mortalsc::EnsureDirectoryExists(mortalsc::GetConfigDirUtf8());
             mortalsc::EnsureDirectoryExists(mortalsc::GetLogsDirUtf8());
@@ -551,13 +551,14 @@ namespace winrt::MortalSC::implementation
         {
             appWin.Closing([this](auto&&, winrt::Microsoft::UI::Windowing::AppWindowClosingEventArgs const& args)
             {
-                if (!m_allowTrueClose && !m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode)
+                if (!m_allowTrueClose && !IsAutomationSmokeMode())
                 {
                     args.Cancel(true);
                     HideMainWindowToTray();
                     return;
                 }
                 m_windowClosing.store(true);
+                FlushPendingCompositorPersist();
                 RestoreDesktopGuard("window-closing");
                 m_memoOverlay.Hide();
                 CancelActiveDialogForShutdown();
@@ -566,10 +567,13 @@ namespace winrt::MortalSC::implementation
                 LogSmokeHotkeyExitCleanup();
                 if (m_previewPosTimer) m_previewPosTimer.Stop();
                 if (m_cameraPreviewTimer) m_cameraPreviewTimer.Stop();
+                if (m_previewDebounceTimer) m_previewDebounceTimer.Stop();
+                if (m_compositorPersistTimer) m_compositorPersistTimer.Stop();
                 StopPreviewCameraCapture();
                 m_cameraPreview.Hide();
                 CleanupStagedLibraryDeleteOnShutdown();
                 CancelLibraryScan();
+                StopPreviewWorker();
                 CancelAndJoinClipExport();
                 CancelAndJoinProjectExport();
                 ReleasePreviewMedia();
@@ -644,12 +648,15 @@ namespace winrt::MortalSC::implementation
         CancelHotkeyCapture();
         if (m_previewPosTimer) m_previewPosTimer.Stop();
         if (m_cameraPreviewTimer) m_cameraPreviewTimer.Stop();
+        if (m_previewDebounceTimer) m_previewDebounceTimer.Stop();
+        if (m_compositorPersistTimer) m_compositorPersistTimer.Stop();
+        FlushPendingCompositorPersist();
         UnregisterGlobalHotkeys();
         LogSmokeHotkeyExitCleanup();
         StopPreviewCameraCapture();
         m_cameraPreview.Hide();
         CancelLibraryScan();
-        CancelCompositedPreview();
+        StopPreviewWorker();
         CancelAndJoinClipExport();
         CancelAndJoinProjectExport();
         if (m_stopRecordThread.joinable())
@@ -790,6 +797,7 @@ namespace winrt::MortalSC::implementation
     {
         if (m_activeView == ActiveView::Complete && view != ActiveView::Complete)
         {
+            FlushPendingCompositorPersist();
             if (m_clipExportInProgress)
             {
                 CancelAndJoinClipExport();
@@ -1168,7 +1176,7 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::PersistConfig()
     {
-        if (m_smokeOverlayMode || m_smokeLibraryMode)
+        if (m_smokeOverlayMode || m_smokeLibraryMode || m_smokeV07Mode)
         {
             return;
         }
@@ -4314,15 +4322,27 @@ namespace winrt::MortalSC::implementation
         CompleteMarkersText().Text(std::to_wstring(m.markers.size()) + L" 个标记");
 
         // v0.7 Post-production shared GPU frame compositor controls & live preview
-        m_projectCompositor = m.hasCompositorSettings
-            ? mortalsc::SanitizeCompositorSettings(m.compositor)
-            : mortalsc::SanitizeCompositorSettings(m_config.compositorDefaults);
+        const auto resolvedComp = mortalsc::ResolveEffectiveProjectCompositor(m, nullptr, &m_config.compositorDefaults);
+        m_projectCompositor = resolvedComp.settings;
         m_previewScrubTimeSec = std::clamp(m.durationSec * 0.25, 0.0, std::max(0.0, m.durationSec));
         m_compositedPreviewActive = true;
         ProjectPreviewBar().Visibility(Visibility::Visible);
         ProjectCompositorCard().Visibility(Visibility::Visible);
         const bool isBaked = (screen != nullptr && screen->cursorMode == "baked");
-        CompBakedCursorNoticeText().Visibility(isBaked ? Visibility::Visible : Visibility::Collapsed);
+        if (!resolvedComp.notice.empty())
+        {
+            CompBakedCursorNoticeText().Text(mortalsc::Utf8ToWide(resolvedComp.notice));
+            CompBakedCursorNoticeText().Visibility(Visibility::Visible);
+        }
+        else if (isBaked)
+        {
+            CompBakedCursorNoticeText().Text(L"提示：源屏幕轨已包含原始硬件光标（cursorMode=baked），后期默认跳过矢量光标以避免重影。");
+            CompBakedCursorNoticeText().Visibility(Visibility::Visible);
+        }
+        else
+        {
+            CompBakedCursorNoticeText().Visibility(Visibility::Collapsed);
+        }
         if (m.keyHintsEnabled || m.recordKeysAndHints)
         {
             CompKeyHintsStatusText().Text(L"已启用快捷键与输入节奏提示轨（仅显示组合键与「正在输入...」，绝不记录输入正文）。");
@@ -4338,10 +4358,9 @@ namespace winrt::MortalSC::implementation
         m_suppressCompositorEvents = false;
         SyncCompositorUiFromState();
         UpdatePreviewModeVisibility();
-        m_previewSession = std::make_shared<mortalsc::ProjectPreviewSession>();
-        if (!m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeV06Mode)
+        if (!IsAutomationSmokeMode())
         {
-            RequestCompositedPreviewRender();
+            ScheduleCompositedPreviewRender(true);
         }
     }
 
@@ -4355,6 +4374,7 @@ namespace winrt::MortalSC::implementation
         double fallbackFps,
         const std::string& fallbackCodec)
     {
+        FlushPendingCompositorPersist();
         CancelAndJoinClipExport();
         if (m_projectExportInProgress)
         {
@@ -4878,6 +4898,8 @@ namespace winrt::MortalSC::implementation
         if (m_lastCompletedProjectPath.empty()) return;
         if (m_projectExportInProgress || m_clipExportInProgress) return;
         if (m_windowClosing.load()) return;
+
+        FlushPendingCompositorPersist();
 
         const auto dirErr = mortalsc::CheckDirectoryWritable(m_config.exportDir);
         if (!dirErr.Ok())
@@ -8029,76 +8051,192 @@ namespace winrt::MortalSC::implementation
         mortalsc::SaveProjectManifest(m_lastCompletedProjectPath, m, true);
     }
 
-    void MainWindow::OnProjectCompositorSettingChanged(bool persistToManifest)
+    void MainWindow::ScheduleCompositorPersist(bool immediate)
+    {
+        if (immediate || IsAutomationSmokeMode())
+        {
+            if (m_compositorPersistTimer) m_compositorPersistTimer.Stop();
+            FlushPendingCompositorPersist();
+            return;
+        }
+        if (!m_compositorPersistTimer)
+        {
+            m_compositorPersistTimer = DispatcherQueue().CreateTimer();
+            m_compositorPersistTimer.Interval(std::chrono::milliseconds(250));
+            m_compositorPersistTimer.IsRepeating(false);
+            m_compositorPersistTimer.Tick([this](auto&&, auto&&)
+            {
+                FlushPendingCompositorPersist();
+            });
+        }
+        m_compositorPersistTimer.Stop();
+        m_compositorPersistTimer.Start();
+    }
+
+    void MainWindow::FlushPendingCompositorPersist()
+    {
+        if (m_compositorPersistTimer) m_compositorPersistTimer.Stop();
+        if (m_compositorConfigDirty)
+        {
+            m_compositorConfigDirty = false;
+            if (!IsAutomationSmokeMode())
+            {
+                PersistConfig();
+            }
+        }
+        if (m_compositorPersistDirty)
+        {
+            m_compositorPersistDirty = false;
+            PersistProjectCompositorSettings();
+        }
+    }
+
+    void MainWindow::OnProjectCompositorSettingChanged(bool persistToManifest, bool fromSlider)
     {
         m_projectCompositor = mortalsc::SanitizeCompositorSettings(m_projectCompositor);
         m_config.compositorDefaults = m_projectCompositor;
-        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode)
+        if (!IsAutomationSmokeMode())
         {
-            PersistConfig();
+            m_compositorConfigDirty = true;
         }
         if (persistToManifest)
         {
-            PersistProjectCompositorSettings();
+            m_compositorPersistDirty = true;
         }
-        if (m_completeIsProject && m_compositedPreviewActive)
+        ScheduleCompositorPersist(!fromSlider);
+        if (m_completeIsProject && m_compositedPreviewActive && !IsAutomationSmokeMode())
         {
-            RequestCompositedPreviewRender();
+            ScheduleCompositedPreviewRender(!fromSlider);
         }
+    }
+
+    void MainWindow::ScheduleCompositedPreviewRender(bool immediate)
+    {
+        if (!m_completeIsProject || m_lastCompletedProjectPath.empty() || m_windowClosing.load() || IsAutomationSmokeMode())
+        {
+            return;
+        }
+        if (immediate)
+        {
+            if (m_previewDebounceTimer) m_previewDebounceTimer.Stop();
+            RequestCompositedPreviewRender();
+            return;
+        }
+        if (!m_previewDebounceTimer)
+        {
+            m_previewDebounceTimer = DispatcherQueue().CreateTimer();
+            m_previewDebounceTimer.Interval(std::chrono::milliseconds(35));
+            m_previewDebounceTimer.IsRepeating(false);
+            m_previewDebounceTimer.Tick([this](auto&&, auto&&)
+            {
+                RequestCompositedPreviewRender();
+            });
+        }
+        m_previewDebounceTimer.Stop();
+        m_previewDebounceTimer.Start();
     }
 
     void MainWindow::CancelCompositedPreview()
     {
+        if (m_previewDebounceTimer) m_previewDebounceTimer.Stop();
         ++m_previewRenderGeneration;
         if (m_activePreviewCancel)
         {
             m_activePreviewCancel->store(true);
             m_activePreviewCancel.reset();
         }
-        if (m_previewSession)
+        // Non-blocking: signal the dedicated preview worker to close its session.
         {
-            m_previewSession->Close();
-            m_previewSession.reset();
+            std::lock_guard<std::mutex> lk(m_previewReqMutex);
+            if (m_previewWorkerThread.joinable())
+            {
+                PendingPreviewRequest closeReq{};
+                closeReq.closeSessionOnly = true;
+                m_pendingPreviewReq = std::move(closeReq);
+                m_hasPendingPreviewReq = true;
+            }
         }
+        m_previewReqCv.notify_one();
     }
 
-    void MainWindow::RequestCompositedPreviewRender()
+    void MainWindow::StopPreviewWorker()
     {
-        if (!m_completeIsProject || m_lastCompletedProjectPath.empty() || m_windowClosing.load()) return;
-
-        const uint64_t gen = ++m_previewRenderGeneration;
+        if (m_previewDebounceTimer) m_previewDebounceTimer.Stop();
+        ++m_previewRenderGeneration;
         if (m_activePreviewCancel)
         {
             m_activePreviewCancel->store(true);
+            m_activePreviewCancel.reset();
         }
-        auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
-        m_activePreviewCancel = cancelFlag;
-
-        if (!m_previewSession)
         {
-            m_previewSession = std::make_shared<mortalsc::ProjectPreviewSession>();
+            std::lock_guard<std::mutex> lk(m_previewReqMutex);
+            m_previewWorkerStop = true;
+            m_hasPendingPreviewReq = false;
         }
-        auto session = m_previewSession;
-        const std::string projectPath = m_lastCompletedProjectPath;
-        const double targetSec = m_previewScrubTimeSec;
-        const mortalsc::CompositorSettings settings = m_projectCompositor;
-        auto uiTok = m_uiToken;
-        auto dq = DispatcherQueue();
-
-        std::thread([this, dq, uiTok, session, cancelFlag, gen, projectPath, targetSec, settings]()
+        m_previewReqCv.notify_all();
+        if (m_previewWorkerThread.joinable())
         {
-            if (cancelFlag->load()) return;
-            if (!session->IsOpen())
+            m_previewWorkerThread.join();
+        }
+    }
+
+    void MainWindow::PreviewWorkerLoop()
+    {
+        mortalsc::ProjectPreviewSession session;
+        std::string openedProjectPath;
+
+        while (true)
+        {
+            PendingPreviewRequest req{};
             {
-                auto err = session->Open(projectPath, cancelFlag.get());
-                if (!err.Ok() || cancelFlag->load()) return;
+                std::unique_lock<std::mutex> lk(m_previewReqMutex);
+                m_previewReqCv.wait(lk, [this]()
+                {
+                    return m_previewWorkerStop || m_hasPendingPreviewReq;
+                });
+                if (m_previewWorkerStop)
+                {
+                    break;
+                }
+                req = std::move(m_pendingPreviewReq);
+                m_hasPendingPreviewReq = false;
             }
-            auto frame = session->RenderFrame(targetSec, settings, cancelFlag.get());
-            if (!frame.success || frame.cancelled || cancelFlag->load() || frame.width < 2 || frame.height < 2)
+
+            if (req.closeSessionOnly)
             {
-                return;
+                session.Close();
+                openedProjectPath.clear();
+                continue;
             }
-            if (!uiTok || !uiTok->alive.load()) return;
+
+            if (!req.cancelFlag || req.cancelFlag->load() || m_windowClosing.load())
+            {
+                continue;
+            }
+
+            if (!session.IsOpen() || openedProjectPath != req.projectPath)
+            {
+                session.Close();
+                openedProjectPath.clear();
+                auto err = session.Open(req.projectPath, req.cancelFlag.get());
+                if (!err.Ok() || req.cancelFlag->load())
+                {
+                    continue;
+                }
+                openedProjectPath = req.projectPath;
+            }
+
+            auto frame = session.RenderFrame(req.timeSec, req.settings, req.cancelFlag.get());
+            if (!frame.success || frame.cancelled || req.cancelFlag->load() ||
+                frame.width < 2 || frame.height < 2)
+            {
+                continue;
+            }
+
+            auto uiTok = m_uiToken;
+            if (!uiTok || !uiTok->alive.load() || m_windowClosing.load()) continue;
+            auto dq = DispatcherQueue();
+            const uint64_t gen = req.generation;
             dq.TryEnqueue([this, uiTok, gen, frame = std::move(frame)]() mutable
             {
                 if (!uiTok->alive.load() || m_windowClosing.load() ||
@@ -8140,7 +8278,44 @@ namespace winrt::MortalSC::implementation
                 }
                 catch (...) {}
             });
-        }).detach();
+        }
+
+        session.Close();
+    }
+
+    void MainWindow::RequestCompositedPreviewRender()
+    {
+        if (!m_completeIsProject || m_lastCompletedProjectPath.empty() || m_windowClosing.load() || IsAutomationSmokeMode())
+        {
+            return;
+        }
+
+        const uint64_t gen = ++m_previewRenderGeneration;
+        if (m_activePreviewCancel)
+        {
+            m_activePreviewCancel->store(true);
+        }
+        auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+        m_activePreviewCancel = cancelFlag;
+
+        PendingPreviewRequest req{};
+        req.generation = gen;
+        req.projectPath = m_lastCompletedProjectPath;
+        req.timeSec = m_previewScrubTimeSec;
+        req.settings = m_projectCompositor;
+        req.cancelFlag = std::move(cancelFlag);
+        req.closeSessionOnly = false;
+
+        {
+            std::lock_guard<std::mutex> lk(m_previewReqMutex);
+            if (!m_previewWorkerThread.joinable() && !m_previewWorkerStop)
+            {
+                m_previewWorkerThread = std::thread([this]() { PreviewWorkerLoop(); });
+            }
+            m_pendingPreviewReq = std::move(req);
+            m_hasPendingPreviewReq = true;
+        }
+        m_previewReqCv.notify_one();
     }
 
     void MainWindow::PreviewCompositorModeToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
@@ -8150,7 +8325,7 @@ namespace winrt::MortalSC::implementation
         UpdatePreviewModeVisibility();
         if (m_compositedPreviewActive)
         {
-            RequestCompositedPreviewRender();
+            ScheduleCompositedPreviewRender(true);
         }
     }
 
@@ -8161,7 +8336,7 @@ namespace winrt::MortalSC::implementation
         UpdatePreviewModeVisibility();
         if (m_compositedPreviewActive)
         {
-            RequestCompositedPreviewRender();
+            ScheduleCompositedPreviewRender(false);
         }
         else
         {
@@ -8229,7 +8404,7 @@ namespace winrt::MortalSC::implementation
         wchar_t buf[32];
         swprintf_s(buf, L"%.2f×", m_projectCompositor.cursorScale);
         CompCursorScaleText().Text(buf);
-        OnProjectCompositorSettingChanged(true);
+        OnProjectCompositorSettingChanged(true, true);
     }
 
     void MainWindow::CompIdleTimeoutSlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& e)
@@ -8239,7 +8414,7 @@ namespace winrt::MortalSC::implementation
         wchar_t buf[32];
         swprintf_s(buf, L"%.1fs", m_projectCompositor.idleHideTimeoutSec);
         CompIdleTimeoutText().Text(buf);
-        OnProjectCompositorSettingChanged(true);
+        OnProjectCompositorSettingChanged(true, true);
     }
 
     void MainWindow::CompIdleHideToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
@@ -8316,7 +8491,7 @@ namespace winrt::MortalSC::implementation
         const int pct = std::clamp(static_cast<int>(std::lround(e.NewValue())), 0, 100);
         m_projectCompositor.clickOpacity = static_cast<float>(pct) / 100.0f;
         CompClickOpacityText().Text(std::to_wstring(pct) + L"%");
-        OnProjectCompositorSettingChanged(true);
+        OnProjectCompositorSettingChanged(true, true);
     }
 
     void MainWindow::CompClickSizeSlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& e)
@@ -8325,7 +8500,7 @@ namespace winrt::MortalSC::implementation
         const int px = std::clamp(static_cast<int>(std::lround(e.NewValue())), 12, 160);
         m_projectCompositor.clickRadiusPx = static_cast<float>(px);
         CompClickSizeText().Text(std::to_wstring(px) + L" px");
-        OnProjectCompositorSettingChanged(true);
+        OnProjectCompositorSettingChanged(true, true);
     }
 
     void MainWindow::CompKeyHintsVisibleToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
@@ -8352,7 +8527,7 @@ namespace winrt::MortalSC::implementation
         const int px = std::clamp(static_cast<int>(std::lround(e.NewValue())), 12, 40);
         m_projectCompositor.keyHintFontSize = static_cast<float>(px);
         CompKeyHintSizeText().Text(std::to_wstring(px) + L" px");
-        OnProjectCompositorSettingChanged(true);
+        OnProjectCompositorSettingChanged(true, true);
     }
 
     void MainWindow::CompKeyHintOpacitySlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& e)
@@ -8361,7 +8536,7 @@ namespace winrt::MortalSC::implementation
         const int pct = std::clamp(static_cast<int>(std::lround(e.NewValue())), 10, 100);
         m_projectCompositor.keyHintOpacity = static_cast<float>(pct) / 100.0f;
         CompKeyHintOpacityText().Text(std::to_wstring(pct) + L"%");
-        OnProjectCompositorSettingChanged(true);
+        OnProjectCompositorSettingChanged(true, true);
     }
 
     void MainWindow::StartSmokeV07Mode(const std::wstring&)
@@ -8484,7 +8659,8 @@ namespace winrt::MortalSC::implementation
             m_projectCompositor.cursorScale = 2.5f;
             m_projectCompositor.clickEffect = mortalsc::ClickEffectStyle::DoubleRing;
             SyncCompositorUiFromState();
-            OnProjectCompositorSettingChanged(true);
+            OnProjectCompositorSettingChanged(true, false);
+            FlushPendingCompositorPersist();
 
             auto reloaded = mortalsc::ReadProjectManifest(projPath);
             const bool persistedOk = reloaded.Ok() &&
@@ -8512,6 +8688,7 @@ namespace winrt::MortalSC::implementation
 
             const bool allOk = uiVisible && persistedOk && prevRes.success &&
                 expRes.success && expRes.compositorApplied && verRes.valid;
+            StopPreviewWorker();
             std::filesystem::remove_all(workDir, ec);
             finish(allOk, allOk ? "" : "v07_smoke_check_failed");
         });

@@ -396,6 +396,7 @@ void InputEventCapture::CaptureLoop() {
     bool hadMouseSample = false;
     int64_t lastMoveEmitMs = -10000;
     int64_t lastTypingEmitMs = -10000;
+    int64_t lastActiveMotionMs = -10000;
 
     const int buttonVks[6] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2, 0};
     const char* buttonNames[6] = {"left", "right", "middle", "x1", "x2", ""};
@@ -470,6 +471,7 @@ void InputEventCapture::CaptureLoop() {
                 lastMoveEmitMs = tMs;
             }
             if (emitted) {
+                lastActiveMotionMs = tMs;
                 mouseOut.flush();
             }
             lastPt = pt;
@@ -496,6 +498,8 @@ void InputEventCapture::CaptureLoop() {
                             (vk >= 'A' && vk <= 'Z') ||
                             (vk >= '0' && vk <= '9') ||
                             vk == VK_SPACE || vk == VK_BACK ||
+                            vk == VK_OEM_PLUS || vk == VK_OEM_MINUS ||
+                            vk == VK_OEM_COMMA || vk == VK_OEM_PERIOD ||
                             (vk >= VK_OEM_1 && vk <= VK_OEM_7);
                         if (isTypingKey && (tMs - lastTypingEmitMs) >= 220) {
                             if (checkPasswordContext()) {
@@ -537,7 +541,10 @@ void InputEventCapture::CaptureLoop() {
             (void)anyKeyDown;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        // Adaptive polling: 4 ms (~250 Hz) during active pointer motion/clicks for
+        // smooth spring capture, relaxing to 8 ms (~125 Hz) when idle to minimize CPU.
+        const int sleepMs = (tMs - lastActiveMotionMs <= 250) ? 4 : 8;
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
     }
 
     if (mouseOut.is_open()) {

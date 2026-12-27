@@ -76,7 +76,7 @@ void PrintUsage() {
         << "  --cursor-tilt <0|1>             Velocity-driven natural inertia tilt (default: 1)\n"
         << "  --cursor-bounce <0|1>           Press-down compression & release bounce (default: 1)\n"
         << "  --click-effect <style>          none|ripple|glow|double-ring|flash (default: ripple)\n"
-        << "  --click-color <#RRGGBB>         Click effect RGB hex color (default: #FF6B35)\n"
+        << "  --click-color <#RRGGBB|#RRGGBBAA> Click effect RGB hex color (default: #FF6B35; quote in PowerShell)\n"
         << "  --click-opacity <0.0-1.0>       Click effect opacity (default: 0.85)\n"
         << "  --click-size <12-160>           Click effect spread radius in px (default: 36)\n"
         << "  --key-hints <0|1>               Show/hide screen key-hint capsule overlay (default: 1)\n"
@@ -612,7 +612,7 @@ int wmain(int argc, wchar_t* argv[]) {
         } else if (a == "--click-color") {
             uint32_t rgba = 0;
             if (!needVal(val) || !ParseRgbHex(val, rgba)) {
-                std::cerr << "Invalid --click-color (expected #RRGGBB): " << val << "\n";
+                std::cerr << "Invalid --click-color (expected #RRGGBB or #RRGGBBAA): " << val << "\n";
                 return 1;
             }
             compOverrides.clickColorRgba = rgba;
@@ -946,7 +946,9 @@ int wmain(int argc, wchar_t* argv[]) {
         expOpts.cancelFlag = &g_stopRequested;
         if (compOverrides.anySet) {
             auto mRes = ReadProjectManifest(exportProjectPath);
-            CompositorSettings base = mRes.Ok() ? mRes.value.compositor : CompositorSettings{};
+            CompositorSettings base = mRes.Ok()
+                ? ResolveEffectiveProjectCompositor(mRes.value).settings
+                : CompositorSettings{};
             expOpts.useCompositorOverride = true;
             expOpts.compositorOverride = compOverrides.ApplyTo(base);
         }
@@ -970,11 +972,13 @@ int wmain(int argc, wchar_t* argv[]) {
             std::cerr << "Preview frame failed [" << ToString(mRes.error.code) << "]: " << mRes.error.message << "\n";
             return 1;
         }
+        const ResolvedProjectCompositor resolved = ResolveEffectiveProjectCompositor(mRes.value);
         CompositorSettings eff = compOverrides.anySet
-            ? compOverrides.ApplyTo(mRes.value.compositor)
-            : mRes.value.compositor;
+            ? compOverrides.ApplyTo(resolved.settings)
+            : resolved.settings;
+        const CompositorSettings* overridePtr = compOverrides.anySet ? &eff : nullptr;
         ProjectPreviewFrameResult pr = RenderProjectPreviewFrame(
-            previewProjectPath, extractAtSec, &eff, &g_stopRequested);
+            previewProjectPath, extractAtSec, overridePtr, &g_stopRequested);
         if (!pr.success) {
             std::cerr << "Preview frame failed [" << ToString(pr.error.code) << "]: " << pr.error.message << "\n";
             return 1;
@@ -1001,6 +1005,7 @@ int wmain(int argc, wchar_t* argv[]) {
             return 1;
         }
         const ProjectManifest& m = openRes.value;
+        const ResolvedProjectCompositor effComp = ResolveEffectiveProjectCompositor(m);
         std::cout << "PROJECT_INFO schema=" << m.schemaVersion
                   << " name=" << m.name
                   << " width=" << m.width
@@ -1011,9 +1016,14 @@ int wmain(int argc, wchar_t* argv[]) {
                   << " markers=" << m.markers.size()
                   << " recovered=" << (m.recovered ? 1 : 0)
                   << " keyHints=" << ((m.keyHintsEnabled || m.recordKeysAndHints) ? 1 : 0)
-                  << " cursorSmooth=" << ToString(m.compositor.smoothPreset)
-                  << " cursorScale=" << std::fixed << std::setprecision(2) << m.compositor.cursorScale
-                  << " clickEffect=" << ToString(m.compositor.clickEffect) << "\n";
+                  << " legacyCaptureMissing=" << (effComp.legacyCaptureMetadataMissing ? 1 : 0)
+                  << " cursorEnabled=" << (effComp.settings.cursorEnabled ? 1 : 0)
+                  << " cursorSmooth=" << ToString(effComp.settings.smoothPreset)
+                  << " cursorScale=" << std::fixed << std::setprecision(2) << effComp.settings.cursorScale
+                  << " clickEffect=" << ToString(effComp.settings.clickEffect) << "\n";
+        if (!effComp.notice.empty()) {
+            std::cout << "PROJECT_NOTICE " << effComp.notice << "\n";
+        }
         for (const auto& t : m.tracks) {
             std::cout << "PROJECT_TRACK id=" << t.id
                       << " type=" << ToString(t.type)

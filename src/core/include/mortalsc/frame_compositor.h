@@ -85,6 +85,8 @@ struct ProjectPreviewFrameResult {
     uint32_t height = 0;
     double timestampSec = 0.0;
     bool usedHardwareGpu = false;
+    bool compositorApplied = false;
+    bool legacyCaptureMetadataMissing = false;
     std::vector<uint8_t> bgraPixels;
     std::vector<std::string> warnings;
 };

@@ -503,6 +503,7 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
         oss << "  \"compositorSmoothPreset\": \"" << ToString(cs.smoothPreset) << "\",\n";
         oss << "  \"compositorIdleHideEnabled\": " << (cs.idleHideEnabled ? "true" : "false") << ",\n";
         oss << "  \"compositorIdleHideTimeoutSec\": " << std::setprecision(6) << cs.idleHideTimeoutSec << ",\n";
+        oss << "  \"compositorIdleFadeDurationSec\": " << std::setprecision(6) << cs.idleFadeDurationSec << ",\n";
         oss << "  \"compositorMotionTiltEnabled\": " << (cs.motionTiltEnabled ? "true" : "false") << ",\n";
         oss << "  \"compositorClickBounceEnabled\": " << (cs.clickBounceEnabled ? "true" : "false") << ",\n";
         oss << "  \"compositorClickEffect\": \"" << ToString(cs.clickEffect) << "\",\n";
@@ -512,7 +513,8 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
         oss << "  \"compositorKeyHintsVisible\": " << (cs.keyHintsVisible ? "true" : "false") << ",\n";
         oss << "  \"compositorKeyHintFontSize\": " << std::setprecision(6) << cs.keyHintFontSize << ",\n";
         oss << "  \"compositorKeyHintOpacity\": " << std::setprecision(6) << cs.keyHintOpacity << ",\n";
-        oss << "  \"compositorKeyHintPosition\": \"" << ToString(cs.keyHintPosition) << "\"\n";
+        oss << "  \"compositorKeyHintPosition\": \"" << ToString(cs.keyHintPosition) << "\",\n";
+        oss << "  \"compositorForceCursorOnBakedTrack\": " << (cs.forceCursorOnBakedTrack ? "true" : "false") << "\n";
     }
     oss << "}\n";
     return oss.str();
@@ -713,6 +715,9 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
         if (getDouble("compositorIdleHideTimeoutSec", dbl) && std::isfinite(dbl)) {
             cs.idleHideTimeoutSec = static_cast<float>(dbl);
         }
+        if (getDouble("compositorIdleFadeDurationSec", dbl) && std::isfinite(dbl)) {
+            cs.idleFadeDurationSec = static_cast<float>(dbl);
+        }
         getBool("compositorMotionTiltEnabled", cs.motionTiltEnabled);
         getBool("compositorClickBounceEnabled", cs.clickBounceEnabled);
         tmpStr.clear();
@@ -737,6 +742,7 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
         tmpStr.clear();
         getStr("compositorKeyHintPosition", tmpStr, false);
         if (!tmpStr.empty()) ParseKeyHintPosition(tmpStr, cs.keyHintPosition);
+        getBool("compositorForceCursorOnBakedTrack", cs.forceCursorOnBakedTrack);
         cfg.compositorDefaults = SanitizeCompositorSettings(cs);
     }
 

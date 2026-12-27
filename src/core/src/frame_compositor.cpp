@@ -720,8 +720,18 @@ ErrorInfo DecodeVideoFrameBgraAt(
 
     ComPtr<IMFMediaType> nativeType;
     UINT32 visW = 0, visH = 0;
+    UINT32 cropX = 0, cropY = 0;
     if (SUCCEEDED(reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &nativeType)) && nativeType) {
         MFGetAttributeSize(nativeType.Get(), MF_MT_FRAME_SIZE, &visW, &visH);
+        MFVideoArea natArea{};
+        UINT32 natAreaSize = 0;
+        if (SUCCEEDED(nativeType->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&natArea), sizeof(natArea), &natAreaSize)) &&
+            natAreaSize == sizeof(natArea) && natArea.Area.cx >= 2 && natArea.Area.cy >= 2) {
+            cropX = static_cast<UINT32>(std::max<INT32>(0, natArea.OffsetX.value));
+            cropY = static_cast<UINT32>(std::max<INT32>(0, natArea.OffsetY.value));
+            visW = static_cast<UINT32>(natArea.Area.cx);
+            visH = static_cast<UINT32>(natArea.Area.cy);
+        }
     }
 
     ComPtr<IMFMediaType> curType;
@@ -738,6 +748,8 @@ ErrorInfo DecodeVideoFrameBgraAt(
         UINT32 areaSize = 0;
         if (SUCCEEDED(mt->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), &areaSize)) &&
             areaSize == sizeof(area) && area.Area.cx >= 2 && area.Area.cy >= 2) {
+            cropX = static_cast<UINT32>(std::max<INT32>(0, area.OffsetX.value));
+            cropY = static_cast<UINT32>(std::max<INT32>(0, area.OffsetY.value));
             visW = static_cast<UINT32>(area.Area.cx);
             visH = static_cast<UINT32>(area.Area.cy);
         }
@@ -806,12 +818,15 @@ ErrorInfo DecodeVideoFrameBgraAt(
         return ErrorInfo::Make(ErrorCode::MediaFoundationError, "锁定视频帧缓冲失败：" + FormatHResult(hr), hr);
     }
 
-    const UINT32 w = std::min(visW, codedW);
-    const UINT32 h = std::min(visH, codedH);
+    const UINT32 offX = (cropX + 2u <= codedW) ? cropX : 0u;
+    const UINT32 offY = (cropY + 2u <= codedH) ? cropY : 0u;
+    const UINT32 w = std::min(visW, codedW - offX);
+    const UINT32 h = std::min(visH, codedH - offY);
     const size_t absStride = static_cast<size_t>(stride < 0 ? -stride : stride);
     const size_t dstRowBytes = static_cast<size_t>(w) * 4u;
+    const size_t srcOffsetBytes = static_cast<size_t>(offX) * 4u;
     const bool bottomUp = stride < 0;
-    if (absStride < dstRowBytes || static_cast<uint64_t>(absStride) * codedH > static_cast<uint64_t>(len)) {
+    if (absStride < srcOffsetBytes + dstRowBytes || static_cast<uint64_t>(absStride) * codedH > static_cast<uint64_t>(len)) {
         buf->Unlock();
         return ErrorInfo::Make(ErrorCode::RuntimeError, "解码帧缓冲大小与分辨率不匹配。");
     }
@@ -820,9 +835,9 @@ ErrorInfo DecodeVideoFrameBgraAt(
     outH = h;
     outBgra.resize(dstRowBytes * h);
     for (uint32_t y = 0; y < h; ++y) {
-        const uint32_t srcRow = bottomUp ? (codedH - 1u - y) : y;
+        const uint32_t srcRow = bottomUp ? (codedH - 1u - (offY + y)) : (offY + y);
         uint8_t* dstRow = outBgra.data() + static_cast<size_t>(y) * dstRowBytes;
-        const uint8_t* sRow = src + static_cast<size_t>(srcRow) * absStride;
+        const uint8_t* sRow = src + static_cast<size_t>(srcRow) * absStride + srcOffsetBytes;
         std::memcpy(dstRow, sRow, dstRowBytes);
         // Ensure opaque alpha for RGB32 frames where alpha byte may be 0.
         for (uint32_t x = 0; x < w; ++x) {
@@ -951,6 +966,11 @@ struct SharedFrameCompositor::Impl {
             return ErrorInfo::Success();
         }
 
+        // Roll back initialized state before releasing resources so a partial
+        // allocation failure can never leave initialized==true with null GPU objects.
+        initialized = false;
+        width = 0;
+        height = 0;
         d2dContext->SetTarget(nullptr);
         targetBitmap.Reset();
         sourceBitmap.Reset();
@@ -1270,11 +1290,19 @@ ErrorInfo LoadPngToBgraBuffer(
 // ---------------------------------------------------------------------------
 
 struct ProjectPreviewSession::Impl {
-    bool open = false;
+    std::atomic<bool> open{ false };
+    std::atomic<bool> hasMouseEvents{ false };
+    std::atomic<bool> hasKeyEvents{ false };
+    std::atomic<bool> hasBakedCursor{ false };
+    std::atomic<double> durationSec{ 0.0 };
+    std::atomic<uint32_t> baseWidthAtomic{ 0 };
+    std::atomic<uint32_t> baseHeightAtomic{ 0 };
+    std::atomic<uint32_t> manifestWidthAtomic{ 0 };
+    std::atomic<uint32_t> manifestHeightAtomic{ 0 };
+
     std::string projectDirUtf8;
     ProjectManifest manifest{};
     std::filesystem::path screenPath;
-    bool hasBakedCursor = false;
 
     std::vector<MouseEventRecord> mouseEvents;
     std::vector<KeyEventRecord> keyEvents;
@@ -1295,7 +1323,17 @@ ProjectPreviewSession::~ProjectPreviewSession() = default;
 
 ErrorInfo ProjectPreviewSession::Open(const std::string& projectDirUtf8, const std::atomic<bool>* cancelFlag) {
     std::lock_guard<std::mutex> lk(impl_->mutex);
-    impl_->open = false;
+    impl_->open.store(false);
+    impl_->hasMouseEvents.store(false);
+    impl_->hasKeyEvents.store(false);
+    impl_->hasBakedCursor.store(false);
+    impl_->durationSec.store(0.0);
+    impl_->baseWidth = 0;
+    impl_->baseHeight = 0;
+    impl_->baseWidthAtomic.store(0);
+    impl_->baseHeightAtomic.store(0);
+    impl_->manifestWidthAtomic.store(0);
+    impl_->manifestHeightAtomic.store(0);
     impl_->mouseEvents.clear();
     impl_->keyEvents.clear();
     impl_->keyHintTrack = KeyHintTrack{};
@@ -1322,7 +1360,10 @@ ErrorInfo ProjectPreviewSession::Open(const std::string& projectDirUtf8, const s
     impl_->projectDirUtf8 = projectDirUtf8;
     impl_->manifest = std::move(mRes.value);
     impl_->screenPath = screenPath;
-    impl_->hasBakedCursor = (screenTrack && screenTrack->cursorMode == "baked");
+    impl_->hasBakedCursor.store(screenTrack && screenTrack->cursorMode == "baked");
+    impl_->durationSec.store(impl_->manifest.durationSec);
+    impl_->manifestWidthAtomic.store(impl_->manifest.width);
+    impl_->manifestHeightAtomic.store(impl_->manifest.height);
 
     // Load mouse events if track exists.
     const ProjectTrack* mouseTrack = FindProjectTrack(impl_->manifest, ProjectTrackType::MouseEvents);
@@ -1353,13 +1394,25 @@ ErrorInfo ProjectPreviewSession::Open(const std::string& projectDirUtf8, const s
         }
     }
 
-    impl_->open = true;
+    impl_->hasMouseEvents.store(!impl_->mouseEvents.empty());
+    impl_->hasKeyEvents.store(!impl_->keyHintTrack.IsEmpty());
+    impl_->open.store(true);
     return ErrorInfo::Success();
 }
 
 void ProjectPreviewSession::Close() {
     std::lock_guard<std::mutex> lk(impl_->mutex);
-    impl_->open = false;
+    impl_->open.store(false);
+    impl_->hasMouseEvents.store(false);
+    impl_->hasKeyEvents.store(false);
+    impl_->hasBakedCursor.store(false);
+    impl_->durationSec.store(0.0);
+    impl_->baseWidth = 0;
+    impl_->baseHeight = 0;
+    impl_->baseWidthAtomic.store(0);
+    impl_->baseHeightAtomic.store(0);
+    impl_->manifestWidthAtomic.store(0);
+    impl_->manifestHeightAtomic.store(0);
     impl_->mouseEvents.clear();
     impl_->keyEvents.clear();
     impl_->trackCache.Clear();
@@ -1367,13 +1420,19 @@ void ProjectPreviewSession::Close() {
     impl_->cachedBaseTimeSec = -1.0;
 }
 
-bool ProjectPreviewSession::IsOpen() const noexcept { return impl_->open; }
-bool ProjectPreviewSession::HasMouseEvents() const noexcept { return !impl_->mouseEvents.empty(); }
-bool ProjectPreviewSession::HasKeyEvents() const noexcept { return !impl_->keyHintTrack.IsEmpty(); }
-bool ProjectPreviewSession::HasBakedCursorTrack() const noexcept { return impl_->hasBakedCursor; }
-double ProjectPreviewSession::DurationSec() const noexcept { return impl_->manifest.durationSec; }
-uint32_t ProjectPreviewSession::Width() const noexcept { return impl_->baseWidth > 0 ? impl_->baseWidth : impl_->manifest.width; }
-uint32_t ProjectPreviewSession::Height() const noexcept { return impl_->baseHeight > 0 ? impl_->baseHeight : impl_->manifest.height; }
+bool ProjectPreviewSession::IsOpen() const noexcept { return impl_->open.load(); }
+bool ProjectPreviewSession::HasMouseEvents() const noexcept { return impl_->hasMouseEvents.load(); }
+bool ProjectPreviewSession::HasKeyEvents() const noexcept { return impl_->hasKeyEvents.load(); }
+bool ProjectPreviewSession::HasBakedCursorTrack() const noexcept { return impl_->hasBakedCursor.load(); }
+double ProjectPreviewSession::DurationSec() const noexcept { return impl_->durationSec.load(); }
+uint32_t ProjectPreviewSession::Width() const noexcept {
+    const uint32_t bw = impl_->baseWidthAtomic.load();
+    return bw > 0 ? bw : impl_->manifestWidthAtomic.load();
+}
+uint32_t ProjectPreviewSession::Height() const noexcept {
+    const uint32_t bh = impl_->baseHeightAtomic.load();
+    return bh > 0 ? bh : impl_->manifestHeightAtomic.load();
+}
 
 ProjectPreviewFrameResult ProjectPreviewSession::RenderFrame(
     double timeSec,
@@ -1382,7 +1441,7 @@ ProjectPreviewFrameResult ProjectPreviewSession::RenderFrame(
 {
     std::lock_guard<std::mutex> lk(impl_->mutex);
     ProjectPreviewFrameResult res{};
-    if (!impl_->open) {
+    if (!impl_->open.load()) {
         res.error = ErrorInfo::Make(ErrorCode::InvalidState, "预览会话尚未打开。");
         return res;
     }
@@ -1411,23 +1470,54 @@ ProjectPreviewFrameResult ProjectPreviewSession::RenderFrame(
             res.error = decErr;
             return res;
         }
+        impl_->baseWidthAtomic.store(impl_->baseWidth);
+        impl_->baseHeightAtomic.store(impl_->baseHeight);
         impl_->cachedBaseTimeSec = clampedTime;
     }
 
+    const bool hasCaptureMeta = ScreenTrackHasCaptureMetadata(impl_->manifest);
+    res.legacyCaptureMetadataMissing = !hasCaptureMeta;
+
     CompositorSettings effective = SanitizeCompositorSettings(rawSettings);
-    if (impl_->hasBakedCursor && !effective.forceCursorOnBakedTrack && effective.cursorEnabled && !impl_->mouseEvents.empty()) {
+    if (impl_->hasBakedCursor.load() && !effective.forceCursorOnBakedTrack && effective.cursorEnabled && !impl_->mouseEvents.empty()) {
         res.warnings.push_back("源屏幕轨已包含原始硬件光标（cursorMode=baked），预览已默认跳过后期矢量光标以避免重影。");
         effective.cursorEnabled = false;
     }
+    if (!hasCaptureMeta && !impl_->mouseEvents.empty() &&
+        (effective.cursorEnabled || effective.clickEffect != ClickEffectStyle::None)) {
+        res.warnings.push_back("旧版工程缺少采集区域元数据，已手动启用后期光标/点击，若源素材为区域或非主屏录制可能存在坐标偏移。");
+    }
+
+    const bool cursorOverlayWanted =
+        !impl_->mouseEvents.empty() &&
+        effective.cursorEnabled &&
+        effective.cursorShape != CursorShapeOverride::Hidden;
+    const bool clickOverlayWanted =
+        !impl_->mouseEvents.empty() &&
+        effective.clickEffect != ClickEffectStyle::None &&
+        effective.clickOpacity > 1e-3f;
+    const bool keyHintOverlayWanted =
+        !impl_->keyHintTrack.IsEmpty() &&
+        effective.keyHintsVisible &&
+        effective.keyHintOpacity > 1e-3f;
 
     CompositorFrameState frameState{};
-    if (!impl_->mouseEvents.empty()) {
+    if (cursorOverlayWanted || clickOverlayWanted) {
         const ProjectTrack* screenTrack = FindProjectTrack(impl_->manifest, ProjectTrackType::Screen);
         CursorCoordinateMapper mapper{};
-        mapper.captureOriginX = screenTrack ? screenTrack->captureOriginX : 0;
-        mapper.captureOriginY = screenTrack ? screenTrack->captureOriginY : 0;
-        mapper.captureWidth = screenTrack ? screenTrack->captureWidth : 0;
-        mapper.captureHeight = screenTrack ? screenTrack->captureHeight : 0;
+        mapper.captureOriginX = (screenTrack && hasCaptureMeta) ? screenTrack->captureOriginX : 0;
+        mapper.captureOriginY = (screenTrack && hasCaptureMeta) ? screenTrack->captureOriginY : 0;
+        if (screenTrack && screenTrack->captureWidth > 0 && screenTrack->captureHeight > 0) {
+            mapper.captureWidth = screenTrack->captureWidth;
+            mapper.captureHeight = screenTrack->captureHeight;
+        } else if (screenTrack && screenTrack->width > 0 && screenTrack->height > 0) {
+            // Conservative fallback when legacy project is manually enabled without capture metadata.
+            mapper.captureWidth = screenTrack->width;
+            mapper.captureHeight = screenTrack->height;
+        } else {
+            mapper.captureWidth = impl_->baseWidth;
+            mapper.captureHeight = impl_->baseHeight;
+        }
         mapper.outputWidth = impl_->baseWidth;
         mapper.outputHeight = impl_->baseHeight;
 
@@ -1457,7 +1547,7 @@ ProjectPreviewFrameResult ProjectPreviewSession::RenderFrame(
         }
     }
 
-    if (!impl_->keyHintTrack.IsEmpty()) {
+    if (keyHintOverlayWanted) {
         frameState.keyHints = impl_->keyHintTrack.Evaluate(clampedTime, effective);
     }
 
@@ -1478,6 +1568,10 @@ ProjectPreviewFrameResult ProjectPreviewSession::RenderFrame(
     res.width = impl_->baseWidth;
     res.height = impl_->baseHeight;
     res.usedHardwareGpu = impl_->compositor.IsHardwareAccelerated();
+    res.compositorApplied =
+        frameState.cursor.visible ||
+        !frameState.cursor.activeClicks.empty() ||
+        !frameState.keyHints.empty();
     return res;
 }
 
@@ -1493,7 +1587,7 @@ ProjectPreviewFrameResult RenderProjectPreviewFrame(
         res.error = mRes.error;
         return res;
     }
-    const CompositorSettings settings = settingsOverride ? *settingsOverride : mRes.value.compositor;
+    const ResolvedProjectCompositor resolved = ResolveEffectiveProjectCompositor(mRes.value, settingsOverride);
     ProjectPreviewSession session;
     ErrorInfo openErr = session.Open(projectDirUtf8, cancelFlag);
     if (!openErr.Ok()) {
@@ -1501,7 +1595,21 @@ ProjectPreviewFrameResult RenderProjectPreviewFrame(
         res.error = openErr;
         return res;
     }
-    return session.RenderFrame(timeSec, settings, cancelFlag);
+    res = session.RenderFrame(timeSec, resolved.settings, cancelFlag);
+    res.legacyCaptureMetadataMissing = resolved.legacyCaptureMetadataMissing;
+    if (!resolved.notice.empty()) {
+        bool alreadyHas = false;
+        for (const auto& w : res.warnings) {
+            if (w == resolved.notice) {
+                alreadyHas = true;
+                break;
+            }
+        }
+        if (!alreadyHas) {
+            res.warnings.push_back(resolved.notice);
+        }
+    }
+    return res;
 }
 
 } // namespace mortalsc

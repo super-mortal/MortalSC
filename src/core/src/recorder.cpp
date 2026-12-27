@@ -1911,11 +1911,13 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
             screen.captureOriginY = targetDisplay.top;
             screen.captureWidth = static_cast<uint32_t>(std::max(0, targetDisplay.width));
             screen.captureHeight = static_cast<uint32_t>(std::max(0, targetDisplay.height));
+            screen.hasCaptureMetadata = (screen.captureWidth > 0 && screen.captureHeight > 0);
         } else if (config.mode == CaptureMode::Region) {
             screen.captureOriginX = targetDisplay.left + impl_->localCropRect.x;
             screen.captureOriginY = targetDisplay.top + impl_->localCropRect.y;
             screen.captureWidth = static_cast<uint32_t>(std::max(0, impl_->localCropRect.width));
             screen.captureHeight = static_cast<uint32_t>(std::max(0, impl_->localCropRect.height));
+            screen.hasCaptureMetadata = (screen.captureWidth > 0 && screen.captureHeight > 0);
         } else if (config.mode == CaptureMode::Window && targetWindow) {
             RECT rc{};
             if (FAILED(DwmGetWindowAttribute(targetWindow, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
@@ -1925,6 +1927,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
             screen.captureOriginY = rc.top;
             screen.captureWidth = static_cast<uint32_t>(std::max<LONG>(0, rc.right - rc.left));
             screen.captureHeight = static_cast<uint32_t>(std::max<LONG>(0, rc.bottom - rc.top));
+            screen.hasCaptureMetadata = (screen.captureWidth > 0 && screen.captureHeight > 0);
         }
         screen.enabled = true;
         m.tracks.push_back(screen);

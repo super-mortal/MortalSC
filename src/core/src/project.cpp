@@ -216,6 +216,12 @@ Result<ProjectManifest> ParseProjectManifestJson(const std::string& jsonText) {
             t.captureOriginY = static_cast<int32_t>(tv.GetInt("captureOriginY", 0));
             t.captureWidth = static_cast<uint32_t>(std::max<int64_t>(0, tv.GetInt("captureWidth", 0)));
             t.captureHeight = static_cast<uint32_t>(std::max<int64_t>(0, tv.GetInt("captureHeight", 0)));
+            const bool hasCapKeys =
+                tv.Find("captureOriginX") != nullptr ||
+                tv.Find("captureOriginY") != nullptr ||
+                tv.Find("captureWidth") != nullptr ||
+                tv.Find("captureHeight") != nullptr;
+            t.hasCaptureMetadata = hasCapKeys && (t.captureWidth > 0 && t.captureHeight > 0);
             t.pipPosition = tv.GetString("pipPosition", {});
             t.pipSize = tv.GetString("pipSize", {});
             t.pipMirror = tv.GetBool("pipMirror", false);
@@ -296,7 +302,8 @@ std::string SerializeProjectManifestJson(const ProjectManifest& manifest) {
         tj["sourceTimeScale"] = JsonValue::MakeNumber(t.sourceTimeScale);
         tj["offset100ns"] = JsonValue::MakeNumber(static_cast<double>(t.offset100ns));
         tj["cursorMode"] = JsonValue::MakeString(t.cursorMode);
-        if (t.type == ProjectTrackType::Screen && (t.captureOriginX != 0 || t.captureOriginY != 0 || t.captureWidth != 0 || t.captureHeight != 0)) {
+        if (t.type == ProjectTrackType::Screen &&
+            (t.hasCaptureMetadata || t.captureOriginX != 0 || t.captureOriginY != 0 || t.captureWidth != 0 || t.captureHeight != 0)) {
             tj["captureOriginX"] = JsonValue::MakeNumber(static_cast<double>(t.captureOriginX));
             tj["captureOriginY"] = JsonValue::MakeNumber(static_cast<double>(t.captureOriginY));
             tj["captureWidth"] = JsonValue::MakeNumber(static_cast<double>(t.captureWidth));
@@ -392,7 +399,22 @@ ErrorInfo SaveProjectManifest(
     if (!dirErr.Ok()) {
         return dirErr;
     }
-    return WriteLocalTextFileUtf8(PathToUtf8(manifestPath), SerializeProjectManifestJson(manifest));
+    // Atomic write: write temp file then replace project.json so an interrupted
+    // save never leaves a truncated manifest behind.
+    const std::filesystem::path tmpPath = dir / L"project.json.tmp";
+    ErrorInfo writeErr = WriteLocalTextFileUtf8(PathToUtf8(tmpPath), SerializeProjectManifestJson(manifest));
+    if (!writeErr.Ok()) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+        return writeErr;
+    }
+    ErrorInfo repErr = ReplaceFileAtomically(PathToUtf8(tmpPath), PathToUtf8(manifestPath));
+    if (!repErr.Ok()) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+        return repErr;
+    }
+    return ErrorInfo::Success();
 }
 
 ErrorInfo CreateProjectLayout(const std::string& projectDirUtf8) {
@@ -521,6 +543,47 @@ const ProjectTrack* FindProjectTrack(const ProjectManifest& manifest, ProjectTra
         }
     }
     return nullptr;
+}
+
+bool ScreenTrackHasCaptureMetadata(const ProjectManifest& manifest) noexcept {
+    const ProjectTrack* screen = FindProjectTrack(manifest, ProjectTrackType::Screen);
+    if (!screen) return false;
+    return screen->hasCaptureMetadata || (screen->captureWidth > 0 && screen->captureHeight > 0);
+}
+
+ResolvedProjectCompositor ResolveEffectiveProjectCompositor(
+    const ProjectManifest& manifest,
+    const CompositorSettings* explicitOverride,
+    const CompositorSettings* appDefaults)
+{
+    ResolvedProjectCompositor out{};
+    const bool hasCap = ScreenTrackHasCaptureMetadata(manifest);
+    out.legacyCaptureMetadataMissing = !hasCap;
+
+    if (explicitOverride != nullptr) {
+        out.settings = SanitizeCompositorSettings(*explicitOverride);
+        if (!hasCap && (out.settings.cursorEnabled || out.settings.clickEffect != ClickEffectStyle::None)) {
+            out.notice = "旧版工程缺少采集区域元数据，当前已按手动设置启用后期光标/点击，若原录制为区域、窗口、多屏或缩放输出，位置可能存在偏移。";
+        }
+        return out;
+    }
+
+    if (manifest.hasCompositorSettings) {
+        out.settings = SanitizeCompositorSettings(manifest.compositor);
+        if (!hasCap && (out.settings.cursorEnabled || out.settings.clickEffect != ClickEffectStyle::None)) {
+            out.notice = "旧版工程缺少采集区域元数据，当前沿用工程已保存的后期光标/点击设置，若原录制为区域、窗口、多屏或缩放输出，位置可能存在偏移。";
+        }
+        return out;
+    }
+
+    // No explicit override and no saved v0.7 compositor block in manifest.
+    out.settings = SanitizeCompositorSettings(appDefaults ? *appDefaults : manifest.compositor);
+    if (!hasCap) {
+        out.settings.cursorEnabled = false;
+        out.settings.clickEffect = ClickEffectStyle::None;
+        out.notice = "旧版工程缺少采集区域元数据，已默认关闭后期光标/点击以避免位置偏移；可在合成面板或通过 CLI 参数手动开启。";
+    }
+    return out;
 }
 
 std::string ResolveProjectOutputDirectory(
