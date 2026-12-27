@@ -6996,10 +6996,10 @@ void TestV07SharedGpuCompositorPixelAndExportParity() {
                 mf << "{\"t\":500,\"type\":\"down\",\"x\":160,\"y\":90,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
                 mf << "{\"t\":560,\"type\":\"up\",\"x\":160,\"y\":90,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
             }
-            // Write key shortcut combo at t=450ms.
+            // Write key shortcut combo at t=300ms (full opacity at t=0.60s, cleanly faded out before t=1.80s).
             {
                 std::ofstream kf(projDir / L"events" / L"keys.jsonl", std::ios::binary | std::ios::trunc);
-                kf << "{\"t\":450,\"kind\":\"combo\",\"mods\":\"Ctrl+Shift\",\"combo\":\"Ctrl+Shift+S\"}\n";
+                kf << "{\"t\":300,\"kind\":\"combo\",\"mods\":\"Ctrl+Shift\",\"combo\":\"Ctrl+Shift+S\"}\n";
             }
 
             ProjectManifest pm{};
@@ -7106,7 +7106,8 @@ void TestV07SharedGpuCompositorPixelAndExportParity() {
                           << " keyPx=" << keyCapsuleInExport << "\n";
             }
 
-            // 4. Extract frame at t=1.80s (past idle timeout 0.56 + 0.45 + 0.35 = 1.36s): cursor must be faded out!
+            // 4. Extract frame at t=1.80s (past idle timeout 0.56 + 0.45 + 0.35 = 1.36s & key hint end 1.75s):
+            // cursor and key hint must be faded out!
             const std::filesystem::path frameIdlePng = root / L"frame_idle.png";
             EXPECT_TRUE(ExtractMp4FrameToPng(PathToUtf8(expMp4), PathToUtf8(frameIdlePng), 1.80).Ok());
             uint32_t iw = 0, ih = 0;
