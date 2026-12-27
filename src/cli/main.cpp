@@ -762,13 +762,23 @@ int wmain(int argc, wchar_t* argv[]) {
         const std::string recoveryDir = recoveryDirOverride.empty()
             ? GetRecoveryDirUtf8()
             : recoveryDirOverride;
-        auto scanRes = ScanUnfinishedSessions(recoveryDir);
+        size_t corruptJournalCount = 0;
+        std::vector<std::string> corruptDiagnostics;
+        auto scanRes = ScanUnfinishedSessions(recoveryDir, &corruptJournalCount, &corruptDiagnostics);
         if (!scanRes.Ok()) {
             std::cerr << "Recovery scan failed [" << ToString(scanRes.error.code) << "]: " << scanRes.error.message << "\n";
             return 1;
         }
+        if (corruptJournalCount > 0) {
+            std::cerr << "Recovery warning: " << corruptJournalCount
+                      << " corrupt/unreadable recovery journal(s) were skipped.\n";
+            for (const auto& line : corruptDiagnostics) {
+                std::cerr << "RECOVERY_CORRUPT " << line << "\n";
+            }
+        }
         if (recoverList) {
-            std::cout << "RECOVERY_FOUND count=" << scanRes.value.size() << "\n";
+            std::cout << "RECOVERY_FOUND count=" << scanRes.value.size()
+                      << " corrupt=" << corruptJournalCount << "\n";
             for (const auto& j : scanRes.value) {
                 std::cout << "RECOVERY_SESSION id=" << j.sessionId
                           << " project=" << (j.projectMode ? 1 : 0)
@@ -796,6 +806,9 @@ int wmain(int argc, wchar_t* argv[]) {
                 anyFailed = true;
             }
             std::cout << "\n";
+            for (const auto& warning : rr.warnings) {
+                std::cout << "RECOVERY_WARNING id=" << j.sessionId << " " << warning << "\n";
+            }
         }
         if (!foundRequested) {
             std::cerr << "Recovery session not found: " << recoverSessionId << "\n";

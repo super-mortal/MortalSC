@@ -5,6 +5,7 @@
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/config.h"
 #include "mortalsc/device_enumerator.h"
+#include "mortalsc/mp4_duration.h"
 #include "mortalsc/project.h"
 #include "mortalsc/recording_events.h"
 #include "mortalsc/recovery.h"
@@ -95,6 +96,7 @@ struct __declspec(uuid("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1")) IDirect3DDxgiInt
 class Nv12SurfacePool {
 public:
     void Initialize(ID3D11Device* dev, uint32_t w, uint32_t h) {
+        std::lock_guard<std::mutex> lk(mutex_);
         device_ = dev;
         width_ = w;
         height_ = h;
@@ -102,11 +104,13 @@ public:
     }
 
     void Clear() {
+        std::lock_guard<std::mutex> lk(mutex_);
         pool_.clear();
         device_ = nullptr;
     }
 
     ComPtr<ID3D11Texture2D> Acquire() {
+        std::lock_guard<std::mutex> lk(mutex_);
         if (!device_) return nullptr;
         for (auto& tex : pool_) {
             tex->AddRef();
@@ -135,6 +139,7 @@ public:
     }
 
 private:
+    mutable std::mutex mutex_;
     ID3D11Device* device_ = nullptr;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
@@ -398,6 +403,24 @@ struct ScreenRecorder::Impl {
     bool cameraOnly = false;
     std::thread videoWriterThread;
 
+    // v0.6 independent camera track (project mode): second fragmented SinkWriter
+    // + dedicated camera writer thread + separate VP/D2D pipeline state.
+    std::string cameraTrackStagingPath;
+    std::string cameraTrackFinalPath;
+    ComPtr<IMFSinkWriter> cameraSinkWriter;
+    DWORD cameraVideoStreamIdx = 0;
+    std::thread cameraWriterThread;
+    std::atomic<uint64_t> cameraTrackFramesEncoded{0};
+    HRESULT cameraFinalizeHr = S_OK;
+    bool cameraFinalizeCalled = false;
+    std::atomic<bool> cameraWriterErrorReported{false};
+    ComPtr<ID3D11VideoProcessorEnumerator> camVpEnum;
+    ComPtr<ID3D11VideoProcessor> camVp;
+
+    // v0.6 project timeline markers (thread-safe; persisted on Stop).
+    mutable std::mutex markersMutex;
+    std::vector<RecorderMarker> projectMarkers;
+
     // v0.6 project package / fragmented MP4 / crash recovery state
     bool projectRecording = false;
     bool minimalRecording = false;
@@ -593,7 +616,7 @@ struct ScreenRecorder::Impl {
 
         RECT srcRect{0, 0, static_cast<LONG>(inputW), static_cast<LONG>(inputH)};
         RECT streamDstRect{0, 0, static_cast<LONG>(outW), static_cast<LONG>(outH)};
-        if (!cameraEnabled) {
+        if (!cameraEnabled || projectRecording) {
             uint32_t effectiveSrcW = inputW;
             uint32_t effectiveSrcH = inputH;
             if (isRegionMode) {
@@ -821,6 +844,105 @@ struct ScreenRecorder::Impl {
         return ConvertCompositeToNv12Locked();
     }
 
+    bool SetupCameraTrackPipelineLocked() {
+        if (!SetupD2DCompositorLocked()) return false;
+        camVp.Reset();
+        camVpEnum.Reset();
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC vpDesc{};
+        vpDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        vpDesc.InputFrameRate = {activeConfig.fps, 1};
+        vpDesc.InputWidth = outW;
+        vpDesc.InputHeight = outH;
+        vpDesc.OutputFrameRate = {activeConfig.fps, 1};
+        vpDesc.OutputWidth = outW;
+        vpDesc.OutputHeight = outH;
+        vpDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+        HRESULT hr = videoDevice->CreateVideoProcessorEnumerator(&vpDesc, &camVpEnum);
+        if (SUCCEEDED(hr)) {
+            hr = videoDevice->CreateVideoProcessor(camVpEnum.Get(), 0, &camVp);
+        }
+        if (FAILED(hr)) {
+            return false;
+        }
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCS{};
+        inCS.Usage = 0;
+        inCS.RGB_Range = 0;
+        inCS.YCbCr_Matrix = 1;
+        inCS.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+        videoContext->VideoProcessorSetStreamColorSpace(camVp.Get(), 0, &inCS);
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCS{};
+        outCS.Usage = 0;
+        outCS.RGB_Range = 1;
+        outCS.YCbCr_Matrix = 1;
+        outCS.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+        videoContext->VideoProcessorSetOutputColorSpace(camVp.Get(), &outCS);
+        D3D11_VIDEO_COLOR bgColor{};
+        bgColor.RGBA.R = 0.0f;
+        bgColor.RGBA.G = 0.0f;
+        bgColor.RGBA.B = 0.0f;
+        bgColor.RGBA.A = 1.0f;
+        videoContext->VideoProcessorSetOutputBackgroundColor(camVp.Get(), FALSE, &bgColor);
+        RECT fullRect{0, 0, static_cast<LONG>(outW), static_cast<LONG>(outH)};
+        videoContext->VideoProcessorSetStreamSourceRect(camVp.Get(), 0, TRUE, &fullRect);
+        videoContext->VideoProcessorSetStreamDestRect(camVp.Get(), 0, TRUE, &fullRect);
+        videoContext->VideoProcessorSetOutputTargetRect(camVp.Get(), TRUE, &fullRect);
+        return true;
+    }
+
+    // Project-mode independent camera track: draws the latest camera frame
+    // cover-cropped (unmirrored; export applies the manifest pipMirror flag) into
+    // the full output frame, then converts BGRA -> NV12 through camVp.
+    ComPtr<ID3D11Texture2D> RenderCameraTrackToNv12Locked() {
+        if (!compositeTargetBitmap || !d2dContext || !camVp || !camVpEnum || !compositeBgraTex) {
+            return nullptr;
+        }
+        UpdateCameraBitmapLocked();
+        if (!cameraBitmap || camBitmapW == 0 || camBitmapH == 0) {
+            return nullptr;
+        }
+        d2dContext->SetTarget(compositeTargetBitmap.Get());
+        d2dContext->BeginDraw();
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
+        const CropRectF cover = ComputeCoverCropRect(camBitmapW, camBitmapH, outW, outH);
+        const D2D1_RECT_F dstRect = D2D1::RectF(
+            0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH));
+        const D2D1_RECT_F srcRect = D2D1::RectF(
+            cover.x, cover.y, cover.x + cover.width, cover.y + cover.height);
+        d2dContext->DrawBitmap(
+            cameraBitmap.Get(), dstRect, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, srcRect);
+        HRESULT d2dHr = d2dContext->EndDraw();
+        d2dContext->SetTarget(nullptr);
+        if (FAILED(d2dHr)) {
+            return nullptr;
+        }
+        ComPtr<ID3D11Texture2D> nv12Tex = nv12Pool.Acquire();
+        if (!nv12Tex) return nullptr;
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
+        ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11VideoProcessorInputView> inView;
+        HRESULT vhr = videoDevice->CreateVideoProcessorInputView(
+            compositeBgraTex.Get(), camVpEnum.Get(), &ivDesc, &inView);
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovDesc{};
+        ovDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11VideoProcessorOutputView> outView;
+        if (SUCCEEDED(vhr)) {
+            vhr = videoDevice->CreateVideoProcessorOutputView(
+                nv12Tex.Get(), camVpEnum.Get(), &ovDesc, &outView);
+        }
+        if (SUCCEEDED(vhr)) {
+            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+            stream.Enable = TRUE;
+            stream.pInputSurface = inView.Get();
+            vhr = videoContext->VideoProcessorBlt(camVp.Get(), outView.Get(), 0, 1, &stream);
+            d3dContext->Flush();
+        }
+        if (FAILED(vhr)) {
+            return nullptr;
+        }
+        return nv12Tex;
+    }
+
     ComPtr<ID3D11Texture2D> RenderCompositeToNv12Locked() {
         if (!lastScreenBitmap || !compositeTargetBitmap || !d2dContext || !vp || !vpEnum || !compositeBgraTex) {
             return nullptr;
@@ -949,10 +1071,26 @@ struct ScreenRecorder::Impl {
         audioMixer.Stop();
         systemWav.Finalize();
         micWav.Finalize();
+        if (projectRecording) {
+            const std::string wavPaths[2] = {systemWavStagingPath, micWavStagingPath};
+            for (const std::string& wavPath : wavPaths) {
+                if (wavPath.empty()) continue;
+                std::error_code wEc;
+                if (!std::filesystem::is_regular_file(PathFromUtf8(wavPath), wEc) || wEc) continue;
+                ErrorInfo repErr = RepairWavFile(wavPath);
+                if (!repErr.Ok()) {
+                    EmitWarning("WAV 音轨封口修补失败（" +
+                        PathToUtf8(PathFromUtf8(wavPath).filename()) + "）：" + repErr.message);
+                }
+            }
+        }
 
         queueCv.notify_all();
         if (videoWriterThread.joinable()) {
             videoWriterThread.join();
+        }
+        if (cameraWriterThread.joinable()) {
+            cameraWriterThread.join();
         }
         {
             std::lock_guard<std::mutex> lk(queueMutex);
@@ -969,9 +1107,19 @@ struct ScreenRecorder::Impl {
             }
             sinkWriter.Reset();
         }
+        if (cameraSinkWriter) {
+            if (finalizeWriter) {
+                std::lock_guard<std::mutex> slk(sinkMutex);
+                cameraFinalizeHr = cameraSinkWriter->Finalize();
+                cameraFinalizeCalled = true;
+            }
+            cameraSinkWriter.Reset();
+        }
 
         {
             std::lock_guard<std::mutex> vlk(vpMutex);
+            camVp.Reset();
+            camVpEnum.Reset();
             pipInnerRimBrush.Reset();
             pipOuterRimBrush.Reset();
             pipShadowBrush.Reset();
@@ -1179,13 +1327,22 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
     impl_->mouseEventsStagingPath.clear();
     impl_->keyEventsStagingPath.clear();
     impl_->projectManifestReady = false;
+    impl_->cameraTrackStagingPath.clear();
+    impl_->cameraTrackFinalPath.clear();
+    impl_->cameraSinkWriter.Reset();
+    impl_->cameraVideoStreamIdx = 0;
+    impl_->cameraTrackFramesEncoded.store(0);
+    impl_->cameraFinalizeHr = S_OK;
+    impl_->cameraFinalizeCalled = false;
+    impl_->cameraWriterErrorReported.store(false);
+    {
+        std::lock_guard<std::mutex> mlk(impl_->markersMutex);
+        impl_->projectMarkers.clear();
+    }
 
     // In v0.6 project mode the screen track stays pure screen (no PiP baked in,
-    // no hardware cursor); the camera is not composited into the screen track.
-    if (impl_->projectRecording && impl_->cameraEnabled) {
-        impl_->cameraEnabled = false;
-        impl_->EmitWarning("工程模式下屏幕轨保持纯净，暂未合成摄像头画中画（独立摄像头轨将在后续版本提供）。");
-    }
+    // no hardware cursor); camera frames are recorded independently to
+    // tracks/camera.mp4 by a dedicated camera writer thread.
 
     // Initialize COM (tolerate existing STA on UI thread) & Media Foundation
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1400,16 +1557,38 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         impl_->outW = outDims.width;
         impl_->outH = outDims.height;
 
-        if (impl_->cameraEnabled) {
+        bool cameraReady = impl_->cameraEnabled;
+        if (cameraReady) {
             ErrorInfo camErr = impl_->cameraCapture.Start(config.cameraDeviceId, config.cameraTier);
             if (!camErr.Ok()) {
-                return failAndRollback(camErr);
+                if (impl_->projectRecording) {
+                    impl_->EmitWarning("摄像头轨初始化失败，将仅录制屏幕轨：" + camErr.message);
+                    impl_->cameraEnabled = false;
+                    cameraReady = false;
+                } else {
+                    return failAndRollback(camErr);
+                }
+            } else {
+                const CameraCaptureStats cs = impl_->cameraCapture.GetStats();
+                if (cs.tierFallback) {
+                    impl_->EmitWarning(FormatCameraTierFallbackWarning(
+                        config.cameraTier, cs.actualTier, cs.width, cs.height, true));
+                }
             }
-            const CameraCaptureStats cs = impl_->cameraCapture.GetStats();
-            if (cs.tierFallback) {
-                impl_->EmitWarning(FormatCameraTierFallbackWarning(
-                    config.cameraTier, cs.actualTier, cs.width, cs.height, true));
+        }
+        if (impl_->projectRecording) {
+            // Pure screen track: normal fit/letterbox conversion, no PiP compositing.
+            if (!impl_->SetupVideoProcessorLocked(static_cast<uint32_t>(srcSize.Width), static_cast<uint32_t>(srcSize.Height))) {
+                return failAndRollback(ErrorInfo::Make(
+                    ErrorCode::Direct3DError, "Failed to initialize D3D11 VideoProcessor."));
             }
+            if (cameraReady && !impl_->SetupCameraTrackPipelineLocked()) {
+                impl_->EmitWarning("摄像头轨渲染管线初始化失败，将仅录制屏幕轨。");
+                impl_->cameraEnabled = false;
+                cameraReady = false;
+                impl_->cameraCapture.Stop();
+            }
+        } else if (cameraReady) {
             if (!impl_->SetupD2DCompositorLocked()) {
                 return failAndRollback(ErrorInfo::Make(
                     ErrorCode::Direct3DError, "初始化摄像头画中画合成器（Direct2D）失败。"));
@@ -1631,6 +1810,58 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
             hr));
     }
 
+    // 5a. Project mode independent camera track: second fragmented SinkWriter.
+    // Any failure here degrades gracefully to screen-only recording with a warning.
+    if (impl_->projectRecording && impl_->cameraEnabled) {
+        impl_->cameraTrackStagingPath = PathToUtf8(stagingFs / L"tracks" / L"camera.mp4");
+        impl_->cameraTrackFinalPath = PathToUtf8(outFsPath / L"tracks" / L"camera.mp4");
+        const std::filesystem::path camStagingFs = PathFromUtf8(impl_->cameraTrackStagingPath);
+        if (camStagingFs.has_parent_path()) {
+            std::filesystem::create_directories(camStagingFs.parent_path(), fsEc);
+        }
+        SinkWriterBundle camBundle;
+        ErrorInfo camSwErr = CreateSinkWriterPipeline(
+            camStagingFs.wstring(),
+            impl_->dxgiMgr.Get(),
+            impl_->outW,
+            impl_->outH,
+            config.fps,
+            impl_->activeCodec,
+            impl_->targetBitrateMbps,
+            impl_->gopSize,
+            false,
+            true,
+            camBundle);
+        if (camSwErr.Ok() && impl_->activeCodec == VideoCodec::Hevc && !camBundle.d3d11Aware) {
+            camBundle.sinkWriter.Reset();
+            camSwErr = ErrorInfo::Make(
+                ErrorCode::EncoderUnavailable,
+                "HEVC hardware D3D11-aware encoder unavailable for camera track.");
+        }
+        if (camSwErr.Ok()) {
+            HRESULT camBeginHr = camBundle.sinkWriter->BeginWriting();
+            if (FAILED(camBeginHr)) {
+                camSwErr = ErrorInfo::Make(
+                    ErrorCode::MediaFoundationError,
+                    "Camera track IMFSinkWriter::BeginWriting failed: " + FormatHResult(camBeginHr),
+                    camBeginHr);
+                camBundle.sinkWriter.Reset();
+            }
+        }
+        if (!camSwErr.Ok()) {
+            impl_->EmitWarning("独立摄像头轨初始化失败，将仅录制屏幕轨：" + camSwErr.message);
+            impl_->cameraEnabled = false;
+            impl_->cameraTrackStagingPath.clear();
+            impl_->cameraTrackFinalPath.clear();
+            impl_->cameraCapture.Stop();
+            std::error_code rmCamEc;
+            std::filesystem::remove(camStagingFs, rmCamEc);
+        } else {
+            impl_->cameraSinkWriter = std::move(camBundle.sinkWriter);
+            impl_->cameraVideoStreamIdx = camBundle.videoStreamIdx;
+        }
+    }
+
     // 5b. Project manifest + initial recovery journal (before capture starts)
     if (impl_->projectRecording) {
         ProjectManifest& m = impl_->projectManifest;
@@ -1682,6 +1913,28 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         }
         if (impl_->micWavReady) {
             addAudioTrack("microphone", ProjectTrackType::Microphone, "tracks/microphone.wav", "pcm_s16le");
+        }
+        if (impl_->cameraSinkWriter) {
+            ProjectTrack cam{};
+            cam.id = "camera";
+            cam.type = ProjectTrackType::Camera;
+            cam.path = "tracks/camera.mp4";
+            cam.codec = ToString(impl_->activeCodec);
+            cam.width = impl_->outW;
+            cam.height = impl_->outH;
+            cam.fps = static_cast<double>(config.fps);
+            cam.sourceTimeScale = 1.0;
+            cam.offset100ns = 0;
+            switch (config.cameraPosition) {
+                case CameraPosition::BottomLeft: cam.pipPosition = "bottom_left"; break;
+                case CameraPosition::TopRight: cam.pipPosition = "top_right"; break;
+                case CameraPosition::TopLeft: cam.pipPosition = "top_left"; break;
+                default: cam.pipPosition = "bottom_right"; break;
+            }
+            cam.pipSize = ToString(config.cameraSize);
+            cam.pipMirror = config.cameraMirror;
+            cam.enabled = true;
+            m.tracks.push_back(cam);
         }
         if (config.recordMouseEvents) {
             ProjectTrack t{};
@@ -1941,7 +2194,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
             // refresh PiP if a newer camera frame arrived, otherwise repeat last NV12 surface.
             if (lastTex && self->capturing.load() && !self->timeline.IsPaused() && lastEmittedTs >= 0) {
                 const int64_t activeNow = self->timeline.ActiveDuration100ns(NowQpc100ns());
-                const bool hasNewCameraFrame = self->cameraEnabled &&
+                const bool hasNewCameraFrame = self->cameraEnabled && !self->projectRecording &&
                     (self->cameraCapture.LatestFrameSeq() > self->lastCompositedCamSeq);
 
                 if (hasNewCameraFrame && (activeNow - lastEmittedTs >= frameDur100ns)) {
@@ -1969,6 +2222,86 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         lastTex.Reset();
         if (tComInit) CoUninitialize();
     });
+
+    if (impl_->projectRecording && impl_->cameraSinkWriter) {
+        impl_->cameraWriterThread = std::thread([self, frameDur100ns]() {
+            HRESULT tCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            const bool tComInit = SUCCEEDED(tCom);
+            ComPtr<ID3D11Texture2D> lastCamTex;
+            const int64_t maxLag100ns = frameDur100ns * 4;
+            int64_t lastCamTs = -1;
+            auto submitCameraTexture = [&](ID3D11Texture2D* tex, int64_t ts100ns) {
+                if (!tex) return;
+                if (ts100ns < 0) ts100ns = 0;
+                if (lastCamTs >= 0 && ts100ns <= lastCamTs) ts100ns = lastCamTs + 10'000LL;
+                ComPtr<IMFMediaBuffer> buf;
+                HRESULT whr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), tex, 0, FALSE, &buf);
+                if (SUCCEEDED(whr)) {
+                    ComPtr<IMF2DBuffer> buf2d;
+                    if (SUCCEEDED(buf.As(&buf2d))) {
+                        DWORD len = 0;
+                        if (SUCCEEDED(buf2d->GetContiguousLength(&len))) {
+                            buf->SetCurrentLength(len);
+                        }
+                    }
+                    ComPtr<IMFSample> sample;
+                    MFCreateSample(&sample);
+                    sample->AddBuffer(buf.Get());
+                    sample->SetSampleTime(ts100ns);
+                    sample->SetSampleDuration(frameDur100ns);
+                    std::lock_guard<std::mutex> slk(self->sinkMutex);
+                    if (self->cameraSinkWriter) {
+                        whr = self->cameraSinkWriter->WriteSample(self->cameraVideoStreamIdx, sample.Get());
+                    } else {
+                        whr = E_ABORT;
+                    }
+                }
+                if (SUCCEEDED(whr)) {
+                    lastCamTs = ts100ns;
+                    self->cameraTrackFramesEncoded.fetch_add(1);
+                } else if (!self->cameraWriterErrorReported.exchange(true)) {
+                    self->EmitWarning("摄像头轨写入失败，后续不再写入摄像头轨帧：" + FormatHResult(whr));
+                }
+            };
+            while (self->capturing.load()) {
+                if (self->timeline.IsPaused()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    continue;
+                }
+                const int64_t activeNow = self->timeline.ActiveDuration100ns(NowQpc100ns());
+                int64_t targetTs = (lastCamTs < 0) ? 0 : lastCamTs + frameDur100ns;
+                if (activeNow < targetTs) {
+                    const int64_t waitUs = std::clamp<int64_t>((targetTs - activeNow) / 10, 500, 15000);
+                    std::this_thread::sleep_for(std::chrono::microseconds(waitUs));
+                    continue;
+                }
+                if (lastCamTs >= 0 && activeNow - targetTs > maxLag100ns) {
+                    targetTs = activeNow - frameDur100ns;
+                    if (targetTs <= lastCamTs) {
+                        targetTs = lastCamTs + 10'000LL;
+                    }
+                }
+                if (!lastCamTex ||
+                    self->cameraCapture.LatestFrameSeq() > self->lastCompositedCamSeq) {
+                    ComPtr<ID3D11Texture2D> nv12Tex;
+                    {
+                        std::lock_guard<std::mutex> vlk(self->vpMutex);
+                        nv12Tex = self->RenderCameraTrackToNv12Locked();
+                    }
+                    if (nv12Tex) {
+                        lastCamTex = nv12Tex;
+                    }
+                }
+                if (lastCamTex) {
+                    submitCameraTexture(lastCamTex.Get(), targetTs);
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            }
+            lastCamTex.Reset();
+            if (tComInit) CoUninitialize();
+        });
+    }
 
     if (!cameraOnly) {
     impl_->itemClosedToken = impl_->captureItem.Closed([self](wgc::GraphicsCaptureItem const&, winrt::Windows::Foundation::IInspectable const&) {
@@ -2026,7 +2359,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
                 needRecreatePool = true;
             }
 
-            if (self->cameraEnabled) {
+            if (self->cameraEnabled && !self->projectRecording) {
                 if (self->UpdateScreenCopyLocked(srcTex.Get())) {
                     nv12Tex = self->RenderCompositeToNv12Locked();
                 }
@@ -2217,6 +2550,18 @@ RecordingResult ScreenRecorder::Stop() {
     HRESULT finalizeHr = S_OK;
     impl_->CleanupResources(true, &finalizeHr);
 
+    bool cameraTrackUsable = false;
+    if (impl_->projectRecording && !impl_->cameraTrackFinalPath.empty()) {
+        cameraTrackUsable = impl_->cameraFinalizeCalled &&
+            SUCCEEDED(impl_->cameraFinalizeHr) &&
+            impl_->cameraTrackFramesEncoded.load() > 0;
+        if (!cameraTrackUsable) {
+            impl_->EmitWarning("摄像头轨未产生可用视频帧或封装失败，已移除摄像头轨，仅保存屏幕轨。");
+            std::error_code camEc;
+            std::filesystem::remove(PathFromUtf8(impl_->cameraTrackStagingPath), camEc);
+        }
+    }
+
     result.outputPath = impl_->resolvedOutputPath;
     result.stats = impl_->BuildStatsSnapshot();
     result.stats.state = RecorderState::Idle;
@@ -2240,6 +2585,10 @@ RecordingResult ScreenRecorder::Stop() {
     {
         std::lock_guard<std::mutex> lk(impl_->warningsMutex);
         result.warnings = impl_->warnings;
+    }
+    {
+        std::lock_guard<std::mutex> mlk(impl_->markersMutex);
+        result.markers = impl_->projectMarkers;
     }
 
     const std::filesystem::path outPath = PathFromUtf8(impl_->resolvedOutputPath);
@@ -2291,6 +2640,47 @@ RecordingResult ScreenRecorder::Stop() {
         m.keyHintsEnabled = impl_->activeConfig.recordKeysAndHints;
         m.recordKeysAndHints = impl_->activeConfig.recordKeysAndHints;
         m.mouseTrackEnabled = impl_->activeConfig.recordMouseEvents;
+        if (!impl_->cameraTrackFinalPath.empty() && !cameraTrackUsable) {
+            m.tracks.erase(
+                std::remove_if(m.tracks.begin(), m.tracks.end(), [](const ProjectTrack& t) {
+                    return t.type == ProjectTrackType::Camera;
+                }),
+                m.tracks.end());
+        }
+        // P1-2: timeline markers are persisted inside project.json on every stop path.
+        m.markers.clear();
+        {
+            std::lock_guard<std::mutex> mlk(impl_->markersMutex);
+            for (const auto& mk : impl_->projectMarkers) {
+                ProjectMarker pm{};
+                pm.timeMs = std::max<int64_t>(0, mk.timeMs);
+                pm.label = mk.label;
+                m.markers.push_back(std::move(pm));
+            }
+        }
+        // P1-5: normalize mvhd/tkhd/mdhd/mehd durations on every recorded MP4 track
+        // so container duration matches decoded content on all output paths.
+        double trackDurationSec = finalActiveSec;
+        if (!(trackDurationSec > 0.0) && impl_->activeConfig.fps > 0) {
+            trackDurationSec = static_cast<double>(result.stats.framesEncoded) /
+                static_cast<double>(impl_->activeConfig.fps);
+        }
+        auto finalizeTrackDuration = [&](const std::string& trackPath) {
+            if (trackPath.empty()) return;
+            std::error_code fEc;
+            if (!std::filesystem::is_regular_file(PathFromUtf8(trackPath), fEc) || fEc) return;
+            Mp4DurationFinalizeResult fin =
+                FinalizeMp4ContainerDurations(trackPath, trackDurationSec, false);
+            if (!fin.success) {
+                result.warnings.push_back("视频轨容器时长规范化失败（" +
+                    PathToUtf8(PathFromUtf8(trackPath).filename()) + "）：" +
+                    (fin.error.empty() ? std::string("未知错误") : fin.error));
+            }
+        };
+        finalizeTrackDuration(impl_->screenTrackStagingPath);
+        if (cameraTrackUsable) {
+            finalizeTrackDuration(impl_->cameraTrackStagingPath);
+        }
         ErrorInfo manifestErr = SaveProjectManifest(impl_->stagingPath, m, true);
         ErrorInfo packErr = manifestErr.Ok()
             ? PackProjectPackage(impl_->stagingPath, impl_->resolvedOutputPath)
@@ -2308,6 +2698,9 @@ RecordingResult ScreenRecorder::Stop() {
             result.projectPath = impl_->resolvedOutputPath;
             result.primaryMp4Path = "";
             result.screenTrackPath = PathToUtf8(outPath / L"tracks" / L"screen.mp4");
+            if (cameraTrackUsable && !impl_->cameraTrackFinalPath.empty()) {
+                result.cameraTrackPath = PathToUtf8(outPath / L"tracks" / L"camera.mp4");
+            }
             if (impl_->activeConfig.recordMouseEvents) {
                 result.mouseEventsPath = PathToUtf8(outPath / L"events" / L"mouse.jsonl");
             }
@@ -2336,6 +2729,19 @@ RecordingResult ScreenRecorder::Stop() {
             result.error = ErrorInfo::Success();
             result.outputPath = impl_->resolvedOutputPath;
             result.primaryMp4Path = impl_->resolvedOutputPath;
+            {
+                double durationSec = finalActiveSec;
+                if (!(durationSec > 0.0) && impl_->activeConfig.fps > 0) {
+                    durationSec = static_cast<double>(result.stats.framesEncoded) /
+                        static_cast<double>(impl_->activeConfig.fps);
+                }
+                Mp4DurationFinalizeResult fin = FinalizeMp4ContainerDurations(
+                    impl_->resolvedOutputPath, durationSec, false);
+                if (!fin.success) {
+                    result.warnings.push_back("MP4 容器时长规范化失败：" +
+                        (fin.error.empty() ? std::string("未知错误") : fin.error));
+                }
+            }
             const auto sz = std::filesystem::file_size(outPath, ec);
             if (!ec) result.fileSizeBytes = static_cast<uint64_t>(sz);
             if (!impl_->recoveryDir.empty() && !impl_->sessionId.empty()) {
@@ -2376,6 +2782,22 @@ double ScreenRecorder::GetCurrentDurationSeconds() const noexcept {
 
 bool ScreenRecorder::CopyLatestCameraFrameIfNewer(uint64_t lastSeq, CameraFrameSnapshot& out) {
     return impl_->cameraCapture.CopyLatestFrameIfNewer(lastSeq, out);
+}
+
+void ScreenRecorder::AddProjectMarker(int64_t timeMs, const std::string& label) {
+    RecorderMarker mk{};
+    mk.timeMs = std::max<int64_t>(0, timeMs);
+    mk.label = label;
+    std::lock_guard<std::mutex> lk(impl_->markersMutex);
+    if (impl_->projectMarkers.size() >= 10000) {
+        return;
+    }
+    impl_->projectMarkers.push_back(std::move(mk));
+}
+
+size_t ScreenRecorder::GetProjectMarkerCount() const {
+    std::lock_guard<std::mutex> lk(impl_->markersMutex);
+    return impl_->projectMarkers.size();
 }
 
 } // namespace mortalsc

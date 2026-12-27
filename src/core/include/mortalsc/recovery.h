@@ -78,7 +78,13 @@ ErrorInfo WriteRecoveryJournal(const std::string& recoveryDirUtf8, const Recover
 Result<RecoveryJournal> ReadRecoveryJournal(const std::string& pathUtf8);
 
 // Scans <profile>\.mortalsc\recovery for journals in Recording/Recovering state.
-Result<std::vector<RecoveryJournal>> ScanUnfinishedSessions(const std::string& recoveryDirUtf8);
+// Unparseable/corrupt journal files are not silently ignored: when corruptCount is
+// provided it receives the number of skipped corrupt journals, and diagnostics
+// receives one human-readable line per corrupt/unsafe journal file.
+Result<std::vector<RecoveryJournal>> ScanUnfinishedSessions(
+    const std::string& recoveryDirUtf8,
+    size_t* corruptCount = nullptr,
+    std::vector<std::string>* diagnostics = nullptr);
 
 // Removes a journal after a clean stop (or explicit dismissal).
 ErrorInfo RemoveRecoveryJournal(const std::string& recoveryDirUtf8, const std::string& sessionId);
@@ -109,6 +115,9 @@ struct RecoverSessionResult {
     uint64_t truncatedBytes = 0;
     uint64_t keptBytes = 0;
     uint32_t completeFragments = 0;
+    // Non-fatal issues encountered while recovering (WAV repair failure, missing
+    // tracks pruned, MP4 duration finalization skipped for fixtures, etc.).
+    std::vector<std::string> warnings;
 };
 
 // Recovers an unfinished recording into a playable/editable final output.
@@ -118,5 +127,13 @@ struct RecoverSessionResult {
 RecoverSessionResult RecoverUnfinishedSession(
     const std::string& recoveryDirUtf8,
     const RecoveryJournal& journal);
+
+// Patches zero mvhd/tkhd/mdhd/mehd durations (only fields that are currently
+// zero) in an MP4 container using the unified ISO BMFF duration finalizer.
+// Returns true on success; on failure fills *error (if non-null) and returns false.
+bool PatchFmp4MovieDurationIfZero(
+    const std::string& filePathUtf8,
+    double durationSec,
+    std::string* error = nullptr);
 
 } // namespace mortalsc

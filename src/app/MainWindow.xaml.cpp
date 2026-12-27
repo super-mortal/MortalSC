@@ -13,8 +13,10 @@
 #include "mortalsc/file_uri.h"
 #include "mortalsc/hotkeys.h"
 #include "mortalsc/logger.h"
+#include "mortalsc/mp4_verifier.h"
 #include "mortalsc/recording_library.h"
 #include "mortalsc/space_estimate.h"
+#include "mortalsc/wav_writer.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -470,6 +472,10 @@ namespace winrt::MortalSC::implementation
                         {
                             CancelAndJoinClipExport();
                         }
+                        if (m_projectExportInProgress)
+                        {
+                            CancelAndJoinProjectExport();
+                        }
                         BeginRecordingWorkflow();
                     }
                 });
@@ -560,8 +566,10 @@ namespace winrt::MortalSC::implementation
                 if (m_cameraPreviewTimer) m_cameraPreviewTimer.Stop();
                 StopPreviewCameraCapture();
                 m_cameraPreview.Hide();
+                CleanupStagedLibraryDeleteOnShutdown();
                 CancelLibraryScan();
                 CancelAndJoinClipExport();
+                CancelAndJoinProjectExport();
                 ReleasePreviewMedia();
                 m_countdownOverlay.Cancel();
                 m_regionOverlay.Cancel();
@@ -574,7 +582,7 @@ namespace winrt::MortalSC::implementation
                 if (m_recorder.GetState() != mortalsc::RecorderState::Idle)
                 {
                     auto stopRes = m_recorder.Stop();
-                    if (stopRes.success && m_markers.Count() > 0)
+                    if (stopRes.success && !stopRes.projectMode && m_markers.Count() > 0)
                     {
                         m_markers.SaveSidecar(stopRes.outputPath, false);
                     }
@@ -624,6 +632,7 @@ namespace winrt::MortalSC::implementation
         m_memoOverlay.Hide();
         if (m_startupRecoveryTimer) m_startupRecoveryTimer.Stop();
         if (m_libraryUndoTimer) m_libraryUndoTimer.Stop();
+        CleanupStagedLibraryDeleteOnShutdown();
         CancelActiveDialogForShutdown();
         CancelHotkeyCapture();
         if (m_previewPosTimer) m_previewPosTimer.Stop();
@@ -634,6 +643,7 @@ namespace winrt::MortalSC::implementation
         m_cameraPreview.Hide();
         CancelLibraryScan();
         CancelAndJoinClipExport();
+        CancelAndJoinProjectExport();
         if (m_stopRecordThread.joinable())
         {
             m_stopRecordThread.join();
@@ -775,6 +785,10 @@ namespace winrt::MortalSC::implementation
             if (m_clipExportInProgress)
             {
                 CancelAndJoinClipExport();
+            }
+            if (m_projectExportInProgress)
+            {
+                CancelAndJoinProjectExport();
             }
             if (m_previewPosTimer) m_previewPosTimer.Stop();
             ReleasePreviewMedia();
@@ -4086,6 +4100,8 @@ namespace winrt::MortalSC::implementation
         }
         const double activeSec = m_recorder.GetCurrentDurationSeconds();
         const auto marker = m_markers.AddMarker(activeSec);
+        // P1-2: project sessions persist markers inside project.json via the recorder.
+        m_recorder.AddProjectMarker(marker.timestampMs, marker.label);
         mortalsc::LogInfo("Timeline marker #" + std::to_string(marker.index) +
                           " added at " + std::to_string(marker.timestampMs) + "ms");
         m_floatingBar.TriggerMarkerFeedback();
@@ -4296,6 +4312,10 @@ namespace winrt::MortalSC::implementation
         const std::string& fallbackCodec)
     {
         CancelAndJoinClipExport();
+        if (m_projectExportInProgress)
+        {
+            CancelAndJoinProjectExport();
+        }
         m_completeSource = source;
         m_completeIsProject = false;
         m_lastCompletedProjectPath.clear();
@@ -4659,6 +4679,7 @@ namespace winrt::MortalSC::implementation
         // Lock conflicting CompleteView & navigation controls while clip export runs
         CompleteBackToStudioButton().IsEnabled(enabled);
         ExportCompletedVideoButton().IsEnabled(enabled);
+        ExportProjectMp4Button().IsEnabled(enabled);
         StartNewRecordingButton().IsEnabled(enabled);
         DeleteCompletedVideoButton().IsEnabled(enabled);
         NavLibraryButton().IsEnabled(enabled);
@@ -4720,6 +4741,23 @@ namespace winrt::MortalSC::implementation
         }
     }
 
+    void MainWindow::CancelAndJoinProjectExport()
+    {
+        ++m_projectExportGeneration;
+        m_projectExportCancel.store(true);
+        if (m_projectExportThread.joinable())
+        {
+            m_projectExportThread.join();
+        }
+        m_projectExportInProgress = false;
+        if (!m_windowClosing.load())
+        {
+            ClipExportProgressPanel().Visibility(Visibility::Collapsed);
+            ClipExportProgressBar().IsIndeterminate(false);
+            SetClipControlsEnabled(true);
+        }
+    }
+
     void MainWindow::ReleasePreviewMedia()
     {
         try
@@ -4751,26 +4789,118 @@ namespace winrt::MortalSC::implementation
     void MainWindow::ExportCurrentProjectToMp4()
     {
         if (m_lastCompletedProjectPath.empty()) return;
-        const std::string outputPath = mortalsc::BuildUniqueRecordingFilePath(m_config.exportDir);
-        auto res = mortalsc::ExportProjectToMp4(m_lastCompletedProjectPath, outputPath);
-        if (!res.success)
+        if (m_projectExportInProgress || m_clipExportInProgress) return;
+        if (m_windowClosing.load()) return;
+
+        const auto dirErr = mortalsc::CheckDirectoryWritable(m_config.exportDir);
+        if (!dirErr.Ok())
         {
-            mortalsc::LogError("Export project to MP4 failed: " + res.error.message);
             ShowMessageDialogAsync(
-                L"直出 MP4 失败",
-                L"无法将工程直出为标准 MP4：\n" + mortalsc::Utf8ToWide(res.error.message));
+                L"导出目录不可用",
+                L"无法写入当前配置的导出目录：\n" + mortalsc::Utf8ToWide(m_config.exportDir) +
+                L"\n\n请在「设置 -> 导出目录」中重新选择有写权限的文件夹。");
             return;
         }
-        m_lastExportedMp4Path = res.outputPath;
-        const std::wstring expPathW = mortalsc::Utf8ToWide(res.outputPath);
-        CompleteExportTitle().Text(res.videoCopiedOnly
-            ? L"已一键直出纯视频标准 MP4（工程无音频轨，直接复制屏幕轨）"
-            : L"已一键直出标准 MP4（含混音音频）");
-        CompleteExportPathText().Text(expPathW);
-        ToolTipService::SetToolTip(CompleteExportPathText(), box_value(expPathW));
-        CompleteExportBanner().Visibility(Visibility::Visible);
-        ApplyClipExportBannerTheme();
-        mortalsc::LogInfo("Exported project to MP4: " + res.outputPath);
+
+        if (m_projectExportThread.joinable())
+        {
+            m_projectExportThread.join();
+        }
+
+        const std::string projectPath = m_lastCompletedProjectPath;
+        const std::string outputPath = mortalsc::BuildUniqueRecordingFilePath(m_config.exportDir);
+        const uint64_t exportGen = ++m_projectExportGeneration;
+        m_projectExportInProgress = true;
+        m_projectExportCancel.store(false);
+        SetClipControlsEnabled(false);
+        CompleteExportBanner().Visibility(Visibility::Collapsed);
+        ClipExportProgressPanel().Visibility(Visibility::Visible);
+        ClipExportProgressBar().IsIndeterminate(true);
+        ClipExportStatusText().Text(L"正在后台直出标准 MP4...");
+        ClipExportPercentText().Text(L"");
+        CancelClipExportButton().IsEnabled(true);
+
+        mortalsc::LogInfo("Starting project MP4 export -> " + outputPath);
+
+        auto dq = DispatcherQueue();
+        m_projectExportThread = std::thread([this, dq, exportGen, projectPath, outputPath]()
+        {
+            auto res = mortalsc::ExportProjectToMp4(projectPath, outputPath);
+            if (m_windowClosing.load() || m_projectExportGeneration.load() != exportGen)
+            {
+                return;
+            }
+            dq.TryEnqueue([this, exportGen, projectPath, outputPath, res = std::move(res)]() mutable
+            {
+                if (m_windowClosing.load() || m_projectExportGeneration.load() != exportGen) return;
+
+                m_projectExportInProgress = false;
+                ClipExportProgressPanel().Visibility(Visibility::Collapsed);
+                ClipExportProgressBar().IsIndeterminate(false);
+                SetClipControlsEnabled(true);
+
+                if (m_projectExportCancel.load())
+                {
+                    std::error_code rmEc;
+                    std::filesystem::remove(mortalsc::PathFromUtf8(outputPath), rmEc);
+                    mortalsc::LogInfo("Project MP4 export cancelled by user.");
+                    ShowWarningBanner(L"已取消一键直出 MP4，未生成导出文件。");
+                    return;
+                }
+                if (!res.success)
+                {
+                    std::error_code rmEc;
+                    std::filesystem::remove(mortalsc::PathFromUtf8(outputPath), rmEc);
+                    mortalsc::LogError("Export project to MP4 failed: " + res.error.message);
+                    ShowMessageDialogAsync(
+                        L"直出 MP4 失败",
+                        L"无法将工程直出为标准 MP4：\n" + mortalsc::Utf8ToWide(res.error.message));
+                    return;
+                }
+
+                m_lastExportedMp4Path = res.outputPath;
+                m_libraryDirty = true;
+                const auto manifest = mortalsc::OpenProjectPackage(projectPath);
+                const bool hasCamera = manifest.Ok() &&
+                    mortalsc::FindProjectTrack(manifest.value, mortalsc::ProjectTrackType::Camera) != nullptr;
+                const bool hasAudio = manifest.Ok() &&
+                    (mortalsc::FindProjectTrack(manifest.value, mortalsc::ProjectTrackType::SystemAudio) != nullptr ||
+                     mortalsc::FindProjectTrack(manifest.value, mortalsc::ProjectTrackType::Microphone) != nullptr);
+                std::wstring title;
+                if (res.videoCopiedOnly)
+                {
+                    title = L"已一键直出纯视频标准 MP4（工程无音频/摄像头轨，直接复制屏幕轨）";
+                }
+                else if (hasCamera && hasAudio)
+                {
+                    title = L"已一键直出标准 MP4（已混音音频 + 摄像头画中画）";
+                }
+                else if (hasCamera)
+                {
+                    title = L"已一键直出标准 MP4（摄像头画中画）";
+                }
+                else
+                {
+                    title = L"已一键直出标准 MP4（含混音音频）";
+                }
+                for (const auto& w : res.warnings)
+                {
+                    mortalsc::LogWarn("Project export warning: " + w);
+                }
+                if (!res.warnings.empty() && !res.videoCopiedOnly)
+                {
+                    title += L" · " + mortalsc::Utf8ToWide(res.warnings.front());
+                }
+                const std::wstring expPathW = mortalsc::Utf8ToWide(res.outputPath);
+                CompleteExportTitle().Text(title);
+                CompleteExportPathText().Text(expPathW);
+                ToolTipService::SetToolTip(CompleteExportPathText(), box_value(expPathW));
+                CompleteExportBanner().Visibility(Visibility::Visible);
+                ApplyClipExportBannerTheme();
+                mortalsc::LogInfo("Exported project to MP4: " + res.outputPath +
+                                  " bytes=" + std::to_string(res.fileSizeBytes));
+            });
+        });
     }
 
     void MainWindow::ExportProjectMp4Button_Click(IInspectable const&, RoutedEventArgs const&)
@@ -4852,13 +4982,13 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::StartNewRecordingButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
-        if (m_clipExportInProgress) return;
+        if (m_clipExportInProgress || m_projectExportInProgress) return;
         SwitchView(ActiveView::Studio);
     }
 
     void MainWindow::DeleteCompletedVideoButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
-        if (m_clipExportInProgress) return;
+        if (m_clipExportInProgress || m_projectExportInProgress) return;
         if (m_completeIsProject)
         {
             if (m_lastCompletedProjectPath.empty() || HasPendingDialog()) return;
@@ -5188,6 +5318,13 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::CancelClipExportButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
+        if (m_projectExportInProgress)
+        {
+            m_projectExportCancel.store(true);
+            CancelClipExportButton().IsEnabled(false);
+            ClipExportStatusText().Text(L"正在取消直出（完成后会清理导出文件）...");
+            return;
+        }
         if (!m_clipExportInProgress) return;
         m_clipExportCancel.store(true);
         CancelClipExportButton().IsEnabled(false);
@@ -5323,8 +5460,10 @@ namespace winrt::MortalSC::implementation
         m_regionOverlay.Cancel();
         m_floatingBar.Hide();
 
+        CleanupStagedLibraryDeleteOnShutdown();
         CancelLibraryScan();
         CancelAndJoinClipExport();
+        CancelAndJoinProjectExport();
         ReleasePreviewMedia();
 
         if (m_stopRecordThread.joinable())
@@ -5335,7 +5474,7 @@ namespace winrt::MortalSC::implementation
         {
             m_stoppingInProgress = true;
             mortalsc::RecordingResult result = m_recorder.Stop();
-            if (result.success && m_markers.Count() > 0)
+            if (result.success && !result.projectMode && m_markers.Count() > 0)
             {
                 m_markers.SaveSidecar(result.outputPath, false);
             }
@@ -5507,6 +5646,12 @@ namespace winrt::MortalSC::implementation
                     self->m_libraryDirectoryMissing = scanRes.value.directoryMissing;
                     self->m_libraryHasScanned = true;
                     self->m_libraryDirty = false;
+                    if (scanRes.value.cleanedStaleStagingCount > 0)
+                    {
+                        mortalsc::LogInfo("Library scan cleaned " +
+                            std::to_string(scanRes.value.cleanedStaleStagingCount) +
+                            " stale staged delete entries from an earlier run.");
+                    }
                     self->RebuildLibraryListUi();
                 }
 
@@ -5881,6 +6026,10 @@ namespace winrt::MortalSC::implementation
             if (isCurrentCompleted)
             {
                 self->CancelAndJoinClipExport();
+                if (self->m_projectExportInProgress)
+                {
+                    self->CancelAndJoinProjectExport();
+                }
                 self->ReleasePreviewMedia();
             }
 
@@ -5979,9 +6128,39 @@ namespace winrt::MortalSC::implementation
                 mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(pair.second));
             }
         }
-        mortalsc::ExpireStagedDelete(m_stagedLibraryDelete);
+        auto expireErr = mortalsc::ExpireStagedDelete(m_stagedLibraryDelete);
+        if (!expireErr.Ok())
+        {
+            mortalsc::LogWarn("ExpireStagedDelete failed to remove staged data: " + expireErr.message);
+        }
         m_libraryDirty = true;
         StartLibraryScan(false);
+    }
+
+    bool MainWindow::CleanupStagedLibraryDeleteOnShutdown()
+    {
+        if (m_libraryUndoTimer) m_libraryUndoTimer.Stop();
+        if (!m_stagedLibraryDelete.active) return true;
+        for (const auto& pair : m_stagedLibraryDelete.movedPairs)
+        {
+            std::error_code ec;
+            if (std::filesystem::exists(mortalsc::PathFromUtf8(pair.second), ec))
+            {
+                if (!mortalsc::ui::MoveFileToRecycleBin(m_hwnd, mortalsc::Utf8ToWide(pair.second)))
+                {
+                    mortalsc::LogWarn("Recycle Bin move failed for staged delete entry during shutdown: " +
+                        pair.second);
+                }
+            }
+        }
+        auto err = mortalsc::ExpireStagedDelete(m_stagedLibraryDelete);
+        if (!err.Ok())
+        {
+            mortalsc::LogWarn("Failed to clean staged library delete during shutdown: " + err.message);
+            return false;
+        }
+        mortalsc::LogInfo("Cleaned staged library delete entries during shutdown.");
+        return true;
     }
 
     void MainWindow::LibraryUndoDeleteButton_Click(IInspectable const&, RoutedEventArgs const&)
@@ -6001,9 +6180,26 @@ namespace winrt::MortalSC::implementation
     void MainWindow::PromptRecoverUnfinishedSessions()
     {
         const std::string recoveryDir = mortalsc::GetRecoveryDirUtf8();
-        auto scan = mortalsc::ScanUnfinishedSessions(recoveryDir);
-        if (!scan.Ok() || scan.value.empty())
+        size_t corruptCount = 0;
+        std::vector<std::string> diagnostics;
+        auto scan = mortalsc::ScanUnfinishedSessions(recoveryDir, &corruptCount, &diagnostics);
+        if (!scan.Ok())
         {
+            mortalsc::LogWarn("ScanUnfinishedSessions failed: " + scan.error.message);
+            return;
+        }
+        for (const auto& diag : diagnostics)
+        {
+            mortalsc::LogWarn("Recovery journal skipped: " + diag);
+        }
+        if (scan.value.empty())
+        {
+            if (corruptCount > 0)
+            {
+                ShowWarningBanner(
+                    L"发现 " + std::to_wstring(corruptCount) +
+                    L" 个损坏或路径异常的恢复日志，已跳过并记录到日志文件。");
+            }
             return;
         }
         const size_t count = scan.value.size();
@@ -6011,6 +6207,11 @@ namespace winrt::MortalSC::implementation
         req.title = L"发现未完成的录制";
         req.message = L"检测到上次录制异常中断，共发现 " + std::to_wstring(count) +
                       L" 个未完成会话。是否一键恢复为可播放/可编辑的录制？恢复会保留已写入的完整视频片段，并清理损坏的尾部数据。";
+        if (corruptCount > 0)
+        {
+            req.message += L"\n\n另有 " + std::to_wstring(corruptCount) +
+                L" 个损坏或路径异常的恢复日志无法恢复，将被跳过并记录到日志。";
+        }
         req.primaryButtonText = L"一键恢复";
         req.closeButtonText = L"暂不恢复";
         auto weakSelf = get_weak();
@@ -6018,10 +6219,26 @@ namespace winrt::MortalSC::implementation
         {
             auto self = weakSelf.get();
             if (!self || self->m_windowClosing.load()) return;
-            auto rescan = mortalsc::ScanUnfinishedSessions(recoveryDir);
-            if (!rescan.Ok() || rescan.value.empty()) return;
+            size_t corruptCount = 0;
+            std::vector<std::string> diagnostics;
+            auto rescan = mortalsc::ScanUnfinishedSessions(recoveryDir, &corruptCount, &diagnostics);
+            for (const auto& diag : diagnostics)
+            {
+                mortalsc::LogWarn("Recovery journal skipped: " + diag);
+            }
+            if (!rescan.Ok() || rescan.value.empty())
+            {
+                if (corruptCount > 0)
+                {
+                    self->ShowWarningBanner(
+                        L"没有可恢复的会话；已跳过 " + std::to_wstring(corruptCount) +
+                        L" 个损坏或路径异常的恢复日志，详情见日志文件。");
+                }
+                return;
+            }
             size_t recovered = 0;
             size_t failed = 0;
+            size_t warningCount = 0;
             for (const auto& journal : rescan.value)
             {
                 auto rr = mortalsc::RecoverUnfinishedSession(recoveryDir, journal);
@@ -6035,23 +6252,36 @@ namespace winrt::MortalSC::implementation
                     ++failed;
                     mortalsc::LogWarn("Failed to recover unfinished session: " + rr.error.message);
                 }
+                for (const auto& warning : rr.warnings)
+                {
+                    ++warningCount;
+                    mortalsc::LogWarn("Recovery warning for " + journal.sessionId + ": " + warning);
+                }
             }
             self->m_libraryDirty = true;
             if (self->m_activeView == ActiveView::Library)
             {
                 self->StartLibraryScan(true);
             }
+            std::wstring summary;
             if (failed > 0)
             {
-                self->ShowWarningBanner(
-                    L"已恢复 " + std::to_wstring(recovered) + L" 个未完成录制，" +
-                    std::to_wstring(failed) + L" 个恢复失败，暂存数据仍保留供排查。");
+                summary = L"已恢复 " + std::to_wstring(recovered) + L" 个未完成录制，" +
+                          std::to_wstring(failed) + L" 个恢复失败，暂存数据仍保留供排查。";
             }
             else
             {
-                self->ShowWarningBanner(
-                    L"已成功恢复 " + std::to_wstring(recovered) + L" 个未完成录制，可在录制库中查看。");
+                summary = L"已成功恢复 " + std::to_wstring(recovered) + L" 个未完成录制，可在录制库中查看。";
             }
+            if (warningCount > 0)
+            {
+                summary += L"（" + std::to_wstring(warningCount) + L" 条提示，详见日志）";
+            }
+            if (corruptCount > 0)
+            {
+                summary += L"（已跳过 " + std::to_wstring(corruptCount) + L" 个损坏或路径异常的恢复日志）";
+            }
+            self->ShowWarningBanner(summary);
         };
         EnqueueDialog(std::move(req));
     }
@@ -6600,16 +6830,29 @@ namespace winrt::MortalSC::implementation
             int phase = 0;
             std::chrono::steady_clock::time_point phaseStart = std::chrono::steady_clock::now();
             bool recordingSeen = false;
+            bool markerAdded = false;
             std::string projectPath;
             bool projectOk = false;
             bool exportOk = false;
+            bool audioExportOk = false;
             bool minimalOk = false;
             bool recoveryOk = false;
             bool libraryOk = false;
+            bool keysTrackAbsent = false;
+            bool keysFileCreated = false;
+            bool keysDefaultOff = false;
+            bool passwordRuleChecks = false;
             uint64_t mouseEvents = 0;
+            size_t projectMarkerCount = 0;
             size_t projectCards = 0;
+            size_t recoverySessions = 0;
+            size_t corruptJournals = 0;
+            bool recoveredFlag = false;
+            bool projectFound = false;
             std::string minimalPath;
             std::string exportPath;
+            std::string audioExportPath;
+            std::string recoveryExportPath;
             std::string failure;
         };
         auto st = std::make_shared<SmokeV06State>();
@@ -6620,6 +6863,7 @@ namespace winrt::MortalSC::implementation
             log << line << "\n";
             log.flush();
         };
+        auto boolStr = [](bool v) { return std::string(v ? "true" : "false"); };
         {
             std::ofstream log(logPath, std::ios::trunc);
             log << "SMOKE_V06_START config=" << mortalsc::GetConfigFilePathUtf8()
@@ -6632,40 +6876,81 @@ namespace winrt::MortalSC::implementation
                 << "\n";
         }
 
-        auto finish = [this, st, logLine]()
+        auto finish = [this, st, logLine, boolStr]()
         {
             if (!st->failure.empty())
             {
                 logLine("SMOKE_V06_FAILED reason=" + st->failure);
             }
-            logLine("SMOKE_V06_PROJECT ok=" + std::string(st->projectOk ? "true" : "false") +
+            logLine("SMOKE_V06_PROJECT ok=" + boolStr(st->projectOk) +
                     " path=" + st->projectPath +
                     " mouse_events=" + std::to_string(st->mouseEvents) +
-                    " keys_track_absent=true manifest_valid=" + std::string(st->projectOk ? "true" : "false"));
-            logLine("SMOKE_V06_EXPORT ok=" + std::string(st->exportOk ? "true" : "false") +
+                    " keys_track_absent=" + boolStr(st->keysTrackAbsent) +
+                    " manifest_valid=" + boolStr(st->projectOk) +
+                    " markers=" + std::to_string(st->projectMarkerCount));
+            logLine("SMOKE_V06_EXPORT ok=" + boolStr(st->exportOk) +
                     " path=" + st->exportPath);
-            logLine("SMOKE_V06_MINIMAL ok=" + std::string(st->minimalOk ? "true" : "false") +
+            logLine("SMOKE_V06_AUDIO_EXPORT ok=" + boolStr(st->audioExportOk) +
+                    " path=" + st->audioExportPath);
+            logLine("SMOKE_V06_MINIMAL ok=" + boolStr(st->minimalOk) +
                     " path=" + st->minimalPath);
-            logLine("SMOKE_V06_KEYS default_off=" + std::string(!m_config.recordKeysAndHints ? "true" : "false") +
-                    " password_skipped=" + std::string(
-                        mortalsc::ShouldSuppressKeyCapture(true, false, false) &&
-                        mortalsc::ShouldSuppressKeyCapture(false, true, false) &&
-                        mortalsc::ShouldSuppressKeyCapture(false, false, true) &&
-                        mortalsc::IsPasswordControlStyle(ES_PASSWORD) ? "true" : "false") +
-                    " keys_file_created=false");
-            logLine("SMOKE_V06_RECOVERY ok=" + std::string(st->recoveryOk ? "true" : "false") +
-                    " sessions=1 recovered_flag=" + std::string(st->recoveryOk ? "true" : "false"));
-            logLine("SMOKE_V06_LIBRARY project_found=" + std::string(st->libraryOk ? "true" : "false") +
+            logLine("SMOKE_V06_KEYS default_off=" + boolStr(st->keysDefaultOff) +
+                    " password_rule_checks=" + boolStr(st->passwordRuleChecks) +
+                    " keys_file_created=" + boolStr(st->keysFileCreated));
+            logLine("SMOKE_V06_RECOVERY ok=" + boolStr(st->recoveryOk) +
+                    " sessions=" + std::to_string(st->recoverySessions) +
+                    " corrupt=" + std::to_string(st->corruptJournals) +
+                    " recovered_flag=" + boolStr(st->recoveredFlag) +
+                    " export_path=" + st->recoveryExportPath);
+            logLine("SMOKE_V06_LIBRARY project_found=" + boolStr(st->projectFound) +
                     " cards=" + std::to_string(st->projectCards));
             logLine("SMOKE_V06_DONE");
             m_allowTrueClose = true;
             Close();
         };
 
+        // Real Win32 integration check for ES_PASSWORD focus classification plus the
+        // fail-closed tri-state decision rules (no literal-only assertion).
+        auto runPasswordRuleChecks = [this]() -> bool
+        {
+            if (!m_hwnd) return false;
+            HWND editPw = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_PASSWORD,
+                0, 0, 10, 10, m_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+            HWND editPlain = CreateWindowExW(0, L"EDIT", L"", WS_CHILD,
+                0, 0, 10, 10, m_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+            bool ok = false;
+            if (editPw && editPlain)
+            {
+                const uint32_t pwStyle = static_cast<uint32_t>(GetWindowLongPtrW(editPw, GWL_STYLE));
+                const uint32_t plainStyle = static_cast<uint32_t>(GetWindowLongPtrW(editPlain, GWL_STYLE));
+                ok = mortalsc::IsPasswordControlStyle(pwStyle) &&
+                     !mortalsc::IsPasswordControlStyle(plainStyle) &&
+                     mortalsc::ClassifyFocusedWindowStyle(true, pwStyle) ==
+                         mortalsc::PasswordFocusState::Yes &&
+                     mortalsc::ClassifyFocusedWindowStyle(true, plainStyle) ==
+                         mortalsc::PasswordFocusState::No &&
+                     mortalsc::ClassifyFocusedWindowStyle(false, 0) ==
+                         mortalsc::PasswordFocusState::Unknown &&
+                     mortalsc::ShouldSuppressKeyCaptureState(
+                         mortalsc::PasswordFocusState::Yes, mortalsc::PasswordFocusState::No, false) &&
+                     mortalsc::ShouldSuppressKeyCaptureState(
+                         mortalsc::PasswordFocusState::No, mortalsc::PasswordFocusState::Unknown, false) &&
+                     mortalsc::ShouldSuppressKeyCaptureState(
+                         mortalsc::PasswordFocusState::No, mortalsc::PasswordFocusState::No, true) &&
+                     mortalsc::ShouldSuppressKeyCaptureState(
+                         mortalsc::PasswordFocusState::Unknown, mortalsc::PasswordFocusState::No, false) &&
+                     !mortalsc::ShouldSuppressKeyCaptureState(
+                         mortalsc::PasswordFocusState::No, mortalsc::PasswordFocusState::No, false);
+            }
+            if (editPw) DestroyWindow(editPw);
+            if (editPlain) DestroyWindow(editPlain);
+            return ok;
+        };
+
         m_smokePollTimer = DispatcherQueue().CreateTimer();
         m_smokePollTimer.Interval(std::chrono::milliseconds(120));
         m_smokePollTimer.IsRepeating(true);
-        m_smokePollTimer.Tick([this, st, logLine, finish](auto&&, auto&&)
+        m_smokePollTimer.Tick([this, st, logLine, finish, boolStr, runPasswordRuleChecks](auto&&, auto&&)
         {
             const auto now = std::chrono::steady_clock::now();
             auto elapsedMs = [&]() -> int64_t {
@@ -6682,9 +6967,15 @@ namespace winrt::MortalSC::implementation
                 st->phase = 1;
                 st->phaseStart = now;
                 st->recordingSeen = false;
+                const auto loadedCfg = mortalsc::LoadAppConfig();
+                st->keysDefaultOff = loadedCfg.Ok() && !loadedCfg.value.recordKeysAndHints;
+                st->passwordRuleChecks = runPasswordRuleChecks();
                 m_config.projectMode = true;
                 m_config.minimalMode = false;
-                m_config.recordKeysAndHints = false;
+                // Keep the on-disk default-off key capture config untouched for this run.
+                m_config.recordKeysAndHints = loadedCfg.Ok() ? loadedCfg.value.recordKeysAndHints : false;
+                logLine("SMOKE_V06_PRIVACY_CONFIG keys_default_off=" + boolStr(st->keysDefaultOff) +
+                        " password_rule_checks=" + boolStr(st->passwordRuleChecks));
                 m_captureMode = mortalsc::CaptureMode::Screen;
                 LaunchActualRecording();
                 return;
@@ -6700,7 +6991,12 @@ namespace winrt::MortalSC::implementation
                         st->recordingSeen = true;
                         st->phaseStart = now;
                     }
-                    else if (elapsedMs() >= 1400)
+                    else if (!st->markerAdded && elapsedMs() >= 550)
+                    {
+                        AddTimelineMarker();
+                        st->markerAdded = m_markers.Count() > 0 && m_recorder.GetProjectMarkerCount() > 0;
+                    }
+                    else if (elapsedMs() >= 1500)
                     {
                         StopRecordingWorkflow(false);
                         st->phase = 2;
@@ -6742,38 +7038,191 @@ namespace winrt::MortalSC::implementation
                         if (!line.empty()) ++mouseLines;
                     }
                 }
-                const bool keysAbsent = !std::filesystem::exists(keysFile, ec);
+                const bool keysExists = std::filesystem::exists(keysFile, ec);
+                st->keysFileCreated = keysExists;
+                st->keysTrackAbsent = !keysExists;
                 st->mouseEvents = mouseLines;
-                st->projectOk = manifestRes.Ok() && screen != nullptr && mouseTrack != nullptr &&
-                                screenExists && mouseExists && mouseLines > 0 && keysAbsent &&
+                const bool manifestOk = manifestRes.Ok() && screen != nullptr && mouseTrack != nullptr;
+                const size_t markerCount = manifestOk ? manifestRes.value.markers.size() : 0;
+                st->projectMarkerCount = markerCount;
+                bool markersOk = manifestOk && markerCount >= 1 &&
+                    manifestRes.value.markers.size() == m_markers.Count();
+                if (markersOk)
+                {
+                    const auto& mk = manifestRes.value.markers.front();
+                    const double maxMarkerMs = (std::max(0.0, manifestRes.value.durationSec) + 1.0) * 1000.0;
+                    markersOk = mk.timeMs >= 0 && static_cast<double>(mk.timeMs) <= maxMarkerMs;
+                }
+                st->projectOk = manifestOk && screenExists && mouseExists && mouseLines > 0 &&
+                                !keysExists && markersOk &&
                                 !manifestRes.value.keyHintsEnabled && !manifestRes.value.recordKeysAndHints &&
                                 CompleteProjectCard().Visibility() == Visibility::Visible && m_completeIsProject;
                 if (!st->projectOk)
                 {
+                    logLine("SMOKE_V06_PROJECT_VERIFY_FAILED manifest=" + boolStr(manifestOk) +
+                            " screen_exists=" + boolStr(screenExists) +
+                            " mouse_lines=" + std::to_string(mouseLines) +
+                            " keys_exists=" + boolStr(keysExists) +
+                            " markers=" + std::to_string(markerCount) +
+                            " markers_ok=" + boolStr(markersOk));
                     fail("project_verification_failed");
                     return;
                 }
 
-                // One-click direct MP4 export through the completion card path.
+                // One-click direct MP4 export through the completion card path (async).
                 ExportCurrentProjectToMp4();
-                st->exportPath = m_lastExportedMp4Path;
-                const bool exportExists = !st->exportPath.empty() &&
-                    std::filesystem::exists(mortalsc::PathFromUtf8(st->exportPath), ec) &&
-                    std::filesystem::file_size(mortalsc::PathFromUtf8(st->exportPath), ec) > 0;
-                st->exportOk = exportExists && !st->exportPath.empty() &&
-                               CompleteExportBanner().Visibility() == Visibility::Visible;
-                if (!st->exportOk)
+                logLine("SMOKE_V06_PROJECT_CREATED path=" + projectPath +
+                        " mouse_events=" + std::to_string(mouseLines) +
+                        " keys_absent=" + boolStr(st->keysTrackAbsent) +
+                        " marker_count=" + std::to_string(markerCount) +
+                        " card_visible=true");
+                st->phase = 3;
+                st->phaseStart = now;
+                return;
+            }
+
+            if (st->phase == 3)
+            {
+                if (elapsedMs() > 40000) { fail("export_timeout"); return; }
+                if (m_projectExportInProgress) return;
+                if (m_lastExportedMp4Path.empty())
                 {
                     fail("export_verification_failed");
                     return;
                 }
-                logLine("SMOKE_V06_PROJECT_CREATED path=" + projectPath +
-                        " mouse_events=" + std::to_string(mouseLines) +
-                        " keys_absent=true card_visible=true");
-                logLine("SMOKE_V06_PROJECT_EXPORTED path=" + st->exportPath);
+                st->exportPath = m_lastExportedMp4Path;
+                std::error_code ec;
+                const bool exportExists = !st->exportPath.empty() &&
+                    std::filesystem::exists(mortalsc::PathFromUtf8(st->exportPath), ec) &&
+                    std::filesystem::file_size(mortalsc::PathFromUtf8(st->exportPath), ec) > 0;
+                const auto expV = mortalsc::VerifyMp4File(st->exportPath);
+                const bool expConsistent = expV.hasVideo && expV.decodedVideoFrames > 0 &&
+                    std::abs(expV.containerDurationSec - expV.decodedVideoSpanSec) <=
+                        std::max(0.25, 0.1 * expV.decodedVideoSpanSec);
+                st->exportOk = exportExists && expV.valid && expConsistent &&
+                               CompleteExportBanner().Visibility() == Visibility::Visible;
+                if (!st->exportOk)
+                {
+                    logLine("SMOKE_V06_EXPORT_VERIFY_FAILED exists=" + boolStr(exportExists) +
+                            " valid=" + boolStr(expV.valid) +
+                            " consistent=" + boolStr(expConsistent) +
+                            " container=" + std::to_string(expV.containerDurationSec) +
+                            " span=" + std::to_string(expV.decodedVideoSpanSec));
+                    fail("export_verification_failed");
+                    return;
+                }
+                logLine("SMOKE_V06_PROJECT_EXPORTED path=" + st->exportPath +
+                        " container=" + std::to_string(expV.containerDurationSec) +
+                        " span=" + std::to_string(expV.decodedVideoSpanSec));
 
-                // Phase 3: minimal mode single MP4 (no project package).
-                st->phase = 3;
+                // Synthetic audio-track project export: validates mux path (AAC + duration).
+                const auto manifestRes = mortalsc::OpenProjectPackage(st->projectPath);
+                bool audioOk = false;
+                std::string audioDiag;
+                if (manifestRes.Ok())
+                {
+                    const std::filesystem::path audioProj = std::filesystem::temp_directory_path() /
+                        (L"mortalsc_smoke_v06_audio_" + std::to_wstring(GetCurrentProcessId()));
+                    std::error_code aec;
+                    std::filesystem::remove_all(audioProj, aec);
+                    auto layoutRes = mortalsc::CreateProjectLayout(mortalsc::PathToUtf8(audioProj));
+                    const std::string layoutErr = layoutRes.Ok() ? std::string() : layoutRes.message;
+                    if (layoutRes.Ok())
+                    {
+                        const auto srcScreen = mortalsc::PathFromUtf8(st->projectPath) / L"tracks" / L"screen.mp4";
+                        std::filesystem::copy_file(srcScreen, audioProj / L"tracks" / L"screen.mp4",
+                            std::filesystem::copy_options::overwrite_existing, aec);
+                    }
+                    mortalsc::WavWriter wav;
+                    const double audioSec = std::max(0.8, std::min(manifestRes.value.durationSec, 3.0));
+                    mortalsc::ErrorInfo wavErr = wav.Open(mortalsc::PathToUtf8(audioProj / L"tracks" / L"system_audio.wav"),
+                                                48000, 2, 16);
+                    const uint32_t audioFrames = static_cast<uint32_t>(std::llround(audioSec * 48000.0));
+                    std::vector<int16_t> pcm(static_cast<size_t>(audioFrames) * 2);
+                    for (uint32_t i = 0; i < audioFrames; ++i)
+                    {
+                        const double t = static_cast<double>(i) / 48000.0;
+                        const int16_t s = static_cast<int16_t>(std::llround(
+                            std::sin(2.0 * 3.14159265358979323846 * 440.0 * t) * 8000.0));
+                        pcm[static_cast<size_t>(i) * 2] = s;
+                        pcm[static_cast<size_t>(i) * 2 + 1] = s;
+                    }
+                    if (wavErr.Ok()) wavErr = wav.WritePcm16(pcm.data(), audioFrames);
+                    if (wavErr.Ok()) wavErr = wav.Finalize();
+                    if (layoutRes.Ok() && !aec && wavErr.Ok())
+                    {
+                        mortalsc::ProjectManifest am{};
+                        am.projectId = "smoke-audio";
+                        am.name = "SmokeAudio";
+                        am.durationSec = manifestRes.value.durationSec;
+                        am.width = manifestRes.value.width;
+                        am.height = manifestRes.value.height;
+                        am.fps = manifestRes.value.fps;
+                        am.videoCodec = manifestRes.value.videoCodec;
+                        if (const auto* srcTrack = mortalsc::FindProjectTrack(
+                                manifestRes.value, mortalsc::ProjectTrackType::Screen))
+                        {
+                            am.tracks.push_back(*srcTrack);
+                        }
+                        mortalsc::ProjectTrack audioTrack{};
+                        audioTrack.id = "system_audio";
+                        audioTrack.type = mortalsc::ProjectTrackType::SystemAudio;
+                        audioTrack.path = "tracks/system_audio.wav";
+                        audioTrack.codec = "PCM";
+                        audioTrack.sampleRate = 48000;
+                        audioTrack.channels = 2;
+                        audioTrack.sourceTimeScale = 1.0;
+                        audioTrack.offset100ns = 0;
+                        audioTrack.enabled = true;
+                        am.tracks.push_back(audioTrack);
+                        auto saveErr = mortalsc::SaveProjectManifest(mortalsc::PathToUtf8(audioProj), am, true);
+                        if (saveErr.Ok())
+                        {
+                            const std::string audioOut = mortalsc::BuildUniqueRecordingFilePath(m_config.exportDir);
+                            auto audioRes = mortalsc::ExportProjectToMp4(mortalsc::PathToUtf8(audioProj), audioOut);
+                            if (audioRes.success)
+                            {
+                                st->audioExportPath = audioRes.outputPath;
+                                const auto av = mortalsc::VerifyMp4File(audioRes.outputPath);
+                                const bool avConsistent = av.hasVideo && std::abs(av.containerDurationSec - av.decodedVideoSpanSec) <=
+                                    std::max(0.25, 0.1 * av.decodedVideoSpanSec);
+                                audioOk = !audioRes.videoCopiedOnly && av.valid && av.hasAudio &&
+                                          av.audioCodec == "AAC" && av.decodedAudioFrames > 0 &&
+                                          av.decodedAudioDurationSec > 0.2 && avConsistent;
+                                audioDiag = "has_audio=" + boolStr(av.hasAudio) +
+                                            " codec=" + av.audioCodec +
+                                            " audio_frames=" + std::to_string(av.decodedAudioFrames) +
+                                            " audio_sec=" + std::to_string(av.decodedAudioDurationSec) +
+                                            " container=" + std::to_string(av.containerDurationSec) +
+                                            " span=" + std::to_string(av.decodedVideoSpanSec);
+                            }
+                            else
+                            {
+                                audioDiag = "export_error=" + audioRes.error.message;
+                            }
+                        }
+                        else
+                        {
+                            audioDiag = "manifest_error=" + saveErr.message;
+                        }
+                    }
+                    else
+                    {
+                        audioDiag = "layout_or_wav_error=" + layoutErr + wavErr.message;
+                    }
+                    std::filesystem::remove_all(audioProj, aec);
+                }
+                st->audioExportOk = audioOk;
+                if (!st->audioExportOk)
+                {
+                    logLine("SMOKE_V06_AUDIO_EXPORT_VERIFY_FAILED " + audioDiag);
+                    fail("audio_export_verification_failed");
+                    return;
+                }
+                logLine("SMOKE_V06_AUDIO_EXPORT_DONE path=" + st->audioExportPath + " " + audioDiag);
+
+                // Phase 4: minimal mode single MP4 (no project package).
+                st->phase = 4;
                 st->phaseStart = now;
                 st->recordingSeen = false;
                 m_config.minimalMode = true;
@@ -6782,7 +7231,7 @@ namespace winrt::MortalSC::implementation
                 return;
             }
 
-            if (st->phase == 3)
+            if (st->phase == 4)
             {
                 if (elapsedMs() > 18000) { fail("minimal_start_timeout"); return; }
                 if (m_recorder.GetState() == mortalsc::RecorderState::Recording)
@@ -6792,17 +7241,17 @@ namespace winrt::MortalSC::implementation
                         st->recordingSeen = true;
                         st->phaseStart = now;
                     }
-                    else if (elapsedMs() >= 1100)
+                    else if (elapsedMs() >= 1200)
                     {
                         StopRecordingWorkflow(false);
-                        st->phase = 4;
+                        st->phase = 5;
                         st->phaseStart = now;
                     }
                 }
                 return;
             }
 
-            if (st->phase == 4)
+            if (st->phase == 5)
             {
                 if (elapsedMs() > 20000) { fail("minimal_stop_timeout"); return; }
                 if (m_stoppingInProgress || m_activeView != ActiveView::Complete ||
@@ -6815,109 +7264,141 @@ namespace winrt::MortalSC::implementation
                 std::error_code ec;
                 const bool isMp4 = mp4Path.size() >= 4 &&
                     _stricmp(mp4Path.c_str() + mp4Path.size() - 4, ".mp4") == 0;
+                const auto minV = mortalsc::VerifyMp4File(mp4Path);
+                const bool minConsistent = minV.hasVideo && minV.decodedVideoFrames > 0 &&
+                    std::abs(minV.containerDurationSec - minV.decodedVideoSpanSec) <=
+                        std::max(0.25, 0.1 * minV.decodedVideoSpanSec);
                 st->minimalOk = isMp4 &&
                     std::filesystem::is_regular_file(mortalsc::PathFromUtf8(mp4Path), ec) &&
                     std::filesystem::file_size(mortalsc::PathFromUtf8(mp4Path), ec) > 0 &&
                     m_lastCompletedProjectPath.empty() &&
-                    CompleteProjectCard().Visibility() == Visibility::Collapsed;
+                    CompleteProjectCard().Visibility() == Visibility::Collapsed &&
+                    minV.valid && minConsistent;
                 if (!st->minimalOk)
                 {
+                    logLine("SMOKE_V06_MINIMAL_VERIFY_FAILED valid=" + boolStr(minV.valid) +
+                            " consistent=" + boolStr(minConsistent) +
+                            " container=" + std::to_string(minV.containerDurationSec) +
+                            " span=" + std::to_string(minV.decodedVideoSpanSec));
                     fail("minimal_verification_failed");
                     return;
                 }
-                logLine("SMOKE_V06_MINIMAL_RECORDED path=" + mp4Path + " is_mp4=true project_created=false");
+                logLine("SMOKE_V06_MINIMAL_RECORDED path=" + mp4Path +
+                        " is_mp4=true project_created=false container=" +
+                        std::to_string(minV.containerDurationSec) +
+                        " span=" + std::to_string(minV.decodedVideoSpanSec));
 
-                // Synthetic interrupted session -> one-click recovery into .mortalsc.
-                std::filesystem::path tmp = std::filesystem::temp_directory_path() /
+                // Synthetic interrupted session based on the real recorded project:
+                // copy to .partial, append an incomplete trailing fragment header, recover,
+                // validate manifest markers/recovered flag and verify the exported MP4.
+                const std::filesystem::path tmpRoot = std::filesystem::temp_directory_path() /
                     (L"mortalsc_smoke_v06_recovery_" + std::to_wstring(GetCurrentProcessId()));
-                std::filesystem::remove_all(tmp, ec);
-                std::filesystem::create_directories(tmp, ec);
-                const std::string finalPath = mortalsc::PathToUtf8(tmp / L"Recovered.mortalsc");
+                std::filesystem::remove_all(tmpRoot, ec);
+                std::filesystem::create_directories(tmpRoot, ec);
+                const std::string finalPath = mortalsc::PathToUtf8(tmpRoot / L"Recovered.mortalsc");
                 const std::string stagingPath = finalPath + ".partial";
-                mortalsc::CreateProjectLayout(stagingPath);
-                const auto screenPath = mortalsc::PathFromUtf8(stagingPath) / L"tracks" / L"screen.mp4";
+                std::filesystem::copy(mortalsc::PathFromUtf8(st->projectPath),
+                                      mortalsc::PathFromUtf8(stagingPath),
+                                      std::filesystem::copy_options::recursive, ec);
+                const auto stagingManifestRes = mortalsc::OpenProjectPackage(stagingPath);
+                if (!ec && stagingManifestRes.Ok())
                 {
-                    std::ofstream f(screenPath, std::ios::binary | std::ios::trunc);
-                    auto writeBox = [&f](const char type[4], size_t payload)
+                    auto sm = stagingManifestRes.value;
+                    sm.recovered = false;
+                    mortalsc::SaveProjectManifest(stagingPath, sm, true);
+                    const auto screenPath = mortalsc::PathFromUtf8(stagingPath) / L"tracks" / L"screen.mp4";
                     {
-                        const uint32_t size = static_cast<uint32_t>(8 + payload);
-                        unsigned char hdr[8] = {
-                            static_cast<unsigned char>((size >> 24) & 0xFF),
-                            static_cast<unsigned char>((size >> 16) & 0xFF),
-                            static_cast<unsigned char>((size >> 8) & 0xFF),
-                            static_cast<unsigned char>(size & 0xFF),
-                            static_cast<unsigned char>(type[0]),
-                            static_cast<unsigned char>(type[1]),
-                            static_cast<unsigned char>(type[2]),
-                            static_cast<unsigned char>(type[3])};
-                        f.write(reinterpret_cast<const char*>(hdr), 8);
-                        std::string bytes(payload, '\x00');
-                        f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-                    };
-                    writeBox("ftyp", 16);
-                    writeBox("moof", 24);
-                    writeBox("mdat", 64);
-                    writeBox("moof", 24);
-                    writeBox("mdat", 64);
-                    writeBox("moof", 8); // truncated trailing fragment header
-                }
-                mortalsc::ProjectManifest m{};
-                m.projectId = "smoke-recover";
-                m.name = "Recovered";
-                m.durationSec = 1.2;
-                m.width = 640;
-                m.height = 360;
-                m.fps = 30;
-                m.videoCodec = "H264";
-                mortalsc::ProjectTrack screenTrack{};
-                screenTrack.id = "screen";
-                screenTrack.type = mortalsc::ProjectTrackType::Screen;
-                screenTrack.path = "tracks/screen.mp4";
-                screenTrack.codec = "H264";
-                screenTrack.width = 640;
-                screenTrack.height = 360;
-                screenTrack.fps = 30;
-                m.tracks.push_back(screenTrack);
-                mortalsc::SaveProjectManifest(stagingPath, m, true);
-                mortalsc::RecoveryJournal j{};
-                j.sessionId = "smoke-v06-recovery";
-                j.state = mortalsc::RecoveryJournalState::Recording;
-                j.projectMode = true;
-                j.outputPath = finalPath;
-                j.stagingPath = stagingPath;
-                j.minimalMode = false;
-                const std::string recoveryDir = mortalsc::GetRecoveryDirUtf8();
-                mortalsc::WriteRecoveryJournal(recoveryDir, j);
-                auto unfinished = mortalsc::ScanUnfinishedSessions(recoveryDir);
-                bool recoveredFlag = false;
-                bool recoveredOk = false;
-                if (unfinished.Ok())
-                {
-                    for (const auto& uj : unfinished.value)
+                        std::ofstream tf(screenPath, std::ios::binary | std::ios::app);
+                        // Incomplete trailing "moof" box: size=16 but only 12 bytes written.
+                        const unsigned char badTail[12] = {0, 0, 0, 16, 'm', 'o', 'o', 'f', 0, 0, 0, 0};
+                        tf.write(reinterpret_cast<const char*>(badTail), sizeof(badTail));
+                    }
+                    mortalsc::RecoveryJournal j{};
+                    j.sessionId = "smoke-v06-recovery-" + std::to_string(GetCurrentProcessId());
+                    j.state = mortalsc::RecoveryJournalState::Recording;
+                    j.projectMode = true;
+                    j.outputPath = finalPath;
+                    j.stagingPath = stagingPath;
+                    j.minimalMode = false;
+                    j.activeDuration100ns = static_cast<int64_t>(
+                        std::llround(std::max(0.0, sm.durationSec) * 1e7));
+                    j.width = sm.width;
+                    j.height = sm.height;
+                    j.fps = sm.fps;
+                    j.codec = sm.videoCodec;
+                    const std::string recoveryDir = mortalsc::GetRecoveryDirUtf8();
+                    mortalsc::WriteRecoveryJournal(recoveryDir, j);
+                    size_t corruptCount = 0;
+                    std::vector<std::string> diagnostics;
+                    auto unfinished = mortalsc::ScanUnfinishedSessions(recoveryDir, &corruptCount, &diagnostics);
+                    st->recoverySessions = unfinished.Ok() ? unfinished.value.size() : 0;
+                    st->corruptJournals = corruptCount;
+                    for (const auto& diag : diagnostics)
                     {
-                        if (uj.sessionId == j.sessionId)
+                        logLine("SMOKE_V06_CORRUPT_JOURNAL " + diag);
+                    }
+                    bool recoveredFlag = false;
+                    bool recoveredOk = false;
+                    std::string recoveryArtifact;
+                    if (unfinished.Ok())
+                    {
+                        for (const auto& uj : unfinished.value)
                         {
+                            if (uj.sessionId != j.sessionId) continue;
                             auto rr = mortalsc::RecoverUnfinishedSession(recoveryDir, uj);
-                            if (rr.success)
+                            if (!rr.success)
                             {
-                                auto pm = mortalsc::OpenProjectPackage(rr.finalPath);
-                                recoveredOk = pm.Ok() && pm.value.recovered &&
-                                              std::filesystem::exists(mortalsc::PathFromUtf8(rr.finalPath) / L"project.json", ec);
-                                recoveredFlag = pm.Ok() && pm.value.recovered;
+                                recoveryArtifact = "recover_error=" + rr.error.message;
+                                continue;
                             }
+                            auto pm = mortalsc::OpenProjectPackage(rr.finalPath);
+                            recoveredFlag = pm.Ok() && pm.value.recovered;
+                            const auto baseManifest = mortalsc::OpenProjectPackage(st->projectPath);
+                            const bool markersPreserved = pm.Ok() &&
+                                !pm.value.markers.empty() &&
+                                pm.value.markers.size() ==
+                                    (baseManifest.Ok() ? baseManifest.value.markers.size() : 0);
+                            const auto screenOut = mortalsc::PathFromUtf8(rr.finalPath) / L"tracks" / L"screen.mp4";
+                            const auto screenV = mortalsc::VerifyMp4File(mortalsc::PathToUtf8(screenOut));
+                            const std::string recExportOut = mortalsc::BuildUniqueRecordingFilePath(m_config.exportDir);
+                            auto recExp = mortalsc::ExportProjectToMp4(rr.finalPath, recExportOut);
+                            mortalsc::MediaVerificationResult expV{};
+                            if (recExp.success)
+                            {
+                                st->recoveryExportPath = recExp.outputPath;
+                                expV = mortalsc::VerifyMp4File(recExp.outputPath);
+                            }
+                            recoveredOk = recoveredFlag && markersPreserved &&
+                                std::filesystem::exists(mortalsc::PathFromUtf8(rr.finalPath) / L"project.json", ec) &&
+                                recExp.success && expV.valid && screenV.valid &&
+                                expV.containerDurationSec > 0.2 && expV.decodedVideoFrames > 0;
+                            recoveryArtifact = "recovered=" + boolStr(recoveredFlag) +
+                                " markers=" + std::to_string(pm.Ok() ? pm.value.markers.size() : 0) +
+                                " markers_preserved=" + boolStr(markersPreserved) +
+                                " screen_valid=" + boolStr(screenV.valid) +
+                                " container=" + std::to_string(expV.containerDurationSec) +
+                                " span=" + std::to_string(expV.decodedVideoSpanSec) +
+                                " recovered_export=" + st->recoveryExportPath;
                         }
                     }
+                    st->recoveredFlag = recoveredFlag;
+                    st->recoveryOk = recoveredOk && recoveredFlag;
+                    logLine("SMOKE_V06_RECOVERY_ARTIFACT " + recoveryArtifact);
                 }
-                st->recoveryOk = recoveredOk && recoveredFlag;
+                else
+                {
+                    st->recoveryOk = false;
+                }
                 if (!st->recoveryOk)
                 {
-                    std::filesystem::remove_all(tmp, ec);
+                    std::filesystem::remove_all(tmpRoot, ec);
                     fail("recovery_verification_failed");
                     return;
                 }
-                logLine("SMOKE_V06_RECOVERY_DONE final=" + finalPath);
+                logLine("SMOKE_V06_RECOVERY_DONE final=" + finalPath +
+                        " recovered_flag=" + boolStr(st->recoveredFlag));
 
-                // Library recognizes the .mortalsc project card (and MP4 cards remain).
+                // Library recognizes the real .mortalsc project card (and MP4 cards remain).
                 mortalsc::RecordingLibraryScanOptions opts{};
                 opts.probeMedia = true;
                 auto libRes = mortalsc::ScanRecordingLibrary(m_config.recordingDir, opts);
@@ -6941,16 +7422,18 @@ namespace winrt::MortalSC::implementation
                     RebuildLibraryListUi();
                 }
                 st->projectCards = cardCount;
+                st->projectFound = foundProject;
                 st->libraryOk = foundProject && cardCount >= 2 &&
                                 LibraryItemsPanel().Children().Size() == static_cast<uint32_t>(cardCount);
                 if (!st->libraryOk)
                 {
-                    std::filesystem::remove_all(tmp, ec);
+                    std::filesystem::remove_all(tmpRoot, ec);
                     fail("library_verification_failed");
                     return;
                 }
-                logLine("SMOKE_V06_LIBRARY_OK cards=" + std::to_string(cardCount) + " project_found=true");
-                std::filesystem::remove_all(tmp, ec);
+                logLine("SMOKE_V06_LIBRARY_OK cards=" + std::to_string(cardCount) +
+                        " project_found=" + boolStr(foundProject));
+                std::filesystem::remove_all(tmpRoot, ec);
 
                 if (m_smokePollTimer) m_smokePollTimer.Stop();
                 finish();

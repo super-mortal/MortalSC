@@ -1,12 +1,29 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace mortalsc {
+
+// Strictly converts a JSON number to int64 only when it is finite, integral
+// and representable. Returns false for fractional, NaN/Inf or out-of-range
+// values (e.g. 1.5, 1e30) instead of invoking undefined behavior.
+inline bool TryNumberToInt64(double v, int64_t& out) noexcept {
+    if (!std::isfinite(v) || std::trunc(v) != v) {
+        return false;
+    }
+    // 2^63 is exactly representable as a double; INT64_MAX rounds up to it.
+    if (v < -9223372036854775808.0 || v >= 9223372036854775808.0) {
+        return false;
+    }
+    out = static_cast<int64_t>(v);
+    return true;
+}
 
 // Minimal self-authored JSON value/parser/serializer used by the .mortalsc
 // project manifest and crash-recovery journal. No third-party dependencies.
@@ -96,11 +113,17 @@ struct JsonValue {
     }
     double GetNumber(std::string_view key, double fallback = 0.0) const {
         const JsonValue* v = Find(key);
-        return (v && v->type == Type::Number) ? v->numberVal : fallback;
+        return (v && v->type == Type::Number && std::isfinite(v->numberVal)) ? v->numberVal : fallback;
     }
+    // Returns fallback unless the value is a finite, integral, in-range number.
     int64_t GetInt(std::string_view key, int64_t fallback = 0) const {
         const JsonValue* v = Find(key);
-        return (v && v->type == Type::Number) ? static_cast<int64_t>(v->numberVal) : fallback;
+        int64_t value = 0;
+        return (v && v->type == Type::Number && TryNumberToInt64(v->numberVal, value)) ? value : fallback;
+    }
+    bool TryGetInt(std::string_view key, int64_t& out) const {
+        const JsonValue* v = Find(key);
+        return v && v->type == Type::Number && TryNumberToInt64(v->numberVal, out);
     }
 };
 

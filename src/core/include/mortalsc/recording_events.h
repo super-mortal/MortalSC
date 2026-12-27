@@ -50,9 +50,27 @@ std::string FormatKeyEventJsonLine(const KeyEventRecord& ev);
 int32_t CursorShapeIdForHandle(void* hCursor);
 const char* CursorShapeName(int32_t shapeId) noexcept;
 
+// Three-state result for password-focus detection. Unknown is treated as
+// password context (fail-closed) by ShouldSuppressKeyCaptureState.
+enum class PasswordFocusState {
+    No = 0,
+    Yes = 1,
+    Unknown = 2
+};
+
 // Pure privacy decision: key capture is skipped whenever any password/secure
 // context indicator is active.
 bool ShouldSuppressKeyCapture(bool windowEsPassword, bool uiaIsPassword, bool secureDesktop) noexcept;
+// Fail-closed decision: only releases capture when both the focused-child
+// style check and the UIA check conclusively report "not a password field"
+// and the desktop is the normal interactive desktop.
+bool ShouldSuppressKeyCaptureState(
+    PasswordFocusState childEsPassword,
+    PasswordFocusState uiaIsPassword,
+    bool secureDesktop) noexcept;
+// Pure helper: classifies a focused child window's style. When no focused
+// window is available the state is Unknown (fail-closed).
+PasswordFocusState ClassifyFocusedWindowStyle(bool hasFocusedWindow, uint32_t windowStyle) noexcept;
 bool IsPasswordControlStyle(uint32_t windowStyle) noexcept;
 // Only the normal "Default" input desktop is capturable; Winlogon/UAC desktops suppress capture.
 bool IsSecureDesktopName(const std::string& desktopNameUtf8) noexcept;

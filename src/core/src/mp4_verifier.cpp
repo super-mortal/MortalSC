@@ -232,6 +232,18 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
     cleanup();
 
     res.valid = res.hasVideo && res.decodedVideoFrames > 0 && res.containerDurationSec > 0.0;
+    if (res.valid && res.decodedVideoFrames > 1 && res.decodedVideoSpanSec > 0.0) {
+        // Guard against container metadata that disagrees with the decoded
+        // video timeline (e.g. a 1.5s clip reported as a 0.02s container).
+        const double toleranceSec = std::max(0.25, res.decodedVideoSpanSec * 0.10);
+        if (std::fabs(res.containerDurationSec - res.decodedVideoSpanSec) > toleranceSec) {
+            res.valid = false;
+            res.error = ErrorInfo::Make(
+                ErrorCode::RuntimeError,
+                "MP4 verification failed: container duration does not match decoded video span.");
+            return res;
+        }
+    }
     if (!res.valid) {
         res.error = ErrorInfo::Make(ErrorCode::RuntimeError, "MP4 verification failed: no decodable video frames.");
     }

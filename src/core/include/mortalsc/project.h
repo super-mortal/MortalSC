@@ -41,6 +41,12 @@ struct ProjectTrack {
     // Screen track cursor policy: "none" (pure screen, WGC cursor disabled)
     // or "baked" (legacy single MP4 with captured cursor).
     std::string cursorMode;
+    // Camera track PiP layout hints consumed by one-click MP4 export:
+    // pipPosition: "bottom_right" | "bottom_left" | "top_right" | "top_left";
+    // pipSize: "small" | "medium" | "large"; pipMirror mirrors horizontally.
+    std::string pipPosition;
+    std::string pipSize;
+    bool pipMirror = false;
     bool enabled = true;
 };
 

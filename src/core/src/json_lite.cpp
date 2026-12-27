@@ -160,6 +160,11 @@ struct Parser {
                 ++i;
                 JsonValue val;
                 if (!ParseValue(val, depth + 1)) return false;
+                // Duplicate keys are rejected explicitly rather than silently
+                // letting a later value overwrite an earlier one.
+                if (out.objectVal.find(key) != out.objectVal.end()) {
+                    return Fail("Duplicate object key '" + key + "'");
+                }
                 out.objectVal[key] = std::move(val);
                 SkipWs();
                 if (i >= s.size()) return Fail("Unterminated object");
@@ -221,16 +226,34 @@ struct Parser {
             return true;
         }
         if (c == '-' || (c >= '0' && c <= '9')) {
+            // Strict RFC 8259 number grammar: no leading zeros ("01"), no bare
+            // decimal point ("1."), no bare fraction ("-.5") and no empty exponent.
             size_t start = i;
             if (s[i] == '-') ++i;
-            while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+            if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) {
+                return Fail("Invalid number");
+            }
+            if (s[i] == '0') {
+                ++i;
+                if (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+                    return Fail("Invalid number: leading zero");
+                }
+            } else {
+                while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+            }
             if (i < s.size() && s[i] == '.') {
                 ++i;
+                if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) {
+                    return Fail("Invalid number: expected digits after decimal point");
+                }
                 while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
             }
             if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
                 ++i;
                 if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+                if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) {
+                    return Fail("Invalid number: expected exponent digits");
+                }
                 while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
             }
             const std::string token = s.substr(start, i - start);

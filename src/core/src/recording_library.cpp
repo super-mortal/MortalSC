@@ -299,10 +299,52 @@ Result<RecordingLibraryScanResult> ScanRecordingLibrary(
             const std::filesystem::path entryPath = it->path();
             const std::string entryPathUtf8 = PathToUtf8(entryPath);
             const std::wstring entryNameW = entryPath.filename().wstring();
-            // Skip 5s undo-delete staging entries (hidden prefix) and temporary
-            // in-flight recording staging artifacts so they never appear as cards.
-            if (entryNameW.rfind(L".mortalsc_undo_", 0) == 0 ||
-                entryNameW.find(L".partial") != std::wstring::npos)
+            // 5s undo-delete staging entries left behind by a previous process
+            // (e.g. the app was closed or crashed during the undo window) are
+            // cleaned up here so they never become permanent hidden orphans.
+            if (entryNameW.rfind(L".mortalsc_undo_", 0) == 0)
+            {
+                bool sameProcess = false;
+                unsigned long stagingPid = 0;
+                const size_t pidStart = std::wstring(L".mortalsc_undo_").size();
+                const size_t pidEnd = entryNameW.find(L'_', pidStart);
+                if (pidEnd != std::wstring::npos && pidEnd > pidStart)
+                {
+                    stagingPid = wcstoul(entryNameW.substr(pidStart, pidEnd - pidStart).c_str(), nullptr, 10);
+                    sameProcess = stagingPid == GetCurrentProcessId();
+                }
+                if (!sameProcess)
+                {
+                    std::error_code ageEc;
+                    const auto mtime = std::filesystem::last_write_time(entryPath, ageEc);
+                    const int64_t ageSec = ageEc
+                        ? 0
+                        : std::chrono::duration_cast<std::chrono::seconds>(
+                              std::filesystem::file_time_type::clock::now() - mtime)
+                              .count();
+                    if (ageSec > 60)
+                    {
+                        std::error_code delEc;
+                        if (it->is_directory(typeEc) && !typeEc)
+                        {
+                            std::filesystem::remove_all(entryPath, delEc);
+                        }
+                        else
+                        {
+                            std::filesystem::remove(entryPath, delEc);
+                        }
+                        if (!delEc)
+                        {
+                            ++result.cleanedStaleStagingCount;
+                            continue;
+                        }
+                    }
+                }
+                continue;
+            }
+            // Skip temporary in-flight recording staging artifacts so they never
+            // appear as cards.
+            if (entryNameW.find(L".partial") != std::wstring::npos)
             {
                 continue;
             }
@@ -767,16 +809,33 @@ ErrorInfo ExpireStagedDelete(StagedLibraryDelete& staged) {
     if (!staged.active) {
         return ErrorInfo::Success();
     }
+    std::vector<std::pair<std::string, std::string>> remaining;
+    std::string firstError;
     for (const auto& pair : staged.movedPairs) {
+        const std::filesystem::path stagedPath = PathFromUtf8(pair.second);
+        std::error_code probeEc;
+        const bool isDir = std::filesystem::is_directory(stagedPath, probeEc);
         std::error_code ec;
-        if (std::filesystem::is_directory(PathFromUtf8(pair.second), ec)) {
-            std::filesystem::remove_all(PathFromUtf8(pair.second), ec);
+        if (probeEc) {
+            ec = probeEc;
+        } else if (isDir) {
+            std::filesystem::remove_all(stagedPath, ec);
         } else {
-            std::filesystem::remove(PathFromUtf8(pair.second), ec);
+            std::error_code existsEc;
+            if (std::filesystem::exists(stagedPath, existsEc) || existsEc) {
+                std::filesystem::remove(stagedPath, ec);
+            }
+        }
+        if (ec) {
+            if (firstError.empty()) firstError = ec.message();
+            remaining.push_back(pair);
         }
     }
-    staged.movedPairs.clear();
-    staged.active = false;
+    staged.movedPairs = std::move(remaining);
+    staged.active = !staged.movedPairs.empty();
+    if (staged.active) {
+        return ErrorInfo::Make(ErrorCode::IoError, "暂存删除清理失败：" + firstError);
+    }
     return ErrorInfo::Success();
 }
 

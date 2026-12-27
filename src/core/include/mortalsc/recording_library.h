@@ -57,6 +57,9 @@ struct RecordingLibraryScanResult {
     bool cancelled = false;
     // True when the target directory does not exist (distinct from an existing empty directory).
     bool directoryMissing = false;
+    // Number of stale ".mortalsc_undo_*" staging entries from earlier runs that
+    // were cleaned up during this scan.
+    size_t cleanedStaleStagingCount = 0;
     std::vector<RecordingLibraryEntry> entries;
     uint64_t totalSizeBytes = 0;
     double totalDurationSeconds = 0.0;

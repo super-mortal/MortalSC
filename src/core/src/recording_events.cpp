@@ -88,37 +88,66 @@ bool IsSecureDesktopActive() {
     return !IsSecureDesktopName(WideToUtf8(name));
 }
 
-bool IsWindowPasswordStyle(HWND hwnd) {
-    if (!hwnd) return false;
-    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    return IsPasswordControlStyle(static_cast<uint32_t>(style & 0xFFFFFFFFu));
+PasswordFocusState DetectFocusedChildPasswordState() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return PasswordFocusState::Unknown;
+    const DWORD tid = GetWindowThreadProcessId(fg, nullptr);
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (tid == 0 || !GetGUIThreadInfo(tid, &gti)) {
+        return PasswordFocusState::Unknown;
+    }
+    // Prefer the actual focused child control (ES_PASSWORD is an edit-control
+    // style); fall back to the foreground window when no child has focus.
+    HWND target = gti.hwndFocus ? gti.hwndFocus : fg;
+    const LONG_PTR style = GetWindowLongPtrW(target, GWL_STYLE);
+    PasswordFocusState state =
+        ClassifyFocusedWindowStyle(target != nullptr, static_cast<uint32_t>(style & 0xFFFFFFFFu));
+    if (state == PasswordFocusState::No && gti.hwndFocus) {
+        // Some frameworks wrap the edit in a container with the style inherited
+        // from the parent chain; inspect ancestors defensively.
+        HWND parent = GetParent(gti.hwndFocus);
+        int depth = 0;
+        while (parent && depth++ < 8) {
+            const LONG_PTR pstyle = GetWindowLongPtrW(parent, GWL_STYLE);
+            if (IsPasswordControlStyle(static_cast<uint32_t>(pstyle & 0xFFFFFFFFu))) {
+                return PasswordFocusState::Yes;
+            }
+            parent = GetParent(parent);
+        }
+    }
+    return state;
 }
 
-bool IsUiaPasswordFocused(HWND hwnd) {
-    if (!hwnd) return false;
+PasswordFocusState IsUiaPasswordFocused(HWND hwnd) {
+    if (!hwnd) return PasswordFocusState::Unknown;
     ComPtr<IUIAutomation> uia;
     HRESULT hr = CoCreateInstance(
         __uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia));
     if (FAILED(hr) || !uia) {
-        return false;
+        // UIA unavailable: cannot confirm the focus is not a password field.
+        return PasswordFocusState::Unknown;
     }
+    bool conclusiveNo = false;
     BOOL isPw = FALSE;
-    // Check focused element first.
+    // Check focused element first (authoritative).
     ComPtr<IUIAutomationElement> focused;
     if (SUCCEEDED(uia->GetFocusedElement(&focused)) && focused) {
-        if (SUCCEEDED(focused->get_CurrentIsPassword(&isPw)) && isPw) {
-            return true;
+        if (SUCCEEDED(focused->get_CurrentIsPassword(&isPw))) {
+            if (isPw) return PasswordFocusState::Yes;
+            conclusiveNo = true;
         }
     }
     // Also inspect the foreground window root in case focus info is unavailable.
     ComPtr<IUIAutomationElement> root;
     if (SUCCEEDED(uia->ElementFromHandle(hwnd, &root)) && root) {
         isPw = FALSE;
-        if (SUCCEEDED(root->get_CurrentIsPassword(&isPw)) && isPw) {
-            return true;
+        if (SUCCEEDED(root->get_CurrentIsPassword(&isPw))) {
+            if (isPw) return PasswordFocusState::Yes;
+            conclusiveNo = true;
         }
     }
-    return false;
+    return conclusiveNo ? PasswordFocusState::No : PasswordFocusState::Unknown;
 }
 
 int MouseButtonDown(int vk) {
@@ -220,6 +249,23 @@ const char* CursorShapeName(int32_t shapeId) noexcept {
 
 bool ShouldSuppressKeyCapture(bool windowEsPassword, bool uiaIsPassword, bool secureDesktop) noexcept {
     return windowEsPassword || uiaIsPassword || secureDesktop;
+}
+
+bool ShouldSuppressKeyCaptureState(
+    PasswordFocusState childEsPassword,
+    PasswordFocusState uiaIsPassword,
+    bool secureDesktop) noexcept
+{
+    // Fail-closed: only release capture when every signal conclusively says
+    // "not a password field" and the normal interactive desktop is active.
+    if (secureDesktop) return true;
+    return childEsPassword != PasswordFocusState::No ||
+           uiaIsPassword != PasswordFocusState::No;
+}
+
+PasswordFocusState ClassifyFocusedWindowStyle(bool hasFocusedWindow, uint32_t windowStyle) noexcept {
+    if (!hasFocusedWindow) return PasswordFocusState::Unknown;
+    return IsPasswordControlStyle(windowStyle) ? PasswordFocusState::Yes : PasswordFocusState::No;
 }
 
 bool IsPasswordControlStyle(uint32_t windowStyle) noexcept {
@@ -355,10 +401,12 @@ void InputEventCapture::CaptureLoop() {
 
     auto checkPasswordContext = [&]() -> bool {
         const bool secureDesktop = IsSecureDesktopActive();
-        HWND fg = GetForegroundWindow();
-        const bool esPw = IsWindowPasswordStyle(fg);
-        const bool uiaPw = (!secureDesktop && !esPw) ? IsUiaPasswordFocused(fg) : false;
-        return ShouldSuppressKeyCapture(esPw, uiaPw, secureDesktop);
+        if (secureDesktop) return true;
+        const PasswordFocusState childPw = DetectFocusedChildPasswordState();
+        if (childPw == PasswordFocusState::Yes) return true;
+        const HWND fg = GetForegroundWindow();
+        const PasswordFocusState uiaPw = IsUiaPasswordFocused(fg);
+        return ShouldSuppressKeyCaptureState(childPw, uiaPw, secureDesktop);
     };
 
     while (!stopRequested_.load()) {

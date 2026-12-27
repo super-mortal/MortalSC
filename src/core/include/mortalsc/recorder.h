@@ -46,6 +46,11 @@ public:
     // (avoids opening the device a second time). Returns true if a newer frame was copied.
     bool CopyLatestCameraFrameIfNewer(uint64_t lastSeq, CameraFrameSnapshot& out);
 
+    // v0.6 project mode timeline markers: persisted into project.json "markers"
+    // when Stop() finalizes the project package. Reset per recording session.
+    void AddProjectMarker(int64_t timeMs, const std::string& label = {});
+    size_t GetProjectMarkerCount() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -110,7 +110,14 @@ Result<ProjectManifest> ParseProjectManifestJson(const std::string& jsonText) {
             ErrorCode::InvalidArgument,
             "Invalid project.json: missing numeric schemaVersion.");
     }
-    const int64_t schema = static_cast<int64_t>(schemaVal->numberVal);
+    int64_t schema = 0;
+    if (!TryNumberToInt64(schemaVal->numberVal, schema)) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.17g", schemaVal->numberVal);
+        return Result<ProjectManifest>::Failure(
+            ErrorCode::InvalidArgument,
+            std::string("Invalid project.json: schemaVersion must be an integer, got ") + buf + ".");
+    }
     if (schema > kCurrentProjectSchemaVersion) {
         return Result<ProjectManifest>::Failure(
             ErrorCode::SchemaUnsupported,
@@ -176,6 +183,9 @@ Result<ProjectManifest> ParseProjectManifestJson(const std::string& jsonText) {
             }
             t.offset100ns = tv.GetInt("offset100ns", 0);
             t.cursorMode = tv.GetString("cursorMode", {});
+            t.pipPosition = tv.GetString("pipPosition", {});
+            t.pipSize = tv.GetString("pipSize", {});
+            t.pipMirror = tv.GetBool("pipMirror", false);
             t.enabled = tv.GetBool("enabled", true);
             m.tracks.push_back(std::move(t));
         }
@@ -229,6 +239,9 @@ std::string SerializeProjectManifestJson(const ProjectManifest& manifest) {
         tj["sourceTimeScale"] = JsonValue::MakeNumber(t.sourceTimeScale);
         tj["offset100ns"] = JsonValue::MakeNumber(static_cast<double>(t.offset100ns));
         tj["cursorMode"] = JsonValue::MakeString(t.cursorMode);
+        tj["pipPosition"] = JsonValue::MakeString(t.pipPosition);
+        tj["pipSize"] = JsonValue::MakeString(t.pipSize);
+        tj["pipMirror"] = JsonValue::MakeBool(t.pipMirror);
         tj["enabled"] = JsonValue::MakeBool(t.enabled);
         tracks.Push(std::move(tj));
     }
@@ -388,8 +401,25 @@ ErrorInfo RenameProjectPackage(const std::string& projectDirUtf8, const std::str
         if (target.extension() != L".mortalsc") {
             target += L".mortalsc";
         }
+        // Defensive internal validation: a rename must stay within the current
+        // package's parent directory and never accept a bare "."/".." name.
+        const std::wstring fileName = target.filename().wstring();
+        const std::wstring stem = target.stem().wstring();
+        if (fileName.empty() || stem.empty() || stem == L"." || stem == L".." ||
+            target.parent_path().lexically_normal() != oldPath.parent_path().lexically_normal()) {
+            return ErrorInfo::Make(
+                ErrorCode::InvalidArgument,
+                "Project rename target must be a file name in the same directory as the source package.");
+        }
     } else {
-        target = oldPath.parent_path() / (PathFromUtf8(newNameUtf8).wstring() + L".mortalsc");
+        const std::filesystem::path namePath = PathFromUtf8(newNameUtf8);
+        const std::wstring fileName = namePath.filename().wstring();
+        const std::wstring stem = namePath.stem().wstring();
+        if (fileName.empty() || stem.empty() || stem == L"." || stem == L".." ||
+            namePath.has_parent_path() || namePath.has_root_name()) {
+            return ErrorInfo::Make(ErrorCode::InvalidArgument, "Invalid project name.");
+        }
+        target = oldPath.parent_path() / (namePath.wstring() + L".mortalsc");
     }
     std::error_code ec;
     if (!std::filesystem::exists(oldPath, ec) || !std::filesystem::is_directory(oldPath, ec)) {

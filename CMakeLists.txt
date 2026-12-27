@@ -34,6 +34,7 @@ add_library(mortal_core STATIC
     src/core/src/clip_exporter.cpp
     src/core/src/recording_library.cpp
     src/core/src/json_lite.cpp
+    src/core/src/mp4_duration.cpp
     src/core/src/project.cpp
     src/core/src/project_export.cpp
     src/core/src/recording_events.cpp

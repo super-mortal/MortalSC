@@ -277,6 +277,7 @@ namespace winrt::MortalSC::implementation
         void RenameLibraryEntry(const mortalsc::RecordingLibraryEntry& entry);
         void FinalizeStagedLibraryDelete();
         void UndoStagedLibraryDelete();
+        bool CleanupStagedLibraryDeleteOnShutdown();
 
         // v0.6 crash recovery / project helpers
         std::string BuildUniqueProjectOutputPath(const std::string& dirUtf8) const;
@@ -313,6 +314,7 @@ namespace winrt::MortalSC::implementation
         double GetCurrentPreviewPositionSeconds();
         void SeekPreviewToSeconds(double seconds);
         void CancelAndJoinClipExport();
+        void CancelAndJoinProjectExport();
 
         // Window / Tray lifecycle
         void ShowAndActivateMainWindow();
@@ -409,6 +411,11 @@ namespace winrt::MortalSC::implementation
         bool m_clipExportInProgress{ false };
         std::atomic<uint64_t> m_clipExportGeneration{ 0 };
         std::atomic<bool> m_clipExportCancel{ false };
+        // v0.6 background one-click project -> MP4 export state
+        bool m_projectExportInProgress{ false };
+        std::atomic<uint64_t> m_projectExportGeneration{ 0 };
+        std::atomic<bool> m_projectExportCancel{ false };
+        std::thread m_projectExportThread;
         std::atomic<bool> m_windowClosing{ false };
         std::atomic<bool> m_endSessionHandled{ false };
         std::thread m_clipExportThread;

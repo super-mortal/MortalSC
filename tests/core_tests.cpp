@@ -14,6 +14,8 @@
 #include "mortalsc/markers.h"
 #include "mortalsc/project.h"
 #include "mortalsc/recovery.h"
+#include "mortalsc/json_lite.h"
+#include "mortalsc/mp4_duration.h"
 #include "mortalsc/recording_events.h"
 #include "mortalsc/recording_library.h"
 #include "mortalsc/wav_writer.h"
@@ -3900,6 +3902,517 @@ void TestV06ConfigCompatibilityAndIsolation() {
     }
     std::filesystem::remove_all(tempProfile, ec);
 }
+
+void TestV06FixHardening() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / L"mortalsc_v06_hardening_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    // ---- P2-3: strict JSON number/integer parsing and duplicate-key rejection ----
+    {
+        JsonValue jv;
+        EXPECT_TRUE(ParseJson("{\"a\":1}", jv));
+        int64_t iv = 0;
+        EXPECT_TRUE(jv.TryGetInt("a", iv));
+        EXPECT_EQ(iv, static_cast<int64_t>(1));
+        EXPECT_TRUE(ParseJson("{\"a\":1.0}", jv));
+        EXPECT_TRUE(jv.TryGetInt("a", iv));
+        EXPECT_EQ(iv, static_cast<int64_t>(1));
+        EXPECT_TRUE(ParseJson("{\"a\":-0}", jv));
+        EXPECT_TRUE(jv.TryGetInt("a", iv));
+        EXPECT_EQ(iv, static_cast<int64_t>(0));
+        EXPECT_TRUE(ParseJson("{\"a\":1.5}", jv));
+        EXPECT_FALSE(jv.TryGetInt("a", iv));
+        EXPECT_EQ(jv.GetInt("a", -7), static_cast<int64_t>(-7));
+        EXPECT_TRUE(ParseJson("{\"a\":1e30}", jv));
+        EXPECT_FALSE(jv.TryGetInt("a", iv));
+        EXPECT_FALSE(ParseJson("{\"a\":01}", jv));
+        EXPECT_FALSE(ParseJson("{\"a\":1.}", jv));
+        EXPECT_FALSE(ParseJson("{\"a\":1e}", jv));
+        EXPECT_FALSE(ParseJson("{\"a\":1,\"a\":2}", jv));
+        EXPECT_FALSE(ParseJson("{\"nested\":{\"k\":1,\"k\":2}}", jv));
+        int64_t edge = 0;
+        EXPECT_TRUE(TryNumberToInt64(9007199254740991.0, edge));
+        EXPECT_FALSE(TryNumberToInt64(9223372036854775808.0, edge));
+        EXPECT_FALSE(TryNumberToInt64(std::numeric_limits<double>::infinity(), edge));
+        EXPECT_FALSE(TryNumberToInt64(std::numeric_limits<double>::quiet_NaN(), edge));
+        EXPECT_FALSE(ParseProjectManifestJson("{\"schemaVersion\":1.5}").Ok());
+        EXPECT_FALSE(ParseProjectManifestJson("{\"schemaVersion\":1e30}").Ok());
+        EXPECT_TRUE(ParseProjectManifestJson("{\"schemaVersion\":1}").Ok());
+    }
+
+    // ---- P1-5: fail-closed tri-state password focus rules ----
+    {
+        EXPECT_TRUE(IsPasswordControlStyle(ES_PASSWORD));
+        EXPECT_FALSE(IsPasswordControlStyle(0));
+        EXPECT_TRUE(ClassifyFocusedWindowStyle(false, 0) == PasswordFocusState::Unknown);
+        EXPECT_TRUE(ClassifyFocusedWindowStyle(true, ES_PASSWORD) == PasswordFocusState::Yes);
+        EXPECT_TRUE(ClassifyFocusedWindowStyle(true, 0) == PasswordFocusState::No);
+        EXPECT_TRUE(ShouldSuppressKeyCaptureState(
+            PasswordFocusState::Yes, PasswordFocusState::No, false));
+        EXPECT_TRUE(ShouldSuppressKeyCaptureState(
+            PasswordFocusState::No, PasswordFocusState::Unknown, false));
+        EXPECT_TRUE(ShouldSuppressKeyCaptureState(
+            PasswordFocusState::Unknown, PasswordFocusState::No, false));
+        EXPECT_TRUE(ShouldSuppressKeyCaptureState(
+            PasswordFocusState::No, PasswordFocusState::No, true));
+        EXPECT_FALSE(ShouldSuppressKeyCaptureState(
+            PasswordFocusState::No, PasswordFocusState::No, false));
+    }
+
+    // ---- P1-1: camera PiP track manifest fields roundtrip + defaults ----
+    {
+        ProjectManifest m;
+        m.schemaVersion = 1;
+        m.projectId = "pip";
+        m.name = "Pip";
+        ProjectTrack cam;
+        cam.id = "camera";
+        cam.type = ProjectTrackType::Camera;
+        cam.path = "tracks/camera.mp4";
+        cam.codec = "h264";
+        cam.pipPosition = "top_left";
+        cam.pipSize = "large";
+        cam.pipMirror = true;
+        m.tracks.push_back(cam);
+        const std::string json = SerializeProjectManifestJson(m);
+        EXPECT_TRUE(json.find("pipPosition") != std::string::npos);
+        EXPECT_TRUE(json.find("pipSize") != std::string::npos);
+        EXPECT_TRUE(json.find("pipMirror") != std::string::npos);
+        auto parsed = ParseProjectManifestJson(json);
+        EXPECT_TRUE(parsed.Ok());
+        EXPECT_EQ(parsed.value.tracks.size(), static_cast<size_t>(1));
+        const ProjectTrack* pc = FindProjectTrack(parsed.value, ProjectTrackType::Camera);
+        EXPECT_TRUE(pc != nullptr);
+        if (pc) {
+            EXPECT_EQ(pc->pipPosition, std::string("top_left"));
+            EXPECT_EQ(pc->pipSize, std::string("large"));
+            EXPECT_EQ(pc->pipMirror, true);
+        }
+        auto old = ParseProjectManifestJson(
+            "{\"schemaVersion\":1,\"tracks\":[{\"id\":\"camera\",\"type\":\"camera\",\"path\":\"tracks/camera.mp4\"}]}");
+        EXPECT_TRUE(old.Ok());
+        const ProjectTrack* oc = old.Ok() ? FindProjectTrack(old.value, ProjectTrackType::Camera) : nullptr;
+        EXPECT_TRUE(oc != nullptr);
+        if (oc) {
+            EXPECT_TRUE(oc->pipPosition.empty());
+            EXPECT_TRUE(oc->pipSize.empty());
+            EXPECT_FALSE(oc->pipMirror);
+        }
+        const PipLayout pip = ComputePipLayout(1920, 1080, CameraPosition::TopLeft, CameraSizePreset::Large);
+        EXPECT_TRUE(pip.width > 0 && pip.width == pip.height);
+        EXPECT_EQ(pip.x, pip.y);
+        const PipLayout pipBr = ComputePipLayout(1920, 1080, CameraPosition::BottomRight, CameraSizePreset::Small);
+        EXPECT_TRUE(pipBr.x > pip.x && pipBr.y > pip.y);
+    }
+
+    // ---- P1-3 / P2-2: WAV parsing, chunk offsets, repair and atomic replace ----
+    {
+        const std::filesystem::path wavDir = root / L"wav";
+        const std::filesystem::path wavPath = wavDir / L"system_audio.wav";
+        WavWriter w;
+        EXPECT_TRUE(w.Open(PathToUtf8(wavPath), 48000, 2, 16).Ok());
+        std::vector<int16_t> pcm(480 * 2);
+        for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<int16_t>(i % 100);
+        EXPECT_TRUE(w.WritePcm16(pcm.data(), 480).Ok());
+        EXPECT_TRUE(w.Finalize().Ok());
+        const uint64_t alignedBytes = 480ULL * 4ULL;
+        WavInfo good = ParseWavFileInfo(PathToUtf8(wavPath));
+        EXPECT_TRUE(good.valid);
+        EXPECT_EQ(good.dataOffset, static_cast<uint64_t>(44));
+        EXPECT_EQ(good.effectiveDataSize, alignedBytes);
+
+        // Simulate crash before header finalize: data size and RIFF size stay zero.
+        {
+            std::fstream fs(wavPath, std::ios::binary | std::ios::in | std::ios::out);
+            const uint8_t zeros[4] = {0, 0, 0, 0};
+            fs.seekp(4);
+            fs.write(reinterpret_cast<const char*>(zeros), 4);
+            fs.seekp(40);
+            fs.write(reinterpret_cast<const char*>(zeros), 4);
+        }
+        WavInfo broken = ParseWavFileInfo(PathToUtf8(wavPath));
+        EXPECT_TRUE(broken.valid);
+        EXPECT_TRUE(broken.dataSizeWasZero);
+        EXPECT_TRUE(broken.dataSizeInconsistent);
+        EXPECT_EQ(broken.effectiveDataSize, alignedBytes);
+        EXPECT_TRUE(RepairWavFile(PathToUtf8(wavPath)).Ok());
+        WavInfo repaired = ParseWavFileInfo(PathToUtf8(wavPath));
+        EXPECT_TRUE(repaired.valid);
+        EXPECT_FALSE(repaired.dataSizeWasZero);
+        EXPECT_FALSE(repaired.dataSizeInconsistent);
+        EXPECT_FALSE(repaired.riffSizeInconsistent);
+        EXPECT_EQ(repaired.dataSize, alignedBytes);
+        EXPECT_EQ(repaired.riffSizeField, static_cast<uint64_t>(36 + alignedBytes));
+
+        // Extra leading chunks before fmt/data are accepted via chunk offsets.
+        const std::filesystem::path chunked = wavDir / L"chunked.wav";
+        {
+            std::ifstream ifs(wavPath, std::ios::binary);
+            std::vector<uint8_t> original((std::istreambuf_iterator<char>(ifs)), {});
+            EXPECT_TRUE(original.size() > 44);
+            std::vector<uint8_t> out(original.begin(), original.begin() + 12);
+            const uint8_t junkHdr[8] = {'J', 'U', 'N', 'K', 4, 0, 0, 0};
+            out.insert(out.end(), junkHdr, junkHdr + 8);
+            out.insert(out.end(), {'a', 'b', 'c', 'd'});
+            out.insert(out.end(), original.begin() + 12, original.end());
+            const uint32_t riffSize = static_cast<uint32_t>(out.size() - 8);
+            out[4] = static_cast<uint8_t>(riffSize & 0xFF);
+            out[5] = static_cast<uint8_t>((riffSize >> 8) & 0xFF);
+            out[6] = static_cast<uint8_t>((riffSize >> 16) & 0xFF);
+            out[7] = static_cast<uint8_t>((riffSize >> 24) & 0xFF);
+            WriteBinaryFile(chunked, out);
+        }
+        WavInfo ci = ParseWavFileInfo(PathToUtf8(chunked));
+        EXPECT_TRUE(ci.valid);
+        EXPECT_EQ(ci.dataOffset, static_cast<uint64_t>(12 + 12 + 24 + 8));
+        EXPECT_EQ(ci.effectiveDataSize, alignedBytes);
+        EXPECT_FALSE(ci.dataSizeInconsistent);
+
+        // Non-WAV is rejected by both parse and repair.
+        const std::filesystem::path junkFile = wavDir / L"notwav.wav";
+        WriteBinaryFile(junkFile, std::vector<uint8_t>(64, 0x55));
+        WavInfo bad = ParseWavFileInfo(PathToUtf8(junkFile));
+        EXPECT_FALSE(bad.valid);
+        EXPECT_FALSE(RepairWavFile(PathToUtf8(junkFile)).Ok());
+
+        // Atomic replace: destination updated, temp gone; failure preserves destination.
+        const std::filesystem::path tmpFile = wavDir / L"new.tmp";
+        const std::filesystem::path dstFile = wavDir / L"dest.bin";
+        WriteBinaryFile(tmpFile, std::vector<uint8_t>{1, 2, 3, 4});
+        WriteBinaryFile(dstFile, std::vector<uint8_t>{9, 9});
+        EXPECT_TRUE(ReplaceFileAtomically(PathToUtf8(tmpFile), PathToUtf8(dstFile)).Ok());
+        EXPECT_FALSE(std::filesystem::exists(tmpFile, ec));
+        {
+            std::ifstream ifs(dstFile, std::ios::binary);
+            std::vector<uint8_t> got((std::istreambuf_iterator<char>(ifs)), {});
+            EXPECT_TRUE(got == std::vector<uint8_t>({1, 2, 3, 4}));
+        }
+        EXPECT_FALSE(ReplaceFileAtomically(PathToUtf8(wavDir / L"missing.tmp"), PathToUtf8(dstFile)).Ok());
+        {
+            std::ifstream ifs(dstFile, std::ios::binary);
+            std::vector<uint8_t> got((std::istreambuf_iterator<char>(ifs)), {});
+            EXPECT_TRUE(got == std::vector<uint8_t>({1, 2, 3, 4}));
+        }
+    }
+
+    // ---- P1-5 / unit: MP4 mvhd/tkhd/mdhd/mehd duration finalizer ----
+    {
+        auto appendBox = [](std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& payload) {
+            const size_t start = out.size();
+            out.insert(out.end(), {0, 0, 0, 0});
+            out.insert(out.end(), type, type + 4);
+            out.insert(out.end(), payload.begin(), payload.end());
+            const uint32_t sz = static_cast<uint32_t>(out.size() - start);
+            out[start] = static_cast<uint8_t>((sz >> 24) & 0xFF);
+            out[start + 1] = static_cast<uint8_t>((sz >> 16) & 0xFF);
+            out[start + 2] = static_cast<uint8_t>((sz >> 8) & 0xFF);
+            out[start + 3] = static_cast<uint8_t>(sz & 0xFF);
+        };
+        auto writeBe32 = [](std::vector<uint8_t>& v, size_t off, uint32_t val) {
+            v[off] = static_cast<uint8_t>((val >> 24) & 0xFF);
+            v[off + 1] = static_cast<uint8_t>((val >> 16) & 0xFF);
+            v[off + 2] = static_cast<uint8_t>((val >> 8) & 0xFF);
+            v[off + 3] = static_cast<uint8_t>(val & 0xFF);
+        };
+        auto buildMp4 = [&](bool withMvhd, uint32_t movieTs, uint32_t mediaTs) {
+            std::vector<uint8_t> out;
+            appendBox(out, "ftyp", {0x69, 0x73, 0x6F, 0x6D, 0, 0, 0, 1});
+            std::vector<uint8_t> moov;
+            if (withMvhd) {
+                std::vector<uint8_t> mvhd(100, 0);
+                writeBe32(mvhd, 12, movieTs);
+                appendBox(moov, "mvhd", mvhd);
+            }
+            std::vector<uint8_t> tkhd(84, 0);
+            std::vector<uint8_t> trak;
+            appendBox(trak, "tkhd", tkhd);
+            std::vector<uint8_t> mdhd(24, 0);
+            writeBe32(mdhd, 12, mediaTs);
+            std::vector<uint8_t> mdia;
+            appendBox(mdia, "mdhd", mdhd);
+            appendBox(trak, "mdia", mdia);
+            appendBox(moov, "trak", trak);
+            std::vector<uint8_t> mehd(8, 0);
+            std::vector<uint8_t> mvex;
+            appendBox(mvex, "mehd", mehd);
+            appendBox(moov, "mvex", mvex);
+            appendBox(out, "moov", moov);
+            return out;
+        };
+
+        const std::filesystem::path mp4 = root / L"duration.mp4";
+        WriteBinaryFile(mp4, buildMp4(true, 1000, 48000));
+        Mp4DurationInfo before = InspectMp4Durations(PathToUtf8(mp4));
+        EXPECT_TRUE(before.foundMoov && before.hasMvhd && before.hasMehd);
+        EXPECT_EQ(before.movieTimescale, 1000u);
+        EXPECT_EQ(before.movieDurationTicks, static_cast<uint64_t>(0));
+        EXPECT_EQ(before.tracks.size(), static_cast<size_t>(1));
+
+        Mp4DurationFinalizeResult fin = FinalizeMp4ContainerDurations(PathToUtf8(mp4), 2.0, false);
+        EXPECT_TRUE(fin.success);
+        EXPECT_TRUE(fin.patched);
+        EXPECT_TRUE(fin.error.empty());
+        Mp4DurationInfo after = InspectMp4Durations(PathToUtf8(mp4));
+        EXPECT_EQ(after.movieDurationTicks, static_cast<uint64_t>(2000));
+        EXPECT_EQ(after.mehdDurationTicks, static_cast<uint64_t>(2000));
+        EXPECT_EQ(after.tracks.size(), static_cast<size_t>(1));
+        if (!after.tracks.empty()) {
+            EXPECT_EQ(after.tracks[0].tkhdDurationTicks, static_cast<uint64_t>(2000));
+            EXPECT_EQ(after.tracks[0].mdhdDurationTicks, static_cast<uint64_t>(96000));
+        }
+
+        // onlyIfZero never overwrites a known duration.
+        Mp4DurationFinalizeResult keep = FinalizeMp4ContainerDurations(PathToUtf8(mp4), 3.0, true);
+        EXPECT_TRUE(keep.success);
+        EXPECT_FALSE(keep.patched);
+        Mp4DurationInfo kept = InspectMp4Durations(PathToUtf8(mp4));
+        EXPECT_EQ(kept.movieDurationTicks, static_cast<uint64_t>(2000));
+        if (!kept.tracks.empty()) {
+            EXPECT_EQ(kept.tracks[0].mdhdDurationTicks, static_cast<uint64_t>(96000));
+        }
+
+        // Zero-duration crash artifact patched when onlyIfZero is set.
+        const std::filesystem::path zeroMp4 = root / L"duration_zero.mp4";
+        WriteBinaryFile(zeroMp4, buildMp4(true, 1000, 48000));
+        Mp4DurationFinalizeResult zeroFin = FinalizeMp4ContainerDurations(PathToUtf8(zeroMp4), 1.5, true);
+        EXPECT_TRUE(zeroFin.success);
+        EXPECT_TRUE(zeroFin.patched);
+        Mp4DurationInfo zeroAfter = InspectMp4Durations(PathToUtf8(zeroMp4));
+        EXPECT_EQ(zeroAfter.movieDurationTicks, static_cast<uint64_t>(1500));
+        EXPECT_EQ(zeroAfter.mehdDurationTicks, static_cast<uint64_t>(1500));
+        EXPECT_EQ(zeroAfter.tracks.size(), static_cast<size_t>(1));
+        if (!zeroAfter.tracks.empty()) {
+            EXPECT_EQ(zeroAfter.tracks[0].tkhdDurationTicks, static_cast<uint64_t>(1500));
+            EXPECT_EQ(zeroAfter.tracks[0].mdhdDurationTicks, static_cast<uint64_t>(72000));
+        }
+
+        // Trailing fragmented `mfra` index is stripped even when no duration
+        // field needs patching (onlyIfZero with existing durations).
+        const std::filesystem::path mfraMp4 = root / L"duration_mfra.mp4";
+        WriteBinaryFile(mfraMp4, buildMp4(true, 1000, 48000));
+        Mp4DurationFinalizeResult mfraBase = FinalizeMp4ContainerDurations(PathToUtf8(mfraMp4), 2.0, false);
+        EXPECT_TRUE(mfraBase.success);
+        std::vector<uint8_t> patchedBytes;
+        {
+            std::ifstream in(mfraMp4, std::ios::binary);
+            patchedBytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        EXPECT_TRUE(!patchedBytes.empty());
+        appendBox(patchedBytes, "mfra", std::vector<uint8_t>(32, 0xAB));
+        WriteBinaryFile(mfraMp4, patchedBytes);
+        const auto mfraSizeBefore = std::filesystem::file_size(mfraMp4, ec);
+        EXPECT_EQ(mfraSizeBefore, static_cast<uintmax_t>(patchedBytes.size()));
+        Mp4DurationFinalizeResult mfraFin = FinalizeMp4ContainerDurations(PathToUtf8(mfraMp4), 3.0, true);
+        EXPECT_TRUE(mfraFin.success);
+        EXPECT_TRUE(mfraFin.patched);
+        const auto mfraSizeAfter = std::filesystem::file_size(mfraMp4, ec);
+        EXPECT_EQ(mfraSizeAfter, static_cast<uintmax_t>(mfraSizeBefore - 40));
+        {
+            std::ifstream tail(mfraMp4, std::ios::binary | std::ios::ate);
+            const auto tailSize = tail.tellg();
+            std::string lastBytes(static_cast<size_t>(tailSize >= 8 ? 8 : 0), '\0');
+            if (!lastBytes.empty()) {
+                tail.seekg(static_cast<std::streamoff>(tailSize) - static_cast<std::streamoff>(lastBytes.size()));
+                tail.read(lastBytes.data(), static_cast<std::streamsize>(lastBytes.size()));
+            }
+            EXPECT_TRUE(lastBytes.find("mfra") == std::string::npos);
+        }
+        Mp4DurationInfo mfraAfter = InspectMp4Durations(PathToUtf8(mfraMp4));
+        EXPECT_TRUE(mfraAfter.foundMoov && mfraAfter.hasMvhd);
+        EXPECT_EQ(mfraAfter.movieDurationTicks, static_cast<uint64_t>(2000));
+
+        // moov without mvhd is a non-fatal failure (warning) for recovery/export.
+        const std::filesystem::path noMvhd = root / L"duration_nomvhd.mp4";
+        WriteBinaryFile(noMvhd, buildMp4(false, 1000, 48000));
+        Mp4DurationFinalizeResult noMvhdRes = FinalizeMp4ContainerDurations(PathToUtf8(noMvhd), 2.0, true);
+        EXPECT_FALSE(noMvhdRes.success);
+        EXPECT_TRUE(!noMvhdRes.error.empty());
+        std::string patchErr;
+        EXPECT_FALSE(PatchFmp4MovieDurationIfZero(PathToUtf8(noMvhd), 2.0, &patchErr));
+        EXPECT_TRUE(!patchErr.empty());
+    }
+
+    // ---- P2-4: recovery journal path validation + diagnostics ----
+    const std::string recoveryBase = PathToUtf8(root / L"RecoverMe.mortalsc");
+    {
+        const std::filesystem::path recDir = root / L"recovery_validate";
+        std::filesystem::create_directories(recDir, ec);
+        auto checkBadPath = [&](const std::string& sid, const std::string& out, const std::string& stg) {
+            RecoveryJournal j;
+            j.sessionId = sid;
+            j.state = RecoveryJournalState::Recording;
+            j.projectMode = true;
+            j.outputPath = out;
+            j.stagingPath = stg;
+            j.activeDuration100ns = 10'000'000;
+            EXPECT_TRUE(WriteRecoveryJournal(PathToUtf8(recDir), j).Ok());
+            RecoverSessionResult r = RecoverUnfinishedSession(PathToUtf8(recDir), j);
+            EXPECT_FALSE(r.success);
+            EXPECT_EQ(r.error.code, ErrorCode::InvalidArgument);
+            auto persisted = ReadRecoveryJournal(MakeRecoveryJournalPath(PathToUtf8(recDir), sid));
+            EXPECT_TRUE(persisted.Ok());
+            if (persisted.Ok()) {
+                EXPECT_EQ(persisted.value.state, RecoveryJournalState::Failed);
+            }
+        };
+        checkBadPath("sess-unc", "\\\\server\\share\\Out.mortalsc",
+                     "\\\\server\\share\\Out.mortalsc.partial");
+        checkBadPath("sess-relative", "Out.mortalsc", "Out.mortalsc.partial");
+        checkBadPath("sess-traversal", PathToUtf8(root / L"a") + "\\..\\Out.mortalsc",
+                     PathToUtf8(root / L"a") + "\\..\\Out.mortalsc.partial");
+        checkBadPath("sess-mismatch", recoveryBase, PathToUtf8(root / L"Other.mortalsc.partial"));
+        checkBadPath("sess-trailing", recoveryBase + "\\", recoveryBase + "\\partial");
+        checkBadPath("sess-output-partial", recoveryBase + ".partial", recoveryBase + ".partial.partial");
+
+        // Corrupt journal files are reported via corruptCount/diagnostics, not hidden.
+        const std::filesystem::path corruptDir = root / L"recovery_corrupt";
+        std::filesystem::create_directories(corruptDir, ec);
+        WriteBinaryFile(corruptDir / L"bad.journal.json", std::vector<uint8_t>{'{', '"', 'x', ':'});
+        RecoveryJournal goodJ;
+        goodJ.sessionId = "good-sess";
+        goodJ.state = RecoveryJournalState::Recording;
+        EXPECT_TRUE(WriteRecoveryJournal(PathToUtf8(corruptDir), goodJ).Ok());
+        size_t corrupt = 0;
+        std::vector<std::string> diags;
+        auto scan = ScanUnfinishedSessions(PathToUtf8(corruptDir), &corrupt, &diags);
+        EXPECT_TRUE(scan.Ok());
+        EXPECT_EQ(scan.value.size(), static_cast<size_t>(1));
+        EXPECT_EQ(corrupt, static_cast<size_t>(1));
+        EXPECT_TRUE(!diags.empty());
+    }
+
+    // ---- P2-4/P1-3: recovery prunes unsafe/missing tracks, repairs WAV, keeps manifest duration ----
+    {
+        const std::filesystem::path recDir = root / L"recovery_project";
+        const std::filesystem::path staging = root / L"GuardProj.mortalsc.partial";
+        EXPECT_TRUE(CreateProjectLayout(PathToUtf8(staging)).Ok());
+        WriteBinaryFile(staging / L"tracks" / L"screen.mp4", MakeSampleFmp4Bytes(1));
+        WavWriter w;
+        EXPECT_TRUE(w.Open(PathToUtf8(staging / L"tracks" / L"system_audio.wav"), 48000, 2, 16).Ok());
+        std::vector<int16_t> pcm(240 * 2, 1000);
+        EXPECT_TRUE(w.WritePcm16(pcm.data(), 240).Ok());
+        EXPECT_TRUE(w.Finalize().Ok());
+        {
+            std::fstream fs(staging / L"tracks" / L"system_audio.wav",
+                            std::ios::binary | std::ios::in | std::ios::out);
+            const uint8_t zeros[4] = {0, 0, 0, 0};
+            fs.seekp(4);
+            fs.write(reinterpret_cast<const char*>(zeros), 4);
+            fs.seekp(40);
+            fs.write(reinterpret_cast<const char*>(zeros), 4);
+        }
+        ProjectManifest pm;
+        pm.schemaVersion = 1;
+        pm.projectId = "guard-proj";
+        pm.name = "GuardProj";
+        pm.width = 1280;
+        pm.height = 720;
+        pm.fps = 30;
+        pm.videoCodec = "h264";
+        pm.durationSec = 4.5;
+        ProjectTrack stem;
+        stem.id = "screen";
+        stem.type = ProjectTrackType::Screen;
+        stem.path = "tracks/screen.mp4";
+        pm.tracks.push_back(stem);
+        ProjectTrack audioT;
+        audioT.id = "system_audio";
+        audioT.type = ProjectTrackType::SystemAudio;
+        audioT.path = "tracks/system_audio.wav";
+        pm.tracks.push_back(audioT);
+        ProjectTrack missingT;
+        missingT.id = "missing_cam";
+        missingT.type = ProjectTrackType::Camera;
+        missingT.path = "tracks/camera.mp4";
+        pm.tracks.push_back(missingT);
+        pm.markers.push_back(ProjectMarker{1200, "keep-me"});
+        EXPECT_TRUE(SaveProjectManifest(PathToUtf8(staging), pm, true).Ok());
+
+        RecoveryJournal j;
+        j.sessionId = "guard-proj";
+        j.state = RecoveryJournalState::Recording;
+        j.projectMode = true;
+        j.outputPath = PathToUtf8(root / L"GuardProj.mortalsc");
+        j.stagingPath = PathToUtf8(staging);
+        j.activeDuration100ns = 0; // must not wipe manifest duration
+        j.width = 1280;
+        j.height = 720;
+        j.fps = 30;
+        j.codec = "h264";
+        EXPECT_TRUE(WriteRecoveryJournal(PathToUtf8(recDir), j).Ok());
+        RecoverSessionResult rr = RecoverUnfinishedSession(PathToUtf8(recDir), j);
+        EXPECT_TRUE(rr.success);
+        EXPECT_TRUE(!rr.warnings.empty());
+        auto recManifest = OpenProjectPackage(rr.finalPath);
+        EXPECT_TRUE(recManifest.Ok());
+        if (recManifest.Ok()) {
+            EXPECT_TRUE(recManifest.value.recovered);
+            EXPECT_EQ(recManifest.value.durationSec, 4.5);
+            EXPECT_TRUE(FindProjectTrack(recManifest.value, ProjectTrackType::Screen) != nullptr);
+            EXPECT_TRUE(FindProjectTrack(recManifest.value, ProjectTrackType::SystemAudio) != nullptr);
+            EXPECT_TRUE(FindProjectTrack(recManifest.value, ProjectTrackType::Camera) == nullptr);
+            EXPECT_EQ(recManifest.value.tracks.size(), static_cast<size_t>(2));
+            EXPECT_EQ(recManifest.value.markers.size(), static_cast<size_t>(1));
+            if (!recManifest.value.markers.empty()) {
+                EXPECT_EQ(recManifest.value.markers[0].label, std::string("keep-me"));
+            }
+        }
+        WavInfo fixedWav = ParseWavFileInfo(
+            PathToUtf8(PathFromUtf8(rr.finalPath) / L"tracks" / L"system_audio.wav"));
+        EXPECT_TRUE(fixedWav.valid);
+        EXPECT_FALSE(fixedWav.dataSizeWasZero);
+        EXPECT_EQ(fixedWav.dataSize, static_cast<uint64_t>(240 * 4));
+    }
+
+    // ---- P2-1: staged delete expiry keeps failures for retry and cleanup removes stale staging ----
+    {
+        const std::filesystem::path libDir = root / L"library";
+        std::filesystem::create_directories(libDir, ec);
+        const std::filesystem::path clip = libDir / L"clip.mp4";
+        WriteBinaryFile(clip, MakeSampleFmp4Bytes(1));
+        StagedLibraryDelete staged;
+        EXPECT_TRUE(StageLibraryDeleteForUndo(PathToUtf8(clip), 1000, staged).Ok());
+        EXPECT_TRUE(staged.active);
+        EXPECT_FALSE(std::filesystem::exists(clip, ec));
+        EXPECT_TRUE(staged.movedPairs.size() >= 1);
+        const std::string stagedPathUtf8 = staged.movedPairs.empty() ? std::string() : staged.movedPairs[0].second;
+        // Hold the staged file open without delete sharing so expiry fails and keeps it for retry.
+        const std::wstring stagedW = PathFromUtf8(stagedPathUtf8).wstring();
+        HANDLE lock = CreateFileW(stagedW.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        EXPECT_TRUE(lock != INVALID_HANDLE_VALUE);
+        if (lock != INVALID_HANDLE_VALUE) {
+            ErrorInfo expErr = ExpireStagedDelete(staged);
+            EXPECT_FALSE(expErr.Ok());
+            EXPECT_TRUE(staged.active);
+            EXPECT_TRUE(!staged.movedPairs.empty());
+            CloseHandle(lock);
+            EXPECT_TRUE(ExpireStagedDelete(staged).Ok());
+            EXPECT_FALSE(staged.active);
+            EXPECT_FALSE(std::filesystem::exists(PathFromUtf8(stagedPathUtf8), ec));
+        }
+
+        // Stale .mortalsc_undo_* entries from another/old process are cleaned by the scan.
+        std::filesystem::create_directories(libDir / L"stale", ec);
+        const std::filesystem::path stale = libDir / L".mortalsc_undo_999999999_1_orphan.mp4";
+        WriteBinaryFile(stale, MakeSampleFmp4Bytes(1));
+        const auto oldTime = std::filesystem::file_time_type::clock::now() - std::chrono::seconds(120);
+        std::filesystem::last_write_time(stale, oldTime, ec);
+        RecordingLibraryScanOptions opts;
+        opts.probeMedia = false;
+        auto scan = ScanRecordingLibrary(PathToUtf8(libDir), opts);
+        EXPECT_TRUE(scan.Ok());
+        if (scan.Ok()) {
+            EXPECT_TRUE(scan.value.cleanedStaleStagingCount >= 1);
+        }
+        EXPECT_FALSE(std::filesystem::exists(stale, ec));
+    }
+
+    std::filesystem::remove_all(root, ec);
+}
+
 } // namespace
 
 int main() {
@@ -3950,6 +4463,7 @@ int main() {
     TestV06WavWriter();
     TestV06LibraryProjectCardsAndManagement();
     TestV06ConfigCompatibilityAndIsolation();
+    TestV06FixHardening();
 
     std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
     return (g_failed == 0) ? 0 : 1;

@@ -334,6 +334,11 @@ struct RecordingStats {
     uint64_t keyEventsSuppressed = 0;
 };
 
+struct RecorderMarker {
+    int64_t timeMs = 0;
+    std::string label;
+};
+
 struct RecordingResult {
     bool success = false;
     ErrorInfo error{};
@@ -352,6 +357,11 @@ struct RecordingResult {
     std::string keyEventsPath;
     std::string recoveryJournalId;
     uint64_t projectSizeBytes = 0;
+    // Project-mode camera track (empty when no independent camera track was written).
+    std::string cameraTrackPath;
+    // Timeline markers captured during the session (also persisted in project.json
+    // for project-mode recordings).
+    std::vector<RecorderMarker> markers;
 };
 
 struct MediaVerificationResult {

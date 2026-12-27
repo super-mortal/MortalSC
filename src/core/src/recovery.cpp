@@ -2,6 +2,8 @@
 
 #include "mortalsc/app_paths.h"
 #include "mortalsc/json_lite.h"
+#include "mortalsc/mp4_duration.h"
+#include "mortalsc/wav_writer.h"
 
 #include <algorithm>
 #include <cctype>
@@ -48,124 +50,108 @@ std::string ReadAllText(const std::filesystem::path& p) {
     return oss.str();
 }
 
-uint32_t ReadBe32(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
-}
-
-uint64_t ReadBe64(const uint8_t* p) {
-    uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) v = (v << 8) | p[i];
-    return v;
-}
-
-void WriteBe32(uint8_t* p, uint32_t v) {
-    p[0] = static_cast<uint8_t>((v >> 24) & 0xFF);
-    p[1] = static_cast<uint8_t>((v >> 16) & 0xFF);
-    p[2] = static_cast<uint8_t>((v >> 8) & 0xFF);
-    p[3] = static_cast<uint8_t>(v & 0xFF);
-}
-
-void WriteBe64(uint8_t* p, uint64_t v) {
-    for (int i = 7; i >= 0; --i) {
-        p[i] = static_cast<uint8_t>(v & 0xFF);
-        v >>= 8;
+bool IsValidJournalPath(
+    const std::string& raw,
+    const char* which,
+    std::filesystem::path& normalized,
+    std::string& error)
+{
+    if (raw.empty()) {
+        error = std::string("Recovery journal is missing ") + which + " path.";
+        return false;
     }
+    if (raw.find('\0') != std::string::npos) {
+        error = std::string("Recovery journal ") + which + " path contains an invalid character.";
+        return false;
+    }
+    if (raw.size() >= 2 &&
+        ((raw[0] == '\\' && raw[1] == '\\') || (raw[0] == '/' && raw[1] == '/'))) {
+        error = std::string("Recovery journal ") + which + " path must not be a UNC or device path.";
+        return false;
+    }
+    if (raw.back() == '\\' || raw.back() == '/') {
+        error = std::string("Recovery journal ") + which + " path must name a file or directory.";
+        return false;
+    }
+    const std::filesystem::path p = PathFromUtf8(raw);
+    const std::wstring rootName = p.root_name().wstring();
+    const bool driveLetter =
+        (rootName.size() == 2) &&
+        (((rootName[0] >= L'A' && rootName[0] <= L'Z') ||
+          (rootName[0] >= L'a' && rootName[0] <= L'z'))) &&
+        rootName[1] == L':';
+    if (!driveLetter || p.root_directory().empty()) {
+        error = std::string("Recovery journal ") + which + " path must be an absolute drive path.";
+        return false;
+    }
+    for (const auto& part : p) {
+        if (part == L"..") {
+            error = std::string("Recovery journal ") + which + " path must not contain '..'.";
+            return false;
+        }
+    }
+    normalized = p.lexically_normal();
+    return true;
 }
 
-// A fragmented MP4 produced by Media Foundation with MOOV-before-MDAT has a
-// zero movie duration until the sink finalizes. After a crash the moov only
-// carries the initial zero; patch mvhd in place with the journal's known active
-// duration so recovered files report a valid duration and standard MP4 export
-// stays playable in players that reject zero-duration containers.
-void PatchFmp4MovieDurationIfZero(const std::string& filePathUtf8, double durationSec) {
-    if (durationSec <= 0.0) return;
-    const std::filesystem::path p = PathFromUtf8(filePathUtf8);
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(p, ec)) return;
-    const uint64_t fileSize = std::filesystem::file_size(p, ec);
-    if (ec || fileSize < 16) return;
-
-    std::fstream fs(p, std::ios::binary | std::ios::in | std::ios::out);
-    if (!fs.is_open()) return;
-
-    uint64_t pos = 0;
-    while (pos + 8 <= fileSize) {
-        uint8_t hdr[16]{};
-        fs.seekg(static_cast<std::streamoff>(pos));
-        fs.read(reinterpret_cast<char*>(hdr), 8);
-        if (!fs.good()) return;
-        uint64_t boxSize = ReadBe32(hdr);
-        const uint64_t headerSize = (boxSize == 1) ? 16 : 8;
-        if (boxSize == 1) {
-            if (pos + 16 > fileSize) return;
-            fs.read(reinterpret_cast<char*>(hdr + 8), 8);
-            if (!fs.good()) return;
-            boxSize = ReadBe64(hdr + 8);
-        } else if (boxSize == 0) {
-            boxSize = fileSize - pos;
-        }
-        if (boxSize < headerSize || boxSize > fileSize - pos) return;
-        if (std::memcmp(hdr + 4, "moov", 4) != 0) {
-            pos += boxSize;
-            continue;
-        }
-
-        const uint64_t moovStart = pos;
-        const uint64_t moovEnd = pos + boxSize;
-        if (boxSize > (1u << 20)) return; // moov is tiny; refuse runaway allocations
-        std::vector<uint8_t> moov(static_cast<size_t>(boxSize));
-        fs.seekg(static_cast<std::streamoff>(moovStart));
-        fs.read(reinterpret_cast<char*>(moov.data()), static_cast<std::streamsize>(moov.size()));
-        if (!fs.good()) return;
-
-        uint64_t child = headerSize;
-        while (child + 8 <= moov.size()) {
-            uint64_t childSize = ReadBe32(moov.data() + child);
-            uint64_t childHdr = 8;
-            if (childSize == 1) {
-                if (child + 16 > moov.size()) return;
-                childSize = ReadBe64(moov.data() + child + 8);
-                childHdr = 16;
-            } else if (childSize == 0) {
-                childSize = moov.size() - child;
-            }
-            if (childSize < childHdr || childSize > moov.size() - child) return;
-            if (std::memcmp(moov.data() + child + 4, "mvhd", 4) == 0) {
-                const uint64_t payload = child + childHdr;
-                if (payload + 4 > child + childSize) return;
-                const uint8_t version = moov[static_cast<size_t>(payload)];
-                const size_t durOffset = (version == 1) ? 24 : 16;
-                const size_t tsOffset = (version == 1) ? 20 : 12;
-                const size_t durLen = (version == 1) ? 8 : 4;
-                if (payload + durOffset + durLen > child + childSize) return;
-                const uint32_t timescale = ReadBe32(moov.data() + payload + tsOffset);
-                if (timescale == 0) return;
-                const uint64_t oldDuration = (version == 1)
-                    ? ReadBe64(moov.data() + payload + durOffset)
-                    : ReadBe32(moov.data() + payload + durOffset);
-                if (oldDuration != 0) return;
-                uint64_t ticks = static_cast<uint64_t>(durationSec * static_cast<double>(timescale) + 0.5);
-                if (ticks == 0) ticks = 1;
-                if (version == 0 && ticks > 0xFFFFFFFFull) ticks = 0xFFFFFFFFull;
-                if (version == 0) {
-                    WriteBe32(moov.data() + payload + durOffset, static_cast<uint32_t>(ticks));
-                } else {
-                    WriteBe64(moov.data() + payload + durOffset, ticks);
-                }
-                fs.seekp(static_cast<std::streamoff>(moovStart + child + childHdr + durOffset));
-                fs.write(reinterpret_cast<const char*>(moov.data() + payload + durOffset),
-                         static_cast<std::streamsize>(durLen));
-                fs.flush();
-                return;
-            }
-            child += childSize;
-        }
-        return;
+// Validates journal paths against the recorder's invariant: staging is the
+// sibling "<output>.partial" of the final output, both absolute local drive
+// paths without traversal components or UNC/device prefixes.
+bool ValidateRecoveryJournalPaths(const RecoveryJournal& journal, std::string& error) {
+    std::filesystem::path outPath;
+    std::filesystem::path stagingPath;
+    if (!IsValidJournalPath(journal.outputPath, "output", outPath, error)) return false;
+    if (!IsValidJournalPath(journal.stagingPath, "staging", stagingPath, error)) return false;
+    if (!outPath.has_filename() || outPath.parent_path().empty() ||
+        outPath.parent_path() == outPath.root_path()) {
+        error = "Recovery journal output path must be a non-root path.";
+        return false;
     }
+    std::wstring ext = outPath.extension().wstring();
+    for (auto& ch : ext) {
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    if (ext == L".partial") {
+        error = "Recovery journal output path must not end with .partial.";
+        return false;
+    }
+    if (stagingPath.parent_path() != outPath.parent_path()) {
+        error = "Recovery journal staging and output paths must share the same parent directory.";
+        return false;
+    }
+    if (stagingPath.wstring() != outPath.wstring() + L".partial") {
+        error = "Recovery journal staging path must be the output path plus .partial.";
+        return false;
+    }
+    return true;
+}
+
+bool IsSafeProjectRelativePath(const std::string& rel) {
+    if (rel.empty()) return false;
+    if (rel.find(':') != std::string::npos) return false;
+    const std::filesystem::path p = PathFromUtf8(rel);
+    if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) return false;
+    for (const auto& part : p) {
+        if (part == L"..") return false;
+    }
+    return true;
 }
 
 } // namespace
+
+bool PatchFmp4MovieDurationIfZero(
+    const std::string& filePathUtf8,
+    double durationSec,
+    std::string* error)
+{
+    Mp4DurationFinalizeResult fin =
+        FinalizeMp4ContainerDurations(filePathUtf8, durationSec, true);
+    if (!fin.success) {
+        if (error) *error = fin.error.empty() ? "MP4 duration finalization failed." : fin.error;
+        return false;
+    }
+    return true;
+}
 
 const char* ToString(RecoveryJournalState state) noexcept {
     switch (state) {
@@ -371,8 +357,13 @@ Result<RecoveryJournal> ReadRecoveryJournal(const std::string& pathUtf8) {
     return ParseRecoveryJournalJson(text);
 }
 
-Result<std::vector<RecoveryJournal>> ScanUnfinishedSessions(const std::string& recoveryDirUtf8) {
+Result<std::vector<RecoveryJournal>> ScanUnfinishedSessions(
+    const std::string& recoveryDirUtf8,
+    size_t* corruptCount,
+    std::vector<std::string>* diagnostics)
+{
     std::vector<RecoveryJournal> out;
+    if (corruptCount) *corruptCount = 0;
     if (recoveryDirUtf8.empty()) {
         return Result<std::vector<RecoveryJournal>>::Success(std::move(out));
     }
@@ -386,6 +377,7 @@ Result<std::vector<RecoveryJournal>> ScanUnfinishedSessions(const std::string& r
         return Result<std::vector<RecoveryJournal>>::Failure(
             ErrorCode::IoError, "Unable to scan recovery directory: " + ec.message());
     }
+    size_t corrupt = 0;
     for (const auto& entry : it) {
         std::error_code fEc;
         if (!entry.is_regular_file(fEc) || fEc) continue;
@@ -395,12 +387,17 @@ Result<std::vector<RecoveryJournal>> ScanUnfinishedSessions(const std::string& r
         }
         auto parsed = ReadRecoveryJournal(PathToUtf8(entry.path()));
         if (!parsed.Ok()) {
+            ++corrupt;
+            if (diagnostics) {
+                diagnostics->push_back(name + ": " + parsed.error.message);
+            }
             continue;
         }
         if (IsUnfinishedRecoveryJournal(parsed.value)) {
             out.push_back(std::move(parsed.value));
         }
     }
+    if (corruptCount) *corruptCount = corrupt;
     std::sort(out.begin(), out.end(), [](const RecoveryJournal& a, const RecoveryJournal& b) {
         if (a.updatedUnixSec != b.updatedUnixSec) return a.updatedUnixSec > b.updatedUnixSec;
         return a.sessionId < b.sessionId;
@@ -588,52 +585,62 @@ RecoverSessionResult RecoverUnfinishedSession(
         res.error = ErrorInfo::Make(ErrorCode::InvalidState, "Recovery journal is not in an unfinished state.");
         return res;
     }
-    if (inputJournal.outputPath.empty() || inputJournal.stagingPath.empty()) {
-        res.error = ErrorInfo::Make(ErrorCode::InvalidArgument, "Recovery journal is missing output/staging paths.");
-        return res;
-    }
 
     RecoveryJournal working = inputJournal;
-    working.state = RecoveryJournalState::Recovering;
     working.updatedUnixSec = NowUnixSec();
-    if (!recoveryDirUtf8.empty()) {
-        WriteRecoveryJournal(recoveryDirUtf8, working);
+
+    auto persist = [&]() {
+        if (!recoveryDirUtf8.empty()) {
+            WriteRecoveryJournal(recoveryDirUtf8, working);
+        }
+        res.journal = working;
+    };
+    auto fail = [&](const ErrorInfo& err) -> RecoverSessionResult {
+        res.success = false;
+        res.error = err;
+        working.state = RecoveryJournalState::Failed;
+        working.updatedUnixSec = NowUnixSec();
+        persist();
+        return res;
+    };
+
+    std::string pathErr;
+    if (!ValidateRecoveryJournalPaths(working, pathErr)) {
+        return fail(ErrorInfo::Make(
+            ErrorCode::InvalidArgument, "Unsafe recovery journal paths: " + pathErr));
     }
-    res.journal = working;
+
+    working.state = RecoveryJournalState::Recovering;
+    persist();
 
     std::error_code ec;
-    const std::filesystem::path staging = PathFromUtf8(working.stagingPath);
-    const std::filesystem::path desiredFinal = PathFromUtf8(working.outputPath);
-    const bool stagingExists = std::filesystem::exists(staging, ec);
+    const std::filesystem::path staging = PathFromUtf8(working.stagingPath).lexically_normal();
+    const std::filesystem::path desiredFinal = PathFromUtf8(working.outputPath).lexically_normal();
+    bool stagingExists = std::filesystem::exists(staging, ec);
+    if (ec) {
+        return fail(ErrorInfo::Make(
+            ErrorCode::IoError, "Unable to inspect recovery staging path: " + ec.message()));
+    }
 
     if (!stagingExists) {
-        if (std::filesystem::exists(desiredFinal, ec)) {
+        const bool finalExists = std::filesystem::exists(desiredFinal, ec);
+        if (!ec && finalExists) {
             res.success = true;
             res.alreadyFinalized = true;
             res.finalPath = PathToUtf8(desiredFinal);
             working.state = RecoveryJournalState::Recovered;
             working.updatedUnixSec = NowUnixSec();
-            res.journal = working;
-            if (!recoveryDirUtf8.empty()) {
-                WriteRecoveryJournal(recoveryDirUtf8, working);
-            }
+            persist();
             return res;
         }
-        res.error = ErrorInfo::Make(
+        return fail(ErrorInfo::Make(
             ErrorCode::IoError,
-            "Unfinished recording staging data was not found: " + working.stagingPath);
-        working.state = RecoveryJournalState::Failed;
-        res.journal = working;
-        if (!recoveryDirUtf8.empty()) {
-            WriteRecoveryJournal(recoveryDirUtf8, working);
-        }
-        return res;
+            "Unfinished recording staging data was not found: " + working.stagingPath));
     }
 
     if (working.projectMode) {
-        if (!std::filesystem::is_directory(staging, ec)) {
-            res.error = ErrorInfo::Make(ErrorCode::IoError, "Project staging path is not a directory.");
-            return res;
+        if (!std::filesystem::is_directory(staging, ec) || ec) {
+            return fail(ErrorInfo::Make(ErrorCode::IoError, "Project staging path is not a directory."));
         }
         ProjectManifest manifest{};
         bool hasManifest = false;
@@ -642,8 +649,7 @@ RecoverSessionResult RecoverUnfinishedSession(
             auto parsed = ReadProjectManifest(PathToUtf8(staging));
             if (!parsed.Ok()) {
                 // Strict schema guard: never downgrade/overwrite a newer project during recovery.
-                res.error = parsed.error;
-                return res;
+                return fail(parsed.error);
             }
             manifest = parsed.value;
             hasManifest = true;
@@ -654,23 +660,36 @@ RecoverSessionResult RecoverUnfinishedSession(
         uint32_t fragments = 0;
         std::vector<std::string> mp4TrackPaths;
         if (std::filesystem::exists(tracksDir, ec) && std::filesystem::is_directory(tracksDir, ec)) {
-            for (const auto& entry : std::filesystem::directory_iterator(tracksDir, ec)) {
-                std::error_code fEc;
-                if (!entry.is_regular_file(fEc) || fEc) continue;
-                std::wstring ext = entry.path().extension().wstring();
-                for (auto& ch : ext) {
-                    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            std::error_code iterEc;
+            std::filesystem::directory_iterator trackIt(
+                tracksDir, std::filesystem::directory_options::skip_permission_denied, iterEc);
+            if (!iterEc) {
+                for (const auto& entry : trackIt) {
+                    std::error_code fEc;
+                    if (!entry.is_regular_file(fEc) || fEc) continue;
+                    std::wstring ext = entry.path().extension().wstring();
+                    for (auto& ch : ext) {
+                        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+                    }
+                    if (ext == L".wav") {
+                        ErrorInfo repairErr = RepairWavFile(PathToUtf8(entry.path()));
+                        if (!repairErr.Ok()) {
+                            res.warnings.push_back(
+                                "WAV track repair failed (" +
+                                PathToUtf8(entry.path().filename()) + "): " + repairErr.message);
+                        }
+                        continue;
+                    }
+                    if (ext != L".mp4") continue;
+                    auto truncRes = TruncateFmp4ToLastCompleteFragment(PathToUtf8(entry.path()));
+                    if (!truncRes.Ok()) {
+                        return fail(truncRes.error);
+                    }
+                    truncated += truncRes.value.fileSizeBytes - truncRes.value.validEndBytes;
+                    kept += truncRes.value.validEndBytes;
+                    fragments += truncRes.value.completeFragments;
+                    mp4TrackPaths.push_back(PathToUtf8(entry.path()));
                 }
-                if (ext != L".mp4") continue;
-                auto truncRes = TruncateFmp4ToLastCompleteFragment(PathToUtf8(entry.path()));
-                if (!truncRes.Ok()) {
-                    res.error = truncRes.error;
-                    return res;
-                }
-                truncated += truncRes.value.fileSizeBytes - truncRes.value.validEndBytes;
-                kept += truncRes.value.validEndBytes;
-                fragments += truncRes.value.completeFragments;
-                mp4TrackPaths.push_back(PathToUtf8(entry.path()));
             }
         }
         if (!hasManifest) {
@@ -683,6 +702,25 @@ RecoverSessionResult RecoverUnfinishedSession(
             manifest.height = working.height;
             manifest.fps = working.fps;
             manifest.videoCodec = working.codec;
+        }
+        // Drop tracks whose paths escape the package or whose files vanished.
+        {
+            std::vector<ProjectTrack> keptTracks;
+            keptTracks.reserve(manifest.tracks.size());
+            for (const auto& t : manifest.tracks) {
+                if (!IsSafeProjectRelativePath(t.path)) {
+                    res.warnings.push_back("Removed project track with unsafe path: " + t.path);
+                    continue;
+                }
+                const std::filesystem::path trackFile = staging / PathFromUtf8(t.path);
+                std::error_code tEc;
+                if (!std::filesystem::is_regular_file(trackFile, tEc) || tEc) {
+                    res.warnings.push_back("Removed project track whose file is missing: " + t.path);
+                    continue;
+                }
+                keptTracks.push_back(t);
+            }
+            manifest.tracks = std::move(keptTracks);
         }
         const std::filesystem::path screenPath = tracksDir / L"screen.mp4";
         if (!FindProjectTrack(manifest, ProjectTrackType::Screen) &&
@@ -700,23 +738,27 @@ RecoverSessionResult RecoverUnfinishedSession(
         }
         manifest.schemaVersion = kCurrentProjectSchemaVersion;
         manifest.recovered = true;
-        manifest.durationSec = static_cast<double>(working.activeDuration100ns) / 1e7;
+        // Never overwrite a known manifest duration with a zero journal duration.
+        if (working.activeDuration100ns > 0) {
+            manifest.durationSec = static_cast<double>(working.activeDuration100ns) / 1e7;
+        }
+        const double finalizeDuration = manifest.durationSec;
         for (const auto& mp4Path : mp4TrackPaths) {
-            PatchFmp4MovieDurationIfZero(mp4Path, manifest.durationSec);
+            std::string finErr;
+            if (!PatchFmp4MovieDurationIfZero(mp4Path, finalizeDuration, &finErr)) {
+                res.warnings.push_back(
+                    "MP4 duration finalize skipped (" +
+                    PathToUtf8(PathFromUtf8(mp4Path).filename()) + "): " + finErr);
+            }
         }
         ErrorInfo saveErr = SaveProjectManifest(PathToUtf8(staging), manifest, true);
         if (!saveErr.Ok()) {
-            res.error = saveErr;
-            return res;
+            return fail(saveErr);
         }
         const std::filesystem::path finalPath = UniqueRecoveredPath(desiredFinal);
         ErrorInfo packErr = PackProjectPackage(PathToUtf8(staging), PathToUtf8(finalPath));
         if (!packErr.Ok()) {
-            res.error = packErr;
-            working.state = RecoveryJournalState::Failed;
-            res.journal = working;
-            if (!recoveryDirUtf8.empty()) WriteRecoveryJournal(recoveryDirUtf8, working);
-            return res;
+            return fail(packErr);
         }
         res.success = true;
         res.finalPath = PathToUtf8(finalPath);
@@ -726,45 +768,45 @@ RecoverSessionResult RecoverUnfinishedSession(
         working.outputPath = res.finalPath;
         working.state = RecoveryJournalState::Recovered;
         working.updatedUnixSec = NowUnixSec();
-        res.journal = working;
-        if (!recoveryDirUtf8.empty()) {
-            WriteRecoveryJournal(recoveryDirUtf8, working);
-        }
+        persist();
         return res;
     }
 
     // Legacy single MP4 recovery.
-    if (!std::filesystem::is_regular_file(staging, ec)) {
-        res.error = ErrorInfo::Make(ErrorCode::IoError, "MP4 staging path is not a regular file.");
-        return res;
+    if (!std::filesystem::is_regular_file(staging, ec) || ec) {
+        return fail(ErrorInfo::Make(ErrorCode::IoError, "MP4 staging path is not a regular file."));
     }
     auto truncRes = TruncateFmp4ToLastCompleteFragment(PathToUtf8(staging));
     if (!truncRes.Ok()) {
-        res.error = truncRes.error;
-        working.state = RecoveryJournalState::Failed;
-        res.journal = working;
-        if (!recoveryDirUtf8.empty()) WriteRecoveryJournal(recoveryDirUtf8, working);
-        return res;
+        return fail(truncRes.error);
     }
     if (truncRes.value.validEndBytes == 0) {
-        res.error = ErrorInfo::Make(
-            ErrorCode::RuntimeError, "No complete MP4 box found in staging file; cannot recover.");
-        working.state = RecoveryJournalState::Failed;
-        res.journal = working;
-        if (!recoveryDirUtf8.empty()) WriteRecoveryJournal(recoveryDirUtf8, working);
-        return res;
+        return fail(ErrorInfo::Make(
+            ErrorCode::RuntimeError, "No complete MP4 box found in staging file; cannot recover."));
     }
-    PatchFmp4MovieDurationIfZero(
-        PathToUtf8(staging),
-        static_cast<double>(working.activeDuration100ns) / 1e7);
+    {
+        std::string finErr;
+        if (!PatchFmp4MovieDurationIfZero(
+                PathToUtf8(staging),
+                static_cast<double>(working.activeDuration100ns) / 1e7,
+                &finErr)) {
+            res.warnings.push_back("MP4 duration finalize skipped: " + finErr);
+        }
+    }
     const std::filesystem::path finalPath = UniqueRecoveredPath(desiredFinal);
     if (finalPath.has_parent_path()) {
-        std::filesystem::create_directories(finalPath.parent_path(), ec);
+        std::error_code dirEc;
+        std::filesystem::create_directories(finalPath.parent_path(), dirEc);
+        if (dirEc) {
+            return fail(ErrorInfo::Make(
+                ErrorCode::IoError,
+                "Failed to create recovery output directory: " + dirEc.message()));
+        }
     }
     std::filesystem::rename(staging, finalPath, ec);
     if (ec) {
-        res.error = ErrorInfo::Make(ErrorCode::IoError, "Failed to move recovered MP4 into place: " + ec.message());
-        return res;
+        return fail(ErrorInfo::Make(
+            ErrorCode::IoError, "Failed to move recovered MP4 into place: " + ec.message()));
     }
     res.success = true;
     res.finalPath = PathToUtf8(finalPath);
@@ -774,10 +816,7 @@ RecoverSessionResult RecoverUnfinishedSession(
     working.outputPath = res.finalPath;
     working.state = RecoveryJournalState::Recovered;
     working.updatedUnixSec = NowUnixSec();
-    res.journal = working;
-    if (!recoveryDirUtf8.empty()) {
-        WriteRecoveryJournal(recoveryDirUtf8, working);
-    }
+    persist();
     return res;
 }
 
