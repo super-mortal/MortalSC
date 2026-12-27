@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and Test (Windows x64 Release)
+    # 固定 windows-2022：镜像自带 VS 2022（MSVC v143）、CMake、Ninja 与 Windows 11 SDK 26100，
+    # 与仓库要求的 WinUI 3 + CMake + MSVC x64 工具链匹配，避免 windows-latest 标签升级造成漂移。
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Locate Visual Studio toolchain
+        id: vs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found."
+          }
+          $vsPath = (& $vswhere -products * -latest -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1)
+          if (-not $vsPath) {
+            $vsPath = (& $vswhere -products * -latest -property installationPath | Select-Object -First 1)
+          }
+          if (-not $vsPath -or -not (Test-Path $vsPath)) {
+            throw "No Visual Studio installation found via vswhere."
+          }
+
+          $msbuild = Join-Path $vsPath "MSBuild\Current\Bin\MSBuild.exe"
+          $cmake = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+          $ninja = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          foreach ($tool in @($msbuild, $cmake, $ninja, $vcvars)) {
+            if (-not (Test-Path $tool)) {
+              throw "Required build tool not found: $tool"
+            }
+          }
+
+          Write-Host "Visual Studio: $vsPath"
+          "vs_path=$vsPath" >> $env:GITHUB_OUTPUT
+          "msbuild=$msbuild" >> $env:GITHUB_OUTPUT
+          "cmake=$cmake" >> $env:GITHUB_OUTPUT
+          "ninja=$ninja" >> $env:GITHUB_OUTPUT
+          "vcvars=$vcvars" >> $env:GITHUB_OUTPUT
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('src/app/MortalSC.vcxproj', 'nuget.config') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Build mortal_core, mortalsc-cli and mortal_core_tests (CMake + Ninja)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = $env:GITHUB_WORKSPACE
+          $buildDir = Join-Path $root "build\cmake\Release"
+          $cmd = "call `"${{ steps.vs.outputs.vcvars }}`" && `"${{ steps.vs.outputs.cmake }}`" -S `"$root`" -B `"$buildDir`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"${{ steps.vs.outputs.ninja }}`" -DCMAKE_BUILD_TYPE=Release && `"${{ steps.vs.outputs.cmake }}`" --build `"$buildDir`" -j"
+          & cmd.exe /d /s /c $cmd
+          if ($LASTEXITCODE -ne 0) {
+            throw "Core CMake build failed with exit code $LASTEXITCODE"
+          }
+
+      # 托管 windows-2022 镜像提供 VS 2022 工具集（v143）；项目文件本机默认使用 VS 2026 的 v145，
+      # 源码与依赖声明同时支持 VS 2022/2026，因此 CI 显式指定 v143，不改动仓库项目文件。
+      # 原生 C++ 项目的 PackageReference 在 VS 2022 下还需要 NuGetTargetMoniker（通过环境变量传入，避免命令行逗号被拆分）。
+      - name: Restore WinUI 3 app packages (MSBuild)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:NuGetTargetMoniker = "native,Version=v0.0"
+          & "${{ steps.vs.outputs.msbuild }}" "src\app\MortalSC.vcxproj" /t:Restore /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /v:minimal
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSBuild NuGet restore failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Build WinUI 3 app (MSBuild, Release|x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:NuGetTargetMoniker = "native,Version=v0.0"
+          & "${{ steps.vs.outputs.msbuild }}" "src\app\MortalSC.vcxproj" /t:Build /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /v:minimal
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSBuild app build failed with exit code $LASTEXITCODE"
+          }
+          $appExe = Join-Path $env:GITHUB_WORKSPACE "build\app\Release\MortalSC.exe"
+          if (-not (Test-Path $appExe)) {
+            throw "MortalSC.exe was not produced at: $appExe"
+          }
+
+      - name: Run core unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $testExe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortal_core_tests.exe"
+          if (-not (Test-Path $testExe)) {
+            throw "Unit test binary not found: $testExe"
+          }
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
+          Write-Host "MORTALSC_PROFILE_ROOT=$env:MORTALSC_PROFILE_ROOT"
+          & $testExe
+          if ($LASTEXITCODE -ne 0) {
+            throw "mortal_core_tests failed with exit code $LASTEXITCODE"
+          }
+
+      - name: CLI help self-check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cliExe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortalsc-cli.exe"
+          if (-not (Test-Path $cliExe)) {
+            throw "CLI binary not found: $cliExe"
+          }
+          & $cliExe --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "mortalsc-cli --help failed with exit code $LASTEXITCODE"
+          }
