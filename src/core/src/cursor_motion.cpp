@@ -324,7 +324,15 @@ std::string FormatRgbHex(uint32_t rgba) {
     const uint32_t r = (rgba >> 24) & 0xFFu;
     const uint32_t g = (rgba >> 16) & 0xFFu;
     const uint32_t b = (rgba >> 8) & 0xFFu;
-    std::snprintf(buf, sizeof(buf), "#%02X%02X%02X", r, g, b);
+    const uint32_t a = rgba & 0xFFu;
+    // Opaque colors keep the compact legacy "#RRGGBB" form; semi-transparent
+    // colors are written as "#RRGGBBAA" so alpha survives manifest / AppConfig
+    // persistence (ParseRgbHex accepts both forms).
+    if (a == 0xFFu) {
+        std::snprintf(buf, sizeof(buf), "#%02X%02X%02X", r, g, b);
+    } else {
+        std::snprintf(buf, sizeof(buf), "#%02X%02X%02X%02X", r, g, b, a);
+    }
     return std::string(buf);
 }
 

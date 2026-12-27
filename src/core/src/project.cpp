@@ -263,7 +263,14 @@ std::string SerializeProjectManifestJson(const ProjectManifest& manifest) {
     root["mouseTrackEnabled"] = JsonValue::MakeBool(manifest.mouseTrackEnabled);
     root["sourceClientVersion"] = JsonValue::MakeString(manifest.sourceClientVersion);
 
-    {
+    // The compositor block is persisted only when the project explicitly saved
+    // v0.7 settings (new v0.7 recordings or an explicit UI/CLI enable). Legacy
+    // v0.6 projects parse with hasCompositorSettings == false, and every
+    // Read -> Save roundtrip (rename, crash recovery, derived projects) must keep
+    // them block-free so ResolveEffectiveProjectCompositor still applies the
+    // conservative "cursor/click OFF + notice" default instead of silently
+    // persisting the enabled defaults as if the user had saved them.
+    if (manifest.hasCompositorSettings) {
         const CompositorSettings cs = SanitizeCompositorSettings(manifest.compositor);
         JsonValue cj = JsonValue::MakeObject();
         cj["cursorEnabled"] = JsonValue::MakeBool(cs.cursorEnabled);

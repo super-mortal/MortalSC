@@ -6697,6 +6697,19 @@ void TestV07SchemaCompatManifestAndAppConfig() {
     EXPECT_TRUE(legacyManual.settings.cursorEnabled);
     EXPECT_EQ(legacyManual.settings.clickEffect, ClickEffectStyle::Ripple);
     EXPECT_TRUE(!legacyManual.notice.empty());
+    // B1: a legacy manifest (hasCompositorSettings == false) must serialize WITHOUT a
+    // compositor block so Read -> Save roundtrips never persist the enabled defaults.
+    {
+        const std::string legacyReserialized = SerializeProjectManifestJson(legacyRes.value);
+        EXPECT_TRUE(legacyReserialized.find("\"compositor\"") == std::string::npos);
+        auto legacyAgain = ParseProjectManifestJson(legacyReserialized);
+        EXPECT_TRUE(legacyAgain.Ok());
+        EXPECT_FALSE(legacyAgain.value.hasCompositorSettings);
+        const ResolvedProjectCompositor againResolved = ResolveEffectiveProjectCompositor(legacyAgain.value);
+        EXPECT_FALSE(againResolved.settings.cursorEnabled);
+        EXPECT_EQ(againResolved.settings.clickEffect, ClickEffectStyle::None);
+        EXPECT_TRUE(!againResolved.notice.empty());
+    }
 
     // v0.7 manifest roundtrip with custom compositor & capture origin/size.
     ProjectManifest m{};
@@ -6705,6 +6718,8 @@ void TestV07SchemaCompatManifestAndAppConfig() {
     m.width = 1280;
     m.height = 720;
     m.fps = 60;
+    // Explicitly saved v0.7 settings (as written by the recorder / UI panel).
+    m.hasCompositorSettings = true;
     m.compositor.cursorShape = CursorShapeOverride::Hand;
     m.compositor.cursorScale = 2.75f;
     m.compositor.smoothPreset = CursorSmoothPreset::Smooth;
@@ -6772,10 +6787,279 @@ void TestV07SchemaCompatManifestAndAppConfig() {
     EXPECT_EQ(cfgRt.compositorDefaults.clickColorRgba, 0x3B82F6FFu);
     EXPECT_EQ(cfgRt.compositorDefaults.keyHintPosition, KeyHintPosition::BottomLeft);
 
+    // N-R1: semi-transparent click colors keep their alpha through FormatRgbHex and
+    // manifest / AppConfig persistence; opaque colors stay in the compact form.
+    EXPECT_EQ(FormatRgbHex(0x3B82F6FFu), std::string("#3B82F6"));
+    EXPECT_EQ(FormatRgbHex(0x3B82F680u), std::string("#3B82F680"));
+    uint32_t alphaParsed = 0;
+    EXPECT_TRUE(ParseRgbHex("#3B82F680", alphaParsed));
+    EXPECT_EQ(alphaParsed, 0x3B82F680u);
+    {
+        ProjectManifest am = m;
+        am.compositor.clickColorRgba = 0x10B98180u;
+        const std::string alphaJson = SerializeProjectManifestJson(am);
+        EXPECT_TRUE(alphaJson.find("\"clickColor\": \"#10B98180\"") != std::string::npos);
+        auto alphaRt = ParseProjectManifestJson(alphaJson);
+        EXPECT_TRUE(alphaRt.Ok());
+        EXPECT_EQ(alphaRt.value.compositor.clickColorRgba, 0x10B98180u);
+        EXPECT_EQ(FormatRgbHex(alphaRt.value.compositor.clickColorRgba), std::string("#10B98180"));
+    }
+    {
+        AppConfig acfg = MakeDefaultAppConfig();
+        acfg.compositorDefaults.clickColorRgba = 0x3B82F680u;
+        const std::string acfgJson = SerializeAppConfigToJson(acfg);
+        EXPECT_TRUE(acfgJson.find("\"compositorClickColor\": \"#3B82F680\"") != std::string::npos);
+        const AppConfig acfgRt = ParseAppConfigFromJson(acfgJson);
+        EXPECT_EQ(acfgRt.compositorDefaults.clickColorRgba, 0x3B82F680u);
+        // Alpha == 0 is sanitized to opaque (never a fully invisible click color).
+        AppConfig zcfg = MakeDefaultAppConfig();
+        zcfg.compositorDefaults.clickColorRgba = 0x3B82F600u;
+        const AppConfig zcfgRt = ParseAppConfigFromJson(SerializeAppConfigToJson(zcfg));
+        EXPECT_EQ(zcfgRt.compositorDefaults.clickColorRgba & 0xFFu, 0xFFu);
+    }
+
+    // N-R4: explicit privacy-safe typing-cadence key set (letters, digits, Space,
+    // Backspace, US/ISO OEM punctuation incl. VK_OEM_102); Enter/Tab/modifiers/
+    // navigation/function/numpad keys and reserved VK ranges are excluded.
+    for (uint32_t vk = 'A'; vk <= 'Z'; ++vk) EXPECT_TRUE(IsTypingCadenceKey(vk));
+    for (uint32_t vk = '0'; vk <= '9'; ++vk) EXPECT_TRUE(IsTypingCadenceKey(vk));
+    for (uint32_t vk : std::initializer_list<uint32_t>{VK_SPACE, VK_BACK, VK_OEM_1, VK_OEM_PLUS, VK_OEM_COMMA,
+                                                        VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_2, VK_OEM_3, VK_OEM_4,
+                                                        VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_102}) {
+        EXPECT_TRUE(IsTypingCadenceKey(vk));
+    }
+    for (uint32_t vk : std::initializer_list<uint32_t>{VK_RETURN, VK_TAB, VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN,
+                                                        VK_ESCAPE, VK_DELETE, VK_HOME, VK_LEFT, VK_F1, VK_F24,
+                                                        VK_NUMPAD0, VK_NUMPAD9, VK_DECIMAL, 0xC1u, 0xE0u, 0xE3u}) {
+        EXPECT_FALSE(IsTypingCadenceKey(vk));
+    }
+
     const AppConfig oldCfg = ParseAppConfigFromJson("{\"fps\":30,\"theme\":\"light\"}");
     EXPECT_EQ(oldCfg.compositorDefaults.smoothPreset, CursorSmoothPreset::Moderate);
     EXPECT_TRUE(oldCfg.compositorDefaults.cursorEnabled);
     EXPECT_FALSE(oldCfg.compositorDefaults.forceCursorOnBakedTrack);
+}
+
+// B1 regression: legacy v0.6 projects (no compositor block, no capture metadata)
+// must stay "cursor/click OFF with notice" across every automatic save path
+// (SaveProjectManifest re-save, RenameProjectPackage, crash recovery, derived
+// projects), while an explicit user enable and new v0.7 recordings persist their
+// settings across save / rename / reopen. Covers region / multi-monitor / primary
+// screen legacy scenarios.
+void TestV07LegacyProjectSaveRoundtripsKeepCompositorBlockFree() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / L"mortalsc_v07_legacy_roundtrip_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    auto assertLegacyDefaults = [&](const std::filesystem::path& dir) {
+        std::string text;
+        {
+            std::ifstream ifs(dir / L"project.json", std::ios::binary);
+            text.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        }
+        EXPECT_TRUE(!text.empty());
+        EXPECT_TRUE(text.find("\"compositor\"") == std::string::npos);
+        auto mRes = ReadProjectManifest(PathToUtf8(dir));
+        EXPECT_TRUE(mRes.Ok());
+        if (!mRes.Ok()) return;
+        EXPECT_FALSE(mRes.value.hasCompositorSettings);
+        EXPECT_FALSE(ScreenTrackHasCaptureMetadata(mRes.value));
+        const ResolvedProjectCompositor resolved = ResolveEffectiveProjectCompositor(mRes.value);
+        EXPECT_TRUE(resolved.legacyCaptureMetadataMissing);
+        EXPECT_FALSE(resolved.settings.cursorEnabled);
+        EXPECT_EQ(resolved.settings.clickEffect, ClickEffectStyle::None);
+        EXPECT_TRUE(!resolved.notice.empty());
+        // Desktop client passes app defaults; that must not re-enable overlays either.
+        CompositorSettings appDefaults{};
+        const ResolvedProjectCompositor withDefaults = ResolveEffectiveProjectCompositor(mRes.value, nullptr, &appDefaults);
+        EXPECT_FALSE(withDefaults.settings.cursorEnabled);
+        EXPECT_EQ(withDefaults.settings.clickEffect, ClickEffectStyle::None);
+        EXPECT_TRUE(!withDefaults.notice.empty());
+    };
+
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        const std::string suffix = std::to_string(scenario);
+        const std::filesystem::path proj = root / (L"legacy_rt_" + std::to_wstring(scenario) + L".mortalsc");
+        EXPECT_TRUE(CreateProjectLayout(PathToUtf8(proj)).Ok());
+        // Raw legacy v0.6 manifest: no compositor block, no captureOrigin/captureWidth/Height.
+        {
+            std::ofstream jf(proj / L"project.json", std::ios::binary | std::ios::trunc);
+            jf << "{\"schemaVersion\":1,\"projectId\":\"legacy-rt-" << scenario << "\",\"name\":\"Legacy" << scenario
+               << "\",\"sourceClientVersion\":\"0.6.0\",\"durationSec\":1.2,\"width\":1280,\"height\":720,\"fps\":30,"
+               << "\"videoCodec\":\"h264\",\"tracks\":[{\"id\":\"screen\",\"type\":\"screen\",\"path\":\"tracks/screen.mp4\","
+               << "\"codec\":\"h264\",\"width\":1920,\"height\":1080,\"fps\":30,\"cursorMode\":\"none\"}]}\n";
+        }
+        assertLegacyDefaults(proj);
+
+        // 1. Read -> Save (the common denominator of every automatic re-save path).
+        {
+            auto mRes = ReadProjectManifest(PathToUtf8(proj));
+            EXPECT_TRUE(mRes.Ok());
+            ProjectManifest m = mRes.value;
+            m.durationSec = 1.5; // unrelated field update only
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(proj), m, true).Ok());
+        }
+        assertLegacyDefaults(proj);
+
+        // 2. Recording-library rename -> Read -> Save under the new package name.
+        const std::string renamedName = "RenamedLegacy" + suffix;
+        EXPECT_TRUE(RenameProjectPackage(PathToUtf8(proj), renamedName).Ok());
+        const std::filesystem::path renamed = root / PathFromUtf8(renamedName + ".mortalsc");
+        EXPECT_TRUE(std::filesystem::exists(renamed / L"project.json", ec));
+        EXPECT_FALSE(std::filesystem::exists(proj, ec));
+        assertLegacyDefaults(renamed);
+        {
+            auto rn = ReadProjectManifest(PathToUtf8(renamed));
+            EXPECT_TRUE(rn.Ok());
+            EXPECT_EQ(rn.value.name, renamedName);
+        }
+
+        // 3. Crash recovery save path on a copy of the block-free manifest
+        //    (staging must be the sibling "<output>.partial" of the final output).
+        {
+            const std::filesystem::path staging = root / (L"Recovered" + std::to_wstring(scenario) + L".mortalsc.partial");
+            EXPECT_TRUE(CreateProjectLayout(PathToUtf8(staging)).Ok());
+            std::filesystem::copy_file(renamed / L"project.json", staging / L"project.json",
+                std::filesystem::copy_options::overwrite_existing, ec);
+            WriteBinaryFile(staging / L"tracks" / L"screen.mp4", MakeSampleFmp4Bytes(2, 9));
+            const std::filesystem::path recoveryDir = root / L"recovery";
+            RecoveryJournal j{};
+            j.sessionId = "legacy-rt-" + suffix;
+            j.state = RecoveryJournalState::Recording;
+            j.projectMode = true;
+            j.outputPath = PathToUtf8(root / (L"Recovered" + std::to_wstring(scenario) + L".mortalsc"));
+            j.stagingPath = PathToUtf8(staging);
+            j.activeDuration100ns = 1'500'000;
+            j.width = 1280;
+            j.height = 720;
+            j.fps = 30;
+            j.codec = "h264";
+            EXPECT_TRUE(WriteRecoveryJournal(PathToUtf8(recoveryDir), j).Ok());
+            RecoverSessionResult rr = RecoverUnfinishedSession(PathToUtf8(recoveryDir), j);
+            EXPECT_TRUE(rr.success);
+            const std::filesystem::path recovered = PathFromUtf8(rr.finalPath);
+            EXPECT_TRUE(std::filesystem::exists(recovered / L"project.json", ec));
+            assertLegacyDefaults(recovered);
+            auto rm = ReadProjectManifest(rr.finalPath);
+            EXPECT_TRUE(rm.Ok());
+            EXPECT_TRUE(rm.value.recovered);
+        }
+
+        // 4. Derived project (e.g. audio project derived from a legacy source) copies
+        //    the source compositor state verbatim -> still block-free / OFF.
+        {
+            auto srcRes = ReadProjectManifest(PathToUtf8(renamed));
+            EXPECT_TRUE(srcRes.Ok());
+            ProjectManifest am{};
+            am.projectId = "derived-" + suffix;
+            am.name = "Derived" + suffix;
+            am.width = srcRes.value.width;
+            am.height = srcRes.value.height;
+            am.fps = srcRes.value.fps;
+            am.videoCodec = srcRes.value.videoCodec;
+            am.compositor = srcRes.value.compositor;
+            am.hasCompositorSettings = srcRes.value.hasCompositorSettings;
+            if (const auto* t = FindProjectTrack(srcRes.value, ProjectTrackType::Screen)) am.tracks.push_back(*t);
+            const std::filesystem::path derived = root / (L"Derived" + std::to_wstring(scenario) + L".mortalsc");
+            EXPECT_TRUE(CreateProjectLayout(PathToUtf8(derived)).Ok());
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(derived), am, true).Ok());
+            assertLegacyDefaults(derived);
+        }
+
+        // 5. Explicit user enable (UI panel / PersistProjectCompositorSettings): the
+        //    block is written, survives rename + reopen, and keeps the offset notice.
+        {
+            auto mRes = ReadProjectManifest(PathToUtf8(renamed));
+            EXPECT_TRUE(mRes.Ok());
+            ProjectManifest m = mRes.value;
+            m.compositor = SanitizeCompositorSettings(m.compositor);
+            m.compositor.cursorEnabled = true;
+            m.compositor.clickEffect = ClickEffectStyle::Ripple;
+            m.compositor.cursorScale = 1.75f;
+            m.hasCompositorSettings = true;
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(renamed), m, true).Ok());
+            const std::string enabledName = "EnabledLegacy" + suffix;
+            EXPECT_TRUE(RenameProjectPackage(PathToUtf8(renamed), enabledName).Ok());
+            const std::filesystem::path enabled = root / PathFromUtf8(enabledName + ".mortalsc");
+            auto en = ReadProjectManifest(PathToUtf8(enabled));
+            EXPECT_TRUE(en.Ok());
+            EXPECT_TRUE(en.value.hasCompositorSettings);
+            EXPECT_TRUE(en.value.compositor.cursorEnabled);
+            EXPECT_EQ(en.value.compositor.clickEffect, ClickEffectStyle::Ripple);
+            EXPECT_TRUE(std::abs(en.value.compositor.cursorScale - 1.75f) < 1e-3f);
+            const ResolvedProjectCompositor resolved = ResolveEffectiveProjectCompositor(en.value);
+            EXPECT_TRUE(resolved.legacyCaptureMetadataMissing);
+            EXPECT_TRUE(resolved.settings.cursorEnabled);
+            EXPECT_EQ(resolved.settings.clickEffect, ClickEffectStyle::Ripple);
+            EXPECT_TRUE(!resolved.notice.empty());
+        }
+    }
+
+    // 6. New v0.7 recording (recorder sets hasCompositorSettings = true and writes
+    //    capture metadata): settings persist across save / rename / reopen and stay
+    //    enabled without any legacy notice.
+    {
+        const std::filesystem::path proj = root / L"v07_new.mortalsc";
+        EXPECT_TRUE(CreateProjectLayout(PathToUtf8(proj)).Ok());
+        ProjectManifest m{};
+        m.projectId = "v07-new";
+        m.name = "V07New";
+        m.width = 1920;
+        m.height = 1080;
+        m.fps = 60;
+        m.videoCodec = "h264";
+        m.sourceClientVersion = "0.7.0";
+        m.hasCompositorSettings = true;
+        ProjectTrack st{};
+        st.id = "screen";
+        st.type = ProjectTrackType::Screen;
+        st.path = "tracks/screen.mp4";
+        st.codec = "h264";
+        st.width = 1920;
+        st.height = 1080;
+        st.fps = 60.0;
+        st.cursorMode = "none";
+        st.hasCaptureMetadata = true;
+        st.captureWidth = 1920;
+        st.captureHeight = 1080;
+        m.tracks.push_back(st);
+        EXPECT_TRUE(SaveProjectManifest(PathToUtf8(proj), m, true).Ok());
+        {
+            auto rt = ReadProjectManifest(PathToUtf8(proj));
+            EXPECT_TRUE(rt.Ok());
+            EXPECT_TRUE(rt.value.hasCompositorSettings);
+            EXPECT_EQ(rt.value.compositor.cursorEnabled, CompositorSettings{}.cursorEnabled);
+            EXPECT_EQ(rt.value.compositor.clickEffect, CompositorSettings{}.clickEffect);
+            const ResolvedProjectCompositor resolved = ResolveEffectiveProjectCompositor(rt.value);
+            EXPECT_TRUE(resolved.settings.cursorEnabled);
+            EXPECT_TRUE(resolved.notice.empty());
+        }
+        // Panel customization (incl. semi-transparent color) -> rename -> reopen.
+        {
+            auto cur = ReadProjectManifest(PathToUtf8(proj));
+            EXPECT_TRUE(cur.Ok());
+            ProjectManifest mm = cur.value;
+            mm.compositor.clickEffect = ClickEffectStyle::SoftGlow;
+            mm.compositor.clickColorRgba = 0x3B82F680u;
+            mm.hasCompositorSettings = true;
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(proj), mm, true).Ok());
+            EXPECT_TRUE(RenameProjectPackage(PathToUtf8(proj), "V07Renamed").Ok());
+            auto rt = ReadProjectManifest(PathToUtf8(root / L"V07Renamed.mortalsc"));
+            EXPECT_TRUE(rt.Ok());
+            EXPECT_TRUE(rt.value.hasCompositorSettings);
+            EXPECT_TRUE(rt.value.compositor.cursorEnabled);
+            EXPECT_EQ(rt.value.compositor.clickEffect, ClickEffectStyle::SoftGlow);
+            EXPECT_EQ(rt.value.compositor.clickColorRgba, 0x3B82F680u);
+            const ResolvedProjectCompositor resolved = ResolveEffectiveProjectCompositor(rt.value);
+            EXPECT_FALSE(resolved.legacyCaptureMetadataMissing);
+            EXPECT_TRUE(resolved.notice.empty());
+            EXPECT_TRUE(resolved.settings.cursorEnabled);
+            EXPECT_EQ(resolved.settings.clickEffect, ClickEffectStyle::SoftGlow);
+        }
+    }
+
+    std::filesystem::remove_all(root, ec);
 }
 
 void TestV07LongDurationPerfBoundedCacheAndCancel() {
@@ -7130,6 +7414,7 @@ void TestV07SharedGpuCompositorPixelAndExportParity() {
             pm.keyHintsEnabled = true;
             pm.recordKeysAndHints = true;
             pm.mouseTrackEnabled = true;
+            pm.hasCompositorSettings = true; // explicit v0.7 settings block
             pm.compositor.cursorEnabled = true;
             pm.compositor.cursorScale = 2.0f;
             pm.compositor.smoothPreset = CursorSmoothPreset::Moderate;
@@ -7244,6 +7529,25 @@ void TestV07SharedGpuCompositorPixelAndExportParity() {
                 EXPECT_EQ(brightAroundCursor, 0);
             }
 
+            // 4b (N-R3): cancelling while the compositor loop is running must report
+            // cancelled, leave no output and remove the staging temp file.
+            {
+                const std::filesystem::path cancelOut = root / L"v07_cancel_composite.mp4";
+                std::atomic<bool> cancel{false};
+                ProjectExportOptions cancelOpts{};
+                cancelOpts.cancelFlag = &cancel;
+                cancelOpts.progressCallback = [&](double p) {
+                    if (p > 0.05 && p < 0.9) cancel.store(true);
+                };
+                const ProjectExportResult cancelRes = ExportProjectToMp4(PathToUtf8(projDir), PathToUtf8(cancelOut), &cancelOpts);
+                EXPECT_FALSE(cancelRes.success);
+                EXPECT_TRUE(cancelRes.cancelled);
+                EXPECT_EQ(cancelRes.error.code, ErrorCode::Cancelled);
+                EXPECT_FALSE(cancelRes.compositorApplied);
+                EXPECT_FALSE(std::filesystem::exists(cancelOut, ec));
+                EXPECT_FALSE(std::filesystem::exists(PathFromUtf8(PathToUtf8(cancelOut) + ".partial.mp4"), ec));
+            }
+
             // 5. Baked-cursor safety guard: cursorMode="baked" warns & skips vector cursor unless forced.
             pm.tracks[0].cursorMode = "baked";
             pm.compositor.clickEffect = ClickEffectStyle::None;
@@ -7348,6 +7652,59 @@ void TestV07SharedGpuCompositorPixelAndExportParity() {
             }
         }
 
+        // Part E (N-R3): a compositing-required project whose screen track cannot be
+        // decoded must fail cleanly (no silent raw fallback), leave any pre-existing
+        // destination untouched and remove the staging temp file.
+        {
+            const std::filesystem::path badProj = root / L"v07_undecodable.mortalsc";
+            EXPECT_TRUE(CreateProjectLayout(PathToUtf8(badProj)).Ok());
+            // ftyp-only MP4: no moov/moof, nothing decodable.
+            WriteBinaryFile(badProj / L"tracks" / L"screen.mp4", std::vector<uint8_t>{
+                0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0x00, 0x00, 0x02, 0x00,
+                'i', 's', 'o', 'm', 'm', 'p', '4', '2', 'x', 'x', 'x', 'x'});
+            {
+                std::ofstream mf(badProj / L"events" / L"mouse.jsonl", std::ios::binary | std::ios::trunc);
+                mf << "{\"t\":0,\"type\":\"move\",\"x\":80,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+                mf << "{\"t\":400,\"type\":\"down\",\"x\":160,\"y\":90,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+            }
+            ProjectManifest bm{};
+            bm.schemaVersion = 1;
+            bm.projectId = "v07-undecodable";
+            bm.name = "Undecodable";
+            bm.durationSec = 1.0;
+            bm.width = W;
+            bm.height = H;
+            bm.fps = FPS;
+            bm.videoCodec = "h264";
+            bm.hasCompositorSettings = true;
+            bm.compositor.cursorEnabled = true;
+            bm.compositor.clickEffect = ClickEffectStyle::Ripple;
+            ProjectTrack st{};
+            st.id = "screen"; st.type = ProjectTrackType::Screen; st.path = "tracks/screen.mp4";
+            st.codec = "h264"; st.width = W; st.height = H; st.fps = FPS; st.cursorMode = "none";
+            st.hasCaptureMetadata = true; st.captureOriginX = 0; st.captureOriginY = 0;
+            st.captureWidth = W; st.captureHeight = H;
+            bm.tracks.push_back(st);
+            ProjectTrack mt{};
+            mt.id = "mouse_events"; mt.type = ProjectTrackType::MouseEvents; mt.path = "events/mouse.jsonl"; mt.codec = "jsonl";
+            bm.tracks.push_back(mt);
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(badProj), bm, true).Ok());
+
+            const std::filesystem::path badOut = root / L"v07_undecodable_out.mp4";
+            WriteBinaryFile(badOut, std::vector<uint8_t>{9, 8, 7, 6});
+            const ProjectExportResult badRes = ExportProjectToMp4(PathToUtf8(badProj), PathToUtf8(badOut));
+            EXPECT_FALSE(badRes.success);
+            EXPECT_FALSE(badRes.cancelled);
+            EXPECT_FALSE(badRes.compositorApplied);
+            EXPECT_TRUE(!badRes.error.message.empty());
+            {
+                std::ifstream ifs(badOut, std::ios::binary);
+                std::vector<uint8_t> got((std::istreambuf_iterator<char>(ifs)), {});
+                EXPECT_TRUE(got == std::vector<uint8_t>({9, 8, 7, 6}));
+            }
+            EXPECT_FALSE(std::filesystem::exists(PathFromUtf8(PathToUtf8(badOut) + ".partial.mp4"), ec));
+        }
+
         // Part D (N3): Negative-stride NV12 row reversal + non-zero aperture crop & 1080p composite timing.
         {
             // Construct a 12x8 NV12 buffer with stride=16 (bottom-up: -16), cropX=2, cropY=2 -> out 8x4.
@@ -7380,6 +7737,65 @@ void TestV07SharedGpuCompositorPixelAndExportParity() {
                 for (uint32_t x = 0; x < outW; ++x) {
                     EXPECT_EQ(dst[outW * outH + y * outW + x], static_cast<uint8_t>(100 + (cropY / 2 + y) * 10 + (cropX + x)));
                 }
+            }
+
+            // N-R2: bottom-up crop needs exactly absStride*srcPlaneH + absStride*(srcUvH - uvCropY)
+            // = 16*8 + 16*3 = 176 bytes (UV rows live at the start of the UV plane); a source of
+            // exactly that size must normalize identically instead of being raw-copied.
+            {
+                std::vector<uint8_t> dstTight;
+                EXPECT_TRUE(project_export_test::NormalizeNv12BufferForTest(
+                    src.data(), 176, outW, outH, decW, decH, -static_cast<int32_t>(absStride), cropX, cropY, dstTight));
+                EXPECT_TRUE(dstTight == dst);
+            }
+            // One byte short -> explicit failure, never a raw-copy fallback (would be unflipped garbage).
+            {
+                std::vector<uint8_t> dstShort;
+                EXPECT_FALSE(project_export_test::NormalizeNv12BufferForTest(
+                    src.data(), 175, outW, outH, decW, decH, -static_cast<int32_t>(absStride), cropX, cropY, dstShort));
+            }
+            // Top-down strided crop of the same storage (no flip) reads storage rows directly.
+            {
+                std::vector<uint8_t> dstTd;
+                EXPECT_TRUE(project_export_test::NormalizeNv12BufferForTest(
+                    src.data(), src.size(), outW, outH, decW, decH, static_cast<int32_t>(absStride), cropX, cropY, dstTd));
+                EXPECT_TRUE(dstTd != dst);
+                for (uint32_t y = 0; y < outH; ++y) {
+                    for (uint32_t x = 0; x < outW; ++x) {
+                        EXPECT_EQ(dstTd[y * outW + x], static_cast<uint8_t>(20 + (decH - 1u - (cropY + y)) * 10 + (cropX + x)));
+                    }
+                }
+                for (uint32_t y = 0; y < outH / 2; ++y) {
+                    for (uint32_t x = 0; x < outW; ++x) {
+                        EXPECT_EQ(dstTd[outW * outH + y * outW + x],
+                                  static_cast<uint8_t>(100 + ((decH / 2) - 1u - (cropY / 2 + y)) * 10 + (cropX + x)));
+                    }
+                }
+            }
+            // Top-down cropped but undersized source -> explicit failure.
+            {
+                std::vector<uint8_t> dstShortTd;
+                EXPECT_FALSE(project_export_test::NormalizeNv12BufferForTest(
+                    src.data(), 100, outW, outH, decW, decH, static_cast<int32_t>(absStride), cropX, cropY, dstShortTd));
+            }
+            // Plain top-down, uncropped, tight-stride truncated source -> prefix copied + neutral fill.
+            {
+                const uint32_t tightW = 8, tightH = 4;
+                std::vector<uint8_t> tightSrc(static_cast<size_t>(tightW) * tightH * 3u / 2u, 0);
+                for (size_t i = 0; i < tightSrc.size(); ++i) tightSrc[i] = static_cast<uint8_t>(i + 1u);
+                const size_t truncated = tightSrc.size() - 10;
+                std::vector<uint8_t> tightDst;
+                EXPECT_TRUE(project_export_test::NormalizeNv12BufferForTest(
+                    tightSrc.data(), truncated, tightW, tightH, tightW, tightH,
+                    static_cast<int32_t>(tightW), 0, 0, tightDst));
+                EXPECT_EQ(tightDst.size(), tightSrc.size());
+                for (size_t i = 0; i < truncated; ++i) EXPECT_EQ(tightDst[i], tightSrc[i]);
+                for (size_t i = truncated; i < tightSrc.size(); ++i) EXPECT_EQ(tightDst[i], 0x80);
+                // Bottom-up tight-stride truncated source cannot be raw-copied either -> failure.
+                std::vector<uint8_t> tightDstBu;
+                EXPECT_FALSE(project_export_test::NormalizeNv12BufferForTest(
+                    tightSrc.data(), truncated, tightW, tightH, tightW, tightH,
+                    -static_cast<int32_t>(tightW), 0, 0, tightDstBu));
             }
 
             // SharedFrameCompositor invalid-dimension check & 1080p timing benchmark.
@@ -7480,6 +7896,8 @@ int main() {
     std::cout << "[v0.7] Click/KeyHints OK" << std::endl;
     TestV07SchemaCompatManifestAndAppConfig();
     std::cout << "[v0.7] Schema/Config OK" << std::endl;
+    TestV07LegacyProjectSaveRoundtripsKeepCompositorBlockFree();
+    std::cout << "[v0.7] Legacy Save Roundtrip OK" << std::endl;
     TestV07LongDurationPerfBoundedCacheAndCancel();
     std::cout << "[v0.7] 40min Perf/Cache OK" << std::endl;
     TestV07SharedGpuCompositorPixelAndExportParity();

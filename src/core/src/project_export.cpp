@@ -242,12 +242,25 @@ bool NormalizeNv12Buffer(
     const uint32_t evenCropY = (cropY & ~1u);
     const size_t srcPlaneH = std::max<size_t>(decodedH, static_cast<size_t>(evenCropY) + outH);
     const size_t srcUvH = srcPlaneH / 2;
-    const size_t neededUvRows = bottomUp ? srcUvH : (static_cast<size_t>(evenCropY) + outH) / 2;
+    const size_t uvCropY = evenCropY / 2;
+    // The Y plane must always be spanned completely (the UV plane starts after it),
+    // but the UV rows actually touched depend on the storage order: top-down reads
+    // rows uvCropY .. uvCropY + outH/2, while bottom-up storage keeps logical UV row
+    // u at storage row (srcUvH - 1 - u), so only the first (srcUvH - uvCropY) rows
+    // at the start of the UV plane are needed (N-R2: tightened, was srcUvH).
+    const size_t neededUvRows = bottomUp ? (srcUvH - uvCropY) : (uvCropY + outH / 2);
     const size_t requiredSrcBytes = absStride * srcPlaneH + absStride * neededUvRows;
 
+    // Fast path: the source layout is already identical to the destination (plain
+    // top-down, uncropped, tight stride). A fully present buffer is copied as-is; a
+    // truncated tail is copied up to its end and padded with neutral NV12 values.
     if (!bottomUp && evenCropX == 0 && evenCropY == 0 &&
-        absStride == outW && srcPlaneH == outH && srcLen >= yPlaneBytes + uvPlaneBytes) {
-        std::memcpy(dstData, srcData, yPlaneBytes + uvPlaneBytes);
+        absStride == outW && srcPlaneH == outH && srcLen > 0) {
+        const size_t copyLen = std::min<size_t>(yPlaneBytes + uvPlaneBytes, srcLen);
+        std::memcpy(dstData, srcData, copyLen);
+        if (copyLen < yPlaneBytes + uvPlaneBytes) {
+            std::memset(dstData + copyLen, 0x80, (yPlaneBytes + uvPlaneBytes) - copyLen);
+        }
         return true;
     }
 
@@ -265,7 +278,6 @@ bool NormalizeNv12Buffer(
         }
         const uint8_t* srcUv = srcData + absStride * srcPlaneH;
         uint8_t* dstUv = dstData + yPlaneBytes;
-        const size_t uvCropY = evenCropY / 2;
         for (uint32_t y = 0; y < outH / 2; ++y) {
             const size_t sy = bottomUp
                 ? (srcUvH - 1u - (uvCropY + y))
@@ -279,12 +291,10 @@ bool NormalizeNv12Buffer(
         return true;
     }
 
-    const size_t copyLen = std::min<size_t>(yPlaneBytes + uvPlaneBytes, srcLen);
-    std::memcpy(dstData, srcData, copyLen);
-    if (copyLen < yPlaneBytes + uvPlaneBytes) {
-        std::memset(dstData + copyLen, 0x80, (yPlaneBytes + uvPlaneBytes) - copyLen);
-    }
-    return true;
+    // Any other layout (bottom-up, cropped or strided) with an undersized/invalid
+    // source cannot be raw-copied without producing unflipped/uncropped garbage;
+    // report failure so the caller surfaces an explicit error (N-R2).
+    return false;
 }
 
 void InspectMfVideoType(
@@ -370,11 +380,17 @@ HRESULT BuildCleanNv12Sample(
         return FAILED(hr) ? hr : E_FAIL;
     }
 
-    NormalizeNv12Buffer(
+    const bool normalized = NormalizeNv12Buffer(
         srcData, srcLen, outW, outH, decodedW, decodedH, srcStride, cropX, cropY, dstData, dstTotalBytes);
 
     dstBuf->Unlock();
     srcBuf->Unlock();
+    if (!normalized) {
+        // N-R2: never hand the encoder a raw / un-normalized (unflipped, uncropped or
+        // undersized) source buffer; surface an explicit error instead so the export
+        // fails cleanly rather than emitting corrupted frames.
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
     dstBuf->SetCurrentLength(static_cast<DWORD>(dstTotalBytes));
 
     ComPtr<IMFSample> sample;
@@ -1604,8 +1620,6 @@ ProjectExportResult ExportProjectToMp4(
     const bool camMirror = cameraTrack ? cameraTrack->pipMirror : false;
     uint64_t cameraPipFrames = 0;
     uint64_t cameraCompositeFailures = 0;
-    uint64_t compositorFramesApplied = 0;
-    uint64_t compositorBufferFailures = 0;
 
     ExportSink sink{};
     ErrorInfo sinkErr = TryCreateExportSink(tempPath.wstring(), vspec, hasAudio, true, sink);
@@ -1806,10 +1820,11 @@ ProjectExportResult ExportProjectToMp4(
                 !frameState.cursor.activeClicks.empty() ||
                 !frameState.keyHints.empty();
             if (hasOverlayToDraw) {
+                // Buffer/lock failures are fatal for the export (failExport below), so
+                // there is no "partially composited" outcome to warn about (N-R3).
                 ComPtr<IMFMediaBuffer> cleanBuf;
                 HRESULT bufHr = cleanSample->GetBufferByIndex(0, &cleanBuf);
                 if (FAILED(bufHr) || !cleanBuf) {
-                    ++compositorBufferFailures;
                     return failExport(ErrorInfo::Make(
                         ErrorCode::MediaFoundationError,
                         "合成阶段无法获取导出视频帧缓冲：" + FormatHResult(bufHr),
@@ -1819,7 +1834,6 @@ ProjectExportResult ExportProjectToMp4(
                 DWORD dstLen = 0;
                 HRESULT lockHr = cleanBuf->Lock(&dstData, nullptr, &dstLen);
                 if (FAILED(lockHr) || !dstData) {
-                    ++compositorBufferFailures;
                     return failExport(ErrorInfo::Make(
                         ErrorCode::MediaFoundationError,
                         "合成阶段无法锁定导出视频帧缓冲：" + FormatHResult(lockHr),
@@ -1833,7 +1847,6 @@ ProjectExportResult ExportProjectToMp4(
                 if (!compErr.Ok()) {
                     return failExport(compErr);
                 }
-                ++compositorFramesApplied;
             }
         }
         if (isCancelled()) return cancelExport();
@@ -1890,11 +1903,6 @@ ProjectExportResult ExportProjectToMp4(
         res.warnings.push_back("音频轨未产生任何可写入的采样，导出结果不含音轨。");
     }
 
-    if (compositorActive && compositorBufferFailures > 0) {
-        res.warnings.push_back("部分视频帧在后期合成阶段锁定缓冲区失败，共 " +
-            std::to_string(compositorBufferFailures) + " 帧。");
-    }
-
     // P2-B/C/D: finalize per-track durations on the temp file before the
     // atomic replace (audio tracks keep their real duration; movie = max).
     {
@@ -1928,7 +1936,9 @@ ProjectExportResult ExportProjectToMp4(
     res.outputPath = PathToUtf8(outputPath);
     res.fileSizeBytes = std::filesystem::file_size(outputPath, ec);
     res.videoCopiedOnly = false;
-    res.compositorApplied = (compositorActive && compositorBufferFailures == 0);
+    // Compositing failures abort the export above, so reaching here with an active
+    // compositor means every frame that needed overlays was composited (N-R3).
+    res.compositorApplied = compositorActive;
     reportProgress(1.0);
     return res;
 }

@@ -86,6 +86,10 @@ struct ProjectManifest {
     std::string sourceClientVersion = "0.7.0";
     // v0.7 post-production compositor settings (optional in v1 schema; defaults
     // applied automatically when reading older v0.6 project manifests).
+    // hasCompositorSettings is true only when the manifest contained a compositor
+    // block (or a client explicitly saved one); SerializeProjectManifestJson omits
+    // the block while it is false so legacy projects never get the enabled
+    // defaults written back by rename/recovery/derived-project saves.
     CompositorSettings compositor{};
     bool hasCompositorSettings = false;
     std::vector<ProjectTrack> tracks;

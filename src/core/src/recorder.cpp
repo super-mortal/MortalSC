@@ -1896,6 +1896,10 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         m.recordKeysAndHints = config.recordKeysAndHints;
         m.mouseTrackEnabled = config.recordMouseEvents;
         m.sourceClientVersion = "0.7.0";
+        // New v0.7 recordings always persist their compositor block (starting from
+        // the CompositorSettings{} defaults). Manifest serialization is conditional
+        // on this flag, so it must be set explicitly for freshly created projects.
+        m.hasCompositorSettings = true;
 
         ProjectTrack screen{};
         screen.id = "screen";

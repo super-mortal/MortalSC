@@ -88,7 +88,9 @@ bool ParseKeyHintPosition(const std::string& text, KeyHintPosition& out) noexcep
 // user override into a concrete vector cursor shape.
 ResolvedCursorShape ResolveCursorShape(int32_t recordedShapeId, CursorShapeOverride overrideShape) noexcept;
 
-// Color helpers for 0xRRGGBBAA packed colors.
+// Color helpers for 0xRRGGBBAA packed colors. FormatRgbHex emits the compact
+// "#RRGGBB" form for opaque colors and "#RRGGBBAA" when alpha != 0xFF so
+// semi-transparent click colors survive manifest / AppConfig persistence.
 std::string FormatRgbHex(uint32_t rgba);
 bool ParseRgbHex(const std::string& text, uint32_t& outRgba) noexcept;
 

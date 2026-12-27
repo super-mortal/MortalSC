@@ -324,6 +324,35 @@ std::string VirtualKeyComboToken(uint32_t vk) {
     }
 }
 
+bool IsTypingCadenceKey(uint32_t vk) noexcept {
+    // N-R4: explicit set (no reserved VK ranges). OEM keys covered:
+    //   VK_OEM_1 `;:`   VK_OEM_PLUS `=+`   VK_OEM_COMMA `,`   VK_OEM_MINUS `-`
+    //   VK_OEM_PERIOD `.`   VK_OEM_2 `/?`   VK_OEM_3 `` `~ ``   VK_OEM_4 `[{`
+    //   VK_OEM_5 `\|`  VK_OEM_6 `]}`   VK_OEM_7 `'"`   VK_OEM_102 `<>` (ISO)
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        return true;
+    }
+    switch (vk) {
+        case VK_SPACE:
+        case VK_BACK:
+        case VK_OEM_1:
+        case VK_OEM_PLUS:
+        case VK_OEM_COMMA:
+        case VK_OEM_MINUS:
+        case VK_OEM_PERIOD:
+        case VK_OEM_2:
+        case VK_OEM_3:
+        case VK_OEM_4:
+        case VK_OEM_5:
+        case VK_OEM_6:
+        case VK_OEM_7:
+        case VK_OEM_102:
+            return true;
+        default:
+            return false;
+    }
+}
+
 InputEventCapture::InputEventCapture() = default;
 InputEventCapture::~InputEventCapture() { Stop(); }
 
@@ -494,13 +523,7 @@ void InputEventCapture::CaptureLoop() {
                     const bool hasMod = HasAnyModifier(mods);
                     if (!hasMod) {
                         // Optional privacy-safe typing cadence pulse (no character/VK/scancode stored).
-                        const bool isTypingKey =
-                            (vk >= 'A' && vk <= 'Z') ||
-                            (vk >= '0' && vk <= '9') ||
-                            vk == VK_SPACE || vk == VK_BACK ||
-                            vk == VK_OEM_PLUS || vk == VK_OEM_MINUS ||
-                            vk == VK_OEM_COMMA || vk == VK_OEM_PERIOD ||
-                            (vk >= VK_OEM_1 && vk <= VK_OEM_7);
+                        const bool isTypingKey = IsTypingCadenceKey(static_cast<uint32_t>(vk));
                         if (isTypingKey && (tMs - lastTypingEmitMs) >= 220) {
                             if (checkPasswordContext()) {
                                 ++keyEventsSuppressed_;

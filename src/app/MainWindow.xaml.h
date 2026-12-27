@@ -328,7 +328,11 @@ namespace winrt::MortalSC::implementation
         void RequestCompositedPreviewRender();
         void CancelCompositedPreview();
         void StopPreviewWorker();
-        void PreviewWorkerLoop();
+        // Runs on the dedicated preview worker thread. `uiDq` is the UI thread's
+        // DispatcherQueue captured on the UI thread and passed in by value; the
+        // loop must never touch the non-agile WinUI Window (e.g. DispatcherQueue())
+        // or any non-thread-safe UI member from the background thread.
+        void PreviewWorkerLoop(winrt::Microsoft::UI::Dispatching::DispatcherQueue uiDq);
         void UpdatePreviewModeVisibility();
         void StartSmokeV07Mode(const std::wstring& cmdLine);
         bool IsAutomationSmokeMode() const noexcept
@@ -514,6 +518,9 @@ namespace winrt::MortalSC::implementation
         bool m_hasPendingPreviewReq{ false };
         PendingPreviewRequest m_pendingPreviewReq{};
         std::thread m_previewWorkerThread;
+        // Cached on the UI thread in the constructor; handed to the preview worker
+        // by value so the worker never calls Window::DispatcherQueue() itself (B2).
+        winrt::Microsoft::UI::Dispatching::DispatcherQueue m_uiDispatcherQueue{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_previewDebounceTimer{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_compositorPersistTimer{ nullptr };
         winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap m_previewBitmap{ nullptr };

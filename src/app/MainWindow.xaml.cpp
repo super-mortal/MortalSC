@@ -313,6 +313,11 @@ namespace winrt::MortalSC::implementation
             windowNative->get_WindowHandle(&m_hwnd);
         }
 
+        // B2: cache this window's DispatcherQueue once on the UI thread. Background
+        // workers (preview render loop) receive this value by copy; they must never
+        // call the non-agile Window::DispatcherQueue() accessor from their thread.
+        m_uiDispatcherQueue = DispatcherQueue();
+
         const std::wstring cmdLine = GetCommandLineW();
         m_smokeMode =
             (cmdLine.find(L"--smoke-test") != std::wstring::npos) ||
@@ -4239,6 +4244,10 @@ namespace winrt::MortalSC::implementation
             return;
         }
         m_completeIsProject = false;
+        // N-R5: flush any pending compositor persist while the previous project
+        // path is still known, so a change made inside the 250ms debounce window
+        // is not dropped when switching to a plain-MP4 result.
+        FlushPendingCompositorPersist();
         m_lastCompletedProjectPath.clear();
         CancelCompositedPreview();
         CompleteProjectCard().Visibility(Visibility::Collapsed);
@@ -5196,6 +5205,9 @@ namespace winrt::MortalSC::implementation
             {
                 auto self = weakSelf.get();
                 if (!self || self->m_windowClosing.load()) return;
+                // N-R5: persist any debounced compositor change before the project
+                // path is cleared / the package is moved to the recycle bin.
+                self->FlushPendingCompositorPersist();
                 self->CancelAndJoinClipExport();
                 self->ReleasePreviewMedia();
                 const auto outcome = self->DeleteRecordingFilesToRecycleBin(projectPath);
@@ -6219,6 +6231,9 @@ namespace winrt::MortalSC::implementation
                  mortalsc::AreSameFilePath(self->m_lastCompletedProjectPath, mp4Path));
             if (isCurrentCompleted)
             {
+                // N-R5: flush a debounced compositor change while the current project
+                // path is still known (undo within 5s restores it with settings intact).
+                self->FlushPendingCompositorPersist();
                 self->CancelAndJoinClipExport();
                 if (self->m_projectExportInProgress)
                 {
@@ -7390,6 +7405,11 @@ namespace winrt::MortalSC::implementation
                         am.height = manifestRes.value.height;
                         am.fps = manifestRes.value.fps;
                         am.videoCodec = manifestRes.value.videoCodec;
+                        // Derived project inherits the source project's compositor state
+                        // verbatim (including the legacy "no block" state) so deriving
+                        // never silently enables post-production overlays (B1).
+                        am.compositor = manifestRes.value.compositor;
+                        am.hasCompositorSettings = manifestRes.value.hasCompositorSettings;
                         if (const auto* srcTrack = mortalsc::FindProjectTrack(
                                 manifestRes.value, mortalsc::ProjectTrackType::Screen))
                         {
@@ -8180,104 +8200,136 @@ namespace winrt::MortalSC::implementation
         }
     }
 
-    void MainWindow::PreviewWorkerLoop()
+    void MainWindow::PreviewWorkerLoop(winrt::Microsoft::UI::Dispatching::DispatcherQueue uiDq)
     {
+        // Dedicated background thread: never touch the WinUI Window here. `uiDq` was
+        // captured on the UI thread; frames are delivered via TryEnqueue (thread-safe)
+        // with a null-check and try/catch so no exception can escape this thread.
         mortalsc::ProjectPreviewSession session;
         std::string openedProjectPath;
+        bool loggedMissingQueue = false;
 
-        while (true)
+        try
         {
-            PendingPreviewRequest req{};
+            while (true)
             {
-                std::unique_lock<std::mutex> lk(m_previewReqMutex);
-                m_previewReqCv.wait(lk, [this]()
+                PendingPreviewRequest req{};
                 {
-                    return m_previewWorkerStop || m_hasPendingPreviewReq;
-                });
-                if (m_previewWorkerStop)
-                {
-                    break;
+                    std::unique_lock<std::mutex> lk(m_previewReqMutex);
+                    m_previewReqCv.wait(lk, [this]()
+                    {
+                        return m_previewWorkerStop || m_hasPendingPreviewReq;
+                    });
+                    if (m_previewWorkerStop)
+                    {
+                        break;
+                    }
+                    req = std::move(m_pendingPreviewReq);
+                    m_hasPendingPreviewReq = false;
                 }
-                req = std::move(m_pendingPreviewReq);
-                m_hasPendingPreviewReq = false;
-            }
 
-            if (req.closeSessionOnly)
-            {
-                session.Close();
-                openedProjectPath.clear();
-                continue;
-            }
+                if (req.closeSessionOnly)
+                {
+                    session.Close();
+                    openedProjectPath.clear();
+                    continue;
+                }
 
-            if (!req.cancelFlag || req.cancelFlag->load() || m_windowClosing.load())
-            {
-                continue;
-            }
-
-            if (!session.IsOpen() || openedProjectPath != req.projectPath)
-            {
-                session.Close();
-                openedProjectPath.clear();
-                auto err = session.Open(req.projectPath, req.cancelFlag.get());
-                if (!err.Ok() || req.cancelFlag->load())
+                if (!req.cancelFlag || req.cancelFlag->load() || m_windowClosing.load())
                 {
                     continue;
                 }
-                openedProjectPath = req.projectPath;
-            }
 
-            auto frame = session.RenderFrame(req.timeSec, req.settings, req.cancelFlag.get());
-            if (!frame.success || frame.cancelled || req.cancelFlag->load() ||
-                frame.width < 2 || frame.height < 2)
-            {
-                continue;
-            }
-
-            auto uiTok = m_uiToken;
-            if (!uiTok || !uiTok->alive.load() || m_windowClosing.load()) continue;
-            auto dq = DispatcherQueue();
-            const uint64_t gen = req.generation;
-            dq.TryEnqueue([this, uiTok, gen, frame = std::move(frame)]() mutable
-            {
-                if (!uiTok->alive.load() || m_windowClosing.load() ||
-                    m_previewRenderGeneration.load() != gen || !m_completeIsProject)
+                if (!session.IsOpen() || openedProjectPath != req.projectPath)
                 {
-                    return;
+                    session.Close();
+                    openedProjectPath.clear();
+                    auto err = session.Open(req.projectPath, req.cancelFlag.get());
+                    if (!err.Ok() || req.cancelFlag->load())
+                    {
+                        continue;
+                    }
+                    openedProjectPath = req.projectPath;
                 }
+
+                auto frame = session.RenderFrame(req.timeSec, req.settings, req.cancelFlag.get());
+                if (!frame.success || frame.cancelled || req.cancelFlag->load() ||
+                    frame.width < 2 || frame.height < 2)
+                {
+                    continue;
+                }
+
+                auto uiTok = m_uiToken;
+                if (!uiTok || !uiTok->alive.load() || m_windowClosing.load()) continue;
+                if (!uiDq)
+                {
+                    if (!loggedMissingQueue)
+                    {
+                        loggedMissingQueue = true;
+                        mortalsc::LogError("Composited preview skipped: UI DispatcherQueue is unavailable.");
+                    }
+                    continue;
+                }
+                const uint64_t gen = req.generation;
                 try
                 {
-                    if (!m_previewBitmap || m_previewBitmapW != frame.width || m_previewBitmapH != frame.height)
+                    const bool enqueued = uiDq.TryEnqueue([this, uiTok, gen, frame = std::move(frame)]() mutable
                     {
-                        m_previewBitmap = winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap(
-                            static_cast<int32_t>(frame.width),
-                            static_cast<int32_t>(frame.height));
-                        m_previewBitmapW = frame.width;
-                        m_previewBitmapH = frame.height;
-                    }
-                    auto pixelBuf = m_previewBitmap.PixelBuffer();
-                    auto byteAccess = pixelBuf.as<::Windows::Storage::Streams::IBufferByteAccess>();
-                    uint8_t* dst = nullptr;
-                    if (SUCCEEDED(byteAccess->Buffer(&dst)) && dst)
-                    {
-                        const size_t expected = static_cast<size_t>(frame.width) * frame.height * 4u;
-                        if (frame.bgraPixels.size() >= expected)
+                        if (!uiTok->alive.load() || m_windowClosing.load() ||
+                            m_previewRenderGeneration.load() != gen || !m_completeIsProject)
                         {
-                            std::memcpy(dst, frame.bgraPixels.data(), expected);
+                            return;
                         }
-                    }
-                    m_previewBitmap.Invalidate();
-                    CompositedPreviewImage().Source(m_previewBitmap);
-                    ProjectPreviewEngineBadge().Text(frame.usedHardwareGpu
-                        ? L"GPU 共享合成器 · 与导出一致"
-                        : L"共享合成器 (WARP) · 与导出一致");
-                    if (!frame.warnings.empty())
+                        try
+                        {
+                            if (!m_previewBitmap || m_previewBitmapW != frame.width || m_previewBitmapH != frame.height)
+                            {
+                                m_previewBitmap = winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap(
+                                    static_cast<int32_t>(frame.width),
+                                    static_cast<int32_t>(frame.height));
+                                m_previewBitmapW = frame.width;
+                                m_previewBitmapH = frame.height;
+                            }
+                            auto pixelBuf = m_previewBitmap.PixelBuffer();
+                            auto byteAccess = pixelBuf.as<::Windows::Storage::Streams::IBufferByteAccess>();
+                            uint8_t* dst = nullptr;
+                            if (SUCCEEDED(byteAccess->Buffer(&dst)) && dst)
+                            {
+                                const size_t expected = static_cast<size_t>(frame.width) * frame.height * 4u;
+                                if (frame.bgraPixels.size() >= expected)
+                                {
+                                    std::memcpy(dst, frame.bgraPixels.data(), expected);
+                                }
+                            }
+                            m_previewBitmap.Invalidate();
+                            CompositedPreviewImage().Source(m_previewBitmap);
+                            ProjectPreviewEngineBadge().Text(frame.usedHardwareGpu
+                                ? L"GPU 共享合成器 · 与导出一致"
+                                : L"共享合成器 (WARP) · 与导出一致");
+                            if (!frame.warnings.empty())
+                            {
+                                CompBakedCursorNoticeText().Text(mortalsc::Utf8ToWide(frame.warnings.front()));
+                                CompBakedCursorNoticeText().Visibility(Visibility::Visible);
+                            }
+                        }
+                        catch (...) {}
+                    });
+                    if (!enqueued)
                     {
-                        CompBakedCursorNoticeText().Text(mortalsc::Utf8ToWide(frame.warnings.front()));
-                        CompBakedCursorNoticeText().Visibility(Visibility::Visible);
+                        mortalsc::LogWarn("Composited preview frame dropped: UI dispatch queue rejected the request.");
                     }
                 }
-                catch (...) {}
-            });
+                catch (...)
+                {
+                    mortalsc::LogError("Composited preview frame dropped: UI dispatch failed with an exception.");
+                }
+            }
+        }
+        catch (...)
+        {
+            // Last resort: an exception must never escape a std::thread entry point
+            // (that would call std::terminate). Log and let the worker exit cleanly.
+            mortalsc::LogError("Preview worker loop terminated by an unexpected exception.");
         }
 
         session.Close();
@@ -8310,7 +8362,9 @@ namespace winrt::MortalSC::implementation
             std::lock_guard<std::mutex> lk(m_previewReqMutex);
             if (!m_previewWorkerThread.joinable() && !m_previewWorkerStop)
             {
-                m_previewWorkerThread = std::thread([this]() { PreviewWorkerLoop(); });
+                // Capture the UI-thread DispatcherQueue by value; the worker never
+                // calls Window::DispatcherQueue() on its own thread (B2).
+                m_previewWorkerThread = std::thread([this, uiDq = m_uiDispatcherQueue]() { PreviewWorkerLoop(uiDq); });
             }
             m_pendingPreviewReq = std::move(req);
             m_hasPendingPreviewReq = true;
