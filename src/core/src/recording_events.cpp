@@ -395,6 +395,7 @@ void InputEventCapture::CaptureLoop() {
     std::array<bool, 256> prevKeyDown{};
     bool hadMouseSample = false;
     int64_t lastMoveEmitMs = -10000;
+    int64_t lastTypingEmitMs = -10000;
 
     const int buttonVks[6] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2, 0};
     const char* buttonNames[6] = {"left", "right", "middle", "x1", "x2", ""};
@@ -453,7 +454,7 @@ void InputEventCapture::CaptureLoop() {
 
             const bool changed = !hadMouseSample || pt.x != lastPt.x || pt.y != lastPt.y ||
                                  visible != lastVisible || shape != lastCursor || modsStr != lastMods;
-            const bool enoughTime = (tMs - lastMoveEmitMs) >= 16;
+            const bool enoughTime = (tMs - lastMoveEmitMs) >= 4;
             if (!emitted && changed && enoughTime) {
                 MouseEventRecord ev{};
                 ev.tMs = tMs;
@@ -490,14 +491,36 @@ void InputEventCapture::CaptureLoop() {
                 if (down && !prevKeyDown[static_cast<size_t>(vk)]) {
                     const bool hasMod = HasAnyModifier(mods);
                     if (!hasMod) {
+                        // Optional privacy-safe typing cadence pulse (no character/VK/scancode stored).
+                        const bool isTypingKey =
+                            (vk >= 'A' && vk <= 'Z') ||
+                            (vk >= '0' && vk <= '9') ||
+                            vk == VK_SPACE || vk == VK_BACK ||
+                            (vk >= VK_OEM_1 && vk <= VK_OEM_7);
+                        if (isTypingKey && (tMs - lastTypingEmitMs) >= 220) {
+                            if (checkPasswordContext()) {
+                                ++keyEventsSuppressed_;
+                            } else {
+                                KeyEventRecord ev{};
+                                ev.tMs = tMs;
+                                ev.kind = "typing";
+                                keyOut << FormatKeyEventJsonLine(ev) << "\n";
+                                ++keyEventsWritten_;
+                                keyOut.flush();
+                                lastTypingEmitMs = tMs;
+                            }
+                        }
+                        prevKeyDown[static_cast<size_t>(vk)] = down;
                         continue;
                     }
                     const std::string token = VirtualKeyComboToken(static_cast<uint32_t>(vk));
                     if (token.empty()) {
+                        prevKeyDown[static_cast<size_t>(vk)] = down;
                         continue;
                     }
                     if (checkPasswordContext()) {
                         ++keyEventsSuppressed_;
+                        prevKeyDown[static_cast<size_t>(vk)] = down;
                         continue;
                     }
                     KeyEventRecord ev{};
@@ -514,7 +537,7 @@ void InputEventCapture::CaptureLoop() {
             (void)anyKeyDown;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
 
     if (mouseOut.is_open()) {

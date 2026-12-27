@@ -3,7 +3,9 @@
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
 #include "mortalsc/config.h"
+#include "mortalsc/cursor_motion.h"
 #include "mortalsc/device_enumerator.h"
+#include "mortalsc/frame_compositor.h"
 #include "mortalsc/mp4_verifier.h"
 #include "mortalsc/project.h"
 #include "mortalsc/recorder.h"
@@ -27,6 +29,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -57,11 +60,30 @@ void PrintUsage() {
         << "  mortalsc-cli --extract-frame <path.mp4> <out.png> [--at-sec <sec>]\n"
         << "  mortalsc-cli --clip-probe <input.mp4>\n"
         << "  mortalsc-cli --clip <input.mp4> <output.mp4> --start <sec> --end <sec>\n"
-        << "  mortalsc-cli --export-project <project.mortalsc> <output.mp4>\n"
+        << "  mortalsc-cli --export-project <project.mortalsc> <output.mp4> [compositor options]\n"
+        << "  mortalsc-cli --preview-frame <project.mortalsc> <out.png> [--at-sec <sec>] [compositor options]\n"
         << "  mortalsc-cli --project-info <project.mortalsc>\n"
         << "  mortalsc-cli --recover-list [--recovery-dir <dir>]\n"
         << "  mortalsc-cli --recover-session <sessionId> [--recovery-dir <dir>]\n"
         << "  mortalsc-cli --recover-all [--recovery-dir <dir>]\n\n"
+        << "v0.7 Post-Production Compositor Options (for --export-project / --preview-frame):\n"
+        << "  --cursor-render <0|1>           Enable/disable post-production vector cursor (default: 1)\n"
+        << "  --cursor-shape <mode>           auto|hidden|arrow|hand|ibeam|cross|grab|forbidden|touch\n"
+        << "  --cursor-scale <0.25-6.0>       Lossless vector cursor scale multiplier (default: 1.0)\n"
+        << "  --cursor-smooth <preset>        Zero-phase spring preset: raw|fast|moderate|smooth (default: moderate)\n"
+        << "  --cursor-idle-hide <0|1>        Auto-fade cursor after idle timeout (default: 1)\n"
+        << "  --cursor-idle-timeout <0.2-8.0> Idle fade-out timeout in seconds (default: 3.0)\n"
+        << "  --cursor-tilt <0|1>             Velocity-driven natural inertia tilt (default: 1)\n"
+        << "  --cursor-bounce <0|1>           Press-down compression & release bounce (default: 1)\n"
+        << "  --click-effect <style>          none|ripple|glow|double-ring|flash (default: ripple)\n"
+        << "  --click-color <#RRGGBB>         Click effect RGB hex color (default: #FF6B35)\n"
+        << "  --click-opacity <0.0-1.0>       Click effect opacity (default: 0.85)\n"
+        << "  --click-size <12-160>           Click effect spread radius in px (default: 36)\n"
+        << "  --key-hints <0|1>               Show/hide screen key-hint capsule overlay (default: 1)\n"
+        << "  --key-hint-size <12-40>         Key-hint capsule font size in px (default: 18)\n"
+        << "  --key-hint-opacity <0.1-1.0>    Key-hint capsule opacity (default: 0.88)\n"
+        << "  --key-hint-pos <pos>            bottom-center|bottom-left|bottom-right|top-center\n"
+        << "  --force-cursor-on-baked <0|1>   Override baked-cursor ghosting guard (default: 0)\n\n"
         << "Recording Options:\n"
         << "  --project                       Record a v0.6 .mortalsc multi-track project package\n"
         << "  --minimal-mode                  Record only a single MP4 (overrides --project)\n"
@@ -413,6 +435,8 @@ int wmain(int argc, wchar_t* argv[]) {
     std::string clipOutputPath;
     std::string exportProjectPath;
     std::string exportMp4Path;
+    std::string previewProjectPath;
+    std::string previewPngPath;
     std::string projectInfoPath;
     std::string recoveryDirOverride;
     std::string recoverSessionId;
@@ -422,6 +446,48 @@ int wmain(int argc, wchar_t* argv[]) {
     double clipEndSec = 0.0;
     bool hasClipStart = false;
     bool hasClipEnd = false;
+
+    struct CliCompositorOverrides {
+        bool anySet = false;
+        std::optional<bool> cursorEnabled;
+        std::optional<CursorShapeOverride> cursorShape;
+        std::optional<float> cursorScale;
+        std::optional<CursorSmoothPreset> smoothPreset;
+        std::optional<bool> idleHideEnabled;
+        std::optional<float> idleHideTimeoutSec;
+        std::optional<bool> motionTiltEnabled;
+        std::optional<bool> clickBounceEnabled;
+        std::optional<ClickEffectStyle> clickEffect;
+        std::optional<uint32_t> clickColorRgba;
+        std::optional<float> clickOpacity;
+        std::optional<float> clickRadiusPx;
+        std::optional<bool> keyHintsVisible;
+        std::optional<float> keyHintFontSize;
+        std::optional<float> keyHintOpacity;
+        std::optional<KeyHintPosition> keyHintPosition;
+        std::optional<bool> forceCursorOnBakedTrack;
+
+        CompositorSettings ApplyTo(CompositorSettings base) const {
+            if (cursorEnabled) base.cursorEnabled = *cursorEnabled;
+            if (cursorShape) base.cursorShape = *cursorShape;
+            if (cursorScale) base.cursorScale = *cursorScale;
+            if (smoothPreset) base.smoothPreset = *smoothPreset;
+            if (idleHideEnabled) base.idleHideEnabled = *idleHideEnabled;
+            if (idleHideTimeoutSec) base.idleHideTimeoutSec = *idleHideTimeoutSec;
+            if (motionTiltEnabled) base.motionTiltEnabled = *motionTiltEnabled;
+            if (clickBounceEnabled) base.clickBounceEnabled = *clickBounceEnabled;
+            if (clickEffect) base.clickEffect = *clickEffect;
+            if (clickColorRgba) base.clickColorRgba = *clickColorRgba;
+            if (clickOpacity) base.clickOpacity = *clickOpacity;
+            if (clickRadiusPx) base.clickRadiusPx = *clickRadiusPx;
+            if (keyHintsVisible) base.keyHintsVisible = *keyHintsVisible;
+            if (keyHintFontSize) base.keyHintFontSize = *keyHintFontSize;
+            if (keyHintOpacity) base.keyHintOpacity = *keyHintOpacity;
+            if (keyHintPosition) base.keyHintPosition = *keyHintPosition;
+            if (forceCursorOnBakedTrack) base.forceCursorOnBakedTrack = *forceCursorOnBakedTrack;
+            return SanitizeCompositorSettings(base);
+        }
+    } compOverrides;
 
     RecordingConfig cfg{};
     double durationSec = 10.0;
@@ -469,6 +535,144 @@ int wmain(int argc, wchar_t* argv[]) {
             if (!needVal(clipInputPath) || !needVal(clipOutputPath)) return 1;
         } else if (a == "--export-project") {
             if (!needVal(exportProjectPath) || !needVal(exportMp4Path)) return 1;
+        } else if (a == "--preview-frame") {
+            if (!needVal(previewProjectPath) || !needVal(previewPngPath)) return 1;
+        } else if (a == "--cursor-render") {
+            bool flag = true;
+            if (!needVal(val) || !ParseBoolFlag(val, flag)) {
+                std::cerr << "Invalid --cursor-render flag (expected 0|1)\n";
+                return 1;
+            }
+            compOverrides.cursorEnabled = flag;
+            compOverrides.anySet = true;
+        } else if (a == "--cursor-shape") {
+            CursorShapeOverride sh{};
+            if (!needVal(val) || !ParseCursorShapeOverride(val, sh)) {
+                std::cerr << "Invalid --cursor-shape: " << val << "\n";
+                return 1;
+            }
+            compOverrides.cursorShape = sh;
+            compOverrides.anySet = true;
+        } else if (a == "--cursor-scale") {
+            double sc = 0.0;
+            if (!needVal(val) || !ParseDoubleStrict(val, sc) || sc < 0.25 || sc > 6.0) {
+                std::cerr << "Invalid --cursor-scale (expected 0.25-6.0): " << val << "\n";
+                return 1;
+            }
+            compOverrides.cursorScale = static_cast<float>(sc);
+            compOverrides.anySet = true;
+        } else if (a == "--cursor-smooth") {
+            CursorSmoothPreset pr{};
+            if (!needVal(val) || !ParseCursorSmoothPreset(val, pr)) {
+                std::cerr << "Invalid --cursor-smooth (expected raw|fast|moderate|smooth): " << val << "\n";
+                return 1;
+            }
+            compOverrides.smoothPreset = pr;
+            compOverrides.anySet = true;
+        } else if (a == "--cursor-idle-hide") {
+            bool flag = true;
+            if (!needVal(val) || !ParseBoolFlag(val, flag)) {
+                std::cerr << "Invalid --cursor-idle-hide (expected 0|1)\n";
+                return 1;
+            }
+            compOverrides.idleHideEnabled = flag;
+            compOverrides.anySet = true;
+        } else if (a == "--cursor-idle-timeout") {
+            double sec = 0.0;
+            if (!needVal(val) || !ParseDoubleStrict(val, sec) || sec < 0.2 || sec > 8.0) {
+                std::cerr << "Invalid --cursor-idle-timeout (expected 0.2-8.0): " << val << "\n";
+                return 1;
+            }
+            compOverrides.idleHideTimeoutSec = static_cast<float>(sec);
+            compOverrides.anySet = true;
+        } else if (a == "--cursor-tilt") {
+            bool flag = true;
+            if (!needVal(val) || !ParseBoolFlag(val, flag)) {
+                std::cerr << "Invalid --cursor-tilt (expected 0|1)\n";
+                return 1;
+            }
+            compOverrides.motionTiltEnabled = flag;
+            compOverrides.anySet = true;
+        } else if (a == "--cursor-bounce") {
+            bool flag = true;
+            if (!needVal(val) || !ParseBoolFlag(val, flag)) {
+                std::cerr << "Invalid --cursor-bounce (expected 0|1)\n";
+                return 1;
+            }
+            compOverrides.clickBounceEnabled = flag;
+            compOverrides.anySet = true;
+        } else if (a == "--click-effect") {
+            ClickEffectStyle st{};
+            if (!needVal(val) || !ParseClickEffectStyle(val, st)) {
+                std::cerr << "Invalid --click-effect (expected none|ripple|glow|double-ring|flash): " << val << "\n";
+                return 1;
+            }
+            compOverrides.clickEffect = st;
+            compOverrides.anySet = true;
+        } else if (a == "--click-color") {
+            uint32_t rgba = 0;
+            if (!needVal(val) || !ParseRgbHex(val, rgba)) {
+                std::cerr << "Invalid --click-color (expected #RRGGBB): " << val << "\n";
+                return 1;
+            }
+            compOverrides.clickColorRgba = rgba;
+            compOverrides.anySet = true;
+        } else if (a == "--click-opacity") {
+            double op = 0.0;
+            if (!needVal(val) || !ParseDoubleStrict(val, op) || op < 0.0 || op > 1.0) {
+                std::cerr << "Invalid --click-opacity (expected 0.0-1.0): " << val << "\n";
+                return 1;
+            }
+            compOverrides.clickOpacity = static_cast<float>(op);
+            compOverrides.anySet = true;
+        } else if (a == "--click-size") {
+            double sz = 0.0;
+            if (!needVal(val) || !ParseDoubleStrict(val, sz) || sz < 12.0 || sz > 160.0) {
+                std::cerr << "Invalid --click-size (expected 12-160): " << val << "\n";
+                return 1;
+            }
+            compOverrides.clickRadiusPx = static_cast<float>(sz);
+            compOverrides.anySet = true;
+        } else if (a == "--key-hints") {
+            bool flag = true;
+            if (!needVal(val) || !ParseBoolFlag(val, flag)) {
+                std::cerr << "Invalid --key-hints (expected 0|1)\n";
+                return 1;
+            }
+            compOverrides.keyHintsVisible = flag;
+            compOverrides.anySet = true;
+        } else if (a == "--key-hint-size") {
+            double sz = 0.0;
+            if (!needVal(val) || !ParseDoubleStrict(val, sz) || sz < 12.0 || sz > 40.0) {
+                std::cerr << "Invalid --key-hint-size (expected 12-40): " << val << "\n";
+                return 1;
+            }
+            compOverrides.keyHintFontSize = static_cast<float>(sz);
+            compOverrides.anySet = true;
+        } else if (a == "--key-hint-opacity") {
+            double op = 0.0;
+            if (!needVal(val) || !ParseDoubleStrict(val, op) || op < 0.1 || op > 1.0) {
+                std::cerr << "Invalid --key-hint-opacity (expected 0.1-1.0): " << val << "\n";
+                return 1;
+            }
+            compOverrides.keyHintOpacity = static_cast<float>(op);
+            compOverrides.anySet = true;
+        } else if (a == "--key-hint-pos") {
+            KeyHintPosition pos{};
+            if (!needVal(val) || !ParseKeyHintPosition(val, pos)) {
+                std::cerr << "Invalid --key-hint-pos (expected bottom-center|bottom-left|bottom-right|top-center): " << val << "\n";
+                return 1;
+            }
+            compOverrides.keyHintPosition = pos;
+            compOverrides.anySet = true;
+        } else if (a == "--force-cursor-on-baked") {
+            bool flag = false;
+            if (!needVal(val) || !ParseBoolFlag(val, flag)) {
+                std::cerr << "Invalid --force-cursor-on-baked (expected 0|1)\n";
+                return 1;
+            }
+            compOverrides.forceCursorOnBakedTrack = flag;
+            compOverrides.anySet = true;
         } else if (a == "--project-info") {
             if (!needVal(projectInfoPath)) return 1;
         } else if (a == "--recover-list") {
@@ -738,16 +942,55 @@ int wmain(int argc, wchar_t* argv[]) {
         return RunClipExportCommand(clipInputPath, clipOutputPath, clipStartSec, clipEndSec, hasClipStart, hasClipEnd);
     }
     if (!exportProjectPath.empty()) {
-        ProjectExportResult exp = ExportProjectToMp4(exportProjectPath, exportMp4Path);
+        ProjectExportOptions expOpts{};
+        expOpts.cancelFlag = &g_stopRequested;
+        if (compOverrides.anySet) {
+            auto mRes = ReadProjectManifest(exportProjectPath);
+            CompositorSettings base = mRes.Ok() ? mRes.value.compositor : CompositorSettings{};
+            expOpts.useCompositorOverride = true;
+            expOpts.compositorOverride = compOverrides.ApplyTo(base);
+        }
+        ProjectExportResult exp = ExportProjectToMp4(exportProjectPath, exportMp4Path, &expOpts);
         if (!exp.success) {
             std::cerr << "Export project failed [" << ToString(exp.error.code) << "]: " << exp.error.message << "\n";
             return 1;
         }
         std::cout << "EXPORT_MP4 success=1 path=" << exp.outputPath
                   << " size=" << exp.fileSizeBytes
-                  << " copiedOnly=" << (exp.videoCopiedOnly ? 1 : 0) << "\n";
+                  << " copiedOnly=" << (exp.videoCopiedOnly ? 1 : 0)
+                  << " composited=" << (exp.compositorApplied ? 1 : 0) << "\n";
         for (const auto& w : exp.warnings) {
             std::cout << "EXPORT_WARNING " << w << "\n";
+        }
+        return 0;
+    }
+    if (!previewProjectPath.empty()) {
+        auto mRes = ReadProjectManifest(previewProjectPath);
+        if (!mRes.Ok()) {
+            std::cerr << "Preview frame failed [" << ToString(mRes.error.code) << "]: " << mRes.error.message << "\n";
+            return 1;
+        }
+        CompositorSettings eff = compOverrides.anySet
+            ? compOverrides.ApplyTo(mRes.value.compositor)
+            : mRes.value.compositor;
+        ProjectPreviewFrameResult pr = RenderProjectPreviewFrame(
+            previewProjectPath, extractAtSec, &eff, &g_stopRequested);
+        if (!pr.success) {
+            std::cerr << "Preview frame failed [" << ToString(pr.error.code) << "]: " << pr.error.message << "\n";
+            return 1;
+        }
+        ErrorInfo saveErr = SaveBgraBufferToPng(pr.bgraPixels.data(), pr.width, pr.height, previewPngPath);
+        if (!saveErr.Ok()) {
+            std::cerr << "Save preview PNG failed: " << saveErr.message << "\n";
+            return 1;
+        }
+        std::cout << "PREVIEW_FRAME success=1 path=" << previewPngPath
+                  << " width=" << pr.width
+                  << " height=" << pr.height
+                  << " atSec=" << std::fixed << std::setprecision(3) << pr.timestampSec
+                  << " hwGpu=" << (pr.usedHardwareGpu ? 1 : 0) << "\n";
+        for (const auto& w : pr.warnings) {
+            std::cout << "PREVIEW_WARNING " << w << "\n";
         }
         return 0;
     }
@@ -767,7 +1010,10 @@ int wmain(int argc, wchar_t* argv[]) {
                   << " tracks=" << m.tracks.size()
                   << " markers=" << m.markers.size()
                   << " recovered=" << (m.recovered ? 1 : 0)
-                  << " keyHints=" << ((m.keyHintsEnabled || m.recordKeysAndHints) ? 1 : 0) << "\n";
+                  << " keyHints=" << ((m.keyHintsEnabled || m.recordKeysAndHints) ? 1 : 0)
+                  << " cursorSmooth=" << ToString(m.compositor.smoothPreset)
+                  << " cursorScale=" << std::fixed << std::setprecision(2) << m.compositor.cursorScale
+                  << " clickEffect=" << ToString(m.compositor.clickEffect) << "\n";
         for (const auto& t : m.tracks) {
             std::cout << "PROJECT_TRACK id=" << t.id
                       << " type=" << ToString(t.type)

@@ -321,6 +321,7 @@ namespace winrt::MortalSC::implementation
         m_smokeLibraryMode = (cmdLine.find(L"--smoke-library") != std::wstring::npos);
         m_smokeOverlayMode = (cmdLine.find(L"--smoke-overlay") != std::wstring::npos);
         m_smokeV06Mode = (cmdLine.find(L"--smoke-v06") != std::wstring::npos);
+        m_smokeV07Mode = (cmdLine.find(L"--smoke-v07") != std::wstring::npos);
 
         // Load persistent config & ensure default folders exist (avoid mutating user files during smoke runs)
         auto cfgRes = mortalsc::LoadAppConfig();
@@ -338,7 +339,7 @@ namespace winrt::MortalSC::implementation
         }
 
         // Crash recovery for the anti-distraction desktop guard (skipped in automated smoke runs).
-        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode)
+        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode)
         {
             if (m_desktopGuard.RecoverIfNeeded())
             {
@@ -613,6 +614,10 @@ namespace winrt::MortalSC::implementation
         {
             StartSmokeV06Mode(cmdLine);
         }
+        else if (m_smokeV07Mode)
+        {
+            StartSmokeV07Mode(cmdLine);
+        }
         else
         {
             // Bring up the live camera preview float window when enabled in persisted config.
@@ -644,6 +649,7 @@ namespace winrt::MortalSC::implementation
         StopPreviewCameraCapture();
         m_cameraPreview.Hide();
         CancelLibraryScan();
+        CancelCompositedPreview();
         CancelAndJoinClipExport();
         CancelAndJoinProjectExport();
         if (m_stopRecordThread.joinable())
@@ -4226,7 +4232,12 @@ namespace winrt::MortalSC::implementation
         }
         m_completeIsProject = false;
         m_lastCompletedProjectPath.clear();
+        CancelCompositedPreview();
         CompleteProjectCard().Visibility(Visibility::Collapsed);
+        ProjectPreviewBar().Visibility(Visibility::Collapsed);
+        ProjectCompositorCard().Visibility(Visibility::Collapsed);
+        CompositedPreviewImage().Visibility(Visibility::Collapsed);
+        CompositedPreviewImage().Source(nullptr);
         PopulateCompleteViewFromFile(
             result.outputPath,
             CompleteSource::Recording,
@@ -4301,6 +4312,37 @@ namespace winrt::MortalSC::implementation
         }
         CompleteProjectInfoText().Text(info.str());
         CompleteMarkersText().Text(std::to_wstring(m.markers.size()) + L" 个标记");
+
+        // v0.7 Post-production shared GPU frame compositor controls & live preview
+        m_projectCompositor = m.hasCompositorSettings
+            ? mortalsc::SanitizeCompositorSettings(m.compositor)
+            : mortalsc::SanitizeCompositorSettings(m_config.compositorDefaults);
+        m_previewScrubTimeSec = std::clamp(m.durationSec * 0.25, 0.0, std::max(0.0, m.durationSec));
+        m_compositedPreviewActive = true;
+        ProjectPreviewBar().Visibility(Visibility::Visible);
+        ProjectCompositorCard().Visibility(Visibility::Visible);
+        const bool isBaked = (screen != nullptr && screen->cursorMode == "baked");
+        CompBakedCursorNoticeText().Visibility(isBaked ? Visibility::Visible : Visibility::Collapsed);
+        if (m.keyHintsEnabled || m.recordKeysAndHints)
+        {
+            CompKeyHintsStatusText().Text(L"已启用快捷键与输入节奏提示轨（仅显示组合键与「正在输入...」，绝不记录输入正文）。");
+        }
+        else
+        {
+            CompKeyHintsStatusText().Text(L"当前工程未开启按键提示轨；如需录制按键提示可在设置页按需启用（默认关闭，隐私安全）。");
+        }
+        m_suppressCompositorEvents = true;
+        ProjectPreviewScrubSlider().Maximum(std::max(0.1, m.durationSec));
+        ProjectPreviewScrubSlider().Value(m_previewScrubTimeSec);
+        PreviewCompositorModeToggle().IsOn(m_compositedPreviewActive);
+        m_suppressCompositorEvents = false;
+        SyncCompositorUiFromState();
+        UpdatePreviewModeVisibility();
+        m_previewSession = std::make_shared<mortalsc::ProjectPreviewSession>();
+        if (!m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeV06Mode)
+        {
+            RequestCompositedPreviewRender();
+        }
     }
 
     void MainWindow::PopulateCompleteViewFromFile(
@@ -4321,7 +4363,12 @@ namespace winrt::MortalSC::implementation
         m_completeSource = source;
         m_completeIsProject = false;
         m_lastCompletedProjectPath.clear();
+        CancelCompositedPreview();
         CompleteProjectCard().Visibility(Visibility::Collapsed);
+        ProjectPreviewBar().Visibility(Visibility::Collapsed);
+        ProjectCompositorCard().Visibility(Visibility::Collapsed);
+        CompositedPreviewImage().Visibility(Visibility::Collapsed);
+        CompositedPreviewImage().Source(nullptr);
         m_lastCompletedMp4Path = mp4Path;
         m_lastCompletedMarkersPath.clear();
         m_lastExportedMp4Path.clear();
@@ -4797,6 +4844,7 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::ReleasePreviewMedia()
     {
+        CancelCompositedPreview();
         try
         {
             if (auto player = PreviewPlayer().MediaPlayer())
@@ -4804,6 +4852,8 @@ namespace winrt::MortalSC::implementation
                 player.Pause();
             }
             PreviewPlayer().Source(nullptr);
+            CompositedPreviewImage().Source(nullptr);
+            CompositedPreviewImage().Visibility(Visibility::Collapsed);
         }
         catch (...) {}
     }
@@ -4871,11 +4921,14 @@ namespace winrt::MortalSC::implementation
         mortalsc::LogInfo("Starting project MP4 export -> " + outputPath);
 
         auto dq = DispatcherQueue();
-        m_projectExportThread = std::thread([this, dq, job, projectPath, outputPath]()
+        const mortalsc::CompositorSettings exportCompositor = mortalsc::SanitizeCompositorSettings(m_projectCompositor);
+        m_projectExportThread = std::thread([this, dq, job, projectPath, outputPath, exportCompositor]()
         {
             mortalsc::ProjectExportOptions opts{};
             opts.cancelFlag = &job->cancel;
             opts.tempFileTag = job->tempFileTag;
+            opts.useCompositorOverride = true;
+            opts.compositorOverride = exportCompositor;
             opts.progressCallback = [this, dq, job](double p)
             {
                 const int pct = std::clamp(
@@ -4979,11 +5032,23 @@ namespace winrt::MortalSC::implementation
                 }
                 else if (hasCamera && hasAudio)
                 {
-                    title = L"已一键直出标准 MP4（已混音音频 + 摄像头画中画）";
+                    title = res.compositorApplied
+                        ? L"已一键直出标准 MP4（混音音频 + 摄像头画中画 + 后期光标与特效合成）"
+                        : L"已一键直出标准 MP4（已混音音频 + 摄像头画中画）";
                 }
                 else if (hasCamera)
                 {
-                    title = L"已一键直出标准 MP4（摄像头画中画）";
+                    title = res.compositorApplied
+                        ? L"已一键直出标准 MP4（摄像头画中画 + 后期光标与特效合成）"
+                        : L"已一键直出标准 MP4（摄像头画中画）";
+                }
+                else if (res.compositorApplied && hasAudio)
+                {
+                    title = L"已一键直出标准 MP4（含混音音频 + 后期光标与特效合成）";
+                }
+                else if (res.compositorApplied)
+                {
+                    title = L"已一键直出标准 MP4（已应用后期高清矢量光标与特效合成）";
                 }
                 else
                 {
@@ -5568,6 +5633,7 @@ namespace winrt::MortalSC::implementation
 
         CleanupStagedLibraryDeleteOnShutdown();
         CancelLibraryScan();
+        CancelCompositedPreview();
         CancelAndJoinClipExport();
         CancelAndJoinProjectExport();
         ReleasePreviewMedia();
@@ -7820,5 +7886,635 @@ namespace winrt::MortalSC::implementation
             Close();
         });
         m_smokeExitTimer.Start();
+    }
+
+    // ==================== v0.7 Post-Production Compositor UI & Preview ====================
+
+    void MainWindow::ApplyCompositorSmoothButtonStyles()
+    {
+        auto activeStyle = LookupStyle(L"SegmentOptionActiveStyle");
+        auto normalStyle = LookupStyle(L"SegmentOptionStyle");
+        if (!activeStyle || !normalStyle) return;
+        const auto p = m_projectCompositor.smoothPreset;
+        CompSmoothRawBtn().Style(p == mortalsc::CursorSmoothPreset::Raw ? activeStyle : normalStyle);
+        CompSmoothFastBtn().Style(p == mortalsc::CursorSmoothPreset::Fast ? activeStyle : normalStyle);
+        CompSmoothModBtn().Style(p == mortalsc::CursorSmoothPreset::Moderate ? activeStyle : normalStyle);
+        CompSmoothSmoothBtn().Style(p == mortalsc::CursorSmoothPreset::Smooth ? activeStyle : normalStyle);
+    }
+
+    void MainWindow::ApplyCompositorClickColorButtonStyles()
+    {
+        auto activeStyle = LookupStyle(L"SegmentOptionActiveStyle");
+        auto normalStyle = LookupStyle(L"SegmentOptionStyle");
+        if (!activeStyle || !normalStyle) return;
+        const uint32_t c = m_projectCompositor.clickColorRgba & 0xFFFFFF00u;
+        CompClickColorOrangeBtn().Style(c == 0xFF6B3500u ? activeStyle : normalStyle);
+        CompClickColorBlueBtn().Style(c == 0x3B82F600u ? activeStyle : normalStyle);
+        CompClickColorGreenBtn().Style(c == 0x10B98100u ? activeStyle : normalStyle);
+        CompClickColorPurpleBtn().Style(c == 0x8B5CF600u ? activeStyle : normalStyle);
+        CompClickColorWhiteBtn().Style(c == 0xFFFFFF00u ? activeStyle : normalStyle);
+        CompClickColorHexText().Text(mortalsc::Utf8ToWide(mortalsc::FormatRgbHex(m_projectCompositor.clickColorRgba)));
+    }
+
+    void MainWindow::SyncCompositorUiFromState()
+    {
+        m_projectCompositor = mortalsc::SanitizeCompositorSettings(m_projectCompositor);
+        m_suppressCompositorEvents = true;
+
+        CompCursorEnabledToggle().IsOn(m_projectCompositor.cursorEnabled);
+        {
+            const int shapeIdx = static_cast<int>(m_projectCompositor.cursorShape);
+            if (shapeIdx >= 0 && shapeIdx < static_cast<int>(CompCursorShapeCombo().Items().Size()))
+            {
+                CompCursorShapeCombo().SelectedIndex(shapeIdx);
+            }
+        }
+        CompCursorScaleSlider().Value(m_projectCompositor.cursorScale);
+        {
+            wchar_t buf[32];
+            swprintf_s(buf, L"%.2f×", m_projectCompositor.cursorScale);
+            CompCursorScaleText().Text(buf);
+        }
+        CompIdleHideToggle().IsOn(m_projectCompositor.idleHideEnabled);
+        CompIdleTimeoutSlider().Value(m_projectCompositor.idleHideTimeoutSec);
+        CompIdleTimeoutSlider().IsEnabled(m_projectCompositor.idleHideEnabled);
+        {
+            wchar_t buf[32];
+            swprintf_s(buf, L"%.1fs", m_projectCompositor.idleHideTimeoutSec);
+            CompIdleTimeoutText().Text(buf);
+        }
+        CompMotionTiltToggle().IsOn(m_projectCompositor.motionTiltEnabled);
+        CompClickBounceToggle().IsOn(m_projectCompositor.clickBounceEnabled);
+
+        {
+            const int effIdx = static_cast<int>(m_projectCompositor.clickEffect);
+            if (effIdx >= 0 && effIdx < static_cast<int>(CompClickEffectCombo().Items().Size()))
+            {
+                CompClickEffectCombo().SelectedIndex(effIdx);
+            }
+        }
+        const int clickOpPct = static_cast<int>(std::lround(m_projectCompositor.clickOpacity * 100.0f));
+        CompClickOpacitySlider().Value(clickOpPct);
+        CompClickOpacityText().Text(std::to_wstring(clickOpPct) + L"%");
+
+        const int clickSz = static_cast<int>(std::lround(m_projectCompositor.clickRadiusPx));
+        CompClickSizeSlider().Value(clickSz);
+        CompClickSizeText().Text(std::to_wstring(clickSz) + L" px");
+
+        CompKeyHintsVisibleToggle().IsOn(m_projectCompositor.keyHintsVisible);
+        {
+            const int posIdx = static_cast<int>(m_projectCompositor.keyHintPosition);
+            if (posIdx >= 0 && posIdx < static_cast<int>(CompKeyHintPosCombo().Items().Size()))
+            {
+                CompKeyHintPosCombo().SelectedIndex(posIdx);
+            }
+        }
+        const int keySz = static_cast<int>(std::lround(m_projectCompositor.keyHintFontSize));
+        CompKeyHintSizeSlider().Value(keySz);
+        CompKeyHintSizeText().Text(std::to_wstring(keySz) + L" px");
+        const int keyOpPct = static_cast<int>(std::lround(m_projectCompositor.keyHintOpacity * 100.0f));
+        CompKeyHintOpacitySlider().Value(keyOpPct);
+        CompKeyHintOpacityText().Text(std::to_wstring(keyOpPct) + L"%");
+
+        ApplyCompositorSmoothButtonStyles();
+        ApplyCompositorClickColorButtonStyles();
+
+        m_suppressCompositorEvents = false;
+    }
+
+    void MainWindow::UpdatePreviewModeVisibility()
+    {
+        const bool showComposited = m_completeIsProject && m_compositedPreviewActive;
+        if (showComposited)
+        {
+            try
+            {
+                if (auto player = PreviewPlayer().MediaPlayer())
+                {
+                    player.Pause();
+                }
+            }
+            catch (...) {}
+            PreviewPlayer().Visibility(Visibility::Collapsed);
+            PreviewFallbackPanel().Visibility(Visibility::Collapsed);
+            CompositedPreviewImage().Visibility(Visibility::Visible);
+        }
+        else
+        {
+            CompositedPreviewImage().Visibility(Visibility::Collapsed);
+            if (!m_smokeRecordMode && !m_smokeLibraryMode)
+            {
+                PreviewPlayer().Visibility(Visibility::Visible);
+                PreviewFallbackPanel().Visibility(Visibility::Collapsed);
+            }
+        }
+        const double maxDur = std::max(0.0, ProjectPreviewScrubSlider().Maximum());
+        wchar_t tbuf[64];
+        swprintf_s(tbuf, L"%02d:%04.1f / %02d:%04.1f",
+            static_cast<int>(m_previewScrubTimeSec) / 60,
+            std::fmod(m_previewScrubTimeSec, 60.0),
+            static_cast<int>(maxDur) / 60,
+            std::fmod(maxDur, 60.0));
+        ProjectPreviewTimeText().Text(tbuf);
+    }
+
+    void MainWindow::PersistProjectCompositorSettings()
+    {
+        if (!m_completeIsProject || m_lastCompletedProjectPath.empty()) return;
+        auto mRes = mortalsc::ReadProjectManifest(m_lastCompletedProjectPath);
+        if (!mRes.Ok()) return;
+        mortalsc::ProjectManifest m = std::move(mRes.value);
+        m.compositor = mortalsc::SanitizeCompositorSettings(m_projectCompositor);
+        m.hasCompositorSettings = true;
+        mortalsc::SaveProjectManifest(m_lastCompletedProjectPath, m, true);
+    }
+
+    void MainWindow::OnProjectCompositorSettingChanged(bool persistToManifest)
+    {
+        m_projectCompositor = mortalsc::SanitizeCompositorSettings(m_projectCompositor);
+        m_config.compositorDefaults = m_projectCompositor;
+        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode)
+        {
+            PersistConfig();
+        }
+        if (persistToManifest)
+        {
+            PersistProjectCompositorSettings();
+        }
+        if (m_completeIsProject && m_compositedPreviewActive)
+        {
+            RequestCompositedPreviewRender();
+        }
+    }
+
+    void MainWindow::CancelCompositedPreview()
+    {
+        ++m_previewRenderGeneration;
+        if (m_activePreviewCancel)
+        {
+            m_activePreviewCancel->store(true);
+            m_activePreviewCancel.reset();
+        }
+        if (m_previewSession)
+        {
+            m_previewSession->Close();
+            m_previewSession.reset();
+        }
+    }
+
+    void MainWindow::RequestCompositedPreviewRender()
+    {
+        if (!m_completeIsProject || m_lastCompletedProjectPath.empty() || m_windowClosing.load()) return;
+
+        const uint64_t gen = ++m_previewRenderGeneration;
+        if (m_activePreviewCancel)
+        {
+            m_activePreviewCancel->store(true);
+        }
+        auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+        m_activePreviewCancel = cancelFlag;
+
+        if (!m_previewSession)
+        {
+            m_previewSession = std::make_shared<mortalsc::ProjectPreviewSession>();
+        }
+        auto session = m_previewSession;
+        const std::string projectPath = m_lastCompletedProjectPath;
+        const double targetSec = m_previewScrubTimeSec;
+        const mortalsc::CompositorSettings settings = m_projectCompositor;
+        auto uiTok = m_uiToken;
+        auto dq = DispatcherQueue();
+
+        std::thread([this, dq, uiTok, session, cancelFlag, gen, projectPath, targetSec, settings]()
+        {
+            if (cancelFlag->load()) return;
+            if (!session->IsOpen())
+            {
+                auto err = session->Open(projectPath, cancelFlag.get());
+                if (!err.Ok() || cancelFlag->load()) return;
+            }
+            auto frame = session->RenderFrame(targetSec, settings, cancelFlag.get());
+            if (!frame.success || frame.cancelled || cancelFlag->load() || frame.width < 2 || frame.height < 2)
+            {
+                return;
+            }
+            if (!uiTok || !uiTok->alive.load()) return;
+            dq.TryEnqueue([this, uiTok, gen, frame = std::move(frame)]() mutable
+            {
+                if (!uiTok->alive.load() || m_windowClosing.load() ||
+                    m_previewRenderGeneration.load() != gen || !m_completeIsProject)
+                {
+                    return;
+                }
+                try
+                {
+                    if (!m_previewBitmap || m_previewBitmapW != frame.width || m_previewBitmapH != frame.height)
+                    {
+                        m_previewBitmap = winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap(
+                            static_cast<int32_t>(frame.width),
+                            static_cast<int32_t>(frame.height));
+                        m_previewBitmapW = frame.width;
+                        m_previewBitmapH = frame.height;
+                    }
+                    auto pixelBuf = m_previewBitmap.PixelBuffer();
+                    auto byteAccess = pixelBuf.as<::Windows::Storage::Streams::IBufferByteAccess>();
+                    uint8_t* dst = nullptr;
+                    if (SUCCEEDED(byteAccess->Buffer(&dst)) && dst)
+                    {
+                        const size_t expected = static_cast<size_t>(frame.width) * frame.height * 4u;
+                        if (frame.bgraPixels.size() >= expected)
+                        {
+                            std::memcpy(dst, frame.bgraPixels.data(), expected);
+                        }
+                    }
+                    m_previewBitmap.Invalidate();
+                    CompositedPreviewImage().Source(m_previewBitmap);
+                    ProjectPreviewEngineBadge().Text(frame.usedHardwareGpu
+                        ? L"GPU 共享合成器 · 与导出一致"
+                        : L"共享合成器 (WARP) · 与导出一致");
+                    if (!frame.warnings.empty())
+                    {
+                        CompBakedCursorNoticeText().Text(mortalsc::Utf8ToWide(frame.warnings.front()));
+                        CompBakedCursorNoticeText().Visibility(Visibility::Visible);
+                    }
+                }
+                catch (...) {}
+            });
+        }).detach();
+    }
+
+    void MainWindow::PreviewCompositorModeToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressCompositorEvents) return;
+        m_compositedPreviewActive = PreviewCompositorModeToggle().IsOn();
+        UpdatePreviewModeVisibility();
+        if (m_compositedPreviewActive)
+        {
+            RequestCompositedPreviewRender();
+        }
+    }
+
+    void MainWindow::ProjectPreviewScrubSlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& e)
+    {
+        if (m_suppressCompositorEvents) return;
+        m_previewScrubTimeSec = std::max(0.0, e.NewValue());
+        UpdatePreviewModeVisibility();
+        if (m_compositedPreviewActive)
+        {
+            RequestCompositedPreviewRender();
+        }
+        else
+        {
+            SeekPreviewToSeconds(m_previewScrubTimeSec);
+        }
+    }
+
+    void MainWindow::ResetCompositorButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_projectCompositor = mortalsc::SanitizeCompositorSettings(mortalsc::CompositorSettings{});
+        SyncCompositorUiFromState();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompCursorEnabledToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressCompositorEvents) return;
+        m_projectCompositor.cursorEnabled = CompCursorEnabledToggle().IsOn();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompCursorShapeCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    {
+        if (m_suppressCompositorEvents) return;
+        const int idx = CompCursorShapeCombo().SelectedIndex();
+        if (idx >= 0 && idx <= static_cast<int>(mortalsc::CursorShapeOverride::TouchDot))
+        {
+            m_projectCompositor.cursorShape = static_cast<mortalsc::CursorShapeOverride>(idx);
+            OnProjectCompositorSettingChanged(true);
+        }
+    }
+
+    void MainWindow::CompSmoothRawBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_projectCompositor.smoothPreset = mortalsc::CursorSmoothPreset::Raw;
+        ApplyCompositorSmoothButtonStyles();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompSmoothFastBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_projectCompositor.smoothPreset = mortalsc::CursorSmoothPreset::Fast;
+        ApplyCompositorSmoothButtonStyles();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompSmoothModBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_projectCompositor.smoothPreset = mortalsc::CursorSmoothPreset::Moderate;
+        ApplyCompositorSmoothButtonStyles();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompSmoothSmoothBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_projectCompositor.smoothPreset = mortalsc::CursorSmoothPreset::Smooth;
+        ApplyCompositorSmoothButtonStyles();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompCursorScaleSlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& e)
+    {
+        if (m_suppressCompositorEvents) return;
+        m_projectCompositor.cursorScale = std::clamp(static_cast<float>(e.NewValue()), 0.25f, 6.0f);
+        wchar_t buf[32];
+        swprintf_s(buf, L"%.2f×", m_projectCompositor.cursorScale);
+        CompCursorScaleText().Text(buf);
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompIdleTimeoutSlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& e)
+    {
+        if (m_suppressCompositorEvents) return;
+        m_projectCompositor.idleHideTimeoutSec = std::clamp(static_cast<float>(e.NewValue()), 0.2f, 8.0f);
+        wchar_t buf[32];
+        swprintf_s(buf, L"%.1fs", m_projectCompositor.idleHideTimeoutSec);
+        CompIdleTimeoutText().Text(buf);
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompIdleHideToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressCompositorEvents) return;
+        m_projectCompositor.idleHideEnabled = CompIdleHideToggle().IsOn();
+        CompIdleTimeoutSlider().IsEnabled(m_projectCompositor.idleHideEnabled);
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompMotionTiltToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressCompositorEvents) return;
+        m_projectCompositor.motionTiltEnabled = CompMotionTiltToggle().IsOn();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompClickBounceToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressCompositorEvents) return;
+        m_projectCompositor.clickBounceEnabled = CompClickBounceToggle().IsOn();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompClickEffectCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    {
+        if (m_suppressCompositorEvents) return;
+        const int idx = CompClickEffectCombo().SelectedIndex();
+        if (idx >= 0 && idx <= static_cast<int>(mortalsc::ClickEffectStyle::FocusFlash))
+        {
+            m_projectCompositor.clickEffect = static_cast<mortalsc::ClickEffectStyle>(idx);
+            OnProjectCompositorSettingChanged(true);
+        }
+    }
+
+    void MainWindow::CompClickColorOrangeBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_projectCompositor.clickColorRgba = 0xFF6B35FFu;
+        ApplyCompositorClickColorButtonStyles();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompClickColorBlueBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_projectCompositor.clickColorRgba = 0x3B82F6FFu;
+        ApplyCompositorClickColorButtonStyles();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompClickColorGreenBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_projectCompositor.clickColorRgba = 0x10B981FFu;
+        ApplyCompositorClickColorButtonStyles();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompClickColorPurpleBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_projectCompositor.clickColorRgba = 0x8B5CF6FFu;
+        ApplyCompositorClickColorButtonStyles();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompClickColorWhiteBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_projectCompositor.clickColorRgba = 0xFFFFFFFFu;
+        ApplyCompositorClickColorButtonStyles();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompClickOpacitySlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& e)
+    {
+        if (m_suppressCompositorEvents) return;
+        const int pct = std::clamp(static_cast<int>(std::lround(e.NewValue())), 0, 100);
+        m_projectCompositor.clickOpacity = static_cast<float>(pct) / 100.0f;
+        CompClickOpacityText().Text(std::to_wstring(pct) + L"%");
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompClickSizeSlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& e)
+    {
+        if (m_suppressCompositorEvents) return;
+        const int px = std::clamp(static_cast<int>(std::lround(e.NewValue())), 12, 160);
+        m_projectCompositor.clickRadiusPx = static_cast<float>(px);
+        CompClickSizeText().Text(std::to_wstring(px) + L" px");
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompKeyHintsVisibleToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressCompositorEvents) return;
+        m_projectCompositor.keyHintsVisible = CompKeyHintsVisibleToggle().IsOn();
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompKeyHintPosCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    {
+        if (m_suppressCompositorEvents) return;
+        const int idx = CompKeyHintPosCombo().SelectedIndex();
+        if (idx >= 0 && idx <= static_cast<int>(mortalsc::KeyHintPosition::TopCenter))
+        {
+            m_projectCompositor.keyHintPosition = static_cast<mortalsc::KeyHintPosition>(idx);
+            OnProjectCompositorSettingChanged(true);
+        }
+    }
+
+    void MainWindow::CompKeyHintSizeSlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& e)
+    {
+        if (m_suppressCompositorEvents) return;
+        const int px = std::clamp(static_cast<int>(std::lround(e.NewValue())), 12, 40);
+        m_projectCompositor.keyHintFontSize = static_cast<float>(px);
+        CompKeyHintSizeText().Text(std::to_wstring(px) + L" px");
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::CompKeyHintOpacitySlider_ValueChanged(IInspectable const&, Primitives::RangeBaseValueChangedEventArgs const& e)
+    {
+        if (m_suppressCompositorEvents) return;
+        const int pct = std::clamp(static_cast<int>(std::lround(e.NewValue())), 10, 100);
+        m_projectCompositor.keyHintOpacity = static_cast<float>(pct) / 100.0f;
+        CompKeyHintOpacityText().Text(std::to_wstring(pct) + L"%");
+        OnProjectCompositorSettingChanged(true);
+    }
+
+    void MainWindow::StartSmokeV07Mode(const std::wstring&)
+    {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        const auto logPath = std::filesystem::path(exePath).parent_path() / L"mortalsc_smoke_v07.log";
+        {
+            std::ofstream log(logPath, std::ios::trunc);
+            log << "SMOKE_V07_START\n";
+        }
+        auto logLine = [logPath](const std::string& line)
+        {
+            std::ofstream log(logPath, std::ios::app);
+            log << line << "\n";
+            log.flush();
+        };
+
+        // Run a quick short region project recording, inject synthetic click + shortcut
+        // events, open in CompleteView, toggle v0.7 UI controls, render GPU preview frame,
+        // persist manifest, and export MP4 verifying compositorApplied=true.
+        m_smokeTimer = DispatcherQueue().CreateTimer();
+        m_smokeTimer.Interval(std::chrono::milliseconds(400));
+        m_smokeTimer.IsRepeating(false);
+        m_smokeTimer.Tick([this, logLine](auto&&, auto&&)
+        {
+            auto finish = [this, logLine](bool ok, const std::string& reason)
+            {
+                if (!ok)
+                {
+                    logLine("SMOKE_V07_FAILED reason=" + reason);
+                    App::SetExitCode(1);
+                }
+                else
+                {
+                    logLine("SMOKE_V07_DONE");
+                    App::SetExitCode(0);
+                }
+                m_allowTrueClose = true;
+                Close();
+            };
+
+            const std::filesystem::path workDir =
+                mortalsc::PathFromUtf8(mortalsc::GetConfigDirUtf8()) / L"smoke_v07_work";
+            std::error_code ec;
+            std::filesystem::remove_all(workDir, ec);
+            std::filesystem::create_directories(workDir, ec);
+            const std::string projPath = mortalsc::PathToUtf8(workDir / L"demo_v07.mortalsc");
+
+            mortalsc::RecordingConfig recCfg{};
+            recCfg.mode = mortalsc::CaptureMode::Region;
+            recCfg.region = mortalsc::RegionRect{ 100, 100, 640, 360 };
+            recCfg.fps = 30;
+            recCfg.resolutionPreset = mortalsc::ResolutionPreset::Original;
+            recCfg.codec = mortalsc::VideoCodec::H264;
+            recCfg.quality = mortalsc::QualityPreset::Medium;
+            recCfg.enableSystemAudio = false;
+            recCfg.enableMicrophone = false;
+            recCfg.projectMode = true;
+            recCfg.minimalMode = false;
+            recCfg.recordMouseEvents = true;
+            recCfg.recordKeysAndHints = false;
+            recCfg.outputPath = projPath;
+
+            mortalsc::ScreenRecorder rec;
+            auto startErr = rec.Start(recCfg);
+            if (!startErr.Ok())
+            {
+                finish(false, "recorder_start_failed:" + startErr.message);
+                return;
+            }
+            Sleep(1200);
+            auto recRes = rec.Stop();
+            if (!recRes.success)
+            {
+                finish(false, "recorder_stop_failed:" + recRes.error.message);
+                return;
+            }
+
+            // Write deterministic synthetic mouse click + shortcut events inside the recorded project.
+            {
+                std::ofstream mf(mortalsc::PathFromUtf8(projPath) / L"events" / L"mouse.jsonl", std::ios::binary | std::ios::trunc);
+                mf << "{\"t\":0,\"type\":\"move\",\"x\":200,\"y\":200,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+                mf << "{\"t\":300,\"type\":\"move\",\"x\":420,\"y\":280,\"button\":\"\",\"mods\":\"\",\"cursor\":12,\"visible\":true}\n";
+                mf << "{\"t\":400,\"type\":\"down\",\"x\":420,\"y\":280,\"button\":\"left\",\"mods\":\"\",\"cursor\":12,\"visible\":true}\n";
+                mf << "{\"t\":480,\"type\":\"up\",\"x\":420,\"y\":280,\"button\":\"left\",\"mods\":\"\",\"cursor\":12,\"visible\":true}\n";
+                mf << "{\"t\":900,\"type\":\"move\",\"x\":500,\"y\":310,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+            }
+            {
+                std::ofstream kf(mortalsc::PathFromUtf8(projPath) / L"events" / L"keys.jsonl", std::ios::binary | std::ios::trunc);
+                kf << "{\"t\":350,\"kind\":\"combo\",\"mods\":\"Ctrl+Shift\",\"combo\":\"Ctrl+Shift+S\"}\n";
+            }
+            {
+                auto mRes = mortalsc::ReadProjectManifest(projPath);
+                if (mRes.Ok())
+                {
+                    auto m = mRes.value;
+                    m.keyHintsEnabled = true;
+                    m.recordKeysAndHints = true;
+                    mortalsc::ProjectTrack kt{};
+                    kt.id = "key_events";
+                    kt.type = mortalsc::ProjectTrackType::KeyEvents;
+                    kt.path = "events/keys.jsonl";
+                    kt.codec = "jsonl";
+                    kt.enabled = true;
+                    mortalsc::UpsertProjectTrack(m, kt);
+                    mortalsc::SaveProjectManifest(projPath, m, true);
+                }
+            }
+
+            PopulateCompleteProjectView(projPath, CompleteSource::Recording, false);
+            SwitchView(ActiveView::Complete);
+            const bool uiVisible =
+                ProjectCompositorCard().Visibility() == Visibility::Visible &&
+                ProjectPreviewBar().Visibility() == Visibility::Visible;
+
+            // Exercise v0.7 UI controls -> manifest persistence.
+            CompSmoothSmoothBtn_Click(nullptr, nullptr);
+            CompClickColorBlueBtn_Click(nullptr, nullptr);
+            m_projectCompositor.cursorScale = 2.5f;
+            m_projectCompositor.clickEffect = mortalsc::ClickEffectStyle::DoubleRing;
+            SyncCompositorUiFromState();
+            OnProjectCompositorSettingChanged(true);
+
+            auto reloaded = mortalsc::ReadProjectManifest(projPath);
+            const bool persistedOk = reloaded.Ok() &&
+                reloaded.value.compositor.smoothPreset == mortalsc::CursorSmoothPreset::Smooth &&
+                std::abs(reloaded.value.compositor.cursorScale - 2.5f) < 0.05f &&
+                reloaded.value.compositor.clickEffect == mortalsc::ClickEffectStyle::DoubleRing &&
+                (reloaded.value.compositor.clickColorRgba & 0xFFFFFF00u) == 0x3B82F600u;
+
+            // Render a shared GPU preview frame directly & export MP4 with same settings.
+            auto prevRes = mortalsc::RenderProjectPreviewFrame(projPath, 0.42, &m_projectCompositor);
+            const std::string expPath = mortalsc::PathToUtf8(workDir / L"demo_v07_export.mp4");
+            mortalsc::ProjectExportOptions expOpts{};
+            expOpts.useCompositorOverride = true;
+            expOpts.compositorOverride = m_projectCompositor;
+            auto expRes = mortalsc::ExportProjectToMp4(projPath, expPath, &expOpts);
+            auto verRes = expRes.success ? mortalsc::VerifyMp4File(expPath) : mortalsc::MediaVerificationResult{};
+
+            logLine(std::string("SMOKE_V07_UI visible=") + (uiVisible ? "true" : "false") +
+                    " persisted=" + (persistedOk ? "true" : "false") +
+                    " preview_ok=" + (prevRes.success ? "true" : "false") +
+                    " preview_hw=" + (prevRes.usedHardwareGpu ? "true" : "false") +
+                    " export_ok=" + (expRes.success ? "true" : "false") +
+                    " composited=" + (expRes.compositorApplied ? "true" : "false") +
+                    " verify_valid=" + (verRes.valid ? "true" : "false"));
+
+            const bool allOk = uiVisible && persistedOk && prevRes.success &&
+                expRes.success && expRes.compositorApplied && verRes.valid;
+            std::filesystem::remove_all(workDir, ec);
+            finish(allOk, allOk ? "" : "v07_smoke_check_failed");
+        });
+        m_smokeTimer.Start();
     }
 }

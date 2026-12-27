@@ -20,6 +20,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dwmapi.h>
 #include <codecapi.h>
 #include <d2d1_1.h>
 #include <d3d11.h>
@@ -1894,7 +1895,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         m.keyHintsEnabled = config.recordKeysAndHints;
         m.recordKeysAndHints = config.recordKeysAndHints;
         m.mouseTrackEnabled = config.recordMouseEvents;
-        m.sourceClientVersion = "0.6.0";
+        m.sourceClientVersion = "0.7.0";
 
         ProjectTrack screen{};
         screen.id = "screen";
@@ -1905,6 +1906,26 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         screen.height = impl_->outH;
         screen.fps = static_cast<double>(config.fps);
         screen.cursorMode = "none";
+        if (config.mode == CaptureMode::Screen) {
+            screen.captureOriginX = targetDisplay.left;
+            screen.captureOriginY = targetDisplay.top;
+            screen.captureWidth = static_cast<uint32_t>(std::max(0, targetDisplay.width));
+            screen.captureHeight = static_cast<uint32_t>(std::max(0, targetDisplay.height));
+        } else if (config.mode == CaptureMode::Region) {
+            screen.captureOriginX = targetDisplay.left + impl_->localCropRect.x;
+            screen.captureOriginY = targetDisplay.top + impl_->localCropRect.y;
+            screen.captureWidth = static_cast<uint32_t>(std::max(0, impl_->localCropRect.width));
+            screen.captureHeight = static_cast<uint32_t>(std::max(0, impl_->localCropRect.height));
+        } else if (config.mode == CaptureMode::Window && targetWindow) {
+            RECT rc{};
+            if (FAILED(DwmGetWindowAttribute(targetWindow, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
+                GetWindowRect(targetWindow, &rc);
+            }
+            screen.captureOriginX = rc.left;
+            screen.captureOriginY = rc.top;
+            screen.captureWidth = static_cast<uint32_t>(std::max<LONG>(0, rc.right - rc.left));
+            screen.captureHeight = static_cast<uint32_t>(std::max<LONG>(0, rc.bottom - rc.top));
+        }
         screen.enabled = true;
         m.tracks.push_back(screen);
 

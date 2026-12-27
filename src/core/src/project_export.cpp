@@ -2,6 +2,8 @@
 
 #include "mortalsc/app_paths.h"
 #include "mortalsc/config.h"
+#include "mortalsc/cursor_motion.h"
+#include "mortalsc/frame_compositor.h"
 #include "mortalsc/mp4_duration.h"
 #include "mortalsc/project_export_hooks.h"
 #include "mortalsc/timeline.h"
@@ -1110,6 +1112,68 @@ ProjectExportResult ExportProjectToMp4(
         }
     }
 
+    // v0.7 post-production compositor setup (mouse cursor + zero-phase spring +
+    // click effects + privacy-safe key-hint capsules).
+    CompositorSettings compositorSettings = SanitizeCompositorSettings(
+        (opts && opts->useCompositorOverride) ? opts->compositorOverride : manifest.compositor);
+    const bool screenHasBakedCursor = (screenTrack && screenTrack->cursorMode == "baked");
+
+    std::vector<MouseEventRecord> mouseEvents;
+    const ProjectTrack* mouseTrack = FindProjectTrack(manifest, ProjectTrackType::MouseEvents);
+    const bool mouseTrackAllowed = (!mouseTrack || mouseTrack->enabled);
+    const std::filesystem::path mousePath = projectDir / PathFromUtf8(
+        (mouseTrack && !mouseTrack->path.empty()) ? mouseTrack->path : std::string("events/mouse.jsonl"));
+    if (mouseTrackAllowed &&
+        std::filesystem::exists(mousePath, ec) && std::filesystem::is_regular_file(mousePath, ec)) {
+        auto mEvRes = LoadMouseEventsJsonl(PathToUtf8(mousePath), opts ? opts->cancelFlag : nullptr);
+        if (mEvRes.Ok()) {
+            mouseEvents = std::move(mEvRes.value);
+        } else if (mEvRes.error.code == ErrorCode::Cancelled) {
+            res.cancelled = true;
+            res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+            return res;
+        }
+    }
+
+    std::vector<KeyEventRecord> keyEvents;
+    KeyHintTrack keyHintTrack;
+    const ProjectTrack* keyTrack = FindProjectTrack(manifest, ProjectTrackType::KeyEvents);
+    const bool keyTrackAllowed = (!keyTrack || keyTrack->enabled);
+    const std::filesystem::path keyPath = projectDir / PathFromUtf8(
+        (keyTrack && !keyTrack->path.empty()) ? keyTrack->path : std::string("events/keys.jsonl"));
+    if (keyTrackAllowed &&
+        std::filesystem::exists(keyPath, ec) && std::filesystem::is_regular_file(keyPath, ec)) {
+        auto kEvRes = LoadKeyEventsJsonl(PathToUtf8(keyPath), opts ? opts->cancelFlag : nullptr);
+        if (kEvRes.Ok()) {
+            keyEvents = std::move(kEvRes.value);
+            keyHintTrack.Build(keyEvents);
+        } else if (kEvRes.error.code == ErrorCode::Cancelled) {
+            res.cancelled = true;
+            res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+            return res;
+        }
+    }
+
+    if (screenHasBakedCursor && !compositorSettings.forceCursorOnBakedTrack &&
+        compositorSettings.cursorEnabled && !mouseEvents.empty()) {
+        res.warnings.push_back("源屏幕轨已包含原始硬件光标（cursorMode=baked），已默认跳过后期矢量光标绘制以避免重影。");
+        compositorSettings.cursorEnabled = false;
+    }
+
+    const bool cursorOverlayWanted =
+        !mouseEvents.empty() &&
+        compositorSettings.cursorEnabled &&
+        compositorSettings.cursorShape != CursorShapeOverride::Hidden;
+    const bool clickOverlayWanted =
+        !mouseEvents.empty() &&
+        compositorSettings.clickEffect != ClickEffectStyle::None &&
+        compositorSettings.clickOpacity > 1e-3f;
+    const bool keyHintOverlayWanted =
+        !keyHintTrack.IsEmpty() &&
+        compositorSettings.keyHintsVisible &&
+        compositorSettings.keyHintOpacity > 1e-3f;
+    const bool needsCompositing = cursorOverlayWanted || clickOverlayWanted || keyHintOverlayWanted;
+
     std::string sanitizedTempTag;
     if (opts && !opts->tempFileTag.empty()) {
         sanitizedTempTag.reserve(opts->tempFileTag.size());
@@ -1250,9 +1314,9 @@ ProjectExportResult ExportProjectToMp4(
         return res;
     };
 
-    // Fast path: no audio/camera tracks -> copy the fragmented screen track directly as a
-    // playable standard MP4 (fMP4 with moov before fragments).
-    if (audioEntries.empty() && !cameraFileExists) {
+    // Fast path: no audio/camera tracks and no active v0.7 compositor overlays ->
+    // copy the fragmented screen track directly as a playable standard MP4.
+    if (audioEntries.empty() && !cameraFileExists && !needsCompositing) {
         const bool cameraEnabledMissing = (cameraTrack != nullptr && cameraTrack->enabled);
         return doFastCopy(false, false, cameraEnabledMissing, cameraTrackDisabled);
     }
@@ -1364,7 +1428,51 @@ ProjectExportResult ExportProjectToMp4(
             res.warnings.push_back("摄像头轨无法解码，导出为无摄像头画面：" + camOpenErr);
         }
     }
-    if (!hasAudio && !hasCamera) {
+    if (!hasAudio && !hasCamera && !needsCompositing) {
+        reader.Reset();
+        return doFastCopy(
+            !audioEntries.empty(),
+            cameraUnusable,
+            cameraTrack && cameraTrack->enabled && !cameraFileExists,
+            cameraTrackDisabled && !cameraFileExists);
+    }
+
+    // Prepare v0.7 zero-phase spring trajectory & shared GPU frame compositor.
+    ZeroPhaseSpringTrack cursorTrack;
+    SharedFrameCompositor frameCompositor;
+    bool compositorActive = false;
+    if (needsCompositing) {
+        if (cursorOverlayWanted || clickOverlayWanted) {
+            CursorCoordinateMapper mapper{};
+            mapper.captureOriginX = screenTrack ? screenTrack->captureOriginX : 0;
+            mapper.captureOriginY = screenTrack ? screenTrack->captureOriginY : 0;
+            mapper.captureWidth = screenTrack ? screenTrack->captureWidth : 0;
+            mapper.captureHeight = screenTrack ? screenTrack->captureHeight : 0;
+            mapper.outputWidth = vspec.width;
+            mapper.outputHeight = vspec.height;
+            ErrorInfo buildErr = cursorTrack.Build(
+                mouseEvents,
+                mapper,
+                compositorSettings.smoothPreset,
+                manifest.durationSec,
+                opts ? opts->cancelFlag : nullptr);
+            if (!buildErr.Ok()) {
+                reader.Reset();
+                res.cancelled = (buildErr.code == ErrorCode::Cancelled);
+                res.error = res.cancelled
+                    ? ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。")
+                    : buildErr;
+                return res;
+            }
+        }
+        ErrorInfo initErr = frameCompositor.Initialize(vspec.width, vspec.height);
+        if (!initErr.Ok()) {
+            res.warnings.push_back("GPU 共享帧合成器初始化失败，已降级为跳过光标与特效合成：" + initErr.message);
+        } else {
+            compositorActive = true;
+        }
+    }
+    if (!hasAudio && !hasCamera && !compositorActive) {
         reader.Reset();
         return doFastCopy(
             !audioEntries.empty(),
@@ -1565,6 +1673,37 @@ ProjectExportResult ExportProjectToMp4(
                 }
             }
         }
+        if (compositorActive) {
+            const double frameTimeSec = static_cast<double>(outTs) / 1e7;
+            CompositorFrameState frameState{};
+            if (!cursorTrack.IsEmpty()) {
+                frameState.cursor = cursorTrack.Evaluate(frameTimeSec, compositorSettings);
+            }
+            if (!keyHintTrack.IsEmpty()) {
+                frameState.keyHints = keyHintTrack.Evaluate(frameTimeSec, compositorSettings);
+            }
+            const bool hasOverlayToDraw =
+                frameState.cursor.visible ||
+                !frameState.cursor.activeClicks.empty() ||
+                !frameState.keyHints.empty();
+            if (hasOverlayToDraw) {
+                ComPtr<IMFMediaBuffer> cleanBuf;
+                if (SUCCEEDED(cleanSample->GetBufferByIndex(0, &cleanBuf)) && cleanBuf) {
+                    BYTE* dstData = nullptr;
+                    DWORD dstLen = 0;
+                    if (SUCCEEDED(cleanBuf->Lock(&dstData, nullptr, &dstLen)) && dstData) {
+                        ErrorInfo compErr = frameCompositor.CompositeNv12FrameInPlace(
+                            dstData, static_cast<size_t>(dstLen),
+                            vspec.width, vspec.height,
+                            frameState, compositorSettings);
+                        cleanBuf->Unlock();
+                        if (!compErr.Ok()) {
+                            return failExport(compErr);
+                        }
+                    }
+                }
+            }
+        }
         if (isCancelled()) return cancelExport();
         hr = sink.writer->WriteSample(sink.videoStreamIdx, cleanSample.Get());
         if (FAILED(hr)) {
@@ -1652,6 +1791,7 @@ ProjectExportResult ExportProjectToMp4(
     res.outputPath = PathToUtf8(outputPath);
     res.fileSizeBytes = std::filesystem::file_size(outputPath, ec);
     res.videoCopiedOnly = false;
+    res.compositorApplied = compositorActive;
     reportProgress(1.0);
     return res;
 }

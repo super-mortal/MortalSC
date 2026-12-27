@@ -2,7 +2,9 @@
 
 MortalSC 是一款面向 Windows 11 的原生高性能录屏工具，采用 C++20、WinUI 3（Windows App SDK 1.8）与 Win32/Direct2D 自绘浮层构建，提供低开销、高帧率的屏幕、窗口、区域与仅摄像头录制体验，并支持全局快捷键、区域精调、摄像头实时预览、单应用独立音频、录制备忘提词与防干扰桌面。
 
-v0.6.0 新增 fMP4 流式落盘与异步恢复日志（崩溃/断电后自动发现未完成会话并一键恢复，含未封口 WAV 头修补与容器时长统一）、`.mortalsc` 多轨录制工程包（纯屏幕视频轨、独立摄像头视频轨、系统音频/麦克风音轨、鼠标轨迹与可选快捷键事件轨、工程内标记与清单）以及默认桌面工程保存与一键直出标准 MP4（应用轨道起始偏移/时间缩放，含摄像头轨时按清单布局合成画中画）；原有 CLI 单 MP4 行为保持兼容。
+v0.7.0 新增 **GPU 共享帧合成器（Direct3D 11 / Direct2D 1.1 / DirectWrite）首版**、**后期高清矢量光标**（自动还原录制时刻系统光标或手动指定/隐藏、0.25×~6× 无损缩放、静止超时自动淡出 0.2~8 s、移动速度驱动惯性微倾角与按下回弹缩放）、**二阶零相位正反向弹簧轨迹滤波**（原始 / 快速 / 适中 / 平滑四档，点击时刻精准锚定目标像素零滞后，支持 40 分钟 240 Hz 有界缓存与后台取消）、**4 种点击视觉特效**（涟漪扩散、柔和光晕、弹性双环、聚焦微闪，可自定义颜色/不透明度/扩散尺寸）以及**屏幕按键提示胶囊层**（仅当录制时开启默认关闭的按键提示轨时生效，支持快捷键与「正在输入...」胶囊，绝不记录或显示键入正文）；预览画面与导出 MP4 共用同一套 GPU 帧合成管线实现像素级一致。
+
+v0.6.0 引入 fMP4 流式落盘与异步恢复日志、`.mortalsc` 多轨录制工程包以及默认桌面工程保存与一键直出标准 MP4；原有 CLI 单 MP4 与无事件工程导出行为保持兼容。
 
 ## 核心功能
 - **核心录制引擎 `mortal_core`**（独立 C++20 静态库，供 CLI 与桌面客户端共用）：
@@ -17,7 +19,12 @@ v0.6.0 新增 fMP4 流式落盘与异步恢复日志（崩溃/断电后自动发
   - 五态录制状态机、暂停/继续连续时间轴、时间轴标记旁路元数据、使用 Media Foundation 的轻量片段裁剪转码导出（硬件 H.264 MFT 优先并自动软件回退 + AAC 48 kHz 立体声，支持非 48 kHz / 非立体声音频重采样与声道转换、旋转元数据去重、进度回调、安全取消与半成品清理）、**录制库扫描与媒体探测模块 `recording_library`**（顶层 `.mp4` 与 `.mortalsc` 工程目录枚举、确定性倒序排序、标记计数、损坏/更新版本工程降级、排除当前正在写入文件）、完整视频导出目录复制与防重名处理、UTF-8 配置持久化与每日日志
   - **崩溃/断电防丢稿与 fMP4 恢复（v0.6.0）**：所有录制输出采用 Media Foundation 分片 MP4（`MFTranscodeContainerType_FMPEG4`，`moov` 前置、1 秒分片），每 500 ms 由独立心跳线程原子更新 `%USERPROFILE%\.mortalsc\recovery\<sessionId>.journal.json`（记录会话 ID、输出/暂存路径、活动时长、编码/分辨率、帧到达/编码/丢帧计数与帧间隔诊断）；支持解析 ISO BMFF 顶层 box 并截断到最后一个完整 `moof`+`mdat` 分片、修补未封口 WAV 头（`dataSize=0` 等）、统一 `mvhd`/`tkhd`/`mdhd`/`mehd` 容器时长（按音/视频轨实际时长分别写入，容器总时长为两者较大值，不再用视频时长覆盖更长音频轨）并仅在尾部 `mfra` 索引结构无效或索引时间过期（与最终时长偏差超过 0.15 秒）时移除，结构有效且与最终时长一致的索引予以保留；恢复后的 `.mortalsc` 工程标记 `recovered=true` 且可直接打开预览与导出 MP4；正常停止完成封口后删除日志，恢复完成日志保留 `recovered` 状态但不再作为未完成会话提示；启动时自动扫描未完成会话并提供“一键恢复”。journal 路径须位于恢复目录/工作区约束内且与输出同名 `.partial` 暂存一致，损坏或路径非法 journal 不静默跳过而是记录可见诊断并将会话标记 `failed`
   - **帧间隔诊断**：每次录制统计并输出帧间隔样本数、平均/最大与 P50/P90/P95/P99（CLI 汇总与状态输出），用于定位卡顿与掉帧
-  - **`.mortalsc` 多轨录制工程包（v0.6.0）**：目录式工程包包含 `project.json`（`schemaVersion=1`，严格版本校验：高于当前 schema 的工程拒绝打开与覆盖并返回 `SchemaUnsupported`，旧客户端不会破坏新版本工程；v1 缺失字段向后兼容默认值）、`tracks/screen.mp4`（纯屏幕轨，工程模式关闭 WGC 硬件光标以避免重影/鬼影）、`tracks/camera.mp4`（启用摄像头时的独立摄像头视频轨，与屏幕轨共用时间轴并单独编码；摄像头初始化或写入失败时发出警告并继续纯屏幕录制）、`tracks/system_audio.wav`、`tracks/microphone.wav`、`events/mouse.jsonl`（时间戳、类型、坐标、按键、修饰键、`GetCursorInfo` 光标形态 ID 与可见性）与按需 `events/keys.jsonl`（仅规范化快捷键组合与时间戳）；工程清单内置 `markers`（时间轴标记随工程保存，不写外部 sidecar）、轨道类型/启用状态、每轨真实 QPC 起始偏移 `offset100ns`、设备/活动时长比值 `sourceTimeScale`（限定在 0.98–1.02，活动时长不足 10 秒时回退 1.0）与摄像头轨 `pipPosition`/`pipSize`/`pipMirror` 导出布局字段；导出时按 `TrackClockModel` 反向映射（`track=(ref-offset)/scale`）对齐音轨后混流（`WavPcmReader` 支持 `WAVE_FORMAT_EXTENSIBLE`、`data` 位于 `fmt ` 之前、非 44 字节头、`JUNK`/`LIST`/`BEXT`/`fact` 等 chunk、单声道/多声道与 8/16/24/32-bit PCM 及 float32 输入，统一重采样/下混为 48 kHz 立体声；有效但损坏的缓存/越界读取有明确保护，耗尽后输出静音而非错帧阶梯）；摄像头轨按 2×2 色度块做带边界检查的 NV12 合成（负 stride 翻转、奇数坐标/尺寸保护、镜像与越界裁剪）并叠加到干净屏幕轨，摄像头轨缺失或无法解码时给出明确警告并降级；空/不可读音频轨给出警告并降级为无音轨输出；导出先在临时暂存文件上完成并封口（逐轨写入时长），成功后再原子替换目标文件，失败/取消不会破坏既有目标且清理临时文件；界面导出在后台线程执行，提供真实百分比进度与协作式取消（帧/音频块/复制块边界检查，窗口关闭/切换工程时取消并有限等待清理）
+  - **GPU 共享帧合成器与后期矢量光标 / 弹簧防抖 / 点击特效 / 按键胶囊（v0.7.0）**：
+    - `SharedFrameCompositor`（`frame_compositor`）：Direct3D 11 + Direct2D 1.1 + DirectWrite 共享帧合成管线（硬件 GPU 优先，无物理 GPU / 无头环境自动回退 D3D11 WARP），预览与 MP4 导出执行同一套合成代码保证像素级一致；所有矢量光标形态均以 Direct2D 代码几何路径自绘，零外部图标资产与第三方字体依赖
+    - `ZeroPhaseSpringTrack` / `CursorTrackCache`（`cursor_motion`）：二阶临界阻尼正反向零相位弹簧轨迹滤波，提供原始（`raw`）/ 快速（`fast`）/ 适中（`moderate`，默认）/ 平滑（`smooth`）四档；结合局部 $C^1$ 对称残差锚定确保每次真实点击时刻光标精准落在目标像素上零滞后；支持 240 Hz 采样与 32 MB 上限 LRU 有界缓存及协作式取消（40 分钟 240 Hz 合成轨迹预计算约 26 ms、内存约 9 MB）；支持 0.25×~6× 无损缩放（默认 1.0×）、静止自动淡出隐藏（0.2~8.0 s，默认 3.0 s）、速度驱动自然惯性微倾角（±18°）与围绕热点缩放的按下回弹（不偏移点击像素）；自动映射录制时刻系统光标形态（箭头、手型点击、文本 I-Beam、十字准星、抓手、禁用、触控圆点及缩放/等待/帮助）并支持手动指定或彻底隐藏；旧工程若 `cursorMode="baked"` 默认跳过叠加矢量光标并警告以避免重影（支持显式覆盖）
+    - **4 种点击视觉特效**：涟漪扩散（`ripple`，默认）、柔和光晕（`glow`）、弹性双环（`double-ring`）、聚焦微闪（`flash`），支持左/右/中/X 键事件触发与自定义颜色（默认 `#FF6B35`）、不透明度（默认 `0.85`）与扩散尺寸（12–160 px，默认 `36 px`）
+    - **屏幕按键提示胶囊层**：仅当工程包含 `events/keys.jsonl`（默认关闭）时生效，渲染规范化快捷键组合键帽与隐私安全的「正在输入...」脉冲胶囊，支持字号（12–40 px，默认 `18 px`）、不透明度（0.1–1.0，默认 `0.88`）、位置（底部居中/左下角/右下角/顶部居中）与一键隐藏；解析器严格拒绝自由文本字段，绝不存储或渲染键入正文
+  - **`.mortalsc` 多轨录制工程包（v0.6.0 / v0.7.0 扩展）**：目录式工程包包含 `project.json`（保持 `schemaVersion=1` 向后兼容旧工程，保留严格版本保护拒绝高于当前 schema 的工程；新增可选 `compositor` 后期参数块及屏幕轨 `captureOriginX/Y`/`captureWidth/Height` 坐标映射元数据）、`tracks/screen.mp4`（纯屏幕轨，工程模式关闭 WGC 硬件光标以避免重影/鬼影）、`tracks/camera.mp4`（启用摄像头时的独立摄像头视频轨，与屏幕轨共用时间轴并单独编码；摄像头初始化或写入失败时发出警告并继续纯屏幕录制）、`tracks/system_audio.wav`、`tracks/microphone.wav`、`events/mouse.jsonl`（时间戳、类型、坐标、按键、修饰键、`GetCursorInfo` 光标形态 ID 与可见性）与按需 `events/keys.jsonl`（仅规范化快捷键组合或无字符输入脉冲与时间戳）；工程清单内置 `markers`（时间轴标记随工程保存，不写外部 sidecar）、轨道类型/启用状态、每轨真实 QPC 起始偏移 `offset100ns`、设备/活动时长比值 `sourceTimeScale`（限定在 0.98–1.02，活动时长不足 10 秒时回退 1.0）与摄像头轨 `pipPosition`/`pipSize`/`pipMirror` 导出布局字段；导出时按 `TrackClockModel` 反向映射（`track=(ref-offset)/scale`）对齐音轨后混流（`WavPcmReader` 支持 `WAVE_FORMAT_EXTENSIBLE`、`data` 位于 `fmt ` 之前、非 44 字节头、`JUNK`/`LIST`/`BEXT`/`fact` 等 chunk、单声道/多声道与 8/16/24/32-bit PCM 及 float32 输入，统一重采样/下混为 48 kHz 立体声；有效但损坏的缓存/越界读取有明确保护，耗尽后输出静音而非错帧阶梯）；摄像头轨按 2×2 色度块做带边界检查的 NV12 合成（负 stride 翻转、奇数坐标/尺寸保护、镜像与越界裁剪）并叠加到干净屏幕轨，摄像头轨缺失或无法解码时给出明确警告并降级；空/不可读音频轨给出警告并降级为无音轨输出；无事件/无启用后期特效且无音频/摄像头轨的工程仍保留无损快速复制路径；导出先在临时暂存文件上完成并封口（逐轨写入时长），成功后再原子替换目标文件，失败/取消不会破坏既有目标且清理临时文件；界面导出在后台线程执行，提供真实百分比进度与协作式取消（帧/音频块/复制块边界检查，窗口关闭/切换工程时取消并有限等待清理）
 - **WinUI 3 桌面客户端 `MortalSC.exe`**（无打包自包含部署 + 原生多分辨率应用图标）：
   - 深色创作者工作台（支持浅色/跟随系统切换）、温暖橙强调色与全套定制控件样式、自定义无边框标题栏与 100%–175% DPI 自适应
   - 录制源卡片（整屏显示器选择、指定窗口选择与刷新、自定义区域框选、**仅摄像头**口播模式）、系统声音/麦克风开关与设备下拉、**系统声音范围（全部系统声音 / 仅所选应用）与应用下拉选择**（选中应用后持久化 PID 及可执行路径/映像名/创建时间身份信息，录制前校验进程身份；PID 被复用或应用已变化时要求重新选择，旧配置缺少身份字段时兼容按存活校验）、**麦克风增益滑块（0–400%，步进 5%）**、**麦克风断开横幅与托盘气泡提示**、帧率/画质（低/中/高/大师）/编码/倒计时分段配置
@@ -32,17 +39,17 @@ v0.6.0 新增 fMP4 流式落盘与异步恢复日志（崩溃/断电后自动发
   - 浮层窗口全面启用 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 防自录保护（区域选区、倒计时、悬浮录制条、摄像头实时预览窗与备忘/提词悬浮窗）
   - 全局打点快捷键在单 MP4 模式下自动将有效录制时间点写入同目录 `<视频名>.markers.json`，在工程模式下写入 `project.json` 的 `markers`（不生成工程目录外的 sidecar），并同步更新悬浮录制条标记计数
   - **录制库视图**：标题栏一键进入，后台异步扫描录制目录（自动排除正在录制中的 `.partial`/隐藏临时条目，不阻塞 UI），展示文件名、修改时间、时长、视频规格、文件大小与标记数徽标，同时识别 `.mp4` 录制与 `.mortalsc` 多轨工程卡片（更新 schema 的工程仅只读展示并禁用普通操作）；支持损坏文件降级显示、直接打开进入内置预览与轻量剪辑、在资源管理器定位、重命名（工程重命名同步更新 `project.json` 名称）、打开工程、5 秒倒计时撤销删除（超时后移交回收站，联动清理同名旁路文件）以及二次确认删除；应用退出与下次启动时清理残留的过期撤销暂存条目
-  - **桌面默认工程与一键直出 MP4（v0.6.0）**：桌面客户端默认以 `.mortalsc` 工程包保存到录制目录，完成后在完成卡片提供“导出 MP4”一键直出标准视频与打开工程文件夹（后台线程执行并展示真实百分比进度、支持随时取消并清理本次临时/输出文件，成功后原子替换目标文件；含摄像头轨时按清单布局合成画中画，摄像头轨缺失/无法解码时给出警告并仅导出屏幕与音频）；录制库与完成卡片保留“复制完整视频”导出目录能力；设置页保留“极简模式：仅直出单个 MP4”开关（默认关闭，开启后只生成单个 `.mp4`，不创建工程包）；启动时若检测到未完成会话（崩溃/断电遗留），弹出恢复对话框支持“一键恢复”
+  - **桌面默认工程、实时合成预览与一键直出 MP4（v0.6.0 / v0.7.0）**：桌面客户端默认以 `.mortalsc` 工程包保存到录制目录，完成后在完成卡片提供「合成预览 / 原轨播放」切换、时间轴拖拽实时预览（后台异步取消渲染，不阻塞界面）以及完整 v0.7 后期调节卡片（矢量光标开关/形态/0.25×~6× 缩放/零相位弹簧四档/静止淡出开关与超时/惯性倾角/按下回弹、4 种点击特效与颜色/不透明度/扩散尺寸、屏幕按键提示胶囊位置/字号/不透明度/一键隐藏，改动自动持久化到工程 `project.json` 与默认配置并在「一键直出标准 MP4」中像素一致生效）；后台线程导出展示真实百分比进度、支持随时取消并清理本次临时/输出文件，成功后原子替换目标文件；含摄像头轨时按清单布局合成画中画；录制库与完成卡片保留「复制完整视频」导出目录能力；设置页保留「极简模式：仅直出单个 MP4」开关（默认关闭）；启动时若检测到未完成会话，弹出恢复对话框支持「一键恢复」
   - 录制完成预览与剪辑视图（内置本地视频播放预览、元数据概览、**轻量剪辑与标记导出**——支持预览位置与滑块 0.1 秒精度设置入点/出点、加载 `.markers.json` 标记点击跳转与快捷设点、后台导出进度条与随时取消、打开视频、**复制完整视频到导出目录**与打开导出文件夹、定位所在文件夹、开始新录制、二次确认移至回收站；同时支持从录制库直接打开已有视频与 `.mortalsc` 工程进行预览与剪辑）
   - 系统托盘图标与动态菜单、关闭最小化至托盘与单实例唤醒；响应 `WM_QUERYENDSESSION` / `WM_ENDSESSION` 优雅退出（若正在录制则同步停止并封口保存 MP4）
   - 偏好设置面板：独立配置录制保存目录与导出目录、默认画质（含大师档）、**极简模式（仅直出单个 MP4，不创建工程）与默认关闭的“记录快捷键与打字提示”开关（附显著隐私提示卡片）**、防干扰桌面（隐藏桌面图标 / 自动隐藏任务栏）、备忘记事与提词器（字体、透明度、显示行数、滚动速度、语音跟随）、全局快捷键重映射/重置与冲突提示、快捷打开配置/日志文件夹、改动即时写入 `%USERPROFILE%\.mortalsc\config.json`
-- **自包含分发与 Windows 安装程序（v0.6.0）**：
-  - 发布打包流程一键构建 Release、收集 Windows App SDK 1.8 与 Microsoft Visual C++ CRT 运行库并校验依赖完整度，调用 Inno Setup 6 生成 `dist/MortalSC-Setup-0.6.0.exe`（本地打包脚本不随仓库分发；Inno Setup 商业分发许可与代码签名状态见「第三方依赖与发布合规」）
+- **自包含分发与 Windows 安装程序（v0.7.0）**：
+  - 发布打包流程一键构建 Release、收集 Windows App SDK 1.8 与 Microsoft Visual C++ CRT 运行库并校验依赖完整度，调用 Inno Setup 6 生成 `dist/MortalSC-Setup-0.7.0.exe`（本地打包脚本不随仓库分发；Inno Setup 商业分发许可与代码签名状态见「第三方依赖与发布合规」）
   - 支持标准安装向导（默认 `Program Files\MortalSC`，可选目录、开始菜单与可选桌面快捷方式）、升级前仅匹配当前安装目录下的 `MortalSC.exe` 进程并先尝试优雅关闭（等待其保存并封口当前录制，超时后经用户确认才按精确 PID 强制结束，不误杀其他路径的同名进程）、静默安装仅尝试优雅关闭且失败即安全中止、卸载不删除 `%USERPROFILE%\.mortalsc` 用户配置
 - **命令行工具与自动化校验**：
   - `mortalsc-cli.exe`（无界面录制、摄像头画中画与 `--mode camera` 纯摄像头口播录制、摄像头档位 `--camera-tier` 与 `--compact-hevc` 紧凑码率、每分钟空间估算输出、`--quality master`、`--bitrate <1-200>`（省略使用默认码率，拒绝 0/越界）、`--audio-app-pid <pid>`（隐含 `--audio-source app`，与 `--audio-source system` 或 `--system-audio 0` 冲突时明确拒绝）、`--audio-source <system|app>`（`app` 必须指定 PID）、`--mic-gain <0..4>`（对应 0–400%）等录制参数；单应用音频回退时输出 `Source=system (fallback from selectedApp)`、`FallbackReason` 与警告；设备/编码器探测、使用 `IMFSourceReader` 的原生 MP4 校验与媒体探测、原生 WIC 抽帧 PNG、以及 `--clip` 片段裁剪导出；启动前校验输出路径防覆盖、极短时长与参数冲突）
-  - **CLI v0.6 工程与恢复命令（兼容原有单 MP4 行为）**：`--project`（输出 `.mortalsc` 工程包，未指定时保持原有单 MP4 行为）、`--minimal-mode`（仅单个 MP4，覆盖 `--project`）、`--record-keys [0|1]`（默认 0 关闭）、`--record-mouse [0|1]`（默认 1）、`--export-project <工程.mortalsc> <输出.mp4>`、`--project-info <工程.mortalsc>`、`--recover-list [--recovery-dir <dir>]`、`--recover-session <sessionId>`、`--recover-all`；汇总输出新增工程/极简/日志路径、帧间隔 P50/P90/P95/P99 与输入事件计数
-  - `mortal_core_tests.exe` 核心单元测试（2361 项断言；覆盖 v0.6 工程 schema 前向/后向校验、`schemaVersion` 严格整数校验、多轨时钟偏移/漂移数学与 QPC 校准、`.mortalsc` 打包/解包与直出 MP4（含音频偏移/时间缩放逐样本/峰值/过零率/稳健频率估算验证、非 48 kHz 与 8/16/24/32-bit PCM/float32/WAVE_FORMAT_EXTENSIBLE/data-before-fmt 解析、摄像头 PiP 边界/奇数坐标/负 stride/镜像/合成、逐轨时长封口与容器一致性、尾部 mfra 0.15 秒容差保留/移除判定、带任务标识暂存的取消/进度/原子覆盖与失败清理、导出文件名清理）、工程标记持久化、独立摄像头轨清单与恢复裁剪、WAV 通用头解析/未封口修复、MP4 容器时长统一与尾部失效 `mfra` 清理、严格 JSON 数字/重复键/整数边界、恢复日志路径约束与损坏诊断、暂存删除清理、录制库工程管理与撤销删除、配置兼容）
+  - **CLI v0.6 / v0.7 工程、合成预览与恢复命令（兼容原有单 MP4 行为）**：`--project`（输出 `.mortalsc` 工程包，未指定时保持原有单 MP4 行为）、`--minimal-mode`（仅单个 MP4，覆盖 `--project`）、`--record-keys [0|1]`（默认 0 关闭）、`--record-mouse [0|1]`（默认 1）、`--export-project <工程.mortalsc> <输出.mp4>`、`--preview-frame <工程.mortalsc> <输出.png> [--at-sec <秒>]`（使用与导出完全相同的 `SharedFrameCompositor` 渲染预览帧 PNG）、`--project-info <工程.mortalsc>`、`--recover-list [--recovery-dir <dir>]`、`--recover-session <sessionId>`、`--recover-all`；支持向 `--export-project` 与 `--preview-frame` 传入 v0.7 后期覆盖参数：`--cursor-render <0|1>`、`--cursor-shape <auto|hidden|arrow|hand|ibeam|cross|grab|forbidden|touch>`、`--cursor-scale <0.25-6.0>`、`--cursor-smooth <raw|fast|moderate|smooth>`、`--cursor-idle-hide <0|1>`、`--cursor-idle-timeout <0.2-8.0>`、`--cursor-tilt <0|1>`、`--cursor-bounce <0|1>`、`--click-effect <none|ripple|glow|double-ring|flash>`、`--click-color <#RRGGBB>`、`--click-opacity <0.0-1.0>`、`--click-size <12-160>`、`--key-hints <0|1>`、`--key-hint-size <12-40>`、`--key-hint-opacity <0.1-1.0>`、`--key-hint-pos <bottom-center|bottom-left|bottom-right|top-center>`、`--force-cursor-on-baked <0|1>`
+  - `mortal_core_tests.exe` 核心单元测试（2771 项断言，较 v0.6 净增 410 项；除完整覆盖 v0.1–v0.6 既有测试外，新增 v0.7 二阶零相位正反向弹簧对称性与零滞后、四档高频防抖单调性、点击时刻锚点零偏差、静止淡出/速度微倾角/按下回弹/全形态映射与坐标映射、4 种点击特效与参数边界、按键胶囊布局与隐私拦截、manifest/AppConfig 向后兼容、40 分钟 240 Hz 轨迹预计算性能与 32 MB LRU 有界缓存及取消、以及 GPU 共享帧合成器像素校验、合成工程导出抽帧、静止隐藏像素消失、旧轨 `baked` 防重影与预览/导出像素一致性对比）
 
 ## 隐私与快捷键记录（v0.6.0）
 
@@ -59,7 +66,7 @@ v0.6.0 新增 fMP4 流式落盘与异步恢复日志（崩溃/断电后自动发
 - **音频采集与混音**：WASAPI（Loopback + Process Loopback + Capture）、MMCSS（Pro Audio）、Windows 原生语音识别（可选，`Windows.Media.SpeechRecognition`，默认关闭）
 - **编码与封装**：Windows Media Foundation（`IMFSinkWriter` / 硬件 H.264 & HEVC MFT / AAC 编码 / MP4 封装）
 - **桌面界面与浮层**：WinUI 3（Windows App SDK 1.8，unpackaged self-contained）+ Win32 / Direct2D / DirectWrite（含备忘与提词透明悬浮窗）
-- **字体与图标**：Windows 系统字体（Segoe UI Variable / Segoe UI / Microsoft YaHei UI / Consolas）与系统矢量图标字体（Segoe Fluent Icons）+ 代码自绘几何图形，不引入外部素材
+- **字体与图标**：Windows 系统字体（Segoe UI Variable / Segoe UI / Microsoft YaHei UI / Consolas）与系统矢量图标字体（Segoe Fluent Icons）+ Direct2D 纯代码自绘矢量光标与几何图形，不引入任何外部图标资产或第三方字体
 - **第三方依赖与发布合规**：
   - 运行时仅使用 Windows 系统 API/系统组件（Windows App SDK 1.8 与 Microsoft Visual C++ 运行库随安装包自包含分发）及微软官方可商用 NuGet 包（`Microsoft.WindowsAppSDK`、`Microsoft.Windows.CppWinRT`），无 GPL 或其他未知许可的运行时依赖
   - 安装包构建工具为 Inno Setup 6（`ISCC.exe`）；本机 6.7.3 编译器可能输出 “Non-commercial use only” 提示，商业分发前需单独确认并购买适用的 Inno Setup 商业授权，或改用符合分发场景的授权/构建方式
@@ -156,7 +163,7 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
 
 ### 4. 本地发布与安装包
 
-发布打包与端到端集成验证由本地开发脚本完成（不随仓库分发）；安装包通过 Inno Setup 6 读取 `installer\MortalSC.iss` 生成 `dist\MortalSC-Setup-0.6.0.exe`（默认安装至 `Program Files\MortalSC`；升级安装前仅匹配当前安装目录下的 `MortalSC.exe` 进程，先尝试优雅关闭并等待录制封口，交互模式超时经确认后只按精确 PID 强制结束，静默模式仅优雅关闭并在失败时安全中止；卸载不删除 `%USERPROFILE%\.mortalsc` 用户配置）。
+发布打包与端到端集成验证由本地开发脚本完成（不随仓库分发）；安装包通过 Inno Setup 6 读取 `installer\MortalSC.iss` 生成 `dist\MortalSC-Setup-0.7.0.exe`（默认安装至 `Program Files\MortalSC`；升级安装前仅匹配当前安装目录下的 `MortalSC.exe` 进程，先尝试优雅关闭并等待录制封口，交互模式超时经确认后只按精确 PID 强制结束，静默模式仅优雅关闭并在失败时安全中止；卸载不删除 `%USERPROFILE%\.mortalsc` 用户配置）。
 
 ### 启动桌面客户端
 
@@ -179,6 +186,9 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
 
 # 自动化 UI v0.6 冒烟测试：.mortalsc 工程录制（含标记）+ 一键直出 MP4（无音频/带合成 440 Hz 音频并断言 AAC 波形连续性与逐轨时长）+ 后台导出进度/取消清理 + 极简模式 + 合成中断会话恢复并校验导出 + 真实 Win32 ES_PASSWORD 控件规则校验 + 录制库真实扫描
 .\build\app\Release\MortalSC.exe --smoke-v06
+
+# 自动化 UI v0.7 冒烟测试：.mortalsc 工程录制 + 合成鼠标点击/快捷键事件 + v0.7 后期控件调节与清单持久化 + GPU 共享帧合成器预览渲染 + 合成导出 MP4 校验
+.\build\app\Release\MortalSC.exe --smoke-v07
 ```
 
 ### CLI 常用命令
@@ -233,9 +243,10 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
     --fps 30 --codec h264 --quality medium --system-audio 0 --mic 0 --duration 3 --record-keys 0 `
     --output .\build\test-output\demo_project.mortalsc
 
-# 查看工程清单/轨道，或一键直出标准 MP4
+# 查看工程清单/轨道，渲染指定时间点 GPU 合成预览帧，或一键直出带后期光标/点击动效/按键胶囊的标准 MP4
 .\build\cmake\Release\mortalsc-cli.exe --project-info .\build\test-output\demo_project.mortalsc
-.\build\cmake\Release\mortalsc-cli.exe --export-project .\build\test-output\demo_project.mortalsc .\build\test-output\demo_project.mp4
+.\build\cmake\Release\mortalsc-cli.exe --preview-frame .\build\test-output\demo_project.mortalsc .\build\test-output\preview.png --at-sec 1.0 --cursor-smooth smooth --cursor-scale 2.0 --click-effect double-ring --click-color #3B82F6
+.\build\cmake\Release\mortalsc-cli.exe --export-project .\build\test-output\demo_project.mortalsc .\build\test-output\demo_project.mp4 --cursor-smooth moderate --cursor-scale 1.5 --click-effect ripple --click-color #FF6B35 --key-hints 1
 
 # 极简模式：仅直出单个 MP4，不创建工程（显式覆盖 --project）
 .\build\cmake\Release\mortalsc-cli.exe --minimal-mode --mode region --region 160,100,640,360 --resolution original `
@@ -250,14 +261,20 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
 
 > CLI 兼容性说明：原有命令行录制参数、默认单 MP4 输出与既有校验行为保持不变；只有显式传入 `--project` 才生成 `.mortalsc` 工程包，`--record-keys` 默认关闭。桌面客户端默认工程保存由配置项 `projectMode`/`minimalMode` 控制，旧版配置缺少新字段时自动迁移为 `projectMode=true`、`minimalMode=false`、`recordKeysAndHints=false`。
 
-## 已知限制（v0.6.0）
+## 已知限制（v0.7.0）
+
+- **v0.7 后期光标、点击动效与按键胶囊**：
+  - 所有矢量光标形态均采用 Direct2D 代码几何路径自绘（零外部图标资产与第三方字体），覆盖箭头、手型点击、文本 I-Beam、十字准星、抓手、禁用、触控圆点及常见缩放/等待/帮助形态；第三方应用的自定义非标准光标（`shapeId=99`）在自动模式下会安全回退为高清矢量箭头，用户也可手动统一指定形态或彻底隐藏。
+  - 若打开旧版工程或单 MP4 转换的屏幕轨且清单标明 `cursorMode="baked"`（源视频已包含硬件光标），预览与导出默认跳过后期矢量光标并给出可见警告以避免重影；如需强制叠加可通过 CLI `--force-cursor-on-baked 1` 显式覆盖。
+  - 实时合成预览当前按拖拽时间点/参数变更触发单帧异步 GPU 合成（支持取消防卡顿），尚未引入连续时间线实时播放引擎（计划随 v0.8.0 三栏多段剪辑台演进）。
+  - 鼠标运动顺滑手感、4 种点击动效（涟漪扩散、柔和光晕、弹性双环、聚焦微闪）视觉质感、快捷键与「正在输入...」胶囊在深浅色界面上的可读性及多显示器/高 DPI 真实交互体验需由 owner 人工验收；自动化门禁已覆盖零相位对称性、点击锚点零偏差、40 分钟 240 Hz 预计算耗时/内存/取消、GPU 共享合成器像素校验、导出抽帧像素存在与静止淡出验证，以及预览帧与导出帧像素级一致性比对。
 
 - 桌面工程模式支持独立摄像头视频轨（`tracks/camera.mp4`）：录制时与屏幕轨共用时间轴并单独编码，manifest 注册 `camera` 轨及 `pipPosition`/`pipSize`/`pipMirror` 布局字段；无摄像头或摄像头初始化/写入失败时发出警告并降级为纯屏幕录制，录制过程不受影响。自动化门禁覆盖摄像头轨清单、PiP 合成边界/奇数坐标/负 stride/镜像单测，以及真实摄像头 CLI 工程录制 → 直出 PiP 导出 → `--verify` → 抽帧；真实摄像头采集画质、长时音画对齐、PiP 观感与多摄像头/热插拔场景仍需在带真实摄像头的机器上由 owner 人工验收。
 - `.mortalsc` 工程的“一键直出 MP4”在仅含屏幕轨且无摄像头轨时走无损直接复制路径；包含系统音/麦克风轨时按 `TrackClockModel` 反向映射（`track=(ref-offset)/scale`，与录制端真实 QPC 起始偏移/标定比例方向一致）混流为 AAC 48 kHz 立体声，`WavPcmReader` 支持非 44 字节头、`WAVE_FORMAT_EXTENSIBLE`、`data` 先于 `fmt `、`JUNK`/`LIST`/`BEXT`/`fact` 等常见 chunk、8/16/24/32-bit PCM 与 float32、单声道/多声道与非 48 kHz 输入（统一重采样/下混为 48 kHz 立体声，并保证边界/缓存命中读取与耗尽补静音无阶梯错帧）；含摄像头轨时以清单布局将摄像头画面合成矩形画中画（按 2×2 色度块边界检查合成，支持镜像与越界裁剪）叠加到干净屏幕轨。空音频轨导出时明确警告并降级为无音轨输出，不静默丢音；摄像头轨缺失/禁用/无法解码时给出明确警告并按可用轨道降级；导出先在临时暂存文件上完成并封口（逐轨写入正确时长，容器总时长为音/视频轨较大值，尾部有效且在 0.15 秒容差内的 `mfra` 保留、结构无效或过期索引移除），成功后再原子替换目标文件；后台线程导出提供真实百分比进度与协作式取消，取消/切换工程/关闭窗口会取消任务、有限等待并清理本次生成的输出与带任务标识的 `.partial.mp4`（不删除导出前已存在的目标文件）。自动化 `--smoke-v06`（失败时返回非零进程退出码并输出 `SMOKE_V06_FAILED` 原因）使用合成 440 Hz 音频验证 AAC 波形/频率/峰值/分段方差、音频轨时长偏差、进度 100%、取消清理与合成恢复导出；强制结束恢复用例校验恢复音频内容合理性与容器/逐轨时长一致。`sourceTimeScale` 仅反映录制端由 QPC 测得的设备消费帧数与活动时长的比值（限定 0.98–1.02，短时回退 1.0），无法测量音频设备晶振相对 QPC 的长时真实漂移；真实音频素材、非 48 kHz 设备、20 分钟以上唇音同步漂移与第三方播放器兼容仍需人工验收。
 - 快捷键与鼠标事件采集通过 `GetGUIThreadInfo` + 焦点子窗口父链 `GWL_STYLE` `ES_PASSWORD` 检查、UI Automation `IsPassword` 检查与非默认安全桌面检测实现失败关闭（查询失败/异常一律按不确定密码语境抑制）；提权窗口、UIPI 隔离环境、部分自绘/游戏输入及输入法组合场景仍可能无法获取安全上下文而直接抑制记录；真实密码对话框、UAC 安全桌面、多显示器/高 DPI 与输入法场景需人工验收。事件轨只记录组合键与时间戳，绝不记录输入文字。
 - 崩溃恢复依赖每 500 ms 心跳日志与 1 秒 fMP4 分片：强断电/强制结束最多可能丢失最后一个未完成分片与最近一个心跳窗口的统计信息，恢复后的工程时长以日志活动时长与保留的完整分片为准；恢复/导出前会修补未封口 WAV 头并统一容器时长（逐轨写入真实音频/视频时长，容器时长为两者较大值；保留尾部有效且在 0.15 秒容差内的 `mfra`，仅移除结构无效或过期的索引）。恢复日志路径限于恢复目录与同名 `.partial` 暂存约束，损坏日志产生可见诊断并标记失败（schema 非法或 JSON 损坏的日志保持原状以便排查，不会被自动覆盖）。极端断电、磁盘写满、文件系统损坏、导出取消/覆盖时磁盘写满的原子性失败清理与多次连续崩溃场景需人工结合真实硬件验收。`--recover-all` 只要任一 journal 恢复失败即返回退出码 1，但其余成功会话仍会保留并逐行输出 `RECOVERY_RESULT`，脚本需按行解析。
 - 录制库 5 秒撤销删除在超时后尝试移交回收站；若回收站不可用则按清理流程移除暂存条目，应用退出与下次启动时会清理过期的 `.mortalsc_undo_*` 暂存条目；正式删除前仍建议确认重要工程已备份。
-- `mortalsc-cli.exe` 未嵌入 PE 版本资源（FileVersion/ProductVersion 为空），安装包与桌面 `MortalSC.exe` 为 0.6.0；不影响功能，但部分文件属性工具不会显示 CLI 版本。
+- `mortalsc-cli.exe` 未嵌入 PE 版本资源（FileVersion/ProductVersion 为空），安装包与桌面 `MortalSC.exe` 为 0.7.0；不影响功能，但部分文件属性工具不会显示 CLI 版本。
 - 摄像头实时预览当前每帧执行一次 CPU 全量拷贝并在 UI 线程重绘，高分辨率/高帧率下仍有优化空间（后续迁移到 GPU 纹理直通与局部更新）。
 - 现有整屏 WGC 捕获在 `--fps 30` 下仍按约 60 fps 接收输入帧，导致 `--verify` 中 `NominalFPS` 与 `EffectiveFPS` 与目标帧率存在偏差；编码实际按目标帧率写入，后续统一输入帧节流与时间戳策略。
 - 自定义分辨率仅做基础边界校验，极端大分辨率依赖编码器/系统资源自行失败并返回错误，尚未设置更严格的自定义上限。

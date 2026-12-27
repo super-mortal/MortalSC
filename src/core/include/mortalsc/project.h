@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mortalsc/cursor_motion.h"
 #include "mortalsc/types.h"
 
 #include <algorithm>
@@ -45,6 +46,12 @@ struct ProjectTrack {
     // Screen track cursor policy: "none" (pure screen, WGC cursor disabled)
     // or "baked" (legacy single MP4 with captured cursor).
     std::string cursorMode;
+    // Optional capture coordinate origin & source dimensions (virtual desktop
+    // physical pixels) for accurate v0.7 cursor-to-canvas coordinate mapping.
+    int32_t captureOriginX = 0;
+    int32_t captureOriginY = 0;
+    uint32_t captureWidth = 0;
+    uint32_t captureHeight = 0;
     // Camera track PiP layout hints consumed by one-click MP4 export:
     // pipPosition: "bottom_right" | "bottom_left" | "top_right" | "top_left";
     // pipSize: "small" | "medium" | "large"; pipMirror mirrors horizontally.
@@ -75,7 +82,11 @@ struct ProjectManifest {
     bool keyHintsEnabled = false;
     bool recordKeysAndHints = false;
     bool mouseTrackEnabled = true;
-    std::string sourceClientVersion = "0.6.0";
+    std::string sourceClientVersion = "0.7.0";
+    // v0.7 post-production compositor settings (optional in v1 schema; defaults
+    // applied automatically when reading older v0.6 project manifests).
+    CompositorSettings compositor{};
+    bool hasCompositorSettings = false;
     std::vector<ProjectTrack> tracks;
     std::vector<ProjectMarker> markers;
 };
@@ -137,6 +148,10 @@ struct ProjectExportOptions {
     // (`<output>.<tempFileTag>.partial.mp4` when non-empty; `<output>.partial.mp4`
     // otherwise) so a previously detached worker cannot collide with a new job.
     std::string tempFileTag;
+    // Optional v0.7 compositor override (when useCompositorOverride is true,
+    // replaces the manifest's saved compositor settings for this export).
+    bool useCompositorOverride = false;
+    CompositorSettings compositorOverride{};
 };
 
 struct ProjectExportResult {
@@ -146,6 +161,7 @@ struct ProjectExportResult {
     std::string outputPath;
     uint64_t fileSizeBytes = 0;
     bool videoCopiedOnly = false;
+    bool compositorApplied = false;
     std::vector<std::string> warnings;
 };
 
