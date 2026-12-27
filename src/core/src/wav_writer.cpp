@@ -111,13 +111,47 @@ WavInfo ParseWavFileInfo(const std::string& pathUtf8) {
                 info.error = "Truncated fmt chunk.";
                 return info;
             }
-            uint8_t fmt[16]{};
-            ifs.read(reinterpret_cast<char*>(fmt), 16);
-            if (ifs.gcount() != 16) {
+            uint8_t fmt[40]{};
+            const size_t toRead = (chunkSize >= 40 && avail >= 40) ? 40 : 16;
+            ifs.read(reinterpret_cast<char*>(fmt), static_cast<std::streamsize>(toRead));
+            if (ifs.gcount() != static_cast<std::streamsize>(toRead)) {
                 info.error = "Unable to read fmt chunk.";
                 return info;
             }
-            info.formatTag = ReadLe16(fmt + 0);
+            const uint16_t rawTag = ReadLe16(fmt + 0);
+            if (rawTag == 0xFFFE) {
+                if (chunkSize < 40 || avail < 40) {
+                    info.error = "Truncated WAVE_FORMAT_EXTENSIBLE fmt chunk.";
+                    return info;
+                }
+                const uint16_t cbSize = ReadLe16(fmt + 16);
+                if (cbSize < 22) {
+                    info.error = "Invalid WAVE_FORMAT_EXTENSIBLE fmt chunk (cbSize < 22).";
+                    return info;
+                }
+                // SubFormat GUID bytes [24..39]: Data1 is little-endian tag.
+                const uint32_t data1 = ReadLe32(fmt + 24);
+                const bool guidTailOk =
+                    fmt[26] == 0 && fmt[27] == 0 &&
+                    fmt[28] == 0x00 && fmt[29] == 0x00 &&
+                    fmt[30] == 0x10 && fmt[31] == 0x00 &&
+                    fmt[32] == 0x80 && fmt[33] == 0x00 && fmt[34] == 0x00 &&
+                    fmt[35] == 0xAA && fmt[36] == 0x00 && fmt[37] == 0x38 &&
+                    fmt[38] == 0x9B && fmt[39] == 0x71;
+                if (!guidTailOk || data1 > 0xFFFFu) {
+                    info.error = "Unsupported WAVE_FORMAT_EXTENSIBLE subformat GUID.";
+                    return info;
+                }
+                const uint16_t subTag = static_cast<uint16_t>(data1 & 0xFFFFu);
+                if (subTag != 1 && subTag != 3) {
+                    info.error = "Unsupported WAVE_FORMAT_EXTENSIBLE subformat (only PCM/float).";
+                    return info;
+                }
+                info.formatTag = subTag;
+                info.formatExtensible = true;
+            } else {
+                info.formatTag = rawTag;
+            }
             info.channels = ReadLe16(fmt + 2);
             info.sampleRate = ReadLe32(fmt + 4);
             info.byteRate = ReadLe32(fmt + 8);
@@ -125,30 +159,31 @@ WavInfo ParseWavFileInfo(const std::string& pathUtf8) {
             info.bitsPerSample = ReadLe16(fmt + 14);
             info.hasFmt = true;
         } else if (std::memcmp(chdr, "data", 4) == 0) {
-            info.dataOffset = payload;
-            info.dataSize = chunkSize;
-            info.hasData = true;
-            uint64_t effective = (chunkSize == 0 || chunkSize > avail)
-                ? avail
-                : static_cast<uint64_t>(chunkSize);
-            const uint64_t align = info.blockAlign > 0 ? info.blockAlign : 1;
-            effective -= (effective % align);
-            info.effectiveDataSize = effective;
-            info.dataSizeWasZero = (chunkSize == 0);
-            info.dataSizeInconsistent = (static_cast<uint64_t>(chunkSize) != effective);
-            if (info.dataOffset + effective == fileSize) {
-                info.riffSizeInconsistent =
-                    (static_cast<uint64_t>(info.riffSizeField) != fileSize - 8);
-            } else {
-                info.riffSizeInconsistent =
-                    (static_cast<uint64_t>(info.riffSizeField) + 8 < info.dataOffset + effective) ||
-                    (static_cast<uint64_t>(info.riffSizeField) + 8 > fileSize);
+            if (!info.hasData) {
+                info.dataOffset = payload;
+                info.dataSize = chunkSize;
+                info.hasData = true;
             }
+            if (info.hasFmt) {
+                break;
+            }
+            // data before fmt: only keep scanning when the declared payload is
+            // complete and non-zero; otherwise the remaining bytes are audio data.
+            if (chunkSize == 0 || chunkSize > avail) {
+                break;
+            }
+            uint64_t next = payload + static_cast<uint64_t>(chunkSize) + (chunkSize & 1u);
+            if (next > fileSize) break;
+            pos = next;
+            continue;
+        }
+
+        if (info.hasFmt && info.hasData) {
             break;
         }
         const uint64_t advance = static_cast<uint64_t>(chunkSize) + (chunkSize & 1u);
         if (advance > avail) {
-            info.error = "Truncated WAV chunk before data.";
+            info.error = "Truncated WAV chunk before fmt/data.";
             return info;
         }
         pos = payload + advance;
@@ -160,6 +195,24 @@ WavInfo ParseWavFileInfo(const std::string& pathUtf8) {
     if (info.channels == 0 || info.sampleRate == 0 || info.blockAlign == 0) {
         info.error = "WAV fmt chunk has invalid audio parameters.";
         return info;
+    }
+    {
+        const uint64_t avail = fileSize - info.dataOffset;
+        uint64_t effective = (info.dataSize == 0 || info.dataSize > avail)
+            ? avail
+            : static_cast<uint64_t>(info.dataSize);
+        const uint64_t align = info.blockAlign > 0 ? info.blockAlign : 1;
+        effective -= (effective % align);
+        info.effectiveDataSize = effective;
+        info.dataSizeWasZero = (info.dataSize == 0);
+        info.dataSizeInconsistent = (info.dataSize != effective);
+        if (info.dataOffset + effective == fileSize) {
+            info.riffSizeInconsistent = (info.riffSizeField != fileSize - 8);
+        } else {
+            info.riffSizeInconsistent =
+                (static_cast<uint64_t>(info.riffSizeField) + 8 < info.dataOffset + effective) ||
+                (static_cast<uint64_t>(info.riffSizeField) + 8 > fileSize);
+        }
     }
     info.valid = true;
     return info;

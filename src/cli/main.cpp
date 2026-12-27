@@ -265,9 +265,29 @@ int RunVerifyCommand(const std::string& mp4Path) {
                   << "Hz " << v.audioChannels << "ch | Bitrate=" << v.audioBitrateKbps << " kbps\n";
         std::cout << "Decoded Audio:      " << v.decodedAudioFrames << " frames ("
                   << v.decodedAudioDurationSec << " s) | Peak=" << v.audioPeakAmplitude << "\n";
+        std::cout << "Audio Waveform:     Rms=" << v.audioRmsAmplitude
+                  << " | BlockDcRatio=" << v.audioBlockDcRatio
+                  << " | BlockStdRatio=" << v.audioBlockStdRatio
+                  << " | ZeroCross=" << v.audioZeroCrossings
+                  << " | Freq=" << v.audioEstimatedFrequencyHz << " Hz\n";
+        std::cout << "Audio Duration:     Tkhd=" << v.audioTkhdDurationSec << " s | Mdhd="
+                  << v.audioMdhdDurationSec << " s | Deviation=" << v.audioDurationDeviationSec << " s\n";
     } else {
         std::cout << "Audio Stream:       NONE\n";
     }
+
+    if (v.hasVideo || v.hasAudio) {
+        std::cout << "Video Duration:     Tkhd=" << v.videoTkhdDurationSec << " s | Mdhd="
+                  << v.videoMdhdDurationSec << " s\n";
+    }
+    std::cout << "Mfra Index:         Present=" << (v.mfraPresent ? "YES" : "NO")
+              << " | Status=" << (v.mfraStatus.empty() ? "NotPresent" : v.mfraStatus)
+              << " | IndexValid=" << (v.mfraIndexValid ? "YES" : "NO")
+              << " | LastTime=" << v.mfraLastTimeSec << " s";
+    if (!v.mfraReason.empty()) {
+        std::cout << " | Reason=" << v.mfraReason;
+    }
+    std::cout << "\n";
 
     std::cout << "Verification:       " << (v.valid ? "PASS" : "FAIL") << "\n";
     if (!v.valid && !v.error.Ok()) {

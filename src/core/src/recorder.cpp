@@ -411,6 +411,9 @@ struct ScreenRecorder::Impl {
     DWORD cameraVideoStreamIdx = 0;
     std::thread cameraWriterThread;
     std::atomic<uint64_t> cameraTrackFramesEncoded{0};
+    std::atomic<int64_t> cameraFirstWrittenTs100ns{-1};
+    std::atomic<int64_t> cameraLastWrittenEndTs100ns{0};
+    int64_t cameraFrameDur100ns = 0;
     HRESULT cameraFinalizeHr = S_OK;
     bool cameraFinalizeCalled = false;
     std::atomic<bool> cameraWriterErrorReported{false};
@@ -428,7 +431,6 @@ struct ScreenRecorder::Impl {
     std::string stagingPath;
     std::string recoveryDir;
     ProjectManifest projectManifest{};
-    bool projectManifestReady = false;
     bool systemWavReady = false;
     bool micWavReady = false;
     std::string screenTrackFinalPath;
@@ -439,6 +441,15 @@ struct ScreenRecorder::Impl {
     std::string keyEventsStagingPath;
     WavWriter systemWav;
     WavWriter micWav;
+    // Tracks the actual first written sample of each separated audio tap so the
+    // manifest can record a real per-track offset and measured clock ratio.
+    struct AudioTapState {
+        bool started = false;
+        int64_t firstWritten100ns = 0;
+        uint64_t framesWritten = 0;
+    };
+    AudioTapState systemTap{};
+    AudioTapState micTap{};
     InputEventCapture eventCapture;
     std::mutex journalMutex;
     RecoveryJournal journal{};
@@ -1274,7 +1285,6 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         }
         impl_->sessionId.clear();
         impl_->stagingPath.clear();
-        impl_->projectManifestReady = false;
         impl_->systemWavReady = false;
         impl_->micWavReady = false;
         impl_->timeline.Reset();
@@ -1315,7 +1325,6 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         impl_->frameIntervals.Reset();
     }
     impl_->projectManifest = ProjectManifest{};
-    impl_->projectManifestReady = false;
     impl_->systemWavReady = false;
     impl_->micWavReady = false;
     impl_->sessionId.clear();
@@ -1326,12 +1335,16 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
     impl_->micWavStagingPath.clear();
     impl_->mouseEventsStagingPath.clear();
     impl_->keyEventsStagingPath.clear();
-    impl_->projectManifestReady = false;
+    impl_->systemTap = Impl::AudioTapState{};
+    impl_->micTap = Impl::AudioTapState{};
     impl_->cameraTrackStagingPath.clear();
     impl_->cameraTrackFinalPath.clear();
     impl_->cameraSinkWriter.Reset();
     impl_->cameraVideoStreamIdx = 0;
     impl_->cameraTrackFramesEncoded.store(0);
+    impl_->cameraFirstWrittenTs100ns.store(-1);
+    impl_->cameraLastWrittenEndTs100ns.store(0);
+    impl_->cameraFrameDur100ns = 0;
     impl_->cameraFinalizeHr = S_OK;
     impl_->cameraFinalizeCalled = false;
     impl_->cameraWriterErrorReported.store(false);
@@ -1958,7 +1971,6 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
         if (!manifestErr.Ok()) {
             return failAndRollback(manifestErr);
         }
-        impl_->projectManifestReady = true;
     }
 
     {
@@ -2036,6 +2048,7 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
 
     // 7. Start timeline, video writer thread, WGC callbacks, and WASAPI audio mixer
     const int64_t frameDur100ns = 10'000'000LL / static_cast<int64_t>(config.fps);
+    impl_->cameraFrameDur100ns = frameDur100ns;
     impl_->timeline.Start(NowQpc100ns(), config.audioOffsetMs);
     if (impl_->projectRecording) {
         EventCaptureConfig ecfg{};
@@ -2259,6 +2272,11 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
                 if (SUCCEEDED(whr)) {
                     lastCamTs = ts100ns;
                     self->cameraTrackFramesEncoded.fetch_add(1);
+                    if (self->cameraFirstWrittenTs100ns.load(std::memory_order_relaxed) < 0) {
+                        self->cameraFirstWrittenTs100ns.store(ts100ns, std::memory_order_relaxed);
+                    }
+                    self->cameraLastWrittenEndTs100ns.store(
+                        ts100ns + frameDur100ns, std::memory_order_relaxed);
                 } else if (!self->cameraWriterErrorReported.exchange(true)) {
                     self->EmitWarning("摄像头轨写入失败，后续不再写入摄像头轨帧：" + FormatHResult(whr));
                 }
@@ -2446,11 +2464,41 @@ ErrorInfo ScreenRecorder::Start(const RecordingConfig& config) {
                 bool isLoopback,
                 const int16_t* pcm,
                 uint32_t frameCount,
-                int64_t /*ts100ns*/,
+                int64_t ts100ns,
                 int64_t /*dur100ns*/) {
+                if (!pcm || frameCount == 0) return;
                 WavWriter& wav = isLoopback ? self->systemWav : self->micWav;
-                if (wav.IsOpen()) {
-                    wav.WritePcm16(pcm, frameCount);
+                if (!wav.IsOpen()) return;
+                Impl::AudioTapState& tap = isLoopback ? self->systemTap : self->micTap;
+                int64_t firstPlaced = -1;
+                if (!self->audioMixer.GetFirstPlacedFrame(isLoopback, firstPlaced)) {
+                    // No decoded source audio has been placed on the reference
+                    // timeline yet: drop leading silence instead of writing it.
+                    return;
+                }
+                const int64_t chunkStartFrame = static_cast<int64_t>(
+                    std::llround(static_cast<double>(ts100ns) *
+                                 static_cast<double>(AudioCaptureMixer::kOutSampleRate) / 1e7));
+                const int64_t chunkEndFrame = chunkStartFrame + static_cast<int64_t>(frameCount);
+                if (firstPlaced >= chunkEndFrame) return;
+                uint32_t skip = 0;
+                if (firstPlaced > chunkStartFrame) {
+                    const int64_t delta = firstPlaced - chunkStartFrame;
+                    if (delta >= static_cast<int64_t>(frameCount)) return;
+                    skip = static_cast<uint32_t>(delta);
+                }
+                if (!tap.started) {
+                    tap.started = true;
+                    tap.firstWritten100ns = ts100ns + static_cast<int64_t>(std::llround(
+                        static_cast<double>(skip) * 1e7 /
+                        static_cast<double>(AudioCaptureMixer::kOutSampleRate)));
+                }
+                const uint32_t toWrite = frameCount - skip;
+                if (toWrite > 0) {
+                    wav.WritePcm16(
+                        pcm + static_cast<size_t>(skip) * AudioCaptureMixer::kOutChannels,
+                        toWrite);
+                    tap.framesWritten += toWrite;
                 }
             };
         }
@@ -2656,6 +2704,53 @@ RecordingResult ScreenRecorder::Stop() {
                 pm.timeMs = std::max<int64_t>(0, mk.timeMs);
                 pm.label = mk.label;
                 m.markers.push_back(std::move(pm));
+            }
+        }
+        // P2-E: persist measured per-track clock alignment (real first written
+        // sample offset and device/reference elapsed ratio) instead of
+        // hard-coded 1.0/0. When a device clock cannot be measured the values
+        // fall back to scale=1.0 / the tap's first written offset.
+        {
+            const AudioMixerStats finalAudioStats = impl_->audioMixer.GetStats();
+            for (auto& t : m.tracks) {
+                if (t.type == ProjectTrackType::SystemAudio ||
+                    t.type == ProjectTrackType::Microphone) {
+                    const bool loopback = (t.type == ProjectTrackType::SystemAudio);
+                    const AudioStreamClock& clk =
+                        loopback ? finalAudioStats.loopbackClock : finalAudioStats.micClock;
+                    const Impl::AudioTapState& tap =
+                        loopback ? impl_->systemTap : impl_->micTap;
+                    int64_t offset = tap.started ? tap.firstWritten100ns : 0;
+                    double scale = 1.0;
+                    if (clk.valid && clk.deviceFrames > 0 && clk.deviceSampleRate > 0) {
+                        const int64_t deviceElapsed100ns = static_cast<int64_t>(std::llround(
+                            static_cast<double>(clk.deviceFrames) * 1e7 /
+                            static_cast<double>(clk.deviceSampleRate)));
+                        const int64_t activeElapsed100ns = std::max<int64_t>(
+                            0, clk.lastPacketEndQpc100ns - clk.firstPacketQpc100ns);
+                        scale = ComputeBoundedTrackTimeScale(deviceElapsed100ns, activeElapsed100ns);
+                    }
+                    t.offset100ns = offset;
+                    t.sourceTimeScale = scale;
+                }
+            }
+            if (cameraTrackUsable) {
+                const int64_t first = impl_->cameraFirstWrittenTs100ns.load();
+                const int64_t lastEnd = impl_->cameraLastWrittenEndTs100ns.load();
+                const uint64_t frames = impl_->cameraTrackFramesEncoded.load();
+                const int64_t frameDur = impl_->cameraFrameDur100ns > 0
+                    ? impl_->cameraFrameDur100ns
+                    : 333'333LL;
+                const int64_t camOffset = first >= 0 ? first : 0;
+                const int64_t sourceDur = static_cast<int64_t>(frames) * frameDur;
+                const int64_t refDur = std::max<int64_t>(0, lastEnd - camOffset);
+                const double camScale = ComputeBoundedTrackTimeScale(sourceDur, refDur);
+                for (auto& t : m.tracks) {
+                    if (t.type == ProjectTrackType::Camera) {
+                        t.offset100ns = camOffset;
+                        t.sourceTimeScale = camScale;
+                    }
+                }
             }
         }
         // P1-5: normalize mvhd/tkhd/mdhd/mehd durations on every recorded MP4 track

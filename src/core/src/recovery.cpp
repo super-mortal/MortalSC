@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -287,11 +288,31 @@ Result<RecoveryJournal> ParseRecoveryJournalJson(const std::string& jsonText) {
         return Result<RecoveryJournal>::Failure(
             ErrorCode::InvalidArgument, "Invalid recovery journal JSON: " + err);
     }
-    const int64_t schema = root.GetInt("schemaVersion", 1);
+    int64_t schema = 1;
+    if (const JsonValue* sv = root.Find("schemaVersion")) {
+        if (!sv->IsNumber() || !std::isfinite(sv->numberVal) ||
+            !TryNumberToInt64(sv->numberVal, schema)) {
+            char buf[64];
+            const double shown = sv->IsNumber() ? sv->numberVal : 0.0;
+            std::snprintf(buf, sizeof(buf), "%.17g", shown);
+            std::string diag = sv->IsNumber()
+                ? std::string("non-integer value ") + buf
+                : std::string("non-numeric value");
+            return Result<RecoveryJournal>::Failure(
+                ErrorCode::InvalidArgument,
+                "Invalid recovery journal schemaVersion: " + diag + ".");
+        }
+    }
     if (schema > 1) {
         return Result<RecoveryJournal>::Failure(
             ErrorCode::SchemaUnsupported,
-            "Recovery journal was created by a newer client.");
+            "Recovery journal was created by a newer client (schemaVersion " +
+                std::to_string(schema) + ").");
+    }
+    if (schema < 1) {
+        return Result<RecoveryJournal>::Failure(
+            ErrorCode::InvalidArgument,
+            "Invalid recovery journal schemaVersion " + std::to_string(schema) + ".");
     }
     RecoveryJournal j{};
     j.schemaVersion = static_cast<int>(schema);

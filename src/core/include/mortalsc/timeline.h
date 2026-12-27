@@ -65,6 +65,16 @@ struct TrackClockModel {
 // Computes sourceTimeScale = referenceDuration / sourceDuration (1.0 when invalid).
 double ComputeSourceTimeScale(int64_t sourceDuration100ns, int64_t referenceDuration100ns) noexcept;
 
+// Bounded variant used when persisting recorder-measured per-track clocks:
+// returns ComputeSourceTimeScale(...) clamped to [minScale, maxScale] and
+// falls back to 1.0 when either duration is short/invalid (< minDuration100ns).
+double ComputeBoundedTrackTimeScale(
+    int64_t sourceDuration100ns,
+    int64_t referenceDuration100ns,
+    double minScale = 0.98,
+    double maxScale = 1.02,
+    int64_t minDuration100ns = 10'000'000LL) noexcept;
+
 // QPC calibration helpers for long recordings (>1h): compares the audio
 // endpoint clock elapsed time against the reference QPC elapsed time.
 double ComputeQpcCalibrationRatio(int64_t referenceQpcElapsed100ns, int64_t sourceElapsed100ns) noexcept;

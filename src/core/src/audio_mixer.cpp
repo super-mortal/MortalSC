@@ -416,6 +416,8 @@ bool AudioCaptureMixer::Start(
         std::fill(systemTapRing_.begin(), systemTapRing_.end(), 0.0f);
         std::fill(micTapRing_.begin(), micTapRing_.end(), 0.0f);
         nextDrainFrame_ = 0;
+        firstPlacedSystemFrame_ = -1;
+        firstPlacedMicFrame_ = -1;
     }
     {
         std::lock_guard<std::mutex> lk(statsMutex_);
@@ -482,6 +484,14 @@ AudioLevels AudioCaptureMixer::GetLevels() const noexcept {
     return levels;
 }
 
+bool AudioCaptureMixer::GetFirstPlacedFrame(bool loopback, int64_t& outFrame) const {
+    std::lock_guard<std::mutex> lk(mixMutex_);
+    const int64_t v = loopback ? firstPlacedSystemFrame_ : firstPlacedMicFrame_;
+    if (v < 0) return false;
+    outFrame = v;
+    return true;
+}
+
 void AudioCaptureMixer::MixResampled(
     const std::vector<float>& stereo48k,
     int64_t packetQpc100ns,
@@ -512,10 +522,14 @@ void AudioCaptureMixer::MixResampled(
     std::lock_guard<std::mutex> lk(mixMutex_);
     const bool hasTap = static_cast<bool>(config_.sourceTapCallback);
     std::vector<float>& tapRing = isLoopback ? systemTapRing_ : micTapRing_;
+    int64_t& firstPlaced = isLoopback ? firstPlacedSystemFrame_ : firstPlacedMicFrame_;
     for (int64_t i = 0; i < outFrames; ++i) {
         const int64_t f = targetFrame + i;
         if (f < 0 || f < nextDrainFrame_ || f >= nextDrainFrame_ + kRingFrames) {
             continue;
+        }
+        if (firstPlaced < 0) {
+            firstPlaced = f;
         }
         const size_t idx = static_cast<size_t>((f % kRingFrames) * 2);
         const float l = stereo48k[static_cast<size_t>(i) * 2 + 0] * gain;
@@ -958,7 +972,24 @@ void AudioCaptureMixer::CaptureLoop(bool isLoopback, std::atomic<bool>* initRead
 
             if (timeline_ && !timeline_->IsPaused()) {
                 MixResampled(resampled, packetQpc, gain, expectedFrame, hasExpected, isLoopback);
+                const int64_t activeStart100ns = timeline_->ActiveDuration100ns(packetQpc);
+                const int64_t pktDur100ns = mixFmt->nSamplesPerSec > 0
+                    ? static_cast<int64_t>(std::llround(
+                          static_cast<double>(numFrames) * 1e7 / static_cast<double>(mixFmt->nSamplesPerSec)))
+                    : 0;
+                const int64_t pktEnd100ns = activeStart100ns + std::max<int64_t>(0, pktDur100ns);
                 std::lock_guard<std::mutex> lk(statsMutex_);
+                AudioStreamClock& clock = isLoopback ? stats_.loopbackClock : stats_.micClock;
+                if (!clock.valid) {
+                    clock.valid = true;
+                    clock.firstPacketQpc100ns = activeStart100ns;
+                    clock.lastPacketEndQpc100ns = pktEnd100ns;
+                    clock.deviceSampleRate = mixFmt->nSamplesPerSec;
+                } else if (pktEnd100ns > clock.lastPacketEndQpc100ns) {
+                    clock.lastPacketEndQpc100ns = pktEnd100ns;
+                }
+                clock.deviceFrames += numFrames;
+                clock.packets++;
                 if (isLoopback) {
                     stats_.loopbackPackets++;
                     stats_.loopbackFrames += numFrames;

@@ -412,9 +412,24 @@ namespace winrt::MortalSC::implementation
         std::atomic<uint64_t> m_clipExportGeneration{ 0 };
         std::atomic<bool> m_clipExportCancel{ false };
         // v0.6 background one-click project -> MP4 export state
+        struct ProjectExportUiToken
+        {
+            std::atomic<bool> alive{ true };
+        };
+        struct ProjectExportJob
+        {
+            std::atomic<bool> cancel{ false };
+            std::atomic<bool> finished{ false };
+            std::atomic<int> lastPercent{ -1 };
+            uint64_t generation{ 0 };
+            std::string outputPath;
+            bool existedBefore{ false };
+            std::weak_ptr<ProjectExportUiToken> uiToken;
+        };
         bool m_projectExportInProgress{ false };
         std::atomic<uint64_t> m_projectExportGeneration{ 0 };
-        std::atomic<bool> m_projectExportCancel{ false };
+        std::shared_ptr<ProjectExportUiToken> m_uiToken{ std::make_shared<ProjectExportUiToken>() };
+        std::shared_ptr<ProjectExportJob> m_projectExportJob;
         std::thread m_projectExportThread;
         std::atomic<bool> m_windowClosing{ false };
         std::atomic<bool> m_endSessionHandled{ false };

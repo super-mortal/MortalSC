@@ -2,7 +2,11 @@
 
 #include "mortalsc/types.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -121,8 +125,19 @@ std::string ResolveProjectOutputDirectory(
     const std::string& defaultDirUtf8);
 
 // One-click direct export of a .mortalsc package to a standard MP4.
+struct ProjectExportOptions {
+    // Optional cooperative cancellation flag checked between frames / audio
+    // chunks / copy blocks. When observed set, export stops, removes its own
+    // temp file and returns cancelled=true with ErrorCode::Cancelled.
+    const std::atomic<bool>* cancelFlag = nullptr;
+    // Optional progress callback (monotonic 0.0 .. 1.0) invoked from the
+    // exporting thread. May be called from any thread.
+    std::function<void(double)> progressCallback;
+};
+
 struct ProjectExportResult {
     bool success = false;
+    bool cancelled = false;
     ErrorInfo error{};
     std::string outputPath;
     uint64_t fileSizeBytes = 0;
@@ -132,6 +147,7 @@ struct ProjectExportResult {
 
 ProjectExportResult ExportProjectToMp4(
     const std::string& projectDirUtf8,
-    const std::string& outputPathUtf8);
+    const std::string& outputPathUtf8,
+    const ProjectExportOptions* options = nullptr);
 
 } // namespace mortalsc

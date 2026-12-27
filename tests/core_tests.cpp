@@ -13,9 +13,11 @@
 #include "mortalsc/logger.h"
 #include "mortalsc/markers.h"
 #include "mortalsc/project.h"
+#include "mortalsc/project_export_hooks.h"
 #include "mortalsc/recovery.h"
 #include "mortalsc/json_lite.h"
 #include "mortalsc/mp4_duration.h"
+#include "mortalsc/mp4_verifier.h"
 #include "mortalsc/recording_events.h"
 #include "mortalsc/recording_library.h"
 #include "mortalsc/wav_writer.h"
@@ -40,6 +42,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -2983,7 +2986,24 @@ void WriteBinaryFile(const std::filesystem::path& p, const std::vector<uint8_t>&
 std::vector<uint8_t> MakeSampleFmp4Bytes(uint32_t fragments = 2, size_t trailingPartialBytes = 0) {
     std::vector<uint8_t> b;
     AppendTestBox(b, "ftyp", 4);
-    AppendTestBox(b, "moov", 4);
+    // Minimal moov with a valid mvhd (timescale 1000, duration 0) so the
+    // duration finalizer can inspect and normalize it without changing bytes
+    // when there is no known duration.
+    std::vector<uint8_t> moovPayload;
+    AppendTestBox(moovPayload, "mvhd", 20);
+    // mvhd payload: version/flags(4) creation(4) modification(4) timescale(4) duration(4) ...
+    const size_t tsOff = 8 + 12; // box header + version/flags + creation + modification
+    moovPayload[tsOff + 0] = 0x00;
+    moovPayload[tsOff + 1] = 0x00;
+    moovPayload[tsOff + 2] = 0x03;
+    moovPayload[tsOff + 3] = 0xE8; // 1000
+    const uint32_t moovSize = static_cast<uint32_t>(8 + moovPayload.size());
+    b.push_back(static_cast<uint8_t>((moovSize >> 24) & 0xFF));
+    b.push_back(static_cast<uint8_t>((moovSize >> 16) & 0xFF));
+    b.push_back(static_cast<uint8_t>((moovSize >> 8) & 0xFF));
+    b.push_back(static_cast<uint8_t>(moovSize & 0xFF));
+    b.push_back('m'); b.push_back('o'); b.push_back('o'); b.push_back('v');
+    b.insert(b.end(), moovPayload.begin(), moovPayload.end());
     for (uint32_t i = 0; i < fragments; ++i) {
         AppendTestBox(b, "moof", 0);
         AppendTestBox(b, "mdat", 4);
@@ -3645,6 +3665,7 @@ void TestV06LibraryProjectCardsAndManagement() {
     pm.videoCodec = "h264";
     pm.recovered = true;
     pm.keyHintsEnabled = true;
+    pm.recordKeysAndHints = true;
     ProjectTrack screen;
     screen.id = "screen";
     screen.type = ProjectTrackType::Screen;
@@ -4413,6 +4434,1420 @@ void TestV06FixHardening() {
     std::filesystem::remove_all(root, ec);
 }
 
+void TestV06Round2Fixes() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / L"mortalsc_v06_round2_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    auto isValidUtf8 = [](const std::string& s) {
+        size_t i = 0;
+        while (i < s.size()) {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
+            size_t len = 0;
+            if (c < 0x80) len = 1;
+            else if ((c & 0xE0) == 0xC0) len = 2;
+            else if ((c & 0xF0) == 0xE0) len = 3;
+            else if ((c & 0xF8) == 0xF0) len = 4;
+            else return false;
+            if (i + len > s.size()) return false;
+            for (size_t k = 1; k < len; ++k) {
+                if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+            }
+            i += len;
+        }
+        return true;
+    };
+
+    // ---------- P0-A / P3-6: PiP compositing bounds + 2x2 chroma ----------
+    {
+        auto makeCam = [](uint32_t w, uint32_t h, uint8_t yVal, uint8_t uVal, uint8_t vVal) {
+            project_export_test::CameraPlanes c;
+            c.width = w;
+            c.height = h;
+            c.y.assign(static_cast<size_t>(w) * h, yVal);
+            c.uv.resize(static_cast<size_t>(w) * (h / 2));
+            for (size_t i = 0; i < c.uv.size(); i += 2) {
+                c.uv[i] = uVal;
+                c.uv[i + 1] = vVal;
+            }
+            return c;
+        };
+        auto makeDst = [](uint32_t w, uint32_t h, uint8_t yVal, uint8_t uVal, uint8_t vVal) {
+            std::vector<uint8_t> d(static_cast<size_t>(w) * h + static_cast<size_t>(w) * (h / 2));
+            std::fill(d.begin(), d.begin() + static_cast<size_t>(w) * h, yVal);
+            for (size_t i = static_cast<size_t>(w) * h; i + 1 < d.size(); i += 2) {
+                d[i] = uVal;
+                d[i + 1] = vVal;
+            }
+            return d;
+        };
+        const uint32_t W = 40, H = 32;
+        const auto cam = makeCam(16, 16, 200, 60, 220);
+        auto dstFull = makeDst(W, H, 40, 128, 128);
+        const size_t need = dstFull.size();
+        EXPECT_FALSE(project_export_test::CompositePipNv12(nullptr, need, W, H, cam, 8, 8, 16, 16, false));
+        EXPECT_FALSE(project_export_test::CompositePipNv12(dstFull.data(), need - 1, W, H, cam, 8, 8, 16, 16, false));
+        EXPECT_FALSE(project_export_test::CompositePipNv12(dstFull.data(), need, W + 1, H, cam, 8, 8, 16, 16, false));
+        EXPECT_FALSE(project_export_test::CompositePipNv12(dstFull.data(), need, W - 1, H, cam, 8, 8, 16, 16, false));
+        EXPECT_FALSE(project_export_test::CompositePipNv12(dstFull.data(), need, W, H + 1, cam, 8, 8, 16, 16, false));
+        EXPECT_FALSE(project_export_test::CompositePipNv12(dstFull.data(), need, W, H, cam, 8, 8, 7, 16, false));
+        EXPECT_FALSE(project_export_test::CompositePipNv12(dstFull.data(), need, W, H, cam, 8, 8, 16, 7, false));
+        auto camBadDims = cam;
+        camBadDims.width = 15;
+        EXPECT_FALSE(project_export_test::CompositePipNv12(dstFull.data(), need, W, H, camBadDims, 8, 8, 16, 16, false));
+        auto camBadY = cam;
+        camBadY.y.resize(camBadY.y.size() - 1);
+        EXPECT_FALSE(project_export_test::CompositePipNv12(dstFull.data(), need, W, H, camBadY, 8, 8, 16, 16, false));
+        auto camBadUv = cam;
+        camBadUv.uv.resize(camBadUv.uv.size() - 2);
+        EXPECT_FALSE(project_export_test::CompositePipNv12(dstFull.data(), need, W, H, camBadUv, 8, 8, 16, 16, false));
+
+        // Out-of-bounds PiP rectangles are clipped and never write past dst.
+        auto dstEdge = makeDst(W, H, 40, 128, 128);
+        EXPECT_TRUE(project_export_test::CompositePipNv12(dstEdge.data(), dstEdge.size(), W, H, cam, -4, -6, 16, 16, false));
+        EXPECT_TRUE(project_export_test::CompositePipNv12(dstEdge.data(), dstEdge.size(), W, H, cam, W - 6, H - 4, 16, 16, false));
+
+        // Valid composite with odd PiP coordinates: every 2x2 block that changed
+        // Y must also carry camera chroma (no odd-coordinate chroma fringe / OOB).
+        auto dst = makeDst(W, H, 40, 128, 128);
+        EXPECT_TRUE(project_export_test::CompositePipNv12(dst.data(), dst.size(), W, H, cam, 9, 7, 15, 15, false));
+        size_t changedPixels = 0;
+        size_t changedBlocks = 0;
+        size_t changedBlocksWithCameraChroma = 0;
+        const size_t uvBase = static_cast<size_t>(W) * H;
+        for (uint32_t by = 0; by < H; by += 2) {
+            for (uint32_t bx = 0; bx < W; bx += 2) {
+                bool blockChanged = false;
+                for (uint32_t oy = 0; oy < 2; ++oy) {
+                    for (uint32_t ox = 0; ox < 2; ++ox) {
+                        if (dst[(by + oy) * W + (bx + ox)] != 40) blockChanged = true;
+                    }
+                }
+                if (!blockChanged) continue;
+                ++changedBlocks;
+                const size_t uvOff = uvBase + static_cast<size_t>(by / 2) * W + bx;
+                if (dst[uvOff] != 128 && dst[uvOff + 1] != 128) ++changedBlocksWithCameraChroma;
+            }
+        }
+        for (size_t i = 0; i < static_cast<size_t>(W) * H; ++i) {
+            if (dst[i] != 40) ++changedPixels;
+        }
+        EXPECT_TRUE(changedPixels > 100);
+        EXPECT_TRUE(changedBlocks > 50);
+        EXPECT_EQ(changedBlocksWithCameraChroma, changedBlocks);
+        EXPECT_EQ(dst[0], static_cast<uint8_t>(40));
+        EXPECT_EQ(dst[W * H - 1], static_cast<uint8_t>(40));
+        EXPECT_EQ(dst[static_cast<size_t>(W) * (H - 1)], static_cast<uint8_t>(40));
+        EXPECT_EQ(dst[uvBase + 0], static_cast<uint8_t>(128));
+        EXPECT_EQ(dst[uvBase + W * (H / 2 - 1)], static_cast<uint8_t>(128));
+
+        // Mirroring flips the camera image horizontally.
+        auto camLR = makeCam(16, 16, 40, 128, 128);
+        for (uint32_t y = 0; y < 16; ++y) {
+            for (uint32_t x = 0; x < 8; ++x) camLR.y[y * 16 + x] = 220;
+        }
+        auto dstNoMirror = makeDst(W, H, 40, 128, 128);
+        auto dstMirror = makeDst(W, H, 40, 128, 128);
+        EXPECT_TRUE(project_export_test::CompositePipNv12(dstNoMirror.data(), dstNoMirror.size(), W, H, camLR, 8, 8, 16, 16, false));
+        EXPECT_TRUE(project_export_test::CompositePipNv12(dstMirror.data(), dstMirror.size(), W, H, camLR, 8, 8, 16, 16, true));
+        const uint32_t leftX = 12, rightX = 20, cy = 15;
+        EXPECT_TRUE(dstNoMirror[cy * W + leftX] > dstMirror[cy * W + leftX]);
+        EXPECT_TRUE(dstMirror[cy * W + rightX] > dstNoMirror[cy * W + rightX]);
+        EXPECT_TRUE(dstNoMirror[cy * W + leftX] > 150);
+    }
+
+    // ---------- P3-5: negative stride (bottom-up) NV12 store ----------
+    {
+        const uint32_t w = 4, h = 4, stride = 6;
+        std::vector<uint8_t> raw(static_cast<size_t>(stride) * (h + h / 2), 0xEE);
+        // Logical top-down rows 0..3 stored bottom-up in memory: memory row m = logical row 3-m.
+        for (uint32_t m = 0; m < h; ++m) {
+            const uint8_t logicalRow = static_cast<uint8_t>(h - 1 - m);
+            for (uint32_t x = 0; x < w; ++x) {
+                raw[static_cast<size_t>(m) * stride + x] = static_cast<uint8_t>(10 + logicalRow * 10 + x);
+            }
+        }
+        const size_t uvOff = static_cast<size_t>(stride) * h;
+        for (uint32_t m = 0; m < h / 2; ++m) {
+            const uint8_t logicalRow = static_cast<uint8_t>(h / 2 - 1 - m);
+            for (uint32_t x = 0; x < w; ++x) {
+                raw[uvOff + static_cast<size_t>(m) * stride + x] = static_cast<uint8_t>(100 + logicalRow * 10 + x);
+            }
+        }
+        project_export_test::CameraPlanes out;
+        EXPECT_TRUE(project_export_test::StoreNv12SampleWithStride(
+            raw.data(), raw.size(), w, h, -static_cast<int32_t>(stride), out));
+        EXPECT_EQ(out.width, w);
+        EXPECT_EQ(out.height, h);
+        EXPECT_EQ(out.y.size(), static_cast<size_t>(w * h));
+        EXPECT_EQ(out.uv.size(), static_cast<size_t>(w * (h / 2)));
+        bool yOk = true;
+        for (uint32_t r = 0; r < h; ++r) {
+            for (uint32_t x = 0; x < w; ++x) {
+                if (out.y[r * w + x] != static_cast<uint8_t>(10 + r * 10 + x)) yOk = false;
+            }
+        }
+        EXPECT_TRUE(yOk);
+        bool uvOk = true;
+        for (uint32_t r = 0; r < h / 2; ++r) {
+            for (uint32_t x = 0; x < w; ++x) {
+                if (out.uv[r * w + x] != static_cast<uint8_t>(100 + r * 10 + x)) uvOk = false;
+            }
+        }
+        EXPECT_TRUE(uvOk);
+
+        // Positive stride copies rows top-down.
+        project_export_test::CameraPlanes outPos;
+        EXPECT_TRUE(project_export_test::StoreNv12SampleWithStride(
+            raw.data(), raw.size(), w, h, static_cast<int32_t>(stride), outPos));
+        EXPECT_EQ(outPos.y[0], static_cast<uint8_t>(40));
+        EXPECT_EQ(outPos.y[3 * w], static_cast<uint8_t>(10));
+        EXPECT_EQ(outPos.uv[0], static_cast<uint8_t>(110));
+        EXPECT_EQ(outPos.uv[1 * w], static_cast<uint8_t>(100));
+
+        project_export_test::CameraPlanes bad;
+        EXPECT_FALSE(project_export_test::StoreNv12SampleWithStride(
+            raw.data(), raw.size(), w, h, static_cast<int32_t>(w - 1), bad));
+        EXPECT_FALSE(project_export_test::StoreNv12SampleWithStride(
+            raw.data(), raw.size(), w, h, -static_cast<int32_t>(w - 1), bad));
+        EXPECT_FALSE(project_export_test::StoreNv12SampleWithStride(
+            raw.data(), raw.size(), w + 1, h, static_cast<int32_t>(stride), bad));
+        EXPECT_FALSE(project_export_test::StoreNv12SampleWithStride(
+            raw.data(), raw.size() - 1, w, h, static_cast<int32_t>(stride), bad));
+        EXPECT_FALSE(project_export_test::StoreNv12SampleWithStride(
+            nullptr, raw.size(), w, h, static_cast<int32_t>(stride), bad));
+    }
+
+    // ---------- P1-B / P2-E / P3-4: WAV parsing and WavPcmReader ----------
+    {
+        struct WavOpts {
+            uint16_t formatTag = 1;
+            uint16_t channels = 2;
+            uint32_t sampleRate = 48000;
+            uint16_t bits = 16;
+            bool extensible = false;
+            uint16_t extSubTag = 0;
+            bool badGuid = false;
+            int extFmtKind = 0; // 0 ok, 1 short chunk, 2 bad cbSize
+            bool dataBeforeFmt = false;
+            bool addListBext = false;
+        };
+        auto putLe16 = [](std::vector<uint8_t>& v, uint16_t x) {
+            v.push_back(static_cast<uint8_t>(x & 0xFF));
+            v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+        };
+        auto putLe32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (8 * i)) & 0xFF));
+        };
+        auto appendChunk = [&](std::vector<uint8_t>& out, const char tag[4], const std::vector<uint8_t>& payload, bool pad = true) {
+            out.insert(out.end(), tag, tag + 4);
+            putLe32(out, static_cast<uint32_t>(payload.size()));
+            out.insert(out.end(), payload.begin(), payload.end());
+            if (pad && (payload.size() & 1u)) out.push_back(0);
+        };
+        auto buildFmtPayload = [&](const WavOpts& o) {
+            std::vector<uint8_t> fmt;
+            const uint16_t blockAlign = static_cast<uint16_t>(o.channels * (o.bits / 8));
+            const uint16_t tagOut = o.extensible ? static_cast<uint16_t>(0xFFFE) : o.formatTag;
+            putLe16(fmt, tagOut);
+            putLe16(fmt, o.channels);
+            putLe32(fmt, o.sampleRate);
+            putLe32(fmt, o.sampleRate * blockAlign);
+            putLe16(fmt, blockAlign);
+            putLe16(fmt, o.bits);
+            if (o.extensible) {
+                putLe16(fmt, o.extFmtKind == 2 ? static_cast<uint16_t>(10) : static_cast<uint16_t>(22));
+                putLe16(fmt, o.bits);
+                putLe32(fmt, o.channels >= 2 ? 3u : 4u);
+                const uint16_t sub = o.extSubTag != 0 ? o.extSubTag : o.formatTag;
+                putLe32(fmt, sub);
+                fmt.push_back(0);
+                fmt.push_back(0);
+                putLe16(fmt, 0x0010);
+                fmt.push_back(0x80);
+                fmt.push_back(0x00);
+                fmt.push_back(0x00);
+                fmt.push_back(0xAA);
+                fmt.push_back(0x00);
+                fmt.push_back(0x38);
+                fmt.push_back(0x9B);
+                fmt.push_back(0x71);
+                if (o.badGuid) fmt[fmt.size() - 1] = 0x00;
+            }
+            return fmt;
+        };
+        auto buildWav = [&](const std::vector<uint8_t>& data, const WavOpts& o) {
+            std::vector<uint8_t> fmt = buildFmtPayload(o);
+            if (o.extensible && o.extFmtKind == 1) fmt.resize(16);
+            std::vector<uint8_t> chunks;
+            if (o.addListBext) {
+                std::vector<uint8_t> list = {'I','N','F','O','I','S','F','T','M','o','r','t','a','l','S','C'};
+                appendChunk(chunks, "LIST", list);
+                appendChunk(chunks, "bext", std::vector<uint8_t>(30, 0x20));
+            }
+            std::vector<uint8_t> dataChunk;
+            dataChunk.insert(dataChunk.end(), {'d', 'a', 't', 'a'});
+            putLe32(dataChunk, static_cast<uint32_t>(data.size()));
+            dataChunk.insert(dataChunk.end(), data.begin(), data.end());
+            if (data.size() & 1u) dataChunk.push_back(0);
+            std::vector<uint8_t> fmtChunk;
+            appendChunk(fmtChunk, "fmt ", fmt);
+            if (o.dataBeforeFmt) {
+                chunks.insert(chunks.end(), dataChunk.begin(), dataChunk.end());
+                chunks.insert(chunks.end(), fmtChunk.begin(), fmtChunk.end());
+            } else {
+                chunks.insert(chunks.end(), fmtChunk.begin(), fmtChunk.end());
+                chunks.insert(chunks.end(), dataChunk.begin(), dataChunk.end());
+            }
+            std::vector<uint8_t> out = {'R', 'I', 'F', 'F'};
+            putLe32(out, static_cast<uint32_t>(4 + chunks.size()));
+            out.insert(out.end(), {'W', 'A', 'V', 'E'});
+            out.insert(out.end(), chunks.begin(), chunks.end());
+            return out;
+        };
+        auto encodeData = [&](uint64_t frames, uint16_t channels, uint16_t bits, uint16_t formatTag,
+                              const std::function<double(uint64_t, uint16_t)>& gen) {
+            std::vector<uint8_t> bytes;
+            const size_t bps = bits / 8;
+            bytes.reserve(static_cast<size_t>(frames) * channels * bps);
+            for (uint64_t f = 0; f < frames; ++f) {
+                for (uint16_t c = 0; c < channels; ++c) {
+                    const double v = std::clamp(gen(f, c), -1.0, 1.0);
+                    if (formatTag == 3) {
+                        const float fv = static_cast<float>(v);
+                        uint8_t tmp[4];
+                        std::memcpy(tmp, &fv, 4);
+                        bytes.insert(bytes.end(), tmp, tmp + 4);
+                    } else if (bits == 8) {
+                        const long iv = std::lround(v * 127.0 + 128.0);
+                        bytes.push_back(static_cast<uint8_t>(std::clamp<long>(iv, 0, 255)));
+                    } else if (bits == 16) {
+                        const long iv = std::lround(v * 32767.0);
+                        const int16_t s = static_cast<int16_t>(std::clamp<long>(iv, -32768, 32767));
+                        bytes.push_back(static_cast<uint8_t>(s & 0xFF));
+                        bytes.push_back(static_cast<uint8_t>((static_cast<uint16_t>(s) >> 8) & 0xFF));
+                    } else if (bits == 24) {
+                        const long iv = std::lround(v * 8388607.0);
+                        const int32_t s = static_cast<int32_t>(std::clamp<long>(iv, -8388608, 8388607));
+                        bytes.push_back(static_cast<uint8_t>(s & 0xFF));
+                        bytes.push_back(static_cast<uint8_t>((s >> 8) & 0xFF));
+                        bytes.push_back(static_cast<uint8_t>((s >> 16) & 0xFF));
+                    } else {
+                        const long double lv = static_cast<long double>(v) * 2147483647.0L;
+                        const int32_t s = static_cast<int32_t>(
+                            std::clamp<long double>(lv, -2147483648.0L, 2147483647.0L));
+                        for (int k = 0; k < 4; ++k) {
+                            bytes.push_back(static_cast<uint8_t>((static_cast<uint32_t>(s) >> (8 * k)) & 0xFF));
+                        }
+                    }
+                }
+            }
+            return bytes;
+        };
+        struct PcmStats {
+            double rms = 0.0;
+            double peak = 0.0;
+            double mean = 0.0;
+            double freq = 0.0;
+            size_t zeroCross = 0;
+        };
+        auto analyze = [](const std::vector<int16_t>& pcm, size_t channel, uint32_t frameCount) {
+            PcmStats st;
+            if (frameCount == 0) return st;
+            double sum = 0.0, sumSq = 0.0, peak = 0.0;
+            size_t zc = 0;
+            int prevSign = 0;
+            for (uint32_t i = 0; i < frameCount; ++i) {
+                const double v = static_cast<double>(pcm[static_cast<size_t>(i) * 2 + channel]);
+                sum += v;
+                sumSq += v * v;
+                peak = std::max(peak, std::fabs(v));
+                const int sgn = v > 50.0 ? 1 : (v < -50.0 ? -1 : 0);
+                if (sgn != 0) {
+                    if (prevSign != 0 && sgn != prevSign) ++zc;
+                    prevSign = sgn;
+                }
+            }
+            st.mean = sum / frameCount;
+            st.rms = std::sqrt(sumSq / frameCount);
+            st.peak = peak;
+            st.zeroCross = zc;
+            const double durSec = static_cast<double>(frameCount) / 48000.0;
+            st.freq = durSec > 0.0 ? static_cast<double>(zc) / (2.0 * durSec) : 0.0;
+            return st;
+        };
+        auto decodeWav = [&](const std::vector<uint8_t>& bytes, const std::wstring& name, double scale, int64_t offset,
+                             uint32_t maxFrames, std::vector<int16_t>& pcm, std::string* errOut = nullptr) {
+            const std::filesystem::path p = root / name;
+            WriteBinaryFile(p, bytes);
+            std::string err;
+            const bool ok = project_export_test::DecodeWavToStereo48kForTest(
+                PathToUtf8(p), scale, offset, maxFrames, pcm, err);
+            if (errOut) *errOut = err;
+            return ok;
+        };
+        const double twoPi = 6.28318530717958647692;
+        auto sineGen = [&](double freq, double amp, double sampleRate) {
+            return [=](uint64_t f, uint16_t) {
+                return amp * std::sin(twoPi * freq * static_cast<double>(f) / sampleRate);
+            };
+        };
+        auto expectedInterp = [&](double sp, double freq, double amp, double sampleRate, uint64_t frames) -> double {
+            if (sp < 0.0 || sp >= static_cast<double>(frames)) return 0.0;
+            const uint64_t i0 = static_cast<uint64_t>(std::floor(sp));
+            const double frac = sp - static_cast<double>(i0);
+            auto s = [&](uint64_t i) {
+                return static_cast<double>(std::lround(32767.0 * amp * std::sin(twoPi * freq * static_cast<double>(i) / sampleRate)));
+            };
+            const double s0 = s(i0);
+            if (frac > 1e-9 && i0 + 1 < frames) {
+                return s0 * (1.0 - frac) + s(i0 + 1) * frac;
+            }
+            return s0;
+        };
+
+        // 48 kHz stereo 440 Hz across the 4096-frame cache boundary.
+        {
+            WavOpts o;
+            o.channels = 2;
+            o.sampleRate = 48000;
+            o.bits = 16;
+            const auto data = encodeData(48000, 2, 16, 1, sineGen(440.0, 0.8, 48000.0));
+            std::vector<int16_t> pcm;
+            EXPECT_TRUE(decodeWav(buildWav(data, o), L"stereo48k_440.wav", 1.0, 0, 48000, pcm));
+            EXPECT_EQ(pcm.size(), static_cast<size_t>(48000 * 2));
+            const auto stL = analyze(pcm, 0, 48000);
+            const auto stR = analyze(pcm, 1, 48000);
+            EXPECT_TRUE(std::fabs(stL.freq - 440.0) < 2.0);
+            EXPECT_TRUE(std::fabs(stR.freq - 440.0) < 2.0);
+            EXPECT_TRUE(stL.rms > 0.5 * 32767.0);
+            EXPECT_TRUE(stL.peak > 0.75 * 32767.0 && stL.peak <= 32767.0);
+            EXPECT_TRUE(stR.rms > 0.5 * 32767.0);
+            const auto blk0 = analyze(pcm, 0, 4096);
+            std::vector<int16_t> slice(pcm.begin() + 4096 * 2, pcm.end());
+            const auto blk1 = analyze(slice, 0, 4096);
+            EXPECT_TRUE(blk0.rms > 0.5 * 32767.0);
+            EXPECT_TRUE(blk1.rms > 0.5 * 32767.0);
+            EXPECT_TRUE(std::fabs(blk1.rms - blk0.rms) < 0.05 * 32767.0);
+            double maxErr = 0.0;
+            for (uint32_t n = 3900; n < 4400; ++n) {
+                const double sp = project_export_test::MapOutputFrameToSourcePosForTest(1.0, 0, 48000, n);
+                const double expected = expectedInterp(sp, 440.0, 0.8, 48000.0, 48000);
+                maxErr = std::max(maxErr, std::fabs(static_cast<double>(pcm[n * 2]) - expected));
+            }
+            EXPECT_TRUE(maxErr < 8.0);
+        }
+
+        // 48 kHz mono 750 Hz duplicates to both channels.
+        {
+            WavOpts o;
+            o.channels = 1;
+            o.sampleRate = 48000;
+            const auto data = encodeData(24000, 1, 16, 1, sineGen(750.0, 0.7, 48000.0));
+            std::vector<int16_t> pcm;
+            EXPECT_TRUE(decodeWav(buildWav(data, o), L"mono_750.wav", 1.0, 0, 16384, pcm));
+            const auto stL = analyze(pcm, 0, 16384);
+            const auto stR = analyze(pcm, 1, 16384);
+            EXPECT_TRUE(std::fabs(stL.freq - 750.0) < 3.0);
+            EXPECT_TRUE(std::fabs(stR.freq - 750.0) < 3.0);
+            bool same = true;
+            for (uint32_t i = 0; i < 16384; ++i) {
+                if (pcm[i * 2] != pcm[i * 2 + 1]) same = false;
+            }
+            EXPECT_TRUE(same);
+        }
+
+        // 44.1 kHz source resampled at export.
+        {
+            WavOpts o;
+            o.channels = 2;
+            o.sampleRate = 44100;
+            const auto data = encodeData(44100, 2, 16, 1, sineGen(440.0, 0.8, 44100.0));
+            std::vector<int16_t> pcm;
+            EXPECT_TRUE(decodeWav(buildWav(data, o), L"stereo44k_440.wav", 1.0, 0, 48000, pcm));
+            const auto st = analyze(pcm, 0, 48000);
+            EXPECT_TRUE(std::fabs(st.freq - 440.0) < 2.0);
+            EXPECT_TRUE(st.rms > 0.5 * 32767.0);
+            std::vector<int16_t> slice(pcm.begin() + 4096 * 2, pcm.end());
+            const auto blk = analyze(slice, 0, 4096);
+            EXPECT_TRUE(blk.rms > 0.5 * 32767.0);
+            double maxErr = 0.0;
+            for (uint32_t n = 4090; n < 4130; ++n) {
+                const double sp = project_export_test::MapOutputFrameToSourcePosForTest(1.0, 0, 44100, n);
+                const double expected = 32767.0 * 0.8 * std::sin(twoPi * 440.0 * sp / 44100.0);
+                maxErr = std::max(maxErr, std::fabs(static_cast<double>(pcm[n * 2]) - expected));
+            }
+            EXPECT_TRUE(maxErr < 120.0);
+        }
+
+        // 4-channel source: export uses channels 0/1 only.
+        {
+            WavOpts o;
+            o.channels = 4;
+            o.sampleRate = 48000;
+            const auto data = encodeData(24000, 4, 16, 1, [&](uint64_t f, uint16_t c) {
+                if (c == 0) return 0.6 * std::sin(twoPi * 440.0 * static_cast<double>(f) / 48000.0);
+                if (c == 1) return 0.6 * std::sin(twoPi * 750.0 * static_cast<double>(f) / 48000.0);
+                return 0.0;
+            });
+            const auto wav = buildWav(data, o);
+            const std::filesystem::path p = root / L"quad.wav";
+            WriteBinaryFile(p, wav);
+            const WavInfo wi = ParseWavFileInfo(PathToUtf8(p));
+            EXPECT_TRUE(wi.valid);
+            EXPECT_EQ(wi.channels, static_cast<uint16_t>(4));
+            EXPECT_EQ(wi.blockAlign, static_cast<uint16_t>(8));
+            std::vector<int16_t> pcm;
+            EXPECT_TRUE(decodeWav(wav, L"quad_dec.wav", 1.0, 0, 16384, pcm));
+            const auto stL = analyze(pcm, 0, 16384);
+            const auto stR = analyze(pcm, 1, 16384);
+            EXPECT_TRUE(std::fabs(stL.freq - 440.0) < 3.0);
+            EXPECT_TRUE(std::fabs(stR.freq - 750.0) < 3.0);
+        }
+
+        // Bit depths 8/16/24/32-bit PCM and float32.
+        {
+            struct DepthCase { uint16_t bits; uint16_t tag; const wchar_t* name; };
+            const DepthCase depthCases[] = {
+                {8, 1, L"d8.wav"}, {16, 1, L"d16.wav"}, {24, 1, L"d24.wav"},
+                {32, 1, L"d32.wav"}, {32, 3, L"f32.wav"}};
+            for (const auto& dc : depthCases) {
+                WavOpts o;
+                o.formatTag = dc.tag;
+                o.bits = dc.bits;
+                o.sampleRate = 48000;
+                o.channels = 2;
+                const auto data = encodeData(20000, 2, dc.bits, dc.tag, sineGen(440.0, 0.8, 48000.0));
+                std::vector<int16_t> pcm;
+                std::string err;
+                const bool ok = decodeWav(buildWav(data, o), dc.name, 1.0, 0, 10000, pcm, &err);
+                EXPECT_TRUE(ok);
+                if (!ok) std::cerr << "depth decode failed: " << err << "\n";
+                const auto st = analyze(pcm, 0, 10000);
+                EXPECT_TRUE(st.rms > 0.4 * 32767.0);
+                EXPECT_TRUE(std::fabs(st.freq - 440.0) < 2.0);
+                std::vector<int16_t> slice(pcm.begin() + 4096 * 2, pcm.end());
+                const auto blk = analyze(slice, 0, 4096);
+                EXPECT_TRUE(blk.rms > 0.4 * 32767.0);
+            }
+        }
+
+        // LIST/BEXT chunks and data-before-fmt layouts.
+        for (int variant = 0; variant < 2; ++variant) {
+            WavOpts o;
+            o.channels = 2;
+            o.sampleRate = 48000;
+            o.bits = 16;
+            if (variant == 0) o.addListBext = true;
+            else o.dataBeforeFmt = true;
+            const auto data = encodeData(12000, 2, 16, 1, sineGen(440.0, 0.7, 48000.0));
+            const auto wav = buildWav(data, o);
+            const std::filesystem::path p = root / (variant == 0 ? L"list_bext.wav" : L"data_first.wav");
+            WriteBinaryFile(p, wav);
+            const WavInfo wi = ParseWavFileInfo(PathToUtf8(p));
+            EXPECT_TRUE(wi.valid);
+            EXPECT_EQ(wi.formatTag, static_cast<uint16_t>(1));
+            EXPECT_EQ(wi.channels, static_cast<uint16_t>(2));
+            EXPECT_EQ(wi.sampleRate, static_cast<uint32_t>(48000));
+            EXPECT_EQ(wi.bitsPerSample, static_cast<uint16_t>(16));
+            EXPECT_EQ(wi.effectiveDataSize, static_cast<uint64_t>(data.size()));
+            {
+                std::ifstream ifs(p, std::ios::binary);
+                ifs.seekg(static_cast<std::streamoff>(wi.dataOffset));
+                std::vector<uint8_t> head(8);
+                ifs.read(reinterpret_cast<char*>(head.data()), 8);
+                EXPECT_TRUE(std::memcmp(head.data(), data.data(), 8) == 0);
+            }
+            std::vector<int16_t> pcm;
+            EXPECT_TRUE(decodeWav(wav, variant == 0 ? L"lb_dec.wav" : L"df_dec.wav", 1.0, 0, 10000, pcm));
+            const auto st = analyze(pcm, 0, 10000);
+            EXPECT_TRUE(st.rms > 0.4 * 32767.0);
+            EXPECT_TRUE(std::fabs(st.freq - 440.0) < 2.0);
+        }
+
+        // WAVE_FORMAT_EXTENSIBLE PCM/float accepted; malformed variants rejected.
+        for (uint16_t sub : {static_cast<uint16_t>(1), static_cast<uint16_t>(3)}) {
+            WavOpts o;
+            o.extensible = true;
+            o.formatTag = sub;
+            o.extSubTag = sub;
+            o.bits = (sub == 3) ? 32 : 16;
+            o.channels = 2;
+            o.sampleRate = 48000;
+            const auto data = encodeData(12000, 2, o.bits, sub, sineGen(440.0, 0.7, 48000.0));
+            const auto wav = buildWav(data, o);
+            const std::filesystem::path p = root / (sub == 3 ? L"ext_float.wav" : L"ext_pcm.wav");
+            WriteBinaryFile(p, wav);
+            const WavInfo wi = ParseWavFileInfo(PathToUtf8(p));
+            EXPECT_TRUE(wi.valid);
+            EXPECT_TRUE(wi.formatExtensible);
+            EXPECT_EQ(wi.formatTag, sub);
+            EXPECT_EQ(wi.bitsPerSample, o.bits);
+            std::vector<int16_t> pcm;
+            EXPECT_TRUE(decodeWav(wav, sub == 3 ? L"ext_float_dec.wav" : L"ext_pcm_dec.wav", 1.0, 0, 10000, pcm));
+            const auto st = analyze(pcm, 0, 10000);
+            EXPECT_TRUE(st.rms > 0.4 * 32767.0);
+            EXPECT_TRUE(std::fabs(st.freq - 440.0) < 2.0);
+        }
+        {
+            WavOpts o;
+            o.extensible = true;
+            o.formatTag = 1;
+            o.extSubTag = 1;
+            o.bits = 16;
+            o.channels = 2;
+            auto data = encodeData(1000, 2, 16, 1, sineGen(440.0, 0.7, 48000.0));
+            {
+                WavOpts b = o;
+                b.badGuid = true;
+                const std::filesystem::path p = root / L"ext_bad_guid.wav";
+                WriteBinaryFile(p, buildWav(data, b));
+                const WavInfo wi = ParseWavFileInfo(PathToUtf8(p));
+                EXPECT_FALSE(wi.valid);
+                EXPECT_TRUE(wi.error.find("GUID") != std::string::npos);
+            }
+            {
+                WavOpts b = o;
+                b.extFmtKind = 1;
+                const std::filesystem::path p = root / L"ext_short.wav";
+                WriteBinaryFile(p, buildWav(data, b));
+                EXPECT_FALSE(ParseWavFileInfo(PathToUtf8(p)).valid);
+            }
+            {
+                WavOpts b = o;
+                b.extFmtKind = 2;
+                const std::filesystem::path p = root / L"ext_cb.wav";
+                WriteBinaryFile(p, buildWav(data, b));
+                EXPECT_FALSE(ParseWavFileInfo(PathToUtf8(p)).valid);
+            }
+            {
+                WavOpts b = o;
+                b.extSubTag = 2;
+                const std::filesystem::path p = root / L"ext_adpcm.wav";
+                WriteBinaryFile(p, buildWav(data, b));
+                EXPECT_FALSE(ParseWavFileInfo(PathToUtf8(p)).valid);
+            }
+            {
+                std::vector<uint8_t> bad = buildWav(data, o);
+                bad[16] = 0xFF;
+                bad[17] = 0xFF;
+                bad[18] = 0;
+                bad[19] = 0;
+                const std::filesystem::path p = root / L"ext_trunc.wav";
+                WriteBinaryFile(p, bad);
+                EXPECT_FALSE(ParseWavFileInfo(PathToUtf8(p)).valid);
+            }
+        }
+
+        // P2-E mapping direction: track = (reference - offset) / scale.
+        EXPECT_TRUE(std::fabs(project_export_test::MapOutputFrameToSourcePosForTest(1.0, 0, 48000, 0) - 0.0) < 1e-9);
+        EXPECT_TRUE(std::fabs(project_export_test::MapOutputFrameToSourcePosForTest(1.0, 5'000'000, 48000, 24000) - 0.0) < 1e-3);
+        EXPECT_TRUE(std::fabs(project_export_test::MapOutputFrameToSourcePosForTest(1.0, 5'000'000, 48000, 0) + 24000.0) < 1e-3);
+        EXPECT_TRUE(std::fabs(project_export_test::MapOutputFrameToSourcePosForTest(1.0, -2'500'000, 48000, 0) - 12000.0) < 1e-3);
+        {
+            const double sp = project_export_test::MapOutputFrameToSourcePosForTest(1.001, 0, 48000, 48000);
+            EXPECT_TRUE(std::fabs(sp - 48000.0 / 1.001) < 0.05);
+        }
+
+        // Positive offset: initial silence then sample-accurate playback.
+        {
+            WavOpts o;
+            o.channels = 2;
+            o.sampleRate = 48000;
+            const auto data = encodeData(48000, 2, 16, 1, sineGen(440.0, 0.8, 48000.0));
+            const auto wav = buildWav(data, o);
+            std::vector<int16_t> pcm;
+            EXPECT_TRUE(decodeWav(wav, L"offset_pos.wav", 1.0, 5'000'000, 48000, pcm));
+            bool silentPrefix = true;
+            for (uint32_t n = 0; n < 23900; ++n) {
+                if (pcm[n * 2] != 0 || pcm[n * 2 + 1] != 0) silentPrefix = false;
+            }
+            EXPECT_TRUE(silentPrefix);
+            std::vector<int16_t> late(pcm.begin() + 24000 * 2, pcm.end());
+            const auto st = analyze(late, 0, 24000);
+            EXPECT_TRUE(st.rms > 0.4 * 32767.0);
+            EXPECT_TRUE(std::fabs(st.freq - 440.0) < 3.0);
+            double maxErr = 0.0;
+            for (uint32_t n = 23950; n < 24500; ++n) {
+                const double sp = project_export_test::MapOutputFrameToSourcePosForTest(1.0, 5'000'000, 48000, n);
+                const double expected = expectedInterp(sp, 440.0, 0.8, 48000.0, 48000);
+                maxErr = std::max(maxErr, std::fabs(static_cast<double>(pcm[n * 2]) - expected));
+            }
+            EXPECT_TRUE(maxErr < 8.0);
+        }
+
+        // Negative offset: starts mid-source, tail zero-filled after exhaustion.
+        {
+            WavOpts o;
+            o.channels = 2;
+            o.sampleRate = 48000;
+            const auto data = encodeData(48000, 2, 16, 1, sineGen(440.0, 0.8, 48000.0));
+            const auto wav = buildWav(data, o);
+            std::vector<int16_t> pcm;
+            EXPECT_TRUE(decodeWav(wav, L"offset_neg.wav", 1.0, -2'500'000, 48000, pcm));
+            double maxErr = 0.0;
+            for (uint32_t n = 0; n < 48000; n += 17) {
+                const double sp = project_export_test::MapOutputFrameToSourcePosForTest(1.0, -2'500'000, 48000, n);
+                const double expected = expectedInterp(sp, 440.0, 0.8, 48000.0, 48000);
+                maxErr = std::max(maxErr, std::fabs(static_cast<double>(pcm[n * 2]) - expected));
+            }
+            EXPECT_TRUE(maxErr < 8.0);
+            bool tailZero = true;
+            for (uint32_t n = 37000; n < 48000; ++n) {
+                if (pcm[n * 2] != 0 || pcm[n * 2 + 1] != 0) tailZero = false;
+            }
+            EXPECT_TRUE(tailZero);
+        }
+
+        // Non-unit sourceTimeScale changes playback rate per inverse mapping.
+        {
+            WavOpts o;
+            o.channels = 2;
+            o.sampleRate = 48000;
+            const uint64_t srcFrames = 60000;
+            const auto data = encodeData(srcFrames, 2, 16, 1, sineGen(440.0, 0.8, 48000.0));
+            const auto wav = buildWav(data, o);
+            const double scale = 1.001;
+            std::vector<int16_t> pcm;
+            EXPECT_TRUE(decodeWav(wav, L"scale_1001.wav", scale, 0, 48000, pcm));
+            const auto st = analyze(pcm, 0, 48000);
+            EXPECT_TRUE(std::fabs(st.freq - 440.0 / scale) < 1.0);
+            EXPECT_TRUE(st.rms > 0.4 * 32767.0);
+            double maxErr = 0.0;
+            for (uint32_t n = 0; n < 48000; n += 13) {
+                const double sp = project_export_test::MapOutputFrameToSourcePosForTest(scale, 0, 48000, n);
+                const double expected = expectedInterp(sp, 440.0, 0.8, 48000.0, srcFrames);
+                maxErr = std::max(maxErr, std::fabs(static_cast<double>(pcm[n * 2]) - expected));
+            }
+            EXPECT_TRUE(maxErr < 8.0);
+        }
+
+        // Bounded track clock scale for recorder metadata.
+        EXPECT_TRUE(std::fabs(ComputeBoundedTrackTimeScale(0, 100'000'000) - 1.0) < 1e-9);
+        EXPECT_TRUE(std::fabs(ComputeBoundedTrackTimeScale(100'000'000, 0) - 1.0) < 1e-9);
+        EXPECT_TRUE(std::fabs(ComputeBoundedTrackTimeScale(5'000'000, 5'000'000) - 1.0) < 1e-9);
+        EXPECT_TRUE(std::fabs(ComputeBoundedTrackTimeScale(100'000'000, 100'500'000) - 1.005) < 1e-6);
+        EXPECT_TRUE(std::fabs(ComputeBoundedTrackTimeScale(100'000'000, 150'000'000) - 1.02) < 1e-6);
+        EXPECT_TRUE(std::fabs(ComputeBoundedTrackTimeScale(100'000'000, 50'000'000) - 0.98) < 1e-6);
+        EXPECT_TRUE(std::fabs(ComputeBoundedTrackTimeScale(100'000'000, 100'000'000, 0.0, -1.0, 10'000'000) - 1.0) < 1e-6);
+
+        // Pause/resume alignment: track offset shifts source start on reference timeline.
+        {
+            WavOpts o;
+            o.channels = 2;
+            o.sampleRate = 48000;
+            const uint64_t srcFrames = 2ull * 48000ull;
+            const auto data = encodeData(srcFrames, 2, 16, 1, sineGen(440.0, 0.8, 48000.0));
+            const auto wav = buildWav(data, o);
+            std::vector<int16_t> pcm;
+            const uint32_t outFrames = 3 * 48000 + 4800;
+            EXPECT_TRUE(decodeWav(wav, L"pause_resume.wav", 1.0, 10'000'000, outFrames, pcm));
+            bool prefixSilent = true;
+            for (uint32_t n = 0; n < 47900; ++n) {
+                if (pcm[n * 2] != 0) prefixSilent = false;
+            }
+            EXPECT_TRUE(prefixSilent);
+            double maxErr = 0.0;
+            for (uint32_t n = 48000; n < 3 * 48000; n += 11) {
+                const double sp = project_export_test::MapOutputFrameToSourcePosForTest(1.0, 10'000'000, 48000, n);
+                const double expected = expectedInterp(sp, 440.0, 0.8, 48000.0, srcFrames);
+                maxErr = std::max(maxErr, std::fabs(static_cast<double>(pcm[n * 2]) - expected));
+            }
+            EXPECT_TRUE(maxErr < 8.0);
+            bool tailZero = true;
+            for (uint32_t n = 3 * 48000; n < outFrames; ++n) {
+                if (pcm[n * 2] != 0 || pcm[n * 2 + 1] != 0) tailZero = false;
+            }
+            EXPECT_TRUE(tailZero);
+        }
+
+        // Long-run (30 s) alignment: no cumulative drift or cache staircase.
+        {
+            WavOpts o;
+            o.channels = 2;
+            o.sampleRate = 48000;
+            const uint64_t frames = 30ull * 48000ull;
+            const auto data = encodeData(frames, 2, 16, 1, sineGen(440.0, 0.8, 48000.0));
+            const auto wav = buildWav(data, o);
+            std::vector<int16_t> pcm;
+            const uint32_t outFrames = static_cast<uint32_t>(frames) + 1000;
+            EXPECT_TRUE(decodeWav(wav, L"long30s.wav", 1.0, 0, outFrames, pcm));
+            EXPECT_EQ(pcm.size(), static_cast<size_t>(outFrames) * 2);
+            bool tailZero = true;
+            for (uint32_t n = static_cast<uint32_t>(frames); n < outFrames; ++n) {
+                if (pcm[n * 2] != 0 || pcm[n * 2 + 1] != 0) tailZero = false;
+            }
+            EXPECT_TRUE(tailZero);
+            const uint32_t tailStart = static_cast<uint32_t>(frames) - 48000;
+            std::vector<int16_t> lastSec(
+                pcm.begin() + static_cast<size_t>(tailStart) * 2,
+                pcm.begin() + static_cast<size_t>(frames) * 2);
+            const auto lateSt = analyze(lastSec, 0, 48000);
+            EXPECT_TRUE(std::fabs(lateSt.freq - 440.0) < 2.0);
+            EXPECT_TRUE(lateSt.rms > 0.4 * 32767.0);
+            double maxErr = 0.0;
+            for (uint32_t n = static_cast<uint32_t>(frames) - 2000; n < frames; n += 7) {
+                const double sp = project_export_test::MapOutputFrameToSourcePosForTest(1.0, 0, 48000, n);
+                const double expected = expectedInterp(sp, 440.0, 0.8, 48000.0, frames);
+                maxErr = std::max(maxErr, std::fabs(static_cast<double>(pcm[n * 2]) - expected));
+            }
+            EXPECT_TRUE(maxErr < 8.0);
+        }
+    }
+
+    // ---------- P2-B/D: per-track duration finalize and mfra keep/strip ----------
+    {
+        auto appendBox = [](std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& payload) {
+            const size_t start = out.size();
+            out.insert(out.end(), {0, 0, 0, 0});
+            out.insert(out.end(), type, type + 4);
+            out.insert(out.end(), payload.begin(), payload.end());
+            const uint32_t sz = static_cast<uint32_t>(out.size() - start);
+            out[start] = static_cast<uint8_t>((sz >> 24) & 0xFF);
+            out[start + 1] = static_cast<uint8_t>((sz >> 16) & 0xFF);
+            out[start + 2] = static_cast<uint8_t>((sz >> 8) & 0xFF);
+            out[start + 3] = static_cast<uint8_t>(sz & 0xFF);
+        };
+        auto writeBe32 = [](std::vector<uint8_t>& v, size_t off, uint32_t val) {
+            v[off + 0] = static_cast<uint8_t>((val >> 24) & 0xFF);
+            v[off + 1] = static_cast<uint8_t>((val >> 16) & 0xFF);
+            v[off + 2] = static_cast<uint8_t>((val >> 8) & 0xFF);
+            v[off + 3] = static_cast<uint8_t>(val & 0xFF);
+        };
+        auto buildAvMp4 = [&](uint32_t videoTkhdTicks, uint32_t videoMdhdTicks, uint32_t audioTkhdTicks,
+                              uint32_t audioMdhdTicks, bool withMvhd, size_t* moofOffsetOut) {
+            std::vector<uint8_t> out;
+            appendBox(out, "ftyp", {0x69, 0x73, 0x6F, 0x6D, 0, 0, 0, 1});
+            std::vector<uint8_t> moov;
+            if (withMvhd) {
+                std::vector<uint8_t> mvhd(100, 0);
+                writeBe32(mvhd, 12, 1000);
+                appendBox(moov, "mvhd", mvhd);
+            }
+            auto addTrack = [&](uint32_t trackId, const char handler[4], uint32_t mediaTs,
+                                uint32_t tkhdDur, uint32_t mdhdDur) {
+                std::vector<uint8_t> trak;
+                std::vector<uint8_t> tkhd(84, 0);
+                writeBe32(tkhd, 12, trackId);
+                writeBe32(tkhd, 20, tkhdDur);
+                appendBox(trak, "tkhd", tkhd);
+                std::vector<uint8_t> mdia;
+                std::vector<uint8_t> mdhd(24, 0);
+                writeBe32(mdhd, 12, mediaTs);
+                writeBe32(mdhd, 16, mdhdDur);
+                appendBox(mdia, "mdhd", mdhd);
+                std::vector<uint8_t> hdlr(24, 0);
+                hdlr[8] = static_cast<uint8_t>(handler[0]);
+                hdlr[9] = static_cast<uint8_t>(handler[1]);
+                hdlr[10] = static_cast<uint8_t>(handler[2]);
+                hdlr[11] = static_cast<uint8_t>(handler[3]);
+                appendBox(mdia, "hdlr", hdlr);
+                appendBox(trak, "mdia", mdia);
+                appendBox(moov, "trak", trak);
+            };
+            addTrack(1, "vide", 30000, videoTkhdTicks, videoMdhdTicks);
+            addTrack(2, "soun", 48000, audioTkhdTicks, audioMdhdTicks);
+            appendBox(out, "moov", moov);
+            if (moofOffsetOut) *moofOffsetOut = out.size();
+            appendBox(out, "moof", {});
+            appendBox(out, "mdat", {1, 2, 3, 4});
+            return out;
+        };
+        auto buildValidMfra = [&](uint32_t tfraTrackId, uint32_t entryTimeTicks, uint64_t moofOffset) {
+            std::vector<uint8_t> tfraPayload;
+            tfraPayload.push_back(0);
+            tfraPayload.push_back(0);
+            tfraPayload.push_back(0);
+            tfraPayload.push_back(0);
+            tfraPayload.push_back(static_cast<uint8_t>((tfraTrackId >> 24) & 0xFF));
+            tfraPayload.push_back(static_cast<uint8_t>((tfraTrackId >> 16) & 0xFF));
+            tfraPayload.push_back(static_cast<uint8_t>((tfraTrackId >> 8) & 0xFF));
+            tfraPayload.push_back(static_cast<uint8_t>(tfraTrackId & 0xFF));
+            tfraPayload.push_back(0);
+            tfraPayload.push_back(0);
+            tfraPayload.push_back(0);
+            tfraPayload.push_back(0); // lengths byte: 1-byte traf/trun/sample
+            tfraPayload.push_back(0);
+            tfraPayload.push_back(0);
+            tfraPayload.push_back(0);
+            tfraPayload.push_back(1); // entryCount 1
+            tfraPayload.push_back(static_cast<uint8_t>((entryTimeTicks >> 24) & 0xFF));
+            tfraPayload.push_back(static_cast<uint8_t>((entryTimeTicks >> 16) & 0xFF));
+            tfraPayload.push_back(static_cast<uint8_t>((entryTimeTicks >> 8) & 0xFF));
+            tfraPayload.push_back(static_cast<uint8_t>(entryTimeTicks & 0xFF));
+            tfraPayload.push_back(static_cast<uint8_t>((moofOffset >> 24) & 0xFF));
+            tfraPayload.push_back(static_cast<uint8_t>((moofOffset >> 16) & 0xFF));
+            tfraPayload.push_back(static_cast<uint8_t>((moofOffset >> 8) & 0xFF));
+            tfraPayload.push_back(static_cast<uint8_t>(moofOffset & 0xFF));
+            tfraPayload.push_back(0);
+            tfraPayload.push_back(0);
+            tfraPayload.push_back(0);
+            std::vector<uint8_t> tfra;
+            appendBox(tfra, "tfra", tfraPayload);
+            const uint32_t mfraSize = static_cast<uint32_t>(8 + tfra.size() + 16);
+            std::vector<uint8_t> mfroPayload(8, 0);
+            writeBe32(mfroPayload, 4, mfraSize);
+            std::vector<uint8_t> mfro;
+            appendBox(mfro, "mfro", mfroPayload);
+            std::vector<uint8_t> mfraPayloadBox;
+            mfraPayloadBox.insert(mfraPayloadBox.end(), tfra.begin(), tfra.end());
+            mfraPayloadBox.insert(mfraPayloadBox.end(), mfro.begin(), mfro.end());
+            std::vector<uint8_t> out;
+            appendBox(out, "mfra", mfraPayloadBox);
+            return out;
+        };
+
+        // Per-track durations: video 1.05s, audio 1.71s, movie = max = 1.71s.
+        {
+            const std::filesystem::path p = root / L"av_tracks.mp4";
+            WriteBinaryFile(p, buildAvMp4(0, 0, 0, 0, true, nullptr));
+            Mp4DurationFinalizeResult fin = FinalizeMp4TrackDurations(PathToUtf8(p), 1.05, 1.71, false);
+            EXPECT_TRUE(fin.success);
+            EXPECT_TRUE(fin.patched);
+            Mp4DurationInfo info = InspectMp4Durations(PathToUtf8(p));
+            EXPECT_EQ(info.tracks.size(), static_cast<size_t>(2));
+            EXPECT_EQ(info.movieTimescale, 1000u);
+            EXPECT_EQ(info.movieDurationTicks, static_cast<uint64_t>(1710));
+            bool sawVideo = false, sawAudio = false;
+            for (const auto& t : info.tracks) {
+                if (t.handlerType == "vide") {
+                    sawVideo = true;
+                    EXPECT_EQ(t.tkhdDurationTicks, static_cast<uint64_t>(1050));
+                    EXPECT_EQ(t.mdhdTimescale, 30000u);
+                    EXPECT_EQ(t.mdhdDurationTicks, static_cast<uint64_t>(31500));
+                } else if (t.handlerType == "soun") {
+                    sawAudio = true;
+                    EXPECT_EQ(t.tkhdDurationTicks, static_cast<uint64_t>(1710));
+                    EXPECT_EQ(t.mdhdTimescale, 48000u);
+                    EXPECT_EQ(t.mdhdDurationTicks, static_cast<uint64_t>(82080));
+                    EXPECT_TRUE(t.mdhdDurationTicks != 50400);
+                }
+            }
+            EXPECT_TRUE(sawVideo && sawAudio);
+
+            // onlyIfZero never overwrites known per-track durations.
+            Mp4DurationFinalizeResult keep = FinalizeMp4TrackDurations(PathToUtf8(p), 0.5, 0.9, true);
+            EXPECT_TRUE(keep.success);
+            EXPECT_FALSE(keep.patched);
+            Mp4DurationInfo infoKeep = InspectMp4Durations(PathToUtf8(p));
+            EXPECT_EQ(infoKeep.movieDurationTicks, static_cast<uint64_t>(1710));
+        }
+
+        // Legacy API preserves nonzero audio track durations; movie = max.
+        {
+            const std::filesystem::path p = root / L"legacy_audio_preserve.mp4";
+            WriteBinaryFile(p, buildAvMp4(0, 0, 1710, 82080, true, nullptr));
+            Mp4DurationFinalizeResult fin = FinalizeMp4ContainerDurations(PathToUtf8(p), 1.05, false);
+            EXPECT_TRUE(fin.success);
+            Mp4DurationInfo info = InspectMp4Durations(PathToUtf8(p));
+            EXPECT_EQ(info.movieDurationTicks, static_cast<uint64_t>(1710));
+            for (const auto& t : info.tracks) {
+                if (t.handlerType == "soun") {
+                    EXPECT_EQ(t.mdhdDurationTicks, static_cast<uint64_t>(82080));
+                    EXPECT_EQ(t.tkhdDurationTicks, static_cast<uint64_t>(1710));
+                }
+                if (t.handlerType == "vide") {
+                    EXPECT_EQ(t.mdhdDurationTicks, static_cast<uint64_t>(31500));
+                    EXPECT_EQ(t.tkhdDurationTicks, static_cast<uint64_t>(1050));
+                }
+            }
+        }
+
+        // Missing mvhd / non-MP4 fails cleanly.
+        {
+            const std::filesystem::path p = root / L"no_mvhd_av.mp4";
+            WriteBinaryFile(p, buildAvMp4(0, 0, 0, 0, false, nullptr));
+            Mp4DurationFinalizeResult fin = FinalizeMp4TrackDurations(PathToUtf8(p), 1.0, 1.2, false);
+            EXPECT_FALSE(fin.success);
+            EXPECT_TRUE(!fin.error.empty());
+            const std::filesystem::path junk = root / L"junk.mp4";
+            WriteBinaryFile(junk, std::vector<uint8_t>(64, 0x42));
+            EXPECT_FALSE(FinalizeMp4TrackDurations(PathToUtf8(junk), 1.0, 1.2, false).success);
+        }
+
+        // mfra keep vs strip decisions.
+        {
+            const std::filesystem::path plain = root / L"mfra_none.mp4";
+            WriteBinaryFile(plain, buildAvMp4(0, 0, 0, 0, true, nullptr));
+            EXPECT_TRUE(FinalizeMp4TrackDurations(PathToUtf8(plain), 2.0, 0.0, false).success);
+            Mp4MfraAnalysis an = AnalyzeMp4TrailingMfra(PathToUtf8(plain), 2.0);
+            EXPECT_FALSE(an.present);
+            EXPECT_EQ(an.status, Mp4MfraStatus::NotPresent);
+            const auto sizeBefore = std::filesystem::file_size(plain, ec);
+            Mp4DurationFinalizeResult finNone = FinalizeMp4ContainerDurations(PathToUtf8(plain), 2.0, false);
+            EXPECT_TRUE(finNone.success);
+            EXPECT_FALSE(finNone.mfraPresent);
+            EXPECT_FALSE(finNone.mfraStripped);
+            EXPECT_EQ(static_cast<uint64_t>(std::filesystem::file_size(plain, ec)), static_cast<uint64_t>(sizeBefore));
+        }
+        {
+            const std::filesystem::path valid = root / L"mfra_valid.mp4";
+            size_t moofOff = 0;
+            auto validBytes = buildAvMp4(0, 0, 0, 0, true, &moofOff);
+            auto mfraBox = buildValidMfra(1, 60000, moofOff); // 2.0 s @ 30000
+            validBytes.insert(validBytes.end(), mfraBox.begin(), mfraBox.end());
+            WriteBinaryFile(valid, validBytes);
+            Mp4MfraAnalysis pre = AnalyzeMp4TrailingMfra(PathToUtf8(valid), 2.0);
+            EXPECT_TRUE(pre.present && pre.indexValid && pre.durationConsistent);
+            EXPECT_EQ(pre.status, Mp4MfraStatus::Valid);
+            EXPECT_TRUE(std::fabs(pre.lastIndexTimeSec - 2.0) < 1e-6);
+            Mp4DurationFinalizeResult finValid = FinalizeMp4TrackDurations(PathToUtf8(valid), 2.0, 0.0, false);
+            EXPECT_TRUE(finValid.success);
+            EXPECT_TRUE(finValid.mfraPresent);
+            EXPECT_FALSE(finValid.mfraStripped);
+            EXPECT_EQ(finValid.mfra.status, Mp4MfraStatus::Valid);
+            EXPECT_EQ(static_cast<uint64_t>(std::filesystem::file_size(valid, ec)),
+                      static_cast<uint64_t>(validBytes.size()));
+            EXPECT_EQ(AnalyzeMp4TrailingMfra(PathToUtf8(valid), 2.0).status, Mp4MfraStatus::Valid);
+        }
+        {
+            const std::filesystem::path stale = root / L"mfra_stale.mp4";
+            size_t moofOff = 0;
+            auto staleBytes = buildAvMp4(0, 0, 0, 0, true, &moofOff);
+            auto staleMfra = buildValidMfra(1, 6000, moofOff); // 0.2 s vs 2.0 s
+            staleBytes.insert(staleBytes.end(), staleMfra.begin(), staleMfra.end());
+            const size_t mfraOffset = staleBytes.size() - staleMfra.size();
+            WriteBinaryFile(stale, staleBytes);
+            EXPECT_EQ(AnalyzeMp4TrailingMfra(PathToUtf8(stale), 2.0).status, Mp4MfraStatus::StaleIndex);
+            Mp4DurationFinalizeResult finStale = FinalizeMp4TrackDurations(PathToUtf8(stale), 2.0, 0.0, false);
+            EXPECT_TRUE(finStale.success);
+            EXPECT_TRUE(finStale.mfraPresent);
+            EXPECT_TRUE(finStale.mfraStripped);
+            EXPECT_EQ(finStale.mfra.status, Mp4MfraStatus::StaleIndex);
+            EXPECT_EQ(static_cast<uint64_t>(std::filesystem::file_size(stale, ec)),
+                      static_cast<uint64_t>(mfraOffset));
+            EXPECT_EQ(AnalyzeMp4TrailingMfra(PathToUtf8(stale), 2.0).status, Mp4MfraStatus::NotPresent);
+        }
+        {
+            const std::filesystem::path inv = root / L"mfra_invalid.mp4";
+            auto invBytes = buildAvMp4(0, 0, 0, 0, true, nullptr);
+            const size_t prefix = invBytes.size();
+            appendBox(invBytes, "mfra", std::vector<uint8_t>(32, 0xAB));
+            WriteBinaryFile(inv, invBytes);
+            Mp4MfraAnalysis ia = AnalyzeMp4TrailingMfra(PathToUtf8(inv), 2.0);
+            EXPECT_TRUE(ia.present);
+            EXPECT_FALSE(ia.indexValid);
+            EXPECT_EQ(ia.status, Mp4MfraStatus::InvalidStructure);
+            Mp4DurationFinalizeResult finInv = FinalizeMp4TrackDurations(PathToUtf8(inv), 2.0, 0.0, false);
+            EXPECT_TRUE(finInv.success);
+            EXPECT_TRUE(finInv.mfraStripped);
+            EXPECT_EQ(static_cast<uint64_t>(std::filesystem::file_size(inv, ec)), static_cast<uint64_t>(prefix));
+        }
+        {
+            const std::filesystem::path badTrack = root / L"mfra_bad_track.mp4";
+            size_t moofOff = 0;
+            auto bytes = buildAvMp4(0, 0, 0, 0, true, &moofOff);
+            auto badMfra = buildValidMfra(99, 60000, moofOff);
+            bytes.insert(bytes.end(), badMfra.begin(), badMfra.end());
+            WriteBinaryFile(badTrack, bytes);
+            EXPECT_EQ(AnalyzeMp4TrailingMfra(PathToUtf8(badTrack), 2.0).status, Mp4MfraStatus::InvalidStructure);
+        }
+    }
+
+    // ---------- P3-2: export output name sanitization ----------
+    {
+        const std::filesystem::path projDir = root / L"sandbox" / L"Proj.mortalsc";
+        std::filesystem::create_directories(projDir, ec);
+        std::string err;
+        auto resolveName = [&](const std::string& manifestName, const std::string& requested) {
+            err.clear();
+            return project_export_test::ResolveExportOutputPathForTest(PathToUtf8(projDir), manifestName, requested, err);
+        };
+        auto filenameOf = [](const std::string& pathUtf8) {
+            return PathToUtf8(PathFromUtf8(pathUtf8).filename());
+        };
+        auto stemOf = [](const std::string& pathUtf8) {
+            return PathToUtf8(PathFromUtf8(pathUtf8).stem());
+        };
+        {
+            const std::string out = resolveName("../../evil", "");
+            EXPECT_TRUE(!out.empty());
+            const std::filesystem::path p = PathFromUtf8(out);
+            EXPECT_TRUE(p.parent_path() == projDir.parent_path());
+            const std::string stem = stemOf(out);
+            EXPECT_TRUE(stem.find("..") == std::string::npos);
+            EXPECT_TRUE(stem.find('/') == std::string::npos && stem.find('\\') == std::string::npos);
+            const std::string fn = filenameOf(out);
+            EXPECT_TRUE(fn.size() >= 4 && fn.substr(fn.size() - 4) == ".mp4");
+        }
+        {
+            const std::string out = resolveName("Name:With*Bad?Chars\"<>|", "");
+            const std::string stem = stemOf(out);
+            const std::string badChars = ":/\\*?\"<>|";
+            EXPECT_TRUE(stem.find_first_of(badChars) == std::string::npos);
+            EXPECT_EQ(PathToUtf8(PathFromUtf8(out).parent_path()), PathToUtf8(projDir.parent_path()));
+        }
+        EXPECT_EQ(stemOf(resolveName("..", "")), std::string("_"));
+        EXPECT_EQ(stemOf(resolveName("...", "")), std::string("_"));
+        EXPECT_EQ(stemOf(resolveName("   ", "")), std::string("MortalSC_Export"));
+        EXPECT_EQ(stemOf(resolveName("bad\x01" "name\x7f", "")), std::string("bad_name_"));
+        {
+            std::string longName;
+            for (int i = 0; i < 60; ++i) longName += "\xE4\xB8\xAD\xE6\x96\x87";
+            const std::string out = resolveName(longName, "");
+            const std::string stem = stemOf(out);
+            EXPECT_TRUE(stem.size() <= 120);
+            EXPECT_TRUE(stem.size() >= 60);
+            EXPECT_TRUE(isValidUtf8(stem));
+            EXPECT_TRUE(!PathFromUtf8(out).wstring().empty());
+        }
+        {
+            const std::filesystem::path outDir = root / L"sandbox" / L"out";
+            std::filesystem::create_directories(outDir, ec);
+            const std::string req = PathToUtf8(outDir) + "\\";
+            const std::string out = resolveName("..\\..\\escape", req);
+            EXPECT_TRUE(PathFromUtf8(out).parent_path() == outDir);
+            const std::string stem = stemOf(out);
+            EXPECT_TRUE(stem.find("..") == std::string::npos);
+            EXPECT_TRUE(stem.find('\\') == std::string::npos && stem.find('/') == std::string::npos);
+            const std::string explicitOut = resolveName("ignored", PathToUtf8(outDir / L"custom.bin"));
+            EXPECT_EQ(filenameOf(explicitOut), std::string("custom.mp4"));
+        }
+    }
+
+    // ---------- P2-A/C: export cancellation, progress, temp finalize, warnings ----------
+    {
+        auto makeProject = [&](const std::filesystem::path& dir, const std::string& name,
+                               const std::vector<uint8_t>& screenBytes,
+                               const std::function<void(ProjectManifest&)>& customize) {
+            EXPECT_TRUE(CreateProjectLayout(PathToUtf8(dir)).Ok());
+            WriteBinaryFile(dir / L"tracks" / L"screen.mp4", screenBytes);
+            ProjectManifest pm;
+            pm.schemaVersion = 1;
+            pm.projectId = "round2-proj";
+            pm.name = name;
+            pm.width = 1280;
+            pm.height = 720;
+            pm.fps = 30;
+            pm.videoCodec = "h264";
+            pm.durationSec = 2.0;
+            ProjectTrack screen;
+            screen.id = "screen";
+            screen.type = ProjectTrackType::Screen;
+            screen.path = "tracks/screen.mp4";
+            screen.codec = "h264";
+            screen.width = 1280;
+            screen.height = 720;
+            screen.fps = 30.0;
+            screen.cursorMode = "none";
+            pm.tracks.push_back(screen);
+            if (customize) customize(pm);
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(dir), pm, true).Ok());
+        };
+
+        // Cancel before start: no progress, destination and temp untouched.
+        {
+            const std::filesystem::path proj = root / L"exp_cancel.mortalsc";
+            makeProject(proj, "CancelProj", MakeSampleFmp4Bytes(1), nullptr);
+            const std::filesystem::path out = root / L"exp_cancel_out.mp4";
+            WriteBinaryFile(out, std::vector<uint8_t>{9, 8, 7, 6});
+            std::atomic<bool> cancel{true};
+            ProjectExportOptions opts{};
+            opts.cancelFlag = &cancel;
+            int progressCalls = 0;
+            opts.progressCallback = [&](double) { ++progressCalls; };
+            ProjectExportResult r = ExportProjectToMp4(PathToUtf8(proj), PathToUtf8(out), &opts);
+            EXPECT_FALSE(r.success);
+            EXPECT_TRUE(r.cancelled);
+            EXPECT_EQ(r.error.code, ErrorCode::Cancelled);
+            EXPECT_EQ(r.error.message, std::string("导出已取消。"));
+            EXPECT_EQ(progressCalls, 0);
+            std::ifstream ifs(out, std::ios::binary);
+            std::vector<uint8_t> got((std::istreambuf_iterator<char>(ifs)), {});
+            EXPECT_TRUE(got == std::vector<uint8_t>({9, 8, 7, 6}));
+            EXPECT_FALSE(std::filesystem::exists(PathFromUtf8(PathToUtf8(out) + ".partial.mp4"), ec));
+        }
+
+        // Successful fast copy: monotonic progress 0..1, atomic overwrite, no temp.
+        {
+            const std::filesystem::path proj = root / L"exp_progress.mortalsc";
+            const auto screenBytes = MakeSampleFmp4Bytes(2);
+            makeProject(proj, "ProgressProj", screenBytes, nullptr);
+            const std::filesystem::path out = root / L"exp_progress_out.mp4";
+            WriteBinaryFile(out, std::vector<uint8_t>{0xAA, 0xBB});
+            ProjectExportOptions opts{};
+            std::vector<double> progress;
+            opts.progressCallback = [&](double p) { progress.push_back(p); };
+            ProjectExportResult r = ExportProjectToMp4(PathToUtf8(proj), PathToUtf8(out), &opts);
+            EXPECT_TRUE(r.success);
+            EXPECT_TRUE(r.videoCopiedOnly);
+            EXPECT_EQ(r.outputPath, PathToUtf8(out));
+            EXPECT_TRUE(!progress.empty());
+            if (!progress.empty()) {
+                EXPECT_TRUE(progress.front() == 0.0);
+                EXPECT_TRUE(progress.back() == 1.0);
+                bool monotonic = true;
+                bool reached95 = false;
+                for (size_t i = 0; i < progress.size(); ++i) {
+                    if (progress[i] < 0.0 || progress[i] > 1.0) monotonic = false;
+                    if (i > 0 && progress[i] + 1e-12 < progress[i - 1]) monotonic = false;
+                    if (progress[i] >= 0.95) reached95 = true;
+                }
+                EXPECT_TRUE(monotonic);
+                EXPECT_TRUE(reached95);
+            }
+            EXPECT_FALSE(std::filesystem::exists(PathFromUtf8(PathToUtf8(out) + ".partial.mp4"), ec));
+            {
+                std::ifstream ifs(out, std::ios::binary);
+                std::vector<uint8_t> got((std::istreambuf_iterator<char>(ifs)), {});
+                EXPECT_TRUE(got == screenBytes);
+            }
+            bool hasGenericWarning = false;
+            for (const auto& w : r.warnings) {
+                if (w.find("直接复制") != std::string::npos) hasGenericWarning = true;
+            }
+            EXPECT_TRUE(hasGenericWarning);
+        }
+
+        // Cancel mid-copy via progress callback: destination and temp removed.
+        {
+            const std::filesystem::path proj = root / L"exp_cancel_mid.mortalsc";
+            std::vector<uint8_t> big = MakeSampleFmp4Bytes(1);
+            const uint32_t padPayload = 5u * 1024u * 1024u;
+            std::vector<uint8_t> pad;
+            const uint32_t padSize = padPayload + 8;
+            pad.push_back(static_cast<uint8_t>((padSize >> 24) & 0xFF));
+            pad.push_back(static_cast<uint8_t>((padSize >> 16) & 0xFF));
+            pad.push_back(static_cast<uint8_t>((padSize >> 8) & 0xFF));
+            pad.push_back(static_cast<uint8_t>(padSize & 0xFF));
+            pad.insert(pad.end(), {'f', 'r', 'e', 'e'});
+            pad.resize(static_cast<size_t>(padSize), 0);
+            big.insert(big.end(), pad.begin(), pad.end());
+            makeProject(proj, "CancelMid", big, nullptr);
+            const std::filesystem::path out = root / L"exp_cancel_mid_out.mp4";
+            std::atomic<bool> cancel{false};
+            ProjectExportOptions opts{};
+            opts.cancelFlag = &cancel;
+            opts.progressCallback = [&](double p) {
+                if (p >= 0.1 && p < 0.9) cancel.store(true);
+            };
+            ProjectExportResult r = ExportProjectToMp4(PathToUtf8(proj), PathToUtf8(out), &opts);
+            EXPECT_FALSE(r.success);
+            EXPECT_TRUE(r.cancelled);
+            EXPECT_EQ(r.error.code, ErrorCode::Cancelled);
+            EXPECT_FALSE(std::filesystem::exists(out, ec));
+            EXPECT_FALSE(std::filesystem::exists(PathFromUtf8(PathToUtf8(out) + ".partial.mp4"), ec));
+        }
+
+        // Temp finalize failure: pre-existing destination untouched, temp removed.
+        {
+            const std::filesystem::path proj = root / L"exp_finalize_fail.mortalsc";
+            std::vector<uint8_t> noMoov;
+            AppendTestBox(noMoov, "ftyp", 4);
+            makeProject(proj, "FinalizeFail", noMoov, nullptr);
+            const std::filesystem::path out = root / L"exp_finalize_out.mp4";
+            WriteBinaryFile(out, std::vector<uint8_t>{1, 2, 3, 4, 5});
+            ProjectExportResult r = ExportProjectToMp4(PathToUtf8(proj), PathToUtf8(out));
+            EXPECT_FALSE(r.success);
+            EXPECT_FALSE(r.cancelled);
+            EXPECT_EQ(r.error.code, ErrorCode::IoError);
+            std::ifstream ifs(out, std::ios::binary);
+            std::vector<uint8_t> got((std::istreambuf_iterator<char>(ifs)), {});
+            EXPECT_TRUE(got == std::vector<uint8_t>({1, 2, 3, 4, 5}));
+            EXPECT_FALSE(std::filesystem::exists(PathFromUtf8(PathToUtf8(out) + ".partial.mp4"), ec));
+        }
+
+        // Fast-copy warning semantics for missing/disabled tracks.
+        {
+            const std::filesystem::path proj = root / L"exp_cam_missing.mortalsc";
+            makeProject(proj, "CamMissing", MakeSampleFmp4Bytes(1), [](ProjectManifest& pm) {
+                ProjectTrack cam;
+                cam.id = "camera";
+                cam.type = ProjectTrackType::Camera;
+                cam.path = "tracks/camera.mp4";
+                cam.enabled = true;
+                pm.tracks.push_back(cam);
+            });
+            const std::filesystem::path out = root / L"exp_cam_missing.mp4";
+            ProjectExportResult r = ExportProjectToMp4(PathToUtf8(proj), PathToUtf8(out));
+            EXPECT_TRUE(r.success);
+            EXPECT_TRUE(r.videoCopiedOnly);
+            bool hasMissing = false, hasFallback = false;
+            for (const auto& w : r.warnings) {
+                if (w.find("摄像头轨文件缺失") != std::string::npos) hasMissing = true;
+                if (w.find("摄像头轨文件缺失，已降级为直接复制纯视频 MP4") != std::string::npos) hasFallback = true;
+            }
+            EXPECT_TRUE(hasMissing);
+            EXPECT_TRUE(hasFallback);
+        }
+        {
+            const std::filesystem::path proj = root / L"exp_cam_disabled.mortalsc";
+            makeProject(proj, "CamDisabled", MakeSampleFmp4Bytes(1), [](ProjectManifest& pm) {
+                ProjectTrack cam;
+                cam.id = "camera";
+                cam.type = ProjectTrackType::Camera;
+                cam.path = "tracks/camera.mp4";
+                cam.enabled = false;
+                pm.tracks.push_back(cam);
+            });
+            const std::filesystem::path out = root / L"exp_cam_disabled.mp4";
+            ProjectExportResult r = ExportProjectToMp4(PathToUtf8(proj), PathToUtf8(out));
+            EXPECT_TRUE(r.success);
+            EXPECT_TRUE(r.videoCopiedOnly);
+            bool hasDisabled = false;
+            for (const auto& w : r.warnings) {
+                if (w.find("摄像头轨已禁用") != std::string::npos) hasDisabled = true;
+            }
+            EXPECT_TRUE(hasDisabled);
+        }
+        {
+            const std::filesystem::path proj = root / L"exp_audio_missing.mortalsc";
+            makeProject(proj, "AudioMissing", MakeSampleFmp4Bytes(1), [](ProjectManifest& pm) {
+                ProjectTrack mic;
+                mic.id = "mic";
+                mic.type = ProjectTrackType::Microphone;
+                mic.path = "tracks/mic.wav";
+                mic.enabled = true;
+                pm.tracks.push_back(mic);
+            });
+            const std::filesystem::path out = root / L"exp_audio_missing.mp4";
+            ProjectExportResult r = ExportProjectToMp4(PathToUtf8(proj), PathToUtf8(out));
+            EXPECT_TRUE(r.success);
+            EXPECT_TRUE(r.videoCopiedOnly);
+            bool hasAudioWarning = false;
+            for (const auto& w : r.warnings) {
+                if (w.find("音频轨文件缺失") != std::string::npos) hasAudioWarning = true;
+            }
+            EXPECT_TRUE(hasAudioWarning);
+        }
+
+        // Export honoring sanitized manifest name when target is a directory.
+        {
+            const std::filesystem::path proj = root / L"exp_name.mortalsc";
+            makeProject(proj, "..\\..\\evil", MakeSampleFmp4Bytes(1), nullptr);
+            const std::filesystem::path outDir = root / L"exp_name_out";
+            std::filesystem::create_directories(outDir, ec);
+            ProjectExportResult r = ExportProjectToMp4(PathToUtf8(proj), PathToUtf8(outDir) + "\\");
+            EXPECT_TRUE(r.success);
+            if (r.success) {
+                const std::filesystem::path outPath = PathFromUtf8(r.outputPath);
+                EXPECT_TRUE(outPath.parent_path() == outDir);
+                const std::string fn = PathToUtf8(outPath.filename());
+                EXPECT_TRUE(fn.find("..") == std::string::npos);
+                EXPECT_TRUE(fn.find('\\') == std::string::npos && fn.find('/') == std::string::npos);
+            }
+        }
+    }
+
+    // ---------- P3-1: recovery journal schemaVersion strict integer ----------
+    {
+        auto parse = [](const std::string& svJson) {
+            return ParseRecoveryJournalJson("{\"schemaVersion\":" + svJson + ",\"sessionId\":\"s1\"}");
+        };
+        struct Case {
+            const char* sv;
+            ErrorCode code;
+            const char* diag;
+        };
+        const Case bad[] = {
+            {"1.5", ErrorCode::InvalidArgument, "non-integer"},
+            {"\"1\"", ErrorCode::InvalidArgument, "non-numeric"},
+            {"true", ErrorCode::InvalidArgument, "non-numeric"},
+            {"null", ErrorCode::InvalidArgument, "non-numeric"},
+            {"1e30", ErrorCode::InvalidArgument, "non-integer"},
+            {"0", ErrorCode::InvalidArgument, ""},
+            {"-1", ErrorCode::InvalidArgument, ""},
+            {"2", ErrorCode::SchemaUnsupported, ""},
+        };
+        for (const auto& c : bad) {
+            auto r = parse(c.sv);
+            EXPECT_FALSE(r.Ok());
+            EXPECT_EQ(r.error.code, c.code);
+            if (c.diag[0] != '\0') {
+                EXPECT_TRUE(r.error.message.find(c.diag) != std::string::npos);
+            }
+        }
+        auto okInt = parse("1");
+        EXPECT_TRUE(okInt.Ok());
+        if (okInt.Ok()) EXPECT_EQ(okInt.value.schemaVersion, 1);
+        auto okFloat = parse("1.0");
+        EXPECT_TRUE(okFloat.Ok());
+        if (okFloat.Ok()) EXPECT_EQ(okFloat.value.schemaVersion, 1);
+        auto missing = ParseRecoveryJournalJson("{\"sessionId\":\"s1\"}");
+        EXPECT_TRUE(missing.Ok());
+        if (missing.Ok()) EXPECT_EQ(missing.value.schemaVersion, 1);
+    }
+
+    std::filesystem::remove_all(root, ec);
+}
+
+// P2-B: the MP4 verifier must reject container/audio track duration metadata
+// that disagrees with the decoded audio timeline (e.g. an audio track
+// overwritten with the 1.05s video duration while 1.71s of audio is present).
+void TestV06VerifierDurationConsistency() {
+    auto makeAv = []() {
+        MediaVerificationResult r;
+        r.valid = true;
+        r.hasVideo = true;
+        r.hasAudio = true;
+        r.containerDurationSec = 1.71;
+        r.decodedVideoFrames = 31;
+        r.decodedVideoSpanSec = 1.05;
+        r.decodedAudioFrames = 82080;
+        r.decodedAudioDurationSec = 1.71;
+        r.hasVideoTrackDuration = true;
+        r.videoTkhdDurationSec = 1.05;
+        r.videoMdhdDurationSec = 1.05;
+        r.hasAudioTrackDuration = true;
+        r.audioTkhdDurationSec = 1.71;
+        r.audioMdhdDurationSec = 1.71;
+        return r;
+    };
+
+    // Healthy: video 1.05s, audio 1.71s, container = max = 1.71s.
+    {
+        MediaVerificationResult r = makeAv();
+        ErrorInfo err = ValidateMp4DurationConsistency(r, 1.05);
+        EXPECT_TRUE(err.Ok());
+        EXPECT_TRUE(r.valid);
+        EXPECT_TRUE(std::fabs(r.audioDurationDeviationSec) < 1e-6);
+    }
+
+    // P2-B regression fixture: container/track metadata cut to 1.05s video
+    // duration while decoded audio is 1.71s.
+    {
+        MediaVerificationResult r = makeAv();
+        r.containerDurationSec = 1.05;
+        r.audioTkhdDurationSec = 1.05;
+        r.audioMdhdDurationSec = 1.05;
+        ErrorInfo err = ValidateMp4DurationConsistency(r, 1.05);
+        EXPECT_FALSE(err.Ok());
+        EXPECT_EQ(err.code, ErrorCode::RuntimeError);
+        EXPECT_TRUE(err.message.find("container duration does not match") != std::string::npos);
+    }
+
+    // Container claims 1.71s, but the audio track itself was overwritten with
+    // the 1.05s video duration.
+    {
+        MediaVerificationResult r = makeAv();
+        r.audioTkhdDurationSec = 1.05;
+        r.audioMdhdDurationSec = 1.05;
+        ErrorInfo err = ValidateMp4DurationConsistency(r, 1.05);
+        EXPECT_FALSE(err.Ok());
+        EXPECT_EQ(err.code, ErrorCode::RuntimeError);
+        EXPECT_TRUE(err.message.find("audio track duration does not match") != std::string::npos);
+        EXPECT_TRUE(std::fabs(r.audioDurationDeviationSec - 0.66) < 1e-6);
+    }
+
+    // Video-only clip whose track durations disagree with the decoded span.
+    {
+        MediaVerificationResult r;
+        r.valid = true;
+        r.hasVideo = true;
+        r.containerDurationSec = 2.0;
+        r.decodedVideoFrames = 60;
+        r.decodedVideoSpanSec = 2.0;
+        r.hasVideoTrackDuration = true;
+        r.videoTkhdDurationSec = 1.05;
+        r.videoMdhdDurationSec = 1.05;
+        ErrorInfo err = ValidateMp4DurationConsistency(r, 2.0);
+        EXPECT_FALSE(err.Ok());
+        EXPECT_EQ(err.code, ErrorCode::RuntimeError);
+        EXPECT_TRUE(err.message.find("video track duration does not match") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4464,6 +5899,8 @@ int main() {
     TestV06LibraryProjectCardsAndManagement();
     TestV06ConfigCompatibilityAndIsolation();
     TestV06FixHardening();
+    TestV06Round2Fixes();
+    TestV06VerifierDurationConsistency();
 
     std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
     return (g_failed == 0) ? 0 : 1;

@@ -136,6 +136,25 @@ double ComputeSourceTimeScale(int64_t sourceDuration100ns, int64_t referenceDura
     return (scale > 0.0 && std::isfinite(scale)) ? scale : 1.0;
 }
 
+double ComputeBoundedTrackTimeScale(
+    int64_t sourceDuration100ns,
+    int64_t referenceDuration100ns,
+    double minScale,
+    double maxScale,
+    int64_t minDuration100ns) noexcept
+{
+    if (sourceDuration100ns < minDuration100ns || referenceDuration100ns < minDuration100ns) {
+        return 1.0;
+    }
+    double lo = minScale;
+    double hi = maxScale;
+    if (!(lo > 0.0) || !std::isfinite(lo)) lo = 0.98;
+    if (!(hi > 0.0) || !std::isfinite(hi) || hi < lo) hi = std::max(lo, 1.02);
+    const double scale = ComputeSourceTimeScale(sourceDuration100ns, referenceDuration100ns);
+    if (!(scale > 0.0) || !std::isfinite(scale)) return 1.0;
+    return std::clamp(scale, lo, hi);
+}
+
 double ComputeQpcCalibrationRatio(int64_t referenceQpcElapsed100ns, int64_t sourceElapsed100ns) noexcept {
     if (referenceQpcElapsed100ns <= 0 || sourceElapsed100ns <= 0) {
         return 1.0;

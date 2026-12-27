@@ -3,6 +3,8 @@
 #include "mortalsc/app_paths.h"
 #include "mortalsc/config.h"
 #include "mortalsc/mp4_duration.h"
+#include "mortalsc/project_export_hooks.h"
+#include "mortalsc/timeline.h"
 #include "mortalsc/wav_writer.h"
 
 #ifndef NOMINMAX
@@ -319,9 +321,12 @@ HRESULT BuildPcmSample(
 }
 
 // Chunk-aware WAV PCM reader that converts arbitrary PCM/float WAV sources to
-// 48 kHz stereo 16-bit and applies manifest clock alignment:
-//   projectTime = (trackTime - offset100ns) / sourceTimeScale
-// so at output frame n: sourceFrame = (n/48000 * scale + offsetSec) * srcRate.
+// 48 kHz stereo 16-bit and applies manifest clock alignment using the
+// authoritative TrackClockModel mapping:
+//   referenceTime = trackTime * sourceTimeScale + offset100ns
+// so at output frame n the source position is:
+//   trackTime100ns = InverseMapTrackTime100ns(n * 1e7 / 48000)
+//   sourceFrame    = trackTime100ns * sampleRate / 1e7
 struct WavPcmReader {
     std::ifstream ifs;
     uint16_t formatTag = 0;
@@ -331,13 +336,10 @@ struct WavPcmReader {
     uint16_t blockAlign = 0;
     uint64_t dataOffset = 0;
     uint64_t srcFrames = 0;
-    double sourceTimeScale = 1.0;
-    int64_t offset100ns = 0;
+    TrackClockModel clock{};
 
     std::vector<int16_t> cache; // interleaved stereo frames starting at cacheBaseFrame
     uint64_t cacheBaseFrame = 0;
-    double nextSrcPos = 0.0;
-    double stepPerOutFrame = 1.0;
     uint64_t outFramesProduced = 0;
     bool exhausted = false;
     std::string error;
@@ -382,16 +384,13 @@ struct WavPcmReader {
             error = "WAV 音频轨为空（0 帧）";
             return false;
         }
-        sourceTimeScale = (std::isfinite(scale) && scale > 0.0) ? scale : 1.0;
-        offset100ns = offset;
+        clock.sourceTimeScale = (std::isfinite(scale) && scale > 0.0) ? scale : 1.0;
+        clock.offset100ns = offset;
         ifs.open(p, std::ios::binary);
         if (!ifs.is_open()) {
             error = "无法打开 WAV 文件";
             return false;
         }
-        stepPerOutFrame = sourceTimeScale * static_cast<double>(sampleRate) / 48000.0;
-        const double offsetSec = static_cast<double>(offset100ns) / 1e7;
-        nextSrcPos = offsetSec * static_cast<double>(sampleRate);
         outFramesProduced = 0;
         cache.clear();
         cacheBaseFrame = 0;
@@ -403,6 +402,23 @@ struct WavPcmReader {
     uint64_t SourceFrames() const { return srcFrames; }
     double SourceDurationSec() const {
         return sampleRate > 0 ? static_cast<double>(srcFrames) / static_cast<double>(sampleRate) : 0.0;
+    }
+
+    // Source sample position (fractional) for a 48 kHz output frame on the
+    // reference timeline.
+    double SourcePosForOutputFrame(int64_t outputFrame) const {
+        const int64_t ref100ns = static_cast<int64_t>(std::llround(
+            static_cast<double>(outputFrame) * 1e7 / static_cast<double>(kOutAudioSampleRate)));
+        const int64_t track100ns = clock.InverseMapTrackTime100ns(ref100ns);
+        return static_cast<double>(track100ns) * static_cast<double>(sampleRate) / 1e7;
+    }
+
+    // Reference-timeline time at which this track's source media ends.
+    int64_t ProjectEnd100ns() const {
+        if (sampleRate == 0) return clock.offset100ns;
+        const int64_t trackDur100ns = static_cast<int64_t>(std::llround(
+            static_cast<double>(srcFrames) * 1e7 / static_cast<double>(sampleRate)));
+        return clock.MapTrackTime100ns(trackDur100ns);
     }
 
     void ConvertFrame(const uint8_t* p, int16_t* outL, int16_t* outR) const {
@@ -452,8 +468,11 @@ struct WavPcmReader {
 
     bool EnsureRange(uint64_t first, uint64_t needFrames) {
         const uint64_t have = static_cast<uint64_t>(cache.size() / kOutAudioChannels);
-        if (first >= cacheBaseFrame && first + needFrames <= cacheBaseFrame + have) {
-            return true;
+        if (first >= cacheBaseFrame) {
+            const uint64_t rel = first - cacheBaseFrame;
+            if (rel <= have && needFrames <= have - rel) {
+                return true;
+            }
         }
         if (first >= srcFrames) return false;
         cacheBaseFrame = first;
@@ -480,17 +499,22 @@ struct WavPcmReader {
     }
 
     // Produces the next maxFrames output frames (48 kHz stereo 16-bit) on the
-    // project timeline, applying offset100ns and sourceTimeScale.
+    // project timeline, applying the TrackClockModel inverse map. Once the
+    // source position passes the end of the track, remaining frames stay zero
+    // and exhausted is set.
     uint32_t ReadFrames(int16_t* out, uint32_t maxFrames) {
         if (!ifs.is_open() || maxFrames == 0) return 0;
         std::memset(out, 0, static_cast<size_t>(maxFrames) * kOutAudioChannels * sizeof(int16_t));
         if (exhausted) return 0;
-        const double srcRate = static_cast<double>(sampleRate);
         for (uint32_t n = 0; n < maxFrames; ++n) {
-            const double sp = nextSrcPos;
+            const double sp = SourcePosForOutputFrame(static_cast<int64_t>(outFramesProduced));
+            if (sp >= static_cast<double>(srcFrames)) {
+                exhausted = true;
+                break;
+            }
             if (sp >= 0.0) {
-                if (static_cast<uint64_t>(std::floor(sp)) < srcFrames) {
-                    const uint64_t i0 = static_cast<uint64_t>(std::floor(sp));
+                const uint64_t i0 = static_cast<uint64_t>(std::floor(sp));
+                if (i0 < srcFrames) {
                     const double frac = sp - static_cast<double>(i0);
                     uint64_t i1 = i0;
                     double f = 0.0;
@@ -501,13 +525,15 @@ struct WavPcmReader {
                     const uint64_t count = i1 - i0 + 1;
                     if (EnsureRange(i0, count)) {
                         const uint64_t availFrames = static_cast<uint64_t>(cache.size() / kOutAudioChannels);
-                        const int16_t l0 = cache[0];
-                        const int16_t r0 = cache[1];
+                        const uint64_t rel = i0 - cacheBaseFrame;
+                        const size_t off = static_cast<size_t>(rel) * kOutAudioChannels;
+                        const int16_t l0 = cache[off];
+                        const int16_t r0 = cache[off + 1];
                         int16_t l1 = l0;
                         int16_t r1 = r0;
-                        if (i1 != i0 && availFrames > 1) {
-                            l1 = cache[2];
-                            r1 = cache[3];
+                        if (i1 != i0 && rel + 1 < availFrames) {
+                            l1 = cache[off + 2];
+                            r1 = cache[off + 3];
                         }
                         const double l = static_cast<double>(l0) * (1.0 - f) + static_cast<double>(l1) * f;
                         const double r = static_cast<double>(r0) * (1.0 - f) + static_cast<double>(r1) * f;
@@ -518,11 +544,7 @@ struct WavPcmReader {
                     }
                 }
             }
-            nextSrcPos += stepPerOutFrame;
             ++outFramesProduced;
-        }
-        if (nextSrcPos >= static_cast<double>(srcFrames)) {
-            exhausted = true;
         }
         return maxFrames;
     }
@@ -591,13 +613,29 @@ double SamplePlaneBilinear(
     return (p00 * (1.0 - fx) + p10 * fx) * (1.0 - fy) + (p01 * (1.0 - fx) + p11 * fx) * fy;
 }
 
-void CompositeCameraPipNv12(
-    uint8_t* dst, uint32_t outW, uint32_t outH,
+// Checked PiP compositing: validates every dimension/buffer bound before any
+// write and composites in 2x2 chroma blocks so odd coordinates share the
+// block's chroma instead of leaving 1px color fringes. dstBytes is the total
+// NV12 destination capacity (Y plane + UV plane).
+bool CompositeCameraPipNv12Checked(
+    uint8_t* dst, size_t dstBytes, uint32_t outW, uint32_t outH,
     const CameraFrameStore& cam,
     const PipLayout& pip,
     bool mirror)
 {
-    if (!dst || !cam.valid || cam.width < 2 || cam.height < 2 || pip.width < 8 || pip.height < 8) return;
+    if (!dst) return false;
+    if (outW < 2 || outH < 2 || (outW & 1u) != 0 || (outH & 1u) != 0) return false;
+    if (!cam.valid || cam.width < 2 || cam.height < 2) return false;
+    if ((cam.width & 1u) != 0 || (cam.height & 1u) != 0) return false;
+    if (pip.width < 8 || pip.height < 8) return false;
+    const uint64_t yBytes = static_cast<uint64_t>(outW) * static_cast<uint64_t>(outH);
+    const uint64_t uvBytes = static_cast<uint64_t>(outW) * static_cast<uint64_t>(outH / 2);
+    const uint64_t dstNeeded = yBytes + uvBytes;
+    if (dstNeeded > static_cast<uint64_t>(dstBytes)) return false;
+    const uint64_t camYBytes = static_cast<uint64_t>(cam.width) * static_cast<uint64_t>(cam.height);
+    const uint64_t camUvBytes = static_cast<uint64_t>(cam.width) * static_cast<uint64_t>(cam.height / 2);
+    if (cam.y.size() < camYBytes || cam.uv.size() < camUvBytes) return false;
+
     const double cx = static_cast<double>(pip.x) + static_cast<double>(pip.width) * 0.5;
     const double cy = static_cast<double>(pip.y) + static_cast<double>(pip.height) * 0.5;
     const double r = std::min(static_cast<double>(pip.width), static_cast<double>(pip.height)) * 0.5;
@@ -609,53 +647,132 @@ void CompositeCameraPipNv12(
     const uint32_t uvW = cam.width / 2;
     const uint32_t uvH = cam.height / 2;
     uint8_t* dstY = dst;
-    uint8_t* dstUv = dst + static_cast<size_t>(outW) * outH;
+    uint8_t* dstUv = dst + static_cast<size_t>(yBytes);
+    const int32_t maxX = static_cast<int32_t>(outW) - 1;
+    const int32_t maxY = static_cast<int32_t>(outH) - 1;
 
-    const int32_t x0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(cx - r - 1.0)));
-    const int32_t x1 = std::min<int32_t>(static_cast<int32_t>(outW) - 1, static_cast<int32_t>(std::ceil(cx + r + 1.0)));
-    const int32_t y0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(cy - r - 1.0)));
-    const int32_t y1 = std::min<int32_t>(static_cast<int32_t>(outH) - 1, static_cast<int32_t>(std::ceil(cy + r + 1.0)));
+    const int32_t x0 = static_cast<int32_t>(std::clamp(std::floor(cx - r - 1.0), 0.0, static_cast<double>(maxX)));
+    const int32_t x1 = static_cast<int32_t>(std::clamp(std::ceil(cx + r + 1.0), 0.0, static_cast<double>(maxX)));
+    const int32_t y0 = static_cast<int32_t>(std::clamp(std::floor(cy - r - 1.0), 0.0, static_cast<double>(maxY)));
+    const int32_t y1 = static_cast<int32_t>(std::clamp(std::ceil(cy + r + 1.0), 0.0, static_cast<double>(maxY)));
+    if (x0 > x1 || y0 > y1) return true;
 
-    for (int32_t dy = y0; dy <= y1; ++dy) {
-        for (int32_t dx = x0; dx <= x1; ++dx) {
-            const double ddx = (static_cast<double>(dx) + 0.5) - cx;
-            const double ddy = (static_cast<double>(dy) + 0.5) - cy;
-            const double dist = std::sqrt(ddx * ddx + ddy * ddy);
-            const double alpha = Clamp01((r - dist) + 0.5);
-            if (alpha <= 0.0) continue;
+    const int32_t bxStart = x0 & ~1;
+    const int32_t byStart = y0 & ~1;
+    for (int32_t by = byStart; by <= y1; by += 2) {
+        const size_t uvRowBase = static_cast<size_t>(by / 2) * static_cast<size_t>(outW);
+        for (int32_t bx = bxStart; bx <= x1; bx += 2) {
+            if (bx < 0 || bx > maxX || by < 0 || by > maxY) return false;
+            const size_t uvOff = uvRowBase + static_cast<size_t>((bx / 2) * 2);
+            // Read the block's existing screen chroma once; all four pixels and
+            // the final chroma write share this single corrected offset.
+            const uint8_t screenU = dstUv[uvOff];
+            const uint8_t screenV = dstUv[uvOff + 1];
+            double sumU = 0.0;
+            double sumV = 0.0;
+            double sumAlpha = 0.0;
+            for (int32_t oy = 0; oy < 2; ++oy) {
+                const int32_t dy = by + oy;
+                if (dy > maxY) break;
+                for (int32_t ox = 0; ox < 2; ++ox) {
+                    const int32_t dx = bx + ox;
+                    if (dx > maxX) break;
+                    const double ddx = (static_cast<double>(dx) + 0.5) - cx;
+                    const double ddy = (static_cast<double>(dy) + 0.5) - cy;
+                    const double dist = std::sqrt(ddx * ddx + ddy * ddy);
+                    const double alpha = Clamp01((r - dist) + 0.5);
+                    if (alpha <= 0.0) continue;
 
-            double px = (static_cast<double>(dx) + 0.5) - static_cast<double>(pip.x);
-            const double py = (static_cast<double>(dy) + 0.5) - static_cast<double>(pip.y);
-            if (mirror) px = static_cast<double>(pip.width) - px;
-            const double camX = cover.x + px * cover.width / static_cast<double>(pip.width);
-            const double camY = cover.y + py * cover.height / static_cast<double>(pip.height);
+                    double px = (static_cast<double>(dx) + 0.5) - static_cast<double>(pip.x);
+                    const double py = (static_cast<double>(dy) + 0.5) - static_cast<double>(pip.y);
+                    if (mirror) px = static_cast<double>(pip.width) - px;
+                    const double camX = cover.x + px * cover.width / static_cast<double>(pip.width);
+                    const double camY = cover.y + py * cover.height / static_cast<double>(pip.height);
 
-            const double camYv = SamplePlaneBilinear(yPlane, cam.width, cam.height, yStride, camX - 0.5, camY - 0.5);
-            const double camUv = SamplePlaneBilinear(uvPlane, uvW, uvH, uvStride,
-                std::max(0.0, camX * 0.5 - 0.5), std::max(0.0, camY * 0.5 - 0.5));
-            const double camU = SamplePlaneBilinear(uvPlane + 1, uvW, uvH, uvStride,
-                std::max(0.0, camX * 0.5 - 0.5), std::max(0.0, camY * 0.5 - 0.5));
+                    const double camYv = SamplePlaneBilinear(yPlane, cam.width, cam.height, yStride, camX - 0.5, camY - 0.5);
+                    const double camU = SamplePlaneBilinear(uvPlane, uvW, uvH, uvStride,
+                        std::max(0.0, camX * 0.5 - 0.5), std::max(0.0, camY * 0.5 - 0.5));
+                    const double camV = SamplePlaneBilinear(uvPlane + 1, uvW, uvH, uvStride,
+                        std::max(0.0, camX * 0.5 - 0.5), std::max(0.0, camY * 0.5 - 0.5));
 
-            // Blend in RGB against the current screen pixel.
-            const size_t yi = static_cast<size_t>(dy) * outW + dx;
-            const size_t uvi = static_cast<size_t>(outW) * outH +
-                static_cast<size_t>(dy / 2) * outW + static_cast<size_t>(dx / 2) * 2;
-            double cr = 0, cg = 0, cb = 0;
-            YuvToRgb(camYv, camUv, camU, cr, cg, cb);
-            double sr = 0, sg = 0, sb = 0;
-            YuvToRgb(dstY[yi], dstUv[uvi], dstUv[uvi + 1], sr, sg, sb);
-            const double rOut = sr * (1.0 - alpha) + cr * alpha;
-            const double gOut = sg * (1.0 - alpha) + cg * alpha;
-            const double bOut = sb * (1.0 - alpha) + cb * alpha;
-            double yo = 0, uo = 0, vo = 0;
-            RgbToYuv(rOut, gOut, bOut, yo, uo, vo);
-            dstY[yi] = static_cast<uint8_t>(std::lround(yo));
-            if ((dx & 1) == 0 && (dy & 1) == 0) {
-                dstUv[uvi] = static_cast<uint8_t>(std::lround(uo));
-                dstUv[uvi + 1] = static_cast<uint8_t>(std::lround(vo));
+                    // Blend in RGB against the current screen pixel.
+                    const size_t yi = static_cast<size_t>(dy) * outW + static_cast<size_t>(dx);
+                    double cr = 0, cg = 0, cb = 0;
+                    YuvToRgb(camYv, camU, camV, cr, cg, cb);
+                    double sr = 0, sg = 0, sb = 0;
+                    YuvToRgb(dstY[yi], screenU, screenV, sr, sg, sb);
+                    const double rOut = sr * (1.0 - alpha) + cr * alpha;
+                    const double gOut = sg * (1.0 - alpha) + cg * alpha;
+                    const double bOut = sb * (1.0 - alpha) + cb * alpha;
+                    double yo = 0, uo = 0, vo = 0;
+                    RgbToYuv(rOut, gOut, bOut, yo, uo, vo);
+                    dstY[yi] = static_cast<uint8_t>(std::clamp<long>(std::lround(yo), 0, 255));
+                    sumU += uo * alpha;
+                    sumV += vo * alpha;
+                    sumAlpha += alpha;
+                }
+            }
+            if (sumAlpha > 0.0) {
+                dstUv[uvOff] = static_cast<uint8_t>(std::clamp<long>(std::lround(sumU / sumAlpha), 0, 255));
+                dstUv[uvOff + 1] = static_cast<uint8_t>(std::clamp<long>(std::lround(sumV / sumAlpha), 0, 255));
             }
         }
     }
+    return true;
+}
+
+void CompositeCameraPipNv12(
+    uint8_t* dst, uint32_t outW, uint32_t outH,
+    const CameraFrameStore& cam,
+    const PipLayout& pip,
+    bool mirror)
+{
+    if (!dst || outW < 2 || outH < 2 || (outW & 1u) != 0 || (outH & 1u) != 0) return;
+    const uint64_t bytes = static_cast<uint64_t>(outW) * static_cast<uint64_t>(outH) +
+        static_cast<uint64_t>(outW) * static_cast<uint64_t>(outH / 2);
+    if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return;
+    CompositeCameraPipNv12Checked(dst, static_cast<size_t>(bytes), outW, outH, cam, pip, mirror);
+}
+
+bool StoreNv12PlanesFromSample(
+    const uint8_t* data,
+    size_t len,
+    uint32_t width,
+    uint32_t height,
+    int32_t stride,
+    CameraFrameStore& out)
+{
+    if (!data || width < 2 || height < 2) return false;
+    if ((width & 1u) != 0 || (height & 1u) != 0) return false;
+    const int64_t absStrideI = stride != 0
+        ? (stride < 0 ? -static_cast<int64_t>(stride) : static_cast<int64_t>(stride))
+        : static_cast<int64_t>(width);
+    if (absStrideI < static_cast<int64_t>(width)) return false;
+    const uint64_t absStride = static_cast<uint64_t>(absStrideI);
+    const uint64_t yTotal = absStride * static_cast<uint64_t>(height);
+    const uint64_t uvTotal = absStride * static_cast<uint64_t>(height / 2);
+    if (yTotal > static_cast<uint64_t>(len)) return false;
+    if (uvTotal > static_cast<uint64_t>(len) - yTotal) return false;
+    const size_t yBytes = static_cast<size_t>(width) * height;
+    const size_t uvBytes = static_cast<size_t>(width) * (height / 2);
+    out.y.resize(yBytes);
+    out.uv.resize(uvBytes);
+    const bool bottomUp = stride < 0;
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint32_t srcRow = bottomUp ? (height - 1u - y) : y;
+        std::memcpy(out.y.data() + static_cast<size_t>(y) * width,
+                    data + static_cast<size_t>(srcRow) * absStride, width);
+    }
+    const uint8_t* srcUv = data + static_cast<size_t>(yTotal);
+    for (uint32_t y = 0; y < height / 2; ++y) {
+        const uint32_t srcRow = bottomUp ? (height / 2 - 1u - y) : y;
+        std::memcpy(out.uv.data() + static_cast<size_t>(y) * width,
+                    srcUv + static_cast<size_t>(srcRow) * absStride, width);
+    }
+    out.width = width;
+    out.height = height;
+    out.valid = true;
+    return true;
 }
 
 struct CameraFrameReader {
@@ -668,6 +785,8 @@ struct CameraFrameReader {
     ComPtr<IMFSample> pending;
     LONGLONG pendingTs = 0;
     CameraFrameStore latest;
+    // Manifest TrackClockModel for the camera track (track time -> reference).
+    TrackClockModel clock{};
 
     bool Open(const std::filesystem::path& p, std::string& error) {
         ComPtr<IMFAttributes> attrs;
@@ -767,34 +886,9 @@ struct CameraFrameReader {
         BYTE* data = nullptr;
         DWORD len = 0;
         if (FAILED(buf->Lock(&data, nullptr, &len)) || !data) return false;
-        const size_t absStride = (stride != 0 ? static_cast<size_t>(std::abs(stride)) : width);
-        const size_t yBytes = static_cast<size_t>(width) * height;
-        const size_t uvBytes = static_cast<size_t>(width) * (height / 2);
-        bool ok = false;
-        if (len >= absStride * height + absStride * (height / 2)) {
-            latest.y.resize(yBytes);
-            latest.uv.resize(uvBytes);
-            for (uint32_t y = 0; y < height; ++y) {
-                std::memcpy(latest.y.data() + static_cast<size_t>(y) * width,
-                            data + static_cast<size_t>(y) * absStride, width);
-            }
-            const uint8_t* srcUv = data + absStride * height;
-            for (uint32_t y = 0; y < height / 2; ++y) {
-                std::memcpy(latest.uv.data() + static_cast<size_t>(y) * width,
-                            srcUv + static_cast<size_t>(y) * absStride, width);
-            }
-            ok = true;
-        } else if (len >= yBytes + uvBytes) {
-            latest.y.assign(data, data + yBytes);
-            latest.uv.assign(data + yBytes, data + yBytes + uvBytes);
-            ok = true;
-        }
+        const bool ok = StoreNv12PlanesFromSample(
+            data, static_cast<size_t>(len), width, height, static_cast<int32_t>(stride), latest);
         buf->Unlock();
-        if (ok) {
-            latest.width = width;
-            latest.height = height;
-            latest.valid = true;
-        }
         return ok;
     }
 
@@ -815,26 +909,91 @@ struct CameraFrameReader {
 // Returns true when the pending/latest camera frame is aligned enough to draw.
 bool HasCameraFrame(const CameraFrameReader& cam) { return cam.latest.valid; }
 
+std::string SanitizeExportStem(const std::string& rawName) {
+    std::string filtered;
+    filtered.reserve(rawName.size());
+    for (unsigned char c : rawName) {
+        if (c < 0x20u || c == 0x7Fu) {
+            filtered.push_back('_');
+            continue;
+        }
+        switch (c) {
+            case '/': case '\\': case ':': case '*': case '?':
+            case '"': case '<': case '>': case '|':
+                filtered.push_back('_');
+                break;
+            default:
+                filtered.push_back(static_cast<char>(c));
+                break;
+        }
+    }
+    // Collapse dot runs of length >= 2 ("..", "...") so the stem can never be
+    // a relative traversal segment or resolve to a parent directory.
+    std::string collapsed;
+    collapsed.reserve(filtered.size());
+    for (size_t i = 0; i < filtered.size();) {
+        if (filtered[i] == '.') {
+            size_t j = i;
+            while (j < filtered.size() && filtered[j] == '.') ++j;
+            if (j - i >= 2) {
+                collapsed.push_back('_');
+            } else {
+                collapsed.push_back('.');
+            }
+            i = j;
+        } else {
+            collapsed.push_back(filtered[i]);
+            ++i;
+        }
+    }
+    auto trimEnds = [](std::string& s) {
+        size_t b = 0;
+        while (b < s.size() && (s[b] == '.' || s[b] == ' ')) ++b;
+        size_t e = s.size();
+        while (e > b && (s[e - 1] == '.' || s[e - 1] == ' ')) --e;
+        s = s.substr(b, e - b);
+    };
+    trimEnds(collapsed);
+    // Truncate to ~120 bytes without splitting a UTF-8 code point.
+    constexpr size_t kMaxStemBytes = 120;
+    if (collapsed.size() > kMaxStemBytes) {
+        size_t cut = 0;
+        while (cut < collapsed.size()) {
+            const unsigned char lead = static_cast<unsigned char>(collapsed[cut]);
+            size_t len = 1;
+            if ((lead & 0xE0u) == 0xC0u) len = 2;
+            else if ((lead & 0xF0u) == 0xE0u) len = 3;
+            else if ((lead & 0xF8u) == 0xF0u) len = 4;
+            if (cut + len > kMaxStemBytes) break;
+            cut += len;
+        }
+        collapsed.resize(cut);
+        trimEnds(collapsed);
+    }
+    if (collapsed.empty()) return "MortalSC_Export";
+    return collapsed;
+}
+
 Result<std::string> ResolveExportOutputPath(
     const std::string& projectDirUtf8,
     const std::string& manifestName,
     const std::string& requestedPathUtf8)
 {
     std::filesystem::path target;
+    auto exportStem = [&]() -> std::string {
+        const std::filesystem::path projectPath = PathFromUtf8(projectDirUtf8);
+        std::string raw = manifestName.empty() ? PathToUtf8(projectPath.stem()) : manifestName;
+        return SanitizeExportStem(raw);
+    };
     if (requestedPathUtf8.empty()) {
         const std::filesystem::path projectPath = PathFromUtf8(projectDirUtf8);
-        std::string stem = manifestName.empty() ? PathToUtf8(projectPath.stem()) : manifestName;
-        if (stem.empty()) stem = "MortalSC_Export";
-        target = projectPath.parent_path() / PathFromUtf8(stem + ".mp4");
+        target = projectPath.parent_path() / PathFromUtf8(exportStem() + ".mp4");
     } else {
         const bool trailingSep = requestedPathUtf8.back() == '/' || requestedPathUtf8.back() == '\\';
         std::filesystem::path p = PathFromUtf8(requestedPathUtf8);
         std::error_code ec;
         if (trailingSep || std::filesystem::is_directory(p, ec)) {
-            const std::filesystem::path projectPath = PathFromUtf8(projectDirUtf8);
-            std::string stem = manifestName.empty() ? PathToUtf8(projectPath.stem()) : manifestName;
-            if (stem.empty()) stem = "MortalSC_Export";
-            target = p / PathFromUtf8(stem + ".mp4");
+            target = p / PathFromUtf8(exportStem() + ".mp4");
         } else {
             target = p;
             std::wstring ext = target.extension().wstring();
@@ -853,10 +1012,35 @@ Result<std::string> ResolveExportOutputPath(
 
 ProjectExportResult ExportProjectToMp4(
     const std::string& projectDirUtf8,
-    const std::string& outputPathUtf8)
+    const std::string& outputPathUtf8,
+    const ProjectExportOptions* options)
 {
     ProjectExportResult res{};
-    auto manifestRes = OpenProjectPackage(projectDirUtf8);
+    const ProjectExportOptions* opts = options;
+    auto isCancelled = [&]() -> bool {
+        return opts && opts->cancelFlag && opts->cancelFlag->load();
+    };
+    double lastProgress = -1.0;
+    auto reportProgress = [&](double p) {
+        if (!opts || !opts->progressCallback) return;
+        p = std::clamp(p, 0.0, 1.0);
+        if (p < lastProgress) p = lastProgress;
+        if (lastProgress < 0.0 || p >= 1.0 || p - lastProgress >= 0.005) {
+            lastProgress = p;
+            opts->progressCallback(p);
+        }
+    };
+    if (isCancelled()) {
+        res.cancelled = true;
+        res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+        return res;
+    }
+    reportProgress(0.0);
+
+    // Use ReadProjectManifest (not OpenProjectPackage): a missing audio or
+    // camera track degrades to a warning instead of failing the whole export;
+    // only a missing screen track is fatal (checked below).
+    auto manifestRes = ReadProjectManifest(projectDirUtf8);
     if (!manifestRes.Ok()) {
         res.error = manifestRes.error;
         return res;
@@ -915,6 +1099,7 @@ ProjectExportResult ExportProjectToMp4(
     }
 
     const ProjectTrack* cameraTrack = FindProjectTrack(manifest, ProjectTrackType::Camera);
+    const bool cameraTrackDisabled = (cameraTrack != nullptr && !cameraTrack->enabled);
     std::filesystem::path cameraPath;
     bool cameraFileExists = false;
     if (cameraTrack && cameraTrack->enabled) {
@@ -928,17 +1113,15 @@ ProjectExportResult ExportProjectToMp4(
     const std::filesystem::path tempPath = PathFromUtf8(outRes.value + ".partial.mp4");
     std::filesystem::remove(tempPath, ec);
 
-    auto finalizeContainerDuration = [&](double durationSec) {
-        Mp4DurationFinalizeResult fin = FinalizeMp4ContainerDurations(
-            PathToUtf8(outputPath), durationSec, false);
-        if (!fin.success) {
-            res.warnings.push_back(
-                "导出 MP4 容器时长规范化失败：" +
-                (fin.error.empty() ? std::string("未知错误") : fin.error));
-        }
-    };
-
     auto finishAtomicReplace = [&]() -> bool {
+        if (isCancelled()) {
+            std::error_code rmEc;
+            std::filesystem::remove(tempPath, rmEc);
+            res.cancelled = true;
+            res.success = false;
+            res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+            return false;
+        }
         ErrorInfo repErr = ReplaceFileAtomically(PathToUtf8(tempPath), PathToUtf8(outputPath));
         if (!repErr.Ok()) {
             std::error_code rmEc;
@@ -949,41 +1132,116 @@ ProjectExportResult ExportProjectToMp4(
         return true;
     };
 
-    auto doFastCopy = [&](bool hadAudioTracks) -> ProjectExportResult {
-        std::filesystem::copy_file(screenPath, tempPath, std::filesystem::copy_options::overwrite_existing, ec);
-        if (ec) {
-            res.error = ErrorInfo::Make(ErrorCode::IoError, "复制屏幕视频轨失败：" + ec.message());
-            std::error_code rmEc;
-            std::filesystem::remove(tempPath, rmEc);
+    auto doFastCopy = [&](bool hadAudioTracks, bool cameraUnusable, bool cameraMissing, bool cameraDisabled) -> ProjectExportResult {
+        if (isCancelled()) {
+            res.cancelled = true;
+            res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
             return res;
         }
-        if (!finishAtomicReplace()) return res;
         {
-            const Mp4DurationInfo copiedInfo = InspectMp4Durations(PathToUtf8(outputPath));
+            std::error_code szEc;
+            const uint64_t totalBytes = static_cast<uint64_t>(std::filesystem::file_size(screenPath, szEc));
+            if (szEc) {
+                res.error = ErrorInfo::Make(ErrorCode::IoError, "读取屏幕视频轨大小失败：" + szEc.message());
+                return res;
+            }
+            std::ifstream in(screenPath, std::ios::binary);
+            std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
+            if (!in.is_open() || !out.is_open()) {
+                std::error_code rmEc;
+                std::filesystem::remove(tempPath, rmEc);
+                res.error = ErrorInfo::Make(ErrorCode::IoError, "复制屏幕视频轨失败：无法打开文件。");
+                return res;
+            }
+            constexpr size_t kCopyChunkBytes = 4u * 1024u * 1024u;
+            std::vector<char> copyBuf(kCopyChunkBytes);
+            uint64_t copied = 0;
+            while (in) {
+                if (isCancelled()) {
+                    out.close();
+                    in.close();
+                    std::error_code rmEc;
+                    std::filesystem::remove(tempPath, rmEc);
+                    res.cancelled = true;
+                    res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+                    return res;
+                }
+                in.read(copyBuf.data(), static_cast<std::streamsize>(copyBuf.size()));
+                const std::streamsize got = in.gcount();
+                if (got <= 0) break;
+                out.write(copyBuf.data(), got);
+                if (!out.good()) break;
+                copied += static_cast<uint64_t>(got);
+                if (totalBytes > 0) {
+                    reportProgress(0.90 * static_cast<double>(copied) / static_cast<double>(totalBytes));
+                }
+            }
+            out.flush();
+            const bool writeOk = out.good();
+            out.close();
+            in.close();
+            if (!writeOk) {
+                std::error_code rmEc;
+                std::filesystem::remove(tempPath, rmEc);
+                res.error = ErrorInfo::Make(ErrorCode::IoError, "复制屏幕视频轨失败：写入临时文件失败。");
+                return res;
+            }
+        }
+        // P2-B/C/D: finalize the temp copy before the atomic replace so a
+        // failure leaves any existing destination untouched.
+        {
+            const Mp4DurationInfo copiedInfo = InspectMp4Durations(PathToUtf8(tempPath));
             double copiedDuration = 0.0;
             if (copiedInfo.hasMvhd && copiedInfo.movieTimescale > 0 && copiedInfo.movieDurationTicks > 0) {
                 copiedDuration =
                     static_cast<double>(copiedInfo.movieDurationTicks) /
                     static_cast<double>(copiedInfo.movieTimescale);
             }
-            finalizeContainerDuration(copiedDuration);
+            Mp4DurationFinalizeResult fin = FinalizeMp4ContainerDurations(
+                PathToUtf8(tempPath), copiedDuration, false);
+            if (!fin.success) {
+                std::error_code rmEc;
+                std::filesystem::remove(tempPath, rmEc);
+                res.error = ErrorInfo::Make(
+                    ErrorCode::IoError,
+                    "导出 MP4 容器时长规范化失败：" +
+                        (fin.error.empty() ? std::string("未知错误") : fin.error));
+                return res;
+            }
         }
+        reportProgress(0.95);
+        if (isCancelled()) {
+            std::error_code rmEc;
+            std::filesystem::remove(tempPath, rmEc);
+            res.cancelled = true;
+            res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+            return res;
+        }
+        if (!finishAtomicReplace()) return res;
         res.success = true;
         res.outputPath = PathToUtf8(outputPath);
         res.fileSizeBytes = std::filesystem::file_size(outputPath, ec);
         res.videoCopiedOnly = true;
         if (hadAudioTracks) {
             res.warnings.push_back("音频轨均为空或不可读取，已降级为直接复制纯视频 MP4。");
+        } else if (cameraUnusable) {
+            res.warnings.push_back("工程无可用音频轨，摄像头轨不可用，已降级为直接复制纯视频 MP4。");
+        } else if (cameraMissing) {
+            res.warnings.push_back("摄像头轨文件缺失，已降级为直接复制纯视频 MP4。");
+        } else if (cameraDisabled) {
+            res.warnings.push_back("摄像头轨已禁用，工程无可用音频轨，已直接复制为纯视频 MP4。");
         } else {
             res.warnings.push_back("工程未包含系统音频/麦克风轨，已直接复制为纯视频 MP4。");
         }
+        reportProgress(1.0);
         return res;
     };
 
     // Fast path: no audio/camera tracks -> copy the fragmented screen track directly as a
     // playable standard MP4 (fMP4 with moov before fragments).
     if (audioEntries.empty() && !cameraFileExists) {
-        return doFastCopy(false);
+        const bool cameraEnabledMissing = (cameraTrack != nullptr && cameraTrack->enabled);
+        return doFastCopy(false, false, cameraEnabledMissing, cameraTrackDisabled);
     }
 
     // Full mux path: decode screen track -> H.264/AAC MP4, mixing WAV tracks on the fly.
@@ -1077,18 +1335,29 @@ ProjectExportResult ExportProjectToMp4(
     }
 
     CameraFrameReader cameraReader;
+    cameraReader.clock.sourceTimeScale =
+        (cameraTrack && std::isfinite(cameraTrack->sourceTimeScale) && cameraTrack->sourceTimeScale > 0.0)
+            ? cameraTrack->sourceTimeScale
+            : 1.0;
+    cameraReader.clock.offset100ns = cameraTrack ? cameraTrack->offset100ns : 0;
     bool hasCamera = false;
+    bool cameraUnusable = false;
     if (cameraFileExists) {
         std::string camOpenErr;
         if (cameraReader.Open(cameraPath, camOpenErr)) {
             hasCamera = true;
         } else {
-            res.warnings.push_back(camOpenErr + "，导出为无摄像头画面。");
+            cameraUnusable = true;
+            res.warnings.push_back("摄像头轨无法解码，导出为无摄像头画面：" + camOpenErr);
         }
     }
     if (!hasAudio && !hasCamera) {
         reader.Reset();
-        return doFastCopy(!audioEntries.empty());
+        return doFastCopy(
+            !audioEntries.empty(),
+            cameraUnusable,
+            cameraTrack && cameraTrack->enabled && !cameraFileExists,
+            cameraTrackDisabled && !cameraFileExists);
     }
 
     const PipLayout camPip = ComputePipLayout(
@@ -1097,6 +1366,7 @@ ProjectExportResult ExportProjectToMp4(
         ParsePipSize(cameraTrack ? cameraTrack->pipSize : std::string()));
     const bool camMirror = cameraTrack ? cameraTrack->pipMirror : false;
     uint64_t cameraPipFrames = 0;
+    uint64_t cameraCompositeFailures = 0;
 
     ExportSink sink{};
     ErrorInfo sinkErr = TryCreateExportSink(tempPath.wstring(), vspec, hasAudio, true, sink);
@@ -1106,6 +1376,7 @@ ProjectExportResult ExportProjectToMp4(
         sinkErr = TryCreateExportSink(tempPath.wstring(), vspec, hasAudio, false, sink);
     }
     if (!sinkErr.Ok()) {
+        std::filesystem::remove(tempPath, ec);
         res.error = sinkErr;
         return res;
     }
@@ -1115,9 +1386,35 @@ ProjectExportResult ExportProjectToMp4(
         reader.Reset();
         std::error_code rmEc;
         std::filesystem::remove(tempPath, rmEc);
+        res.success = false;
+        res.cancelled = false;
         res.error = std::move(err);
         return res;
     };
+    auto cancelExport = [&]() -> ProjectExportResult {
+        sink.writer.Reset();
+        reader.Reset();
+        std::error_code rmEc;
+        std::filesystem::remove(tempPath, rmEc);
+        res.success = false;
+        res.cancelled = true;
+        res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+        return res;
+    };
+
+    // Progress estimate: prefer manifest duration, fall back to movie header.
+    double estimatedDurationSec = manifest.durationSec;
+    if (!(estimatedDurationSec > 0.0) || !std::isfinite(estimatedDurationSec)) {
+        const Mp4DurationInfo screenInfo = InspectMp4Durations(PathToUtf8(screenPath));
+        if (screenInfo.hasMvhd && screenInfo.movieTimescale > 0 && screenInfo.movieDurationTicks > 0) {
+            estimatedDurationSec =
+                static_cast<double>(screenInfo.movieDurationTicks) /
+                static_cast<double>(screenInfo.movieTimescale);
+        }
+    }
+    if (!(estimatedDurationSec > 0.0) || !std::isfinite(estimatedDurationSec)) {
+        estimatedDurationSec = 3.0;
+    }
 
     const int64_t nominalFrameDur100ns = static_cast<int64_t>(std::llround(
         static_cast<double>(kHnsPerSecond) * static_cast<double>(vspec.fpsDen) /
@@ -1129,10 +1426,12 @@ ProjectExportResult ExportProjectToMp4(
     uint64_t videoFramesWritten = 0;
     int64_t lastVideoOutTs = -1;
     int64_t lastVideoEndTs = 0;
+    int64_t tailLimitTs = 0;
 
-    auto feedAudioFor = [&](int64_t upToTs100ns) -> HRESULT {
+    auto feedAudioFor = [&](int64_t upToTs100ns, bool tailPhase) -> HRESULT {
         if (!hasAudio) return S_OK;
         while (true) {
+            if (isCancelled()) return E_ABORT;
             const int64_t chunkTs = static_cast<int64_t>(
                 (audioFramesFed * kHnsPerSecond) / kOutAudioSampleRate);
             if (upToTs100ns >= 0 && chunkTs >= upToTs100ns) break;
@@ -1146,6 +1445,11 @@ ProjectExportResult ExportProjectToMp4(
             if (!anyActive) {
                 audioDone = true;
                 break;
+            }
+            if (tailPhase && tailLimitTs > 0) {
+                const double frac = std::clamp(
+                    static_cast<double>(chunkTs) / static_cast<double>(tailLimitTs), 0.0, 1.0);
+                reportProgress(0.85 + 0.05 * frac);
             }
             std::fill(audioChunk.begin(), audioChunk.end(), 0);
             bool anyAudio = false;
@@ -1180,6 +1484,7 @@ ProjectExportResult ExportProjectToMp4(
     int64_t videoDurationTs = 0;
     bool videoDone = false;
     while (!videoDone) {
+        if (isCancelled()) return cancelExport();
         DWORD streamIdx = 0;
         DWORD flags = 0;
         LONGLONG ts = 0;
@@ -1213,7 +1518,8 @@ ProjectExportResult ExportProjectToMp4(
             outTs = lastVideoOutTs + 10'000LL;
         }
         if (hasAudio) {
-            hr = feedAudioFor(outTs + sampleDur);
+            hr = feedAudioFor(outTs + sampleDur, false);
+            if (isCancelled()) return cancelExport();
             if (FAILED(hr)) {
                 return failExport(ErrorInfo::Make(ErrorCode::MediaFoundationError, "写入音频采样失败：" + FormatHResult(hr), hr));
             }
@@ -1225,21 +1531,28 @@ ProjectExportResult ExportProjectToMp4(
             return failExport(ErrorInfo::Make(ErrorCode::MediaFoundationError, "准备导出视频帧失败：" + FormatHResult(hr), hr));
         }
         if (hasCamera) {
-            cameraReader.AdvanceTo(outTs);
+            const int64_t camTargetTs = cameraReader.clock.InverseMapTrackTime100ns(outTs);
+            cameraReader.AdvanceTo(static_cast<LONGLONG>(camTargetTs));
             if (cameraReader.latest.valid) {
                 ComPtr<IMFMediaBuffer> cleanBuf;
                 if (SUCCEEDED(cleanSample->GetBufferByIndex(0, &cleanBuf)) && cleanBuf) {
                     BYTE* dstData = nullptr;
-                    if (SUCCEEDED(cleanBuf->Lock(&dstData, nullptr, nullptr)) && dstData) {
-                        CompositeCameraPipNv12(
-                            dstData, vspec.width, vspec.height,
+                    DWORD dstLen = 0;
+                    if (SUCCEEDED(cleanBuf->Lock(&dstData, nullptr, &dstLen)) && dstData) {
+                        const bool composed = CompositeCameraPipNv12Checked(
+                            dstData, static_cast<size_t>(dstLen), vspec.width, vspec.height,
                             cameraReader.latest, camPip, camMirror);
                         cleanBuf->Unlock();
-                        ++cameraPipFrames;
+                        if (composed) {
+                            ++cameraPipFrames;
+                        } else {
+                            ++cameraCompositeFailures;
+                        }
                     }
                 }
             }
         }
+        if (isCancelled()) return cancelExport();
         hr = sink.writer->WriteSample(sink.videoStreamIdx, cleanSample.Get());
         if (FAILED(hr)) {
             return failExport(ErrorInfo::Make(ErrorCode::MediaFoundationError, "写入导出视频帧失败：" + FormatHResult(hr), hr));
@@ -1248,10 +1561,21 @@ ProjectExportResult ExportProjectToMp4(
         lastVideoEndTs = outTs + sampleDur;
         videoDurationTs = lastVideoEndTs;
         ++videoFramesWritten;
+        {
+            const double frac = std::clamp(
+                (static_cast<double>(lastVideoEndTs) / 1e7) / estimatedDurationSec, 0.0, 1.0);
+            reportProgress(0.05 + 0.80 * frac);
+        }
     }
 
     if (hasAudio && videoDurationTs > 0) {
-        hr = feedAudioFor(std::numeric_limits<int64_t>::max());
+        int64_t maxEndTs = videoDurationTs;
+        for (const auto& r : readers) {
+            maxEndTs = std::max(maxEndTs, r.ProjectEnd100ns());
+        }
+        tailLimitTs = maxEndTs + 2'000'000LL;
+        hr = feedAudioFor(tailLimitTs, true);
+        if (isCancelled()) return cancelExport();
         if (FAILED(hr)) {
             return failExport(ErrorInfo::Make(ErrorCode::MediaFoundationError, "写入尾部音频采样失败：" + FormatHResult(hr), hr));
         }
@@ -1260,6 +1584,7 @@ ProjectExportResult ExportProjectToMp4(
     if (videoFramesWritten == 0) {
         return failExport(ErrorInfo::Make(ErrorCode::RuntimeError, "工程屏幕视频轨未解码出任何视频帧。"));
     }
+    if (isCancelled()) return cancelExport();
 
     hr = sink.writer->Finalize();
     sink.writer.Reset();
@@ -1271,22 +1596,151 @@ ProjectExportResult ExportProjectToMp4(
     }
 
     if (hasCamera && cameraPipFrames == 0) {
-        res.warnings.push_back("摄像头轨未解码出任何可对齐的视频帧，已仅导出屏幕轨。");
+        if (cameraCompositeFailures > 0) {
+            res.warnings.push_back("摄像头画面合成失败（缓冲区或参数越界），已仅导出屏幕轨。");
+        } else {
+            res.warnings.push_back("摄像头轨未解码出任何可对齐的视频帧，已仅导出屏幕轨。");
+        }
     }
     if (hasAudio && audioFramesFed == 0) {
         res.warnings.push_back("音频轨未产生任何可写入的采样，导出结果不含音轨。");
     }
 
-    if (!finishAtomicReplace()) return res;
-    if (videoDurationTs > 0) {
-        finalizeContainerDuration(static_cast<double>(videoDurationTs) / 1e7);
+    // P2-B/C/D: finalize per-track durations on the temp file before the
+    // atomic replace (audio tracks keep their real duration; movie = max).
+    {
+        const double videoDurationSec = static_cast<double>(videoDurationTs) / 1e7;
+        const double audioDurationSec = (hasAudio && audioFramesFed > 0)
+            ? static_cast<double>(audioFramesFed) / static_cast<double>(kOutAudioSampleRate)
+            : 0.0;
+        Mp4DurationFinalizeResult fin = FinalizeMp4TrackDurations(
+            PathToUtf8(tempPath), videoDurationSec, audioDurationSec, false);
+        if (!fin.success) {
+            std::error_code rmEc;
+            std::filesystem::remove(tempPath, rmEc);
+            res.error = ErrorInfo::Make(
+                ErrorCode::IoError,
+                "导出 MP4 时长规范化失败：" +
+                    (fin.error.empty() ? std::string("未知错误") : fin.error));
+            return res;
+        }
     }
+    reportProgress(0.95);
+    if (isCancelled()) {
+        std::error_code rmEc;
+        std::filesystem::remove(tempPath, rmEc);
+        res.cancelled = true;
+        res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+        return res;
+    }
+    if (!finishAtomicReplace()) return res;
 
     res.success = true;
     res.outputPath = PathToUtf8(outputPath);
     res.fileSizeBytes = std::filesystem::file_size(outputPath, ec);
     res.videoCopiedOnly = false;
+    reportProgress(1.0);
     return res;
 }
+
+namespace project_export_test {
+
+bool CompositePipNv12(
+    uint8_t* dst,
+    size_t dstBytes,
+    uint32_t outW,
+    uint32_t outH,
+    const CameraPlanes& cam,
+    int32_t pipX,
+    int32_t pipY,
+    int32_t pipWidth,
+    int32_t pipHeight,
+    bool mirror)
+{
+    CameraFrameStore store{};
+    store.width = cam.width;
+    store.height = cam.height;
+    store.y = cam.y;
+    store.uv = cam.uv;
+    store.valid = true;
+    PipLayout pip{};
+    pip.x = pipX;
+    pip.y = pipY;
+    pip.width = pipWidth;
+    pip.height = pipHeight;
+    return CompositeCameraPipNv12Checked(dst, dstBytes, outW, outH, store, pip, mirror);
+}
+
+bool StoreNv12SampleWithStride(
+    const uint8_t* data,
+    size_t dataBytes,
+    uint32_t width,
+    uint32_t height,
+    int32_t stride,
+    CameraPlanes& out)
+{
+    CameraFrameStore store{};
+    if (!StoreNv12PlanesFromSample(data, dataBytes, width, height, stride, store)) {
+        return false;
+    }
+    out.width = store.width;
+    out.height = store.height;
+    out.y = std::move(store.y);
+    out.uv = std::move(store.uv);
+    return true;
+}
+
+bool DecodeWavToStereo48kForTest(
+    const std::string& wavPathUtf8,
+    double sourceTimeScale,
+    int64_t offset100ns,
+    uint32_t maxFrames,
+    std::vector<int16_t>& outPcm,
+    std::string& error)
+{
+    outPcm.clear();
+    error.clear();
+    WavPcmReader reader;
+    if (!reader.Open(PathFromUtf8(wavPathUtf8), sourceTimeScale, offset100ns)) {
+        error = reader.error;
+        return false;
+    }
+    outPcm.assign(static_cast<size_t>(maxFrames) * kOutAudioChannels, 0);
+    const uint32_t got = reader.ReadFrames(outPcm.data(), maxFrames);
+    outPcm.resize(static_cast<size_t>(got) * kOutAudioChannels);
+    return true;
+}
+
+double MapOutputFrameToSourcePosForTest(
+    double sourceTimeScale,
+    int64_t offset100ns,
+    uint32_t sourceSampleRate,
+    int64_t outputFrame)
+{
+    TrackClockModel clock{};
+    clock.sourceTimeScale = (std::isfinite(sourceTimeScale) && sourceTimeScale > 0.0) ? sourceTimeScale : 1.0;
+    clock.offset100ns = offset100ns;
+    const int64_t ref100ns = static_cast<int64_t>(std::llround(
+        static_cast<double>(outputFrame) * 1e7 / static_cast<double>(kOutAudioSampleRate)));
+    const int64_t track100ns = clock.InverseMapTrackTime100ns(ref100ns);
+    return static_cast<double>(track100ns) * static_cast<double>(sourceSampleRate) / 1e7;
+}
+
+std::string ResolveExportOutputPathForTest(
+    const std::string& projectDirUtf8,
+    const std::string& manifestName,
+    const std::string& requestedPathUtf8,
+    std::string& error)
+{
+    error.clear();
+    auto outRes = ResolveExportOutputPath(projectDirUtf8, manifestName, requestedPathUtf8);
+    if (!outRes.Ok()) {
+        error = outRes.error.message;
+        return {};
+    }
+    return outRes.value;
+}
+
+} // namespace project_export_test
 
 } // namespace mortalsc

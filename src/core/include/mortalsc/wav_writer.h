@@ -33,6 +33,9 @@ struct WavInfo {
     bool dataSizeWasZero = false;
     bool dataSizeInconsistent = false;
     bool riffSizeInconsistent = false;
+    // True when the source fmt chunk used WAVE_FORMAT_EXTENSIBLE (0xFFFE);
+    // formatTag is then normalized to the PCM/float subformat tag.
+    bool formatExtensible = false;
     std::string error;
 };
 

@@ -147,6 +147,7 @@ Result<ProjectManifest> ParseProjectManifestJson(const std::string& jsonText) {
     m.minimalMode = root.GetBool("minimalMode", false);
     m.keyHintsEnabled = root.GetBool("keyHintsEnabled", false);
     m.recordKeysAndHints = root.GetBool("recordKeysAndHints", m.keyHintsEnabled);
+    m.keyHintsEnabled = m.recordKeysAndHints;
     m.mouseTrackEnabled = root.GetBool("mouseTrackEnabled", true);
     m.sourceClientVersion = root.GetString("sourceClientVersion", "0.6.0");
 

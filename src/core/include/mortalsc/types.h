@@ -394,6 +394,33 @@ struct MediaVerificationResult {
     uint64_t decodedAudioFrames = 0;
     double decodedAudioDurationSec = 0.0;
     double audioPeakAmplitude = 0.0;
+    // Waveform content diagnostics (decoded mono mix, 16-bit PCM normalized):
+    // a healthy sine has blockStdRatio ~= 1, small blockDcRatio, and a
+    // frequency close to the source tone. A 4096-frame staircase has a very
+    // small blockStdRatio and/or large blockDcRatio.
+    double audioRmsAmplitude = 0.0;
+    double audioBlockStdRatio = 0.0;
+    double audioBlockDcRatio = 0.0;
+    uint64_t audioZeroCrossings = 0;
+    double audioEstimatedFrequencyHz = 0.0;
+
+    // Per-track container durations from moov (tkhd relative to movie timescale,
+    // mdhd relative to media timescale). Used to detect container/track
+    // duration disagreements (e.g. audio track overwritten with video length).
+    bool hasVideoTrackDuration = false;
+    double videoTkhdDurationSec = 0.0;
+    double videoMdhdDurationSec = 0.0;
+    bool hasAudioTrackDuration = false;
+    double audioTkhdDurationSec = 0.0;
+    double audioMdhdDurationSec = 0.0;
+    double audioDurationDeviationSec = 0.0;
+
+    // Trailing mfra index diagnostics.
+    bool mfraPresent = false;
+    std::string mfraStatus;
+    bool mfraIndexValid = false;
+    double mfraLastTimeSec = 0.0;
+    std::string mfraReason;
 };
 
 // UTF-8 / UTF-16 & filesystem helpers (safe for Unicode / Chinese paths)

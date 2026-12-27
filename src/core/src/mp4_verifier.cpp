@@ -1,4 +1,5 @@
 #include "mortalsc/mp4_verifier.h"
+#include "mortalsc/mp4_duration.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -148,6 +149,7 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
     }
 
     // Decode all video frames to verify cadence & stream integrity
+    double robustVideoSpanSec = 0.0;
     if (res.hasVideo) {
         int64_t firstTs = -1;
         int64_t lastTs = -1;
@@ -155,6 +157,7 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
         double minDelta = 1e9;
         double maxDelta = 0.0;
         double sumDelta = 0.0;
+        double clampedDeltaSpanSec = 0.0;
 
         while (true) {
             DWORD flags = 0;
@@ -172,6 +175,10 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
                 minDelta = std::min(minDelta, dMs);
                 maxDelta = std::max(maxDelta, dMs);
                 sumDelta += dMs;
+                // Ignore isolated decoder timestamp spikes when estimating the
+                // continuous presentation span (Media Foundation occasionally
+                // emits a large single-step discontinuity on fragmented MP4).
+                if (dMs > 0.0) clampedDeltaSpanSec += std::min(dMs, 150.0) / 1000.0;
                 if (dMs > 25.0) res.frameGapsOver25ms++;
                 if (dMs > 50.0) res.frameGapsOver50ms++;
             }
@@ -183,6 +190,9 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
         res.decodedVideoSpanSec = (lastTs > firstTs)
             ? static_cast<double>(lastTs - firstTs) / 1e7
             : res.containerDurationSec;
+        robustVideoSpanSec = res.decodedVideoFrames > 1
+            ? clampedDeltaSpanSec
+            : res.decodedVideoSpanSec;
         if (res.decodedVideoFrames > 1) {
             res.minFrameDeltaMs = minDelta;
             res.maxFrameDeltaMs = maxDelta;
@@ -195,6 +205,31 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
 
     // Decode audio frames
     if (res.hasAudio && res.audioSampleRate > 0 && res.audioChannels > 0) {
+        // Waveform diagnostics are computed online from a mono mix downmix
+        // (average of channel amplitudes normalized to [-1, 1]).
+        constexpr uint64_t kBlockFrames = 4096;
+        double globalSumSq = 0.0;
+        uint64_t globalMonoSamples = 0;
+        uint64_t zeroCrossings = 0;
+        bool havePrev = false;
+        double prevMono = 0.0;
+        uint64_t blockCount = 0;
+        double blockSum = 0.0;
+        double blockSumSq = 0.0;
+        uint64_t numBlocks = 0;
+        double sumBlockStd = 0.0;
+        double sumAbsBlockMean = 0.0;
+        auto finalizeBlock = [&]() {
+            if (blockCount == 0) return;
+            const double mean = blockSum / static_cast<double>(blockCount);
+            const double var = std::max(0.0, blockSumSq / static_cast<double>(blockCount) - mean * mean);
+            sumBlockStd += std::sqrt(var);
+            sumAbsBlockMean += std::fabs(mean);
+            ++numBlocks;
+            blockCount = 0;
+            blockSum = 0.0;
+            blockSumSq = 0.0;
+        };
         while (true) {
             DWORD flags = 0;
             LONGLONG ts = 0;
@@ -213,34 +248,105 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
                     const auto* pcm = reinterpret_cast<const int16_t*>(ptr);
                     const uint32_t nFrames = curLen / (res.audioChannels * sizeof(int16_t));
                     for (uint32_t i = 0; i < nFrames; ++i) {
+                        double mono = 0.0;
                         for (uint32_t c = 0; c < res.audioChannels; ++c) {
-                            const double a = std::fabs(pcm[static_cast<size_t>(i) * res.audioChannels + c] / 32768.0);
+                            const double s = pcm[static_cast<size_t>(i) * res.audioChannels + c] / 32768.0;
+                            const double a = std::fabs(s);
                             if (a > res.audioPeakAmplitude) {
                                 res.audioPeakAmplitude = a;
                             }
+                            mono += s;
                         }
+                        mono /= static_cast<double>(res.audioChannels);
+                        globalSumSq += mono * mono;
+                        ++globalMonoSamples;
+                        if (havePrev) {
+                            if ((prevMono <= 0.0 && mono > 0.0) || (prevMono >= 0.0 && mono < 0.0)) {
+                                ++zeroCrossings;
+                            }
+                        }
+                        prevMono = mono;
+                        havePrev = true;
+                        blockSum += mono;
+                        blockSumSq += mono * mono;
+                        ++blockCount;
+                        if (blockCount >= kBlockFrames) finalizeBlock();
                     }
                     res.decodedAudioFrames += nFrames;
                     buf->Unlock();
                 }
             }
         }
+        finalizeBlock();
         res.decodedAudioDurationSec = static_cast<double>(res.decodedAudioFrames) / res.audioSampleRate;
+        res.audioRmsAmplitude = globalMonoSamples > 0
+            ? std::sqrt(globalSumSq / static_cast<double>(globalMonoSamples))
+            : 0.0;
+        if (res.audioRmsAmplitude > 1e-9 && numBlocks > 0) {
+            res.audioBlockStdRatio =
+                (sumBlockStd / static_cast<double>(numBlocks)) / res.audioRmsAmplitude;
+            res.audioBlockDcRatio =
+                (sumAbsBlockMean / static_cast<double>(numBlocks)) / res.audioRmsAmplitude;
+        }
+        res.audioZeroCrossings = zeroCrossings;
+        if (res.decodedAudioDurationSec > 0.0) {
+            res.audioEstimatedFrequencyHz =
+                static_cast<double>(zeroCrossings) / (2.0 * res.decodedAudioDurationSec);
+        }
     }
 
     reader.Reset();
     cleanup();
 
+    // Per-track container durations from moov.
+    {
+        const Mp4DurationInfo di = InspectMp4Durations(mp4PathUtf8);
+        if (di.hasMvhd && di.movieTimescale > 0) {
+            for (const auto& t : di.tracks) {
+                if (t.handlerType == "vide" && !res.hasVideoTrackDuration && t.hasTkhd) {
+                    res.hasVideoTrackDuration = true;
+                    res.videoTkhdDurationSec =
+                        static_cast<double>(t.tkhdDurationTicks) /
+                        static_cast<double>(di.movieTimescale);
+                    if (t.hasMdhd && t.mdhdTimescale > 0) {
+                        res.videoMdhdDurationSec =
+                            static_cast<double>(t.mdhdDurationTicks) /
+                            static_cast<double>(t.mdhdTimescale);
+                    }
+                } else if (t.handlerType == "soun" && !res.hasAudioTrackDuration && t.hasTkhd) {
+                    res.hasAudioTrackDuration = true;
+                    res.audioTkhdDurationSec =
+                        static_cast<double>(t.tkhdDurationTicks) /
+                        static_cast<double>(di.movieTimescale);
+                    if (t.hasMdhd && t.mdhdTimescale > 0) {
+                        res.audioMdhdDurationSec =
+                            static_cast<double>(t.mdhdDurationTicks) /
+                            static_cast<double>(t.mdhdTimescale);
+                    }
+                }
+            }
+        }
+
+        const Mp4MfraAnalysis mfra = AnalyzeMp4TrailingMfra(
+            mp4PathUtf8, res.containerDurationSec > 0.0 ? res.containerDurationSec : -1.0);
+        res.mfraPresent = mfra.present;
+        res.mfraIndexValid = mfra.indexValid;
+        res.mfraLastTimeSec = mfra.lastIndexTimeSec;
+        res.mfraReason = mfra.reason;
+        switch (mfra.status) {
+            case Mp4MfraStatus::NotPresent: res.mfraStatus = "NotPresent"; break;
+            case Mp4MfraStatus::Valid: res.mfraStatus = "Valid"; break;
+            case Mp4MfraStatus::InvalidStructure: res.mfraStatus = "InvalidStructure"; break;
+            case Mp4MfraStatus::StaleIndex: res.mfraStatus = "StaleIndex"; break;
+        }
+    }
+
     res.valid = res.hasVideo && res.decodedVideoFrames > 0 && res.containerDurationSec > 0.0;
-    if (res.valid && res.decodedVideoFrames > 1 && res.decodedVideoSpanSec > 0.0) {
-        // Guard against container metadata that disagrees with the decoded
-        // video timeline (e.g. a 1.5s clip reported as a 0.02s container).
-        const double toleranceSec = std::max(0.25, res.decodedVideoSpanSec * 0.10);
-        if (std::fabs(res.containerDurationSec - res.decodedVideoSpanSec) > toleranceSec) {
+    if (res.valid) {
+        const ErrorInfo consistency = ValidateMp4DurationConsistency(res, robustVideoSpanSec);
+        if (!consistency.Ok()) {
             res.valid = false;
-            res.error = ErrorInfo::Make(
-                ErrorCode::RuntimeError,
-                "MP4 verification failed: container duration does not match decoded video span.");
+            res.error = consistency;
             return res;
         }
     }
@@ -248,6 +354,60 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
         res.error = ErrorInfo::Make(ErrorCode::RuntimeError, "MP4 verification failed: no decodable video frames.");
     }
     return res;
+}
+
+ErrorInfo ValidateMp4DurationConsistency(MediaVerificationResult& res, double robustVideoSpanSec)
+{
+    if (!res.valid) {
+        return ErrorInfo::Success();
+    }
+    if (res.decodedVideoFrames > 1 && res.decodedVideoSpanSec > 0.0) {
+        // Guard against container metadata that disagrees with the decoded
+        // media timeline (e.g. a 1.5s clip reported as a 0.02s container, or a
+        // container cut short relative to decoded audio). The video span
+        // ignores isolated decoder timestamp spikes; the per-track checks
+        // below validate the decoded video span and audio duration.
+        const double expectedMediaSec = std::max(robustVideoSpanSec, res.decodedAudioDurationSec);
+        const double containerTolerance = std::max(0.25, expectedMediaSec * 0.10);
+        if (std::fabs(res.containerDurationSec - expectedMediaSec) > containerTolerance) {
+            return ErrorInfo::Make(
+                ErrorCode::RuntimeError,
+                "MP4 verification failed: container duration does not match decoded media duration.");
+        }
+    }
+    // Per-track consistency: audio tkhd/mdhd must match the decoded audio
+    // duration (catches an audio track overwritten with the video length), and
+    // video track durations must match the decoded video span.
+    if (res.hasAudio && res.decodedAudioDurationSec > 0.0 && res.hasAudioTrackDuration) {
+        const double tolerance = std::max(0.25, res.decodedAudioDurationSec * 0.10);
+        const double tkhdDev = std::fabs(res.audioTkhdDurationSec - res.decodedAudioDurationSec);
+        const double mdhdDev = res.audioMdhdDurationSec > 0.0
+            ? std::fabs(res.audioMdhdDurationSec - res.decodedAudioDurationSec)
+            : 0.0;
+        res.audioDurationDeviationSec = std::max(tkhdDev, mdhdDev);
+        if (res.audioDurationDeviationSec > tolerance) {
+            return ErrorInfo::Make(
+                ErrorCode::RuntimeError,
+                "MP4 verification failed: audio track duration does not match decoded audio duration.");
+        }
+    }
+    if (res.hasVideo && res.decodedVideoFrames > 1 && res.decodedVideoSpanSec > 0.0 &&
+        res.hasVideoTrackDuration) {
+        const double videoTrackTolSec = std::max(0.30, robustVideoSpanSec * 0.15);
+        if (res.videoTkhdDurationSec > 0.0 &&
+            std::fabs(res.videoTkhdDurationSec - robustVideoSpanSec) > videoTrackTolSec) {
+            return ErrorInfo::Make(
+                ErrorCode::RuntimeError,
+                "MP4 verification failed: video track duration does not match decoded video span.");
+        }
+        if (res.videoMdhdDurationSec > 0.0 &&
+            std::fabs(res.videoMdhdDurationSec - robustVideoSpanSec) > videoTrackTolSec) {
+            return ErrorInfo::Make(
+                ErrorCode::RuntimeError,
+                "MP4 verification failed: video track duration does not match decoded video span.");
+        }
+    }
+    return ErrorInfo::Success();
 }
 
 ErrorInfo ExtractMp4FrameToPng(
