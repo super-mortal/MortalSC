@@ -5,12 +5,15 @@
 #include "mortalsc/config.h"
 #include "mortalsc/cursor_motion.h"
 #include "mortalsc/device_enumerator.h"
+#include "mortalsc/edit_timeline.h"
 #include "mortalsc/frame_compositor.h"
+#include "mortalsc/media_cache.h"
 #include "mortalsc/mp4_verifier.h"
 #include "mortalsc/project.h"
 #include "mortalsc/recorder.h"
 #include "mortalsc/recovery.h"
 #include "mortalsc/space_estimate.h"
+#include "mortalsc/timeline_export.h"
 #include "mortalsc/types.h"
 
 #ifndef NOMINMAX
@@ -21,15 +24,19 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -84,6 +91,55 @@ void PrintUsage() {
         << "  --key-hint-opacity <0.1-1.0>    Key-hint capsule opacity (default: 0.88)\n"
         << "  --key-hint-pos <pos>            bottom-center|bottom-left|bottom-right|top-center\n"
         << "  --force-cursor-on-baked <0|1>   Override baked-cursor ghosting guard (default: 0)\n\n"
+
+        << "v0.8 Timeline Editing (edits edit_timeline.json inside the package; project.json is never touched):\n"
+        << "  mortalsc-cli --timeline-info <project.mortalsc>\n"
+        << "  mortalsc-cli --timeline-split <project.mortalsc> --clip-id <id> --at-sec <sec>\n"
+        << "  mortalsc-cli --timeline-trim <project.mortalsc> --clip-id <id> --side <before|after> --at-sec <sec>\n"
+        << "  mortalsc-cli --timeline-delete <project.mortalsc> (--clip-id <id> | --range <start>-<end>)\n"
+        << "  mortalsc-cli --timeline-merge <project.mortalsc> [--clip-id <id>]   (no id: merge every mergeable pair)\n"
+        << "  mortalsc-cli --timeline-freeze <project.mortalsc> --clip-id <id> --at-sec <sec> --duration <sec>\n"
+        << "  mortalsc-cli --timeline-black <project.mortalsc> --at-sec <sec> --duration <sec>\n"
+        << "  mortalsc-cli --timeline-speed <project.mortalsc> --clip-id <id> --speed <1-100>\n"
+        << "  mortalsc-cli --timeline-import <project.mortalsc> --media <path.mp4|pkg.mortalsc> [--import-mode copy|reference] [--at-sec <sec>]\n"
+        << "  mortalsc-cli --timeline-relink <project.mortalsc> --source-id <id> --media <path.mp4>\n"
+        << "  --clip-id <id>                  Target clip id (see --timeline-info)\n"
+        << "  --source-id <id>                Target source id (see --timeline-info)\n"
+        << "  --side <before|after>           Ripple-trim side: remove [start, at) or [at, end)\n"
+        << "  --at-sec <sec>                  Output-timeline position in seconds (default: end for --timeline-import)\n"
+        << "  --duration <sec>                Freeze / black segment length in seconds\n"
+        << "  --speed <1-100>                 Clip playback speed multiplier\n"
+        << "  --range <start>-<end>           Output range in seconds (either end may be omitted)\n"
+        << "  --import-mode <copy|reference>  Copy media into the package (default: copy) or reference it in place\n"
+        << "  --media <path>                  Media file (or .mortalsc package) to import / relink to\n"
+        << "  --dry-run                       Apply the edit and print the result without saving edit_timeline.json\n"
+        << "  Time values accept seconds (1.5), mm:ss (01:30.5) or hh:mm:ss (01:02:03.5).\n\n"
+
+        << "v0.8 Timeline Export (--timeline-export <project.mortalsc> <output.mp4> [options]; compositor options apply):\n"
+        << "  --export-resolution <preset>    original | 1080p | 1440p | 4k (default: original)\n"
+        << "  --export-fps <30|60>            Output frame rate (default: 30)\n"
+        << "  --export-codec <h264|hevc>      Output video codec (default: h264)\n"
+        << "  --export-quality <tier>         compact | high | master (default: high)\n"
+        << "  --export-bitrate <mbps>         Explicit video bitrate in Mbps, integer 1-200 (omit for automatic)\n"
+        << "  --export-range <start>-<end>    Export only this output range in seconds (either end may be omitted)\n"
+        << "  --export-audio <0|1>            Include audio (default: 1)\n"
+        << "  --export-camera <0|1>           Include camera picture-in-picture (default: 1)\n"
+        << "  --estimate-only                 Print the size estimate only; no media is opened or written\n\n"
+
+        << "v0.8 Media Analysis (waveform / thumbnails, cached under <profile>\\.mortalsc\\cache):\n"
+        << "  mortalsc-cli --waveform <media> (--waveform-out <png> | --waveform-csv <csv>)\n"
+        << "  --waveform-out <png>            Render the peak envelope to a PNG\n"
+        << "  --waveform-csv <csv>            Write index,timeSec,min,max,rms rows\n"
+        << "  --waveform-width <px>           PNG width (default: 1200)\n"
+        << "  --waveform-height <px>          PNG height (default: 200)\n"
+        << "  --waveform-bins <n>             Envelope bins per second of media (default: 50)\n"
+        << "  mortalsc-cli --thumbnails <media> --thumbnails-out <dir>\n"
+        << "  --thumbnails-out <dir>          Write thumb_NNN.png files into this directory\n"
+        << "  --thumbnails-width <px>         Thumbnail width (default: 160)\n"
+        << "  --thumbnails-count <n>          Number of evenly spaced thumbnails (default: 20)\n\n"
+
+        << "Exit codes: 0 success | 1 invalid arguments or failure | 2 clip export failure | 3 recording failure | 4 cancelled\n\n"
+
         << "Recording Options:\n"
         << "  --project                       Record a v0.6 .mortalsc multi-track project package\n"
         << "  --minimal-mode                  Record only a single MP4 (overrides --project)\n"
@@ -166,6 +222,78 @@ bool ParseUInt32Strict(const std::string& val, uint32_t& out) {
     }
     out = static_cast<uint32_t>(parsed);
     return true;
+}
+
+// Accepts seconds ("90", "1.5"), mm:ss ("01:30.5") or hh:mm:ss ("01:02:03.5").
+bool ParseTimestampSec(const std::string& val, double& out) {
+    std::vector<std::string> fields;
+    size_t start = 0;
+    for (size_t i = 0; i <= val.size(); ++i) {
+        if (i == val.size() || val[i] == ':') {
+            fields.push_back(val.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    if (fields.empty() || fields.size() > 3) {
+        return false;
+    }
+    double total = 0.0;
+    for (size_t f = 0; f + 1 < fields.size(); ++f) {
+        uint32_t part = 0;
+        if (!ParseUInt32Strict(fields[f], part)) {
+            return false;
+        }
+        total = (total + static_cast<double>(part)) * 60.0;
+    }
+    double sec = 0.0;
+    if (!ParseDoubleStrict(fields.back(), sec) || sec < 0.0 || (fields.size() > 1 && sec >= 60.0)) {
+        return false;
+    }
+    out = total + sec;
+    return std::isfinite(out) && out >= 0.0;
+}
+
+// "[start]-[end]" in seconds; either side may be omitted (0 / open end).
+bool ParseRangeSec(const std::string& val, double& startSec, double& endSec, bool& hasEnd) {
+    const size_t dash = val.find('-');
+    if (dash == std::string::npos || val.empty()) {
+        return false;
+    }
+    const std::string startText = val.substr(0, dash);
+    const std::string endText = val.substr(dash + 1);
+    if (startText.empty() && endText.empty()) {
+        return false;
+    }
+    startSec = 0.0;
+    endSec = 0.0;
+    hasEnd = !endText.empty();
+    if (!startText.empty() && !ParseTimestampSec(startText, startSec)) {
+        return false;
+    }
+    if (hasEnd && !ParseTimestampSec(endText, endSec)) {
+        return false;
+    }
+    return !hasEnd || endSec >= startSec;
+}
+
+int64_t SecTo100ns(double sec) {
+    return static_cast<int64_t>(std::llround(sec * 1e7));
+}
+
+// A .mortalsc package directory, also accepted when project.json is given directly.
+std::string ResolvePackageDirUtf8(const std::string& pathUtf8) {
+    std::error_code ec;
+    const std::filesystem::path p = PathFromUtf8(pathUtf8);
+    if (std::filesystem::is_regular_file(p, ec)) {
+        return PathToUtf8(p.parent_path());
+    }
+    return pathUtf8;
+}
+
+std::string FormatSec3(double sec) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(3) << sec;
+    return os.str();
 }
 
 int PrintDisplays() {
@@ -403,6 +531,506 @@ int RunClipExportCommand(
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// v0.8 timeline editing / export / media analysis commands
+// ---------------------------------------------------------------------------
+
+struct CliCompositorOverrides {
+    bool anySet = false;
+    std::optional<bool> cursorEnabled;
+    std::optional<CursorShapeOverride> cursorShape;
+    std::optional<float> cursorScale;
+    std::optional<CursorSmoothPreset> smoothPreset;
+    std::optional<bool> idleHideEnabled;
+    std::optional<float> idleHideTimeoutSec;
+    std::optional<bool> motionTiltEnabled;
+    std::optional<bool> clickBounceEnabled;
+    std::optional<ClickEffectStyle> clickEffect;
+    std::optional<uint32_t> clickColorRgba;
+    std::optional<float> clickOpacity;
+    std::optional<float> clickRadiusPx;
+    std::optional<bool> keyHintsVisible;
+    std::optional<float> keyHintFontSize;
+    std::optional<float> keyHintOpacity;
+    std::optional<KeyHintPosition> keyHintPosition;
+    std::optional<bool> forceCursorOnBakedTrack;
+
+    CompositorSettings ApplyTo(CompositorSettings base) const {
+        if (cursorEnabled) base.cursorEnabled = *cursorEnabled;
+        if (cursorShape) base.cursorShape = *cursorShape;
+        if (cursorScale) base.cursorScale = *cursorScale;
+        if (smoothPreset) base.smoothPreset = *smoothPreset;
+        if (idleHideEnabled) base.idleHideEnabled = *idleHideEnabled;
+        if (idleHideTimeoutSec) base.idleHideTimeoutSec = *idleHideTimeoutSec;
+        if (motionTiltEnabled) base.motionTiltEnabled = *motionTiltEnabled;
+        if (clickBounceEnabled) base.clickBounceEnabled = *clickBounceEnabled;
+        if (clickEffect) base.clickEffect = *clickEffect;
+        if (clickColorRgba) base.clickColorRgba = *clickColorRgba;
+        if (clickOpacity) base.clickOpacity = *clickOpacity;
+        if (clickRadiusPx) base.clickRadiusPx = *clickRadiusPx;
+        if (keyHintsVisible) base.keyHintsVisible = *keyHintsVisible;
+        if (keyHintFontSize) base.keyHintFontSize = *keyHintFontSize;
+        if (keyHintOpacity) base.keyHintOpacity = *keyHintOpacity;
+        if (keyHintPosition) base.keyHintPosition = *keyHintPosition;
+        if (forceCursorOnBakedTrack) base.forceCursorOnBakedTrack = *forceCursorOnBakedTrack;
+        return SanitizeCompositorSettings(base);
+    }
+};
+
+// Machine-readable summary line (also appended by --project-info). `filePresent`
+// describes the state the caller is reporting (an edit that is about to be saved
+// already counts as persisted).
+std::string TimelineInfoLine(const EditTimeline& tl, const std::vector<ErrorInfo>& problems,
+                             const std::vector<ErrorInfo>& fileProblems, bool filePresent) {
+    std::ostringstream os;
+    os << "TIMELINE_INFO clips=" << tl.clips.size()
+       << " sources=" << tl.sources.size()
+       << " markers=" << tl.markers.size()
+       << " durationSec=" << FormatSec3(static_cast<double>(tl.Duration100ns()) / 1e7)
+       << " derivedFromProject=" << (tl.derivedFromLegacyProject ? 1 : 0)
+       << " editTimelineFile=" << (filePresent ? 1 : 0)
+       << " valid=" << (problems.empty() ? 1 : 0)
+       << " missingFiles=" << fileProblems.size();
+    return os.str();
+}
+
+// Human-readable timeline listing plus one machine-readable TIMELINE_INFO line.
+// `filePresent` = auto-detect when omitted (see TimelineInfoLine).
+// Returns false when the timeline is structurally invalid or a source is missing.
+bool PrintTimelineInfo(const std::string& packageDirUtf8, const EditTimeline& tl, int filePresent = -1) {
+    const std::vector<ErrorInfo> problems = ValidateEditTimeline(tl);
+    const std::vector<ErrorInfo> fileProblems = ValidateEditSourceFiles(tl, packageDirUtf8);
+    const bool persisted = filePresent < 0 ? HasEditTimelineFile(packageDirUtf8) : (filePresent != 0);
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "=== MortalSC Edit Timeline ===\n";
+    std::cout << "Package:        " << packageDirUtf8 << "\n";
+    std::cout << "Timeline File:  " << (persisted
+              ? std::string(kEditTimelineFileName) : std::string("(none; derived from project.json as a single clip)")) << "\n";
+    std::cout << "Duration:       " << FormatSec3(static_cast<double>(tl.Duration100ns()) / 1e7)
+              << " s | Clips: " << tl.clips.size() << " | Sources: " << tl.sources.size()
+              << " | Markers: " << tl.markers.size() << "\n";
+    std::cout << "Validation:     " << (problems.empty() ? "PASS" : "FAIL") << "\n";
+    for (const auto& p : problems) {
+        std::cout << "  - " << p.message << "\n";
+    }
+    std::cout << "Sources:\n";
+    for (const auto& s : tl.sources) {
+        std::cout << "  " << s.id << " [" << ToString(s.kind) << "] " << s.path
+                  << " | " << s.width << "x" << s.height << "@" << s.fps
+                  << " | " << FormatSec3(static_cast<double>(s.duration100ns) / 1e7) << " s"
+                  << " | video=" << (s.videoCodec.empty() ? "-" : s.videoCodec)
+                  << " audio=" << (s.hasAudio ? (s.audioCodec.empty() ? "yes" : s.audioCodec) : "none")
+                  << " | " << (s.external ? "external" : "in-package")
+                  << (s.displayName.empty() ? "" : " | '" + s.displayName + "'") << "\n";
+    }
+    std::cout << "Clips:\n";
+    for (size_t i = 0; i < tl.clips.size(); ++i) {
+        const EditClip& c = tl.clips[i];
+        std::cout << "  #" << i << " [" << ToString(c.kind) << "] " << c.id
+                  << " " << FormatSec3(static_cast<double>(c.timelineStart100ns) / 1e7) << " - "
+                  << FormatSec3(static_cast<double>(c.TimelineEnd100ns()) / 1e7)
+                  << " (" << FormatSec3(static_cast<double>(c.duration100ns) / 1e7) << " s)";
+        if (c.kind != EditClipKind::Black) {
+            std::cout << " | " << c.sourceId << " in " << FormatSec3(static_cast<double>(c.sourceIn100ns) / 1e7);
+            if (c.kind == EditClipKind::Media) {
+                std::cout << " out " << FormatSec3(static_cast<double>(c.sourceOut100ns) / 1e7)
+                          << " speed " << std::setprecision(2) << c.speed << "x" << std::setprecision(3);
+            } else {
+                std::cout << " (frozen)";
+            }
+        }
+        if (!c.label.empty()) std::cout << " | '" << c.label << "'";
+        std::cout << "\n";
+    }
+    if (!tl.markers.empty()) {
+        std::cout << "Markers:\n";
+        for (const auto& m : tl.markers) {
+            std::cout << "  " << m.id << " @ " << FormatSec3(static_cast<double>(m.timeline100ns) / 1e7) << " s"
+                      << (m.label.empty() ? "" : " '" + m.label + "'")
+                      << (m.color.empty() ? "" : " " + m.color) << "\n";
+        }
+    }
+    if (!fileProblems.empty()) {
+        std::cout << "Source Files:\n";
+        for (const auto& p : fileProblems) {
+            std::cout << "  MISSING " << p.message << "\n";
+        }
+    }
+    std::cout << TimelineInfoLine(tl, problems, fileProblems, persisted) << "\n";
+    return problems.empty() && fileProblems.empty();
+}
+
+int RunTimelineInfoCommand(const std::string& packagePath) {
+    const std::string dir = ResolvePackageDirUtf8(packagePath);
+    Result<EditTimeline> tl = LoadEditTimeline(dir);
+    if (!tl.Ok()) {
+        std::cerr << "Timeline info failed [" << ToString(tl.error.code) << "]: " << tl.error.message << "\n";
+        return 1;
+    }
+    PrintTimelineInfo(dir, tl.value);
+    return 0;
+}
+
+struct TimelineEditArgs {
+    std::string op;             // split | trim | delete | merge | freeze | black | speed | import | relink
+    std::string packagePath;
+    std::string clipId;
+    bool hasClipId = false;
+    std::string sourceId;
+    std::string mediaPath;
+    ImportMediaMode importMode = ImportMediaMode::Copy;
+    bool hasAt = false;
+    double atSec = 0.0;
+    bool hasDuration = false;
+    double durationSec = 0.0;
+    bool hasSpeed = false;
+    double speed = 0.0;
+    EditTrimSide side = EditTrimSide::Before;
+    bool hasSide = false;
+    bool hasRange = false;
+    double rangeStartSec = 0.0;
+    double rangeEndSec = 0.0;
+    bool dryRun = false;
+};
+
+int RunTimelineEditCommand(const TimelineEditArgs& ed) {
+    auto require = [](bool ok, const std::string& message) {
+        if (!ok) std::cerr << "Error: " << message << "\n";
+        return ok;
+    };
+    if (ed.op == "split" && !require(ed.hasClipId && ed.hasAt, "--timeline-split requires --clip-id <id> and --at-sec <sec>.")) return 1;
+    if (ed.op == "trim" && !require(ed.hasClipId && ed.hasSide && ed.hasAt, "--timeline-trim requires --clip-id <id>, --side before|after and --at-sec <sec>.")) return 1;
+    if (ed.op == "delete" && !require(ed.hasClipId != ed.hasRange, "--timeline-delete requires either --clip-id <id> or --range <start>-<end>.")) return 1;
+    if (ed.op == "freeze" && !require(ed.hasClipId && ed.hasAt && ed.hasDuration, "--timeline-freeze requires --clip-id <id>, --at-sec <sec> and --duration <sec>.")) return 1;
+    if (ed.op == "black" && !require(ed.hasAt && ed.hasDuration, "--timeline-black requires --at-sec <sec> and --duration <sec>.")) return 1;
+    if ((ed.op == "freeze" || ed.op == "black") &&
+        !require(std::isfinite(ed.durationSec) && ed.durationSec > 0.0 &&
+                 SecTo100ns(ed.durationSec) >= kEditMinClipDuration100ns &&
+                 SecTo100ns(ed.durationSec) <= kEditMaxClipDuration100ns,
+                 "Invalid --duration for --timeline-" + ed.op + " (expected a positive length up to 12 h): " + FormatSec3(ed.durationSec))) {
+        return 1;
+    }
+    if (ed.op == "speed" && !require(ed.hasClipId && ed.hasSpeed, "--timeline-speed requires --clip-id <id> and --speed <1-100>.")) return 1;
+    if (ed.op == "import" && !require(!ed.mediaPath.empty(), "--timeline-import requires --media <path>.")) return 1;
+    if (ed.op == "relink" && !require(!ed.sourceId.empty() && !ed.mediaPath.empty(), "--timeline-relink requires --source-id <id> and --media <path>.")) return 1;
+
+    const std::string dir = ResolvePackageDirUtf8(ed.packagePath);
+    Result<EditTimeline> loaded = LoadEditTimeline(dir);
+    if (!loaded.Ok()) {
+        std::cerr << "Timeline load failed [" << ToString(loaded.error.code) << "]: " << loaded.error.message << "\n";
+        return 1;
+    }
+    const EditTimeline& tl = loaded.value;
+    Result<EditTimeline> next = Result<EditTimeline>::Failure(ErrorCode::RuntimeError, "unhandled edit operation");
+    std::string detail;
+
+    if (ed.op == "split") {
+        next = SplitClip(tl, ed.clipId, SecTo100ns(ed.atSec));
+    } else if (ed.op == "trim") {
+        next = RippleTrimClip(tl, ed.clipId, ed.side, SecTo100ns(ed.atSec));
+    } else if (ed.op == "delete") {
+        next = ed.hasClipId
+            ? RippleDeleteClip(tl, ed.clipId)
+            : RippleDeleteRange(tl, SecTo100ns(ed.rangeStartSec), SecTo100ns(ed.rangeEndSec));
+    } else if (ed.op == "merge") {
+        if (ed.hasClipId) {
+            auto it = std::find_if(tl.clips.begin(), tl.clips.end(),
+                [&](const EditClip& c) { return c.id == ed.clipId; });
+            if (it == tl.clips.end()) {
+                std::cerr << "Error: --timeline-merge: clip id not found: " << ed.clipId << "\n";
+                return 1;
+            }
+            if (it + 1 == tl.clips.end()) {
+                std::cerr << "Error: --timeline-merge: clip " << ed.clipId << " is the last clip; there is no following clip to merge with.\n";
+                return 1;
+            }
+            next = MergeClips(tl, ed.clipId, (it + 1)->id);
+        } else {
+            size_t merged = 0;
+            next = MergeAllAdjacentClips(tl, &merged);
+            detail = " merged=" + std::to_string(merged);
+        }
+    } else if (ed.op == "freeze") {
+        next = InsertFreezeFrame(tl, ed.clipId, SecTo100ns(ed.atSec), SecTo100ns(ed.durationSec));
+    } else if (ed.op == "black") {
+        next = InsertBlack(tl, SecTo100ns(ed.atSec), SecTo100ns(ed.durationSec));
+    } else if (ed.op == "speed") {
+        next = SetClipSpeed(tl, ed.clipId, ed.speed);
+    } else if (ed.op == "import") {
+        ImportMediaRequest req;
+        req.packageDirUtf8 = dir;
+        req.mediaPathUtf8 = ed.mediaPath;
+        req.mode = ed.importMode;
+        req.atTimeline100ns = ed.hasAt ? SecTo100ns(ed.atSec) : -1;
+        Result<ImportMediaOutcome> imp = ImportMedia(tl, req, &g_stopRequested);
+        if (!imp.Ok()) {
+            std::cerr << "Timeline import failed [" << ToString(imp.error.code) << "]: " << imp.error.message << "\n";
+            return imp.error.code == ErrorCode::Cancelled ? 4 : 1;
+        }
+        next = Result<EditTimeline>::Success(imp.value.timeline);
+        detail = " newSource=" + imp.value.sourceId + " newClip=" + imp.value.clipId +
+                 " copied=" + std::to_string(imp.value.copied ? 1 : 0) + " storedPath=" + imp.value.storedPathUtf8;
+    } else if (ed.op == "relink") {
+        next = RelinkSource(tl, ed.sourceId, ed.mediaPath, dir, &g_stopRequested);
+        detail = " relinked=" + ed.sourceId;
+    }
+
+    if (!next.Ok()) {
+        std::cerr << "Timeline edit (--timeline-" << ed.op << ") failed [" << ToString(next.error.code) << "]: "
+                  << next.error.message << "\n";
+        return next.error.code == ErrorCode::Cancelled ? 4 : 1;
+    }
+
+    // The listing reflects the state after the edit; when the edit is saved the
+    // timeline is no longer the derived single-clip view of a legacy project.
+    EditTimeline result = next.value;
+    if (!ed.dryRun) result.derivedFromLegacyProject = false;
+    PrintTimelineInfo(dir, result, ed.dryRun ? -1 : 1);
+
+    if (ed.dryRun) {
+        std::cout << "TIMELINE_EDIT op=" << ed.op << " ok=1 saved=0 (dry run)" << detail << "\n";
+        return 0;
+    }
+    ErrorInfo saveErr = SaveEditTimeline(dir, result);
+    if (!saveErr.Ok()) {
+        std::cerr << "Save edit_timeline.json failed [" << ToString(saveErr.code) << "]: " << saveErr.message << "\n";
+        return 1;
+    }
+    std::cout << "TIMELINE_EDIT op=" << ed.op << " ok=1 saved=1 file=" << EditTimelinePathUtf8(dir) << detail << "\n";
+    return 0;
+}
+
+int RunTimelineExportCommand(
+    const std::string& packagePath,
+    const std::string& outputPath,
+    TimelineExportOptions opts,
+    bool estimateOnly,
+    const CliCompositorOverrides& comp)
+{
+    if (outputPath.empty() && !estimateOnly) {
+        std::cerr << "Error: --timeline-export requires <output.mp4> (or use --estimate-only).\n";
+        return 1;
+    }
+    const std::string dir = ResolvePackageDirUtf8(packagePath);
+    Result<EditTimeline> tl = LoadEditTimeline(dir);
+    if (!tl.Ok()) {
+        std::cerr << "Timeline load failed [" << ToString(tl.error.code) << "]: " << tl.error.message << "\n";
+        return 1;
+    }
+    if (comp.anySet) {
+        Result<ProjectManifest> m = ReadProjectManifest(dir);
+        CompositorSettings base = m.Ok() ? ResolveEffectiveProjectCompositor(m.value).settings : CompositorSettings{};
+        opts.useCompositorOverride = true;
+        opts.compositorOverride = comp.ApplyTo(base);
+    }
+    ErrorInfo optErr = ValidateTimelineExportOptions(opts, tl.value);
+    const int64_t total100ns = tl.value.Duration100ns();
+    if (!optErr.Ok() && (opts.rangeStart100ns >= total100ns ||
+                         (opts.rangeEnd100ns >= 0 && opts.rangeEnd100ns > total100ns))) {
+        // The core reports 100 ns units; rephrase the common case in seconds.
+        std::cerr << "Invalid --export-range: " << FormatSec3(static_cast<double>(opts.rangeStart100ns) / 1e7) << " - "
+                  << (opts.rangeEnd100ns >= 0 ? FormatSec3(static_cast<double>(opts.rangeEnd100ns) / 1e7) : std::string("end"))
+                  << " s lies beyond the timeline (total " << FormatSec3(static_cast<double>(total100ns) / 1e7) << " s).\n";
+        return 1;
+    }
+    if (!optErr.Ok()) {
+        std::cerr << "Invalid export options [" << ToString(optErr.code) << "]: " << optErr.message << "\n";
+        return 1;
+    }
+    const TimelineExportRange range = ResolveTimelineExportRange(tl.value, opts);
+    std::cout << std::fixed << std::setprecision(3);
+
+    if (estimateOnly) {
+        Result<TimelineExportEstimate> est = EstimateTimelineExport(tl.value, opts);
+        if (!est.Ok()) {
+            std::cerr << "Export estimate failed [" << ToString(est.error.code) << "]: " << est.error.message << "\n";
+            return 1;
+        }
+        const TimelineExportEstimate& e = est.value;
+        std::cout << "=== MortalSC Timeline Export Estimate ===\n";
+        std::cout << "Package:     " << dir << "\n";
+        std::cout << "Range:       " << FormatSec3(static_cast<double>(range.start100ns) / 1e7) << " - "
+                  << FormatSec3(static_cast<double>(range.end100ns) / 1e7) << " s\n";
+        std::cout << "Output:      " << e.width << "x" << e.height << "@" << e.fps << " | " << ToString(e.codec)
+                  << " | quality=" << ToString(e.quality) << "\n";
+        std::cout << "Bitrate:     video=" << e.videoBitrateMbps << " Mbps | audio=" << e.audioKbps << " kbps"
+                  << (e.hevcSpaceSaving ? " | HEVC space-saving" : "") << "\n";
+        std::cout << "Size:        " << e.estimatedSizeBytes << " bytes ("
+                  << (static_cast<double>(e.estimatedSizeBytes) / (1024.0 * 1024.0)) << " MB)\n";
+        std::cout << "TIMELINE_ESTIMATE durationSec=" << FormatSec3(static_cast<double>(e.duration100ns) / 1e7)
+                  << " width=" << e.width << " height=" << e.height << " fps=" << e.fps
+                  << " codec=" << ToString(e.codec) << " quality=" << ToString(e.quality)
+                  << " videoBitrateMbps=" << e.videoBitrateMbps << " audioKbps=" << e.audioKbps
+                  << " estimatedSizeBytes=" << e.estimatedSizeBytes
+                  << " hevcSpaceSaving=" << (e.hevcSpaceSaving ? 1 : 0) << "\n";
+        return 0;
+    }
+
+    std::cout << "=== MortalSC Timeline Export ===\n";
+    std::cout << "Package:   " << dir << "\n";
+    std::cout << "Output:    " << outputPath << "\n";
+    std::cout << "Settings:  " << ToString(opts.resolution) << " " << opts.fps << " fps | " << ToString(opts.codec)
+              << " | quality=" << ToString(opts.quality) << " | range " << FormatSec3(static_cast<double>(range.start100ns) / 1e7)
+              << " - " << FormatSec3(static_cast<double>(range.end100ns) / 1e7) << " s\n";
+    int lastPct = -1;
+    opts.cancelFlag = &g_stopRequested;
+    opts.progressCallback = [&](double p) {
+        int pct = static_cast<int>(std::lround(p * 100.0));
+        if (pct >= lastPct + 20 || pct == 100) {
+            lastPct = pct;
+            std::cout << "Progress: " << pct << "%\n";
+        }
+    };
+    TimelineExportResult r = ExportEditTimelineToMp4(dir, tl.value, outputPath, &opts);
+    for (const auto& w : r.warnings) {
+        std::cout << "EXPORT_WARNING " << w << "\n";
+    }
+    if (!r.success) {
+        std::cerr << "Timeline export " << (r.cancelled ? "cancelled" : "failed")
+                  << " [" << ToString(r.error.code) << "]: " << r.error.message << "\n";
+        return r.cancelled ? 4 : 1;
+    }
+    std::cout << "Result:    PASS\n";
+    std::cout << "Size:      " << r.fileSizeBytes << " bytes ("
+              << (static_cast<double>(r.fileSizeBytes) / (1024.0 * 1024.0)) << " MB)\n";
+    std::cout << "Video:     " << r.estimate.width << "x" << r.estimate.height << "@" << r.estimate.fps
+              << " | " << ToString(r.estimate.codec) << " | quality=" << ToString(r.estimate.quality)
+              << " | " << r.estimate.videoBitrateMbps << " Mbps\n";
+    std::cout << "Frames:    video=" << r.videoFramesWritten << " audio=" << r.audioFramesWritten
+              << " | fastPath=" << (r.usedFastPath ? 1 : 0)
+              << " | composited=" << (r.compositorApplied ? 1 : 0) << "\n";
+    std::cout << "TIMELINE_EXPORT success=1 path=" << r.outputPath
+              << " size=" << r.fileSizeBytes
+              << " durationSec=" << FormatSec3(static_cast<double>(r.estimate.duration100ns) / 1e7)
+              << " width=" << r.estimate.width << " height=" << r.estimate.height
+              << " fps=" << r.estimate.fps << " codec=" << ToString(r.estimate.codec)
+              << " quality=" << ToString(r.estimate.quality)
+              << " videoBitrateMbps=" << r.estimate.videoBitrateMbps
+              << " videoFrames=" << r.videoFramesWritten << " audioFrames=" << r.audioFramesWritten
+              << " fastPath=" << (r.usedFastPath ? 1 : 0)
+              << " composited=" << (r.compositorApplied ? 1 : 0) << "\n";
+    return 0;
+}
+
+int RunWaveformCommand(
+    const std::string& mediaPath,
+    const std::string& outPng,
+    const std::string& csvPath,
+    uint32_t width,
+    uint32_t height,
+    uint32_t binsPerSecond)
+{
+    if (outPng.empty() && csvPath.empty()) {
+        std::cerr << "Error: --waveform requires --waveform-out <png> and/or --waveform-csv <csv>.\n";
+        return 1;
+    }
+    WaveformRequest req;
+    req.pathUtf8 = mediaPath;
+    req.binsPerSecond = binsPerSecond;
+    MediaCache& cache = MediaCache::Shared();
+    Result<WaveformEnvelope> env = cache.GetWaveform(req, &g_stopRequested);
+    if (!env.Ok()) {
+        std::cerr << "Waveform analysis failed [" << ToString(env.error.code) << "]: " << env.error.message << "\n";
+        return env.error.code == ErrorCode::Cancelled ? 4 : 1;
+    }
+    const WaveformEnvelope& e = env.value;
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "=== MortalSC Waveform Analysis ===\n";
+    std::cout << "Media:      " << e.pathUtf8 << "\n";
+    std::cout << "Audio:      " << e.sampleRate << " Hz " << e.channels << " ch | frames=" << e.decodedFrames
+              << " | duration=" << FormatSec3(static_cast<double>(e.duration100ns) / 1e7) << " s\n";
+    std::cout << "Envelope:   bins=" << e.BinCount() << " | binsPerSecond=" << e.binsPerSecond
+              << " | cache=" << (e.fromMemoryCache ? "memory" : (e.fromDiskCache ? "disk" : "extracted")) << "\n";
+    if (!csvPath.empty()) {
+        std::ofstream csv(PathFromUtf8(csvPath), std::ios::binary | std::ios::trunc);
+        if (!csv) {
+            std::cerr << "Error: cannot write --waveform-csv file: " << csvPath << "\n";
+            return 1;
+        }
+        csv << "index,timeSec,min,max,rms\n";
+        csv << std::fixed << std::setprecision(6);
+        const int64_t binDur = e.BinDuration100ns();
+        for (uint32_t i = 0; i < e.BinCount(); ++i) {
+            csv << i << ',' << (static_cast<double>(i) * static_cast<double>(binDur) / 1e7) << ','
+                << e.minValues[i] << ',' << e.maxValues[i] << ',' << e.rmsValues[i] << '\n';
+        }
+        csv.close();
+        if (!csv) {
+            std::cerr << "Error: writing --waveform-csv file failed: " << csvPath << "\n";
+            return 1;
+        }
+    }
+    if (!outPng.empty()) {
+        std::vector<uint8_t> bgra = MediaCache::RenderWaveformBgra(e, width, height);
+        if (bgra.empty()) {
+            std::cerr << "Error: waveform rendering produced no image.\n";
+            return 1;
+        }
+        ErrorInfo err = MediaCache::SaveBgraPng(bgra.data(), width, height, outPng);
+        if (!err.Ok()) {
+            std::cerr << "Save waveform PNG failed: " << err.message << "\n";
+            return 1;
+        }
+    }
+    std::cout << "WAVEFORM success=1 media=" << e.pathUtf8 << " bins=" << e.BinCount()
+              << " durationSec=" << FormatSec3(static_cast<double>(e.duration100ns) / 1e7)
+              << " sampleRate=" << e.sampleRate << " channels=" << e.channels
+              << " fromCache=" << ((e.fromMemoryCache || e.fromDiskCache) ? 1 : 0)
+              << " cacheDir=" << cache.CacheDirUtf8()
+              << " png=" << outPng << " csv=" << csvPath << "\n";
+    return 0;
+}
+
+int RunThumbnailsCommand(const std::string& mediaPath, const std::string& outDir, uint32_t width, uint32_t count) {
+    if (outDir.empty()) {
+        std::cerr << "Error: --thumbnails requires --thumbnails-out <dir>.\n";
+        return 1;
+    }
+    ThumbnailRequest req;
+    req.pathUtf8 = mediaPath;
+    req.width = width;
+    req.count = count;
+    MediaCache& cache = MediaCache::Shared();
+    Result<ThumbnailStrip> strip = cache.GetThumbnails(req, &g_stopRequested);
+    if (!strip.Ok()) {
+        std::cerr << "Thumbnail extraction failed [" << ToString(strip.error.code) << "]: " << strip.error.message << "\n";
+        return strip.error.code == ErrorCode::Cancelled ? 4 : 1;
+    }
+    const ThumbnailStrip& s = strip.value;
+    std::error_code ec;
+    std::filesystem::create_directories(PathFromUtf8(outDir), ec);
+    if (ec) {
+        std::cerr << "Error: cannot create --thumbnails-out directory: " << outDir << " (" << ec.message() << ")\n";
+        return 1;
+    }
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "=== MortalSC Thumbnail Extraction ===\n";
+    std::cout << "Media:      " << s.pathUtf8 << "\n";
+    std::cout << "Source:     " << s.sourceWidth << "x" << s.sourceHeight
+              << " | duration=" << FormatSec3(static_cast<double>(s.duration100ns) / 1e7) << " s\n";
+    std::cout << "Thumbnails: " << s.thumbs.size() << " x " << s.width << "x" << s.height
+              << " | cache=" << (s.fromMemoryCache ? "memory" : (s.fromDiskCache ? "disk" : "extracted")) << "\n";
+    for (size_t i = 0; i < s.thumbs.size(); ++i) {
+        const ThumbnailImage& t = s.thumbs[i];
+        std::ostringstream name;
+        name << "thumb_" << std::setw(3) << std::setfill('0') << i << ".png";
+        const std::string file = PathToUtf8(PathFromUtf8(outDir) / name.str());
+        ErrorInfo err = MediaCache::SaveBgraPng(t.bgra.data(), t.width, t.height, file);
+        if (!err.Ok()) {
+            std::cerr << "Save thumbnail failed: " << err.message << "\n";
+            return 1;
+        }
+        std::cout << "THUMBNAIL index=" << i << " timeSec=" << FormatSec3(static_cast<double>(t.time100ns) / 1e7)
+                  << " width=" << t.width << " height=" << t.height << " file=" << file << "\n";
+    }
+    std::cout << "THUMBNAILS success=1 media=" << s.pathUtf8 << " count=" << s.thumbs.size()
+              << " width=" << s.width << " height=" << s.height
+              << " durationSec=" << FormatSec3(static_cast<double>(s.duration100ns) / 1e7)
+              << " fromCache=" << ((s.fromMemoryCache || s.fromDiskCache) ? 1 : 0)
+              << " cacheDir=" << cache.CacheDirUtf8() << " outDir=" << outDir << "\n";
+    return 0;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
@@ -429,7 +1057,6 @@ int wmain(int argc, wchar_t* argv[]) {
     std::string verifyPath;
     std::string extractMp4Path;
     std::string extractPngPath;
-    double extractAtSec = 1.5;
     std::string clipProbePath;
     std::string clipInputPath;
     std::string clipOutputPath;
@@ -447,47 +1074,36 @@ int wmain(int argc, wchar_t* argv[]) {
     bool hasClipStart = false;
     bool hasClipEnd = false;
 
-    struct CliCompositorOverrides {
-        bool anySet = false;
-        std::optional<bool> cursorEnabled;
-        std::optional<CursorShapeOverride> cursorShape;
-        std::optional<float> cursorScale;
-        std::optional<CursorSmoothPreset> smoothPreset;
-        std::optional<bool> idleHideEnabled;
-        std::optional<float> idleHideTimeoutSec;
-        std::optional<bool> motionTiltEnabled;
-        std::optional<bool> clickBounceEnabled;
-        std::optional<ClickEffectStyle> clickEffect;
-        std::optional<uint32_t> clickColorRgba;
-        std::optional<float> clickOpacity;
-        std::optional<float> clickRadiusPx;
-        std::optional<bool> keyHintsVisible;
-        std::optional<float> keyHintFontSize;
-        std::optional<float> keyHintOpacity;
-        std::optional<KeyHintPosition> keyHintPosition;
-        std::optional<bool> forceCursorOnBakedTrack;
-
-        CompositorSettings ApplyTo(CompositorSettings base) const {
-            if (cursorEnabled) base.cursorEnabled = *cursorEnabled;
-            if (cursorShape) base.cursorShape = *cursorShape;
-            if (cursorScale) base.cursorScale = *cursorScale;
-            if (smoothPreset) base.smoothPreset = *smoothPreset;
-            if (idleHideEnabled) base.idleHideEnabled = *idleHideEnabled;
-            if (idleHideTimeoutSec) base.idleHideTimeoutSec = *idleHideTimeoutSec;
-            if (motionTiltEnabled) base.motionTiltEnabled = *motionTiltEnabled;
-            if (clickBounceEnabled) base.clickBounceEnabled = *clickBounceEnabled;
-            if (clickEffect) base.clickEffect = *clickEffect;
-            if (clickColorRgba) base.clickColorRgba = *clickColorRgba;
-            if (clickOpacity) base.clickOpacity = *clickOpacity;
-            if (clickRadiusPx) base.clickRadiusPx = *clickRadiusPx;
-            if (keyHintsVisible) base.keyHintsVisible = *keyHintsVisible;
-            if (keyHintFontSize) base.keyHintFontSize = *keyHintFontSize;
-            if (keyHintOpacity) base.keyHintOpacity = *keyHintOpacity;
-            if (keyHintPosition) base.keyHintPosition = *keyHintPosition;
-            if (forceCursorOnBakedTrack) base.forceCursorOnBakedTrack = *forceCursorOnBakedTrack;
-            return SanitizeCompositorSettings(base);
-        }
-    } compOverrides;
+    // v0.8 timeline / export / media analysis arguments
+    std::string timelineInfoPath;
+    TimelineEditArgs editArgs;
+    std::string timelineExportPath;
+    std::string timelineExportMp4;
+    TimelineExportOptions exportOpts{};
+    bool exportOptsSet = false;
+    bool estimateOnly = false;
+    bool hasExportRange = false;
+    double exportRangeStartSec = 0.0;
+    double exportRangeEndSec = 0.0;
+    bool hasExportRangeEnd = false;
+    std::string waveformMedia;
+    std::string waveformOut;
+    std::string waveformCsv;
+    uint32_t waveformWidth = 1200;
+    uint32_t waveformHeight = 200;
+    uint32_t waveformBins = 50;
+    std::string thumbnailsMedia;
+    std::string thumbnailsOut;
+    uint32_t thumbnailsWidth = 160;
+    uint32_t thumbnailsCount = 20;
+    std::vector<std::string> editOnlyOptions;   // given without a --timeline-* edit command
+    std::vector<std::string> exportOnlyOptions; // given without --timeline-export
+    std::vector<std::string> waveformOnlyOptions;
+    std::vector<std::string> thumbnailsOnlyOptions;
+    double atSec = 1.5; // --at-sec (frame extraction / preview / timeline edits)
+    bool hasAtSec = false;
+    bool hasDurationArg = false;
+    CliCompositorOverrides compOverrides;
 
     RecordingConfig cfg{};
     double durationSec = 10.0;
@@ -527,8 +1143,11 @@ int wmain(int argc, wchar_t* argv[]) {
         } else if (a == "--extract-frame") {
             if (!needVal(extractMp4Path) || !needVal(extractPngPath)) return 1;
         } else if (a == "--at-sec") {
-            if (!needVal(val)) return 1;
-            extractAtSec = std::strtod(val.c_str(), nullptr);
+            if (!needVal(val) || !ParseTimestampSec(val, atSec)) {
+                std::cerr << "Invalid --at-sec value (expected seconds, mm:ss or hh:mm:ss): " << val << "\n";
+                return 1;
+            }
+            hasAtSec = true;
         } else if (a == "--clip-probe") {
             if (!needVal(clipProbePath)) return 1;
         } else if (a == "--clip") {
@@ -673,6 +1292,159 @@ int wmain(int argc, wchar_t* argv[]) {
             }
             compOverrides.forceCursorOnBakedTrack = flag;
             compOverrides.anySet = true;
+        } else if (a == "--timeline-info") {
+            if (!needVal(timelineInfoPath)) return 1;
+        } else if (a == "--timeline-split" || a == "--timeline-trim" || a == "--timeline-delete" ||
+                   a == "--timeline-merge" || a == "--timeline-freeze" || a == "--timeline-black" ||
+                   a == "--timeline-speed" || a == "--timeline-import" || a == "--timeline-relink") {
+            if (!editArgs.op.empty()) {
+                std::cerr << "Error: only one --timeline-* edit operation per invocation (already have --timeline-"
+                          << editArgs.op << ").\n";
+                return 1;
+            }
+            editArgs.op = a.substr(std::string("--timeline-").size());
+            if (!needVal(editArgs.packagePath)) return 1;
+        } else if (a == "--clip-id") {
+            if (!needVal(editArgs.clipId)) return 1;
+            editArgs.hasClipId = true;
+            editOnlyOptions.push_back(a);
+        } else if (a == "--source-id") {
+            if (!needVal(editArgs.sourceId)) return 1;
+            editOnlyOptions.push_back(a);
+        } else if (a == "--media") {
+            if (!needVal(editArgs.mediaPath)) return 1;
+            editOnlyOptions.push_back(a);
+        } else if (a == "--import-mode") {
+            if (!needVal(val) || !ParseImportMediaMode(val, editArgs.importMode)) {
+                std::cerr << "Invalid --import-mode (expected copy|reference): " << val << "\n";
+                return 1;
+            }
+            editOnlyOptions.push_back(a);
+        } else if (a == "--side") {
+            if (!needVal(val) || !ParseEditTrimSide(val, editArgs.side)) {
+                std::cerr << "Invalid --side (expected before|after): " << val << "\n";
+                return 1;
+            }
+            editArgs.hasSide = true;
+            editOnlyOptions.push_back(a);
+        } else if (a == "--speed") {
+            if (!needVal(val) || !ParseDoubleStrict(val, editArgs.speed) ||
+                editArgs.speed < kEditMinClipSpeed || editArgs.speed > kEditMaxClipSpeed) {
+                std::cerr << "Invalid --speed value (expected 1-100): " << val << "\n";
+                return 1;
+            }
+            editArgs.hasSpeed = true;
+            editOnlyOptions.push_back(a);
+        } else if (a == "--range") {
+            bool rangeHasEnd = false;
+            if (!needVal(val) || !ParseRangeSec(val, editArgs.rangeStartSec, editArgs.rangeEndSec, rangeHasEnd) || !rangeHasEnd) {
+                std::cerr << "Invalid --range value (expected <start>-<end> in seconds): " << val << "\n";
+                return 1;
+            }
+            editArgs.hasRange = true;
+            editOnlyOptions.push_back(a);
+        } else if (a == "--dry-run") {
+            editArgs.dryRun = true;
+            editOnlyOptions.push_back(a);
+        } else if (a == "--timeline-export") {
+            if (!needVal(timelineExportPath)) return 1;
+            // The output path is optional with --estimate-only (it may follow later on the command line).
+            if (i + 1 < args.size() && !args[i + 1].empty() && args[i + 1][0] != '-') {
+                timelineExportMp4 = args[++i];
+            }
+        } else if (a == "--export-resolution") {
+            if (!needVal(val) || !ParseTimelineExportResolution(val, exportOpts.resolution)) {
+                std::cerr << "Invalid --export-resolution (expected original|1080p|1440p|4k): " << val << "\n";
+                return 1;
+            }
+            exportOptsSet = true;
+            exportOnlyOptions.push_back(a);
+        } else if (a == "--export-fps") {
+            if (!needVal(val) || (val != "30" && val != "60")) {
+                std::cerr << "Invalid --export-fps (expected 30|60): " << val << "\n";
+                return 1;
+            }
+            exportOpts.fps = val == "30" ? 30u : 60u;
+            exportOptsSet = true;
+            exportOnlyOptions.push_back(a);
+        } else if (a == "--export-codec") {
+            if (!needVal(val) || !ParseVideoCodec(val, exportOpts.codec)) {
+                std::cerr << "Invalid --export-codec (expected h264|hevc): " << val << "\n";
+                return 1;
+            }
+            exportOptsSet = true;
+            exportOnlyOptions.push_back(a);
+        } else if (a == "--export-quality") {
+            if (!needVal(val) || !ParseTimelineExportQuality(val, exportOpts.quality)) {
+                std::cerr << "Invalid --export-quality (expected compact|high|master): " << val << "\n";
+                return 1;
+            }
+            exportOptsSet = true;
+            exportOnlyOptions.push_back(a);
+        } else if (a == "--export-bitrate") {
+            if (!needVal(val)) return 1;
+            uint32_t bitrateMbps = 0;
+            if (!ParseUInt32Strict(val, bitrateMbps) || bitrateMbps < 1 || bitrateMbps > 200) {
+                std::cerr << "Invalid --export-bitrate value (expected integer 1-200 Mbps): " << val << "\n";
+                return 1;
+            }
+            exportOpts.bitrateMbpsOverride = bitrateMbps;
+            exportOptsSet = true;
+            exportOnlyOptions.push_back(a);
+        } else if (a == "--export-range") {
+            if (!needVal(val) || !ParseRangeSec(val, exportRangeStartSec, exportRangeEndSec, hasExportRangeEnd)) {
+                std::cerr << "Invalid --export-range value (expected <start>-<end> in seconds): " << val << "\n";
+                return 1;
+            }
+            hasExportRange = true;
+            exportOnlyOptions.push_back(a);
+        } else if (a == "--export-audio" || a == "--export-camera") {
+            bool flag = true;
+            if (!needVal(val) || !ParseBoolFlag(val, flag)) {
+                std::cerr << "Invalid " << a << " flag (expected 0|1)\n";
+                return 1;
+            }
+            (a == "--export-audio" ? exportOpts.includeAudio : exportOpts.includeCamera) = flag;
+            exportOptsSet = true;
+            exportOnlyOptions.push_back(a);
+        } else if (a == "--estimate-only") {
+            estimateOnly = true;
+            exportOnlyOptions.push_back(a);
+        } else if (a == "--waveform") {
+            if (!needVal(waveformMedia)) return 1;
+        } else if (a == "--waveform-out") {
+            if (!needVal(waveformOut)) return 1;
+            waveformOnlyOptions.push_back(a);
+        } else if (a == "--waveform-csv") {
+            if (!needVal(waveformCsv)) return 1;
+            waveformOnlyOptions.push_back(a);
+        } else if (a == "--waveform-width" || a == "--waveform-height" || a == "--waveform-bins") {
+            if (!needVal(val)) return 1;
+            uint32_t num = 0;
+            const uint32_t upper = a == "--waveform-bins" ? 1000u : 16384u;
+            if (!ParseUInt32Strict(val, num) || num < (a == "--waveform-bins" ? 1u : 16u) || num > upper) {
+                std::cerr << "Invalid " << a << " value: " << val << "\n";
+                return 1;
+            }
+            if (a == "--waveform-width") waveformWidth = num;
+            else if (a == "--waveform-height") waveformHeight = num;
+            else waveformBins = num;
+            waveformOnlyOptions.push_back(a);
+        } else if (a == "--thumbnails") {
+            if (!needVal(thumbnailsMedia)) return 1;
+        } else if (a == "--thumbnails-out") {
+            if (!needVal(thumbnailsOut)) return 1;
+            thumbnailsOnlyOptions.push_back(a);
+        } else if (a == "--thumbnails-width" || a == "--thumbnails-count") {
+            if (!needVal(val)) return 1;
+            uint32_t num = 0;
+            const bool isCount = a == "--thumbnails-count";
+            if (!ParseUInt32Strict(val, num) || num < (isCount ? 1u : 16u) || num > (isCount ? 1000u : 4096u)) {
+                std::cerr << "Invalid " << a << " value (expected " << (isCount ? "1-1000" : "16-4096") << "): " << val << "\n";
+                return 1;
+            }
+            (isCount ? thumbnailsCount : thumbnailsWidth) = num;
+            thumbnailsOnlyOptions.push_back(a);
         } else if (a == "--project-info") {
             if (!needVal(projectInfoPath)) return 1;
         } else if (a == "--recover-list") {
@@ -909,13 +1681,11 @@ int wmain(int argc, wchar_t* argv[]) {
             if (!needVal(val)) return 1;
             cfg.adapterIndexOverride = static_cast<int32_t>(std::strtol(val.c_str(), nullptr, 10));
         } else if (a == "--duration") {
-            if (!needVal(val)) return 1;
-            char* endp = nullptr;
-            durationSec = std::strtod(val.c_str(), &endp);
-            if (!endp || *endp != '\0') {
-                std::cerr << "Invalid --duration value: " << val << "\n";
+            if (!needVal(val) || !ParseTimestampSec(val, durationSec)) {
+                std::cerr << "Invalid --duration value (expected seconds, mm:ss or hh:mm:ss): " << val << "\n";
                 return 1;
             }
+            hasDurationArg = true;
         } else if (a == "--pause-at") {
             if (!needVal(val)) return 1;
             pauseAtSec = std::strtod(val.c_str(), nullptr);
@@ -940,6 +1710,38 @@ int wmain(int argc, wchar_t* argv[]) {
     if (!clipProbePath.empty()) return RunClipProbeCommand(clipProbePath);
     if (!clipInputPath.empty()) {
         return RunClipExportCommand(clipInputPath, clipOutputPath, clipStartSec, clipEndSec, hasClipStart, hasClipEnd);
+    }
+    // v0.8 timeline / export / media analysis commands
+    auto reportOrphans = [](const std::vector<std::string>& opts, const char* command) {
+        if (opts.empty()) return false;
+        std::cerr << "Error: " << opts[0] << " requires " << command << ".\n";
+        return true;
+    };
+    if (editArgs.op.empty() && reportOrphans(editOnlyOptions, "a --timeline-* edit command")) return 1;
+    if (timelineExportPath.empty() && reportOrphans(exportOnlyOptions, "--timeline-export")) return 1;
+    if (waveformMedia.empty() && reportOrphans(waveformOnlyOptions, "--waveform")) return 1;
+    if (thumbnailsMedia.empty() && reportOrphans(thumbnailsOnlyOptions, "--thumbnails")) return 1;
+    if (!timelineInfoPath.empty()) return RunTimelineInfoCommand(timelineInfoPath);
+    if (!editArgs.op.empty()) {
+        editArgs.hasAt = hasAtSec;
+        editArgs.atSec = atSec;
+        editArgs.hasDuration = hasDurationArg;
+        editArgs.durationSec = durationSec;
+        return RunTimelineEditCommand(editArgs);
+    }
+    if (!timelineExportPath.empty()) {
+        if (hasExportRange) {
+            exportOpts.rangeStart100ns = SecTo100ns(exportRangeStartSec);
+            exportOpts.rangeEnd100ns = hasExportRangeEnd ? SecTo100ns(exportRangeEndSec) : -1;
+        }
+        exportOpts.estimateOnly = estimateOnly;
+        return RunTimelineExportCommand(timelineExportPath, timelineExportMp4, exportOpts, estimateOnly, compOverrides);
+    }
+    if (!waveformMedia.empty()) {
+        return RunWaveformCommand(waveformMedia, waveformOut, waveformCsv, waveformWidth, waveformHeight, waveformBins);
+    }
+    if (!thumbnailsMedia.empty()) {
+        return RunThumbnailsCommand(thumbnailsMedia, thumbnailsOut, thumbnailsWidth, thumbnailsCount);
     }
     if (!exportProjectPath.empty()) {
         ProjectExportOptions expOpts{};
@@ -978,7 +1780,7 @@ int wmain(int argc, wchar_t* argv[]) {
             : resolved.settings;
         const CompositorSettings* overridePtr = compOverrides.anySet ? &eff : nullptr;
         ProjectPreviewFrameResult pr = RenderProjectPreviewFrame(
-            previewProjectPath, extractAtSec, overridePtr, &g_stopRequested);
+            previewProjectPath, atSec, overridePtr, &g_stopRequested);
         if (!pr.success) {
             std::cerr << "Preview frame failed [" << ToString(pr.error.code) << "]: " << pr.error.message << "\n";
             return 1;
@@ -1031,6 +1833,18 @@ int wmain(int argc, wchar_t* argv[]) {
                       << " codec=" << t.codec
                       << " enabled=" << (t.enabled ? 1 : 0)
                       << " cursorMode=" << t.cursorMode << "\n";
+        }
+        // v0.8: edit timeline of the package (a derived single clip for v0.6/v0.7 packages)
+        {
+            const std::string packageDir = ResolvePackageDirUtf8(projectInfoPath);
+            Result<EditTimeline> tl = LoadEditTimeline(packageDir);
+            if (tl.Ok()) {
+                const std::vector<ErrorInfo> fileProblems = ValidateEditSourceFiles(tl.value, packageDir);
+                std::cout << TimelineInfoLine(tl.value, ValidateEditTimeline(tl.value), fileProblems,
+                                              HasEditTimelineFile(packageDir)) << "\n";
+            } else {
+                std::cout << "TIMELINE_INFO error=" << ToString(tl.error.code) << " message=" << tl.error.message << "\n";
+            }
         }
         return 0;
     }
@@ -1093,7 +1907,7 @@ int wmain(int argc, wchar_t* argv[]) {
         return anyFailed ? 1 : 0;
     }
     if (!extractMp4Path.empty()) {
-        ErrorInfo err = ExtractMp4FrameToPng(extractMp4Path, extractPngPath, extractAtSec);
+        ErrorInfo err = ExtractMp4FrameToPng(extractMp4Path, extractPngPath, atSec);
         if (!err.Ok()) {
             std::cerr << "Extract frame failed: " << err.message << "\n";
             return 1;
