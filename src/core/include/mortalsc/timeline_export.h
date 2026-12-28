@@ -1,0 +1,146 @@
+#pragma once
+
+#include "mortalsc/config.h"
+#include "mortalsc/cursor_motion.h"
+#include "mortalsc/edit_timeline.h"
+#include "mortalsc/types.h"
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace mortalsc {
+
+// ---------------------------------------------------------------------------
+// v0.8 timeline export: renders the multi-clip edit timeline (whole timeline
+// or a selected contiguous range) to a standard H.264/HEVC + AAC MP4.
+//
+// Decoding rule: the frame displayed at output time t is the decoded source
+// frame with the greatest timestamp <= MapOutputTimeToClipSource(clip, t)
+// ("floor"), so a 30 fps clip inside a 60 fps output repeats frames and a
+// 60 fps clip inside a 30 fps output drops frames without ever drifting.
+// Overlays (cursor / spring / click / key capsules) and the camera PiP are
+// evaluated at the mapped *source* time of the primary screen clip, so they
+// stay glued to the picture under split / speed / freeze.
+// ---------------------------------------------------------------------------
+
+enum class TimelineExportResolution { Original = 0, P1080 = 1, P1440 = 2, P2160 = 3 };
+const char* ToString(TimelineExportResolution value) noexcept;
+bool ParseTimelineExportResolution(const std::string& text, TimelineExportResolution& out) noexcept;
+
+enum class TimelineExportQuality { Compact = 0, High = 1, Master = 2 };
+const char* ToString(TimelineExportQuality value) noexcept;
+bool ParseTimelineExportQuality(const std::string& text, TimelineExportQuality& out) noexcept;
+// Compact -> QualityPreset::Low (+HEVC space-saving bitrate), High -> High, Master -> Master.
+QualityPreset ToQualityPreset(TimelineExportQuality value) noexcept;
+// Human-readable tier label used by CLI output ("体积优先" / "高质量" / "极致").
+const char* TimelineExportQualityLabel(TimelineExportQuality value) noexcept;
+
+// Accepts "h264" / "h.264" / "avc" and "hevc" / "h265" / "h.265" (case-insensitive).
+bool ParseVideoCodec(const std::string& text, VideoCodec& out) noexcept;
+
+struct TimelineExportOptions {
+    // Output range on the edit timeline clock (100 ns). rangeEnd100ns < 0
+    // means "to the end of the timeline"; rangeStart100ns == 0 together with
+    // that exports the whole timeline.
+    int64_t rangeStart100ns = 0;
+    int64_t rangeEnd100ns = -1;
+    TimelineExportResolution resolution = TimelineExportResolution::Original;
+    uint32_t fps = 30; // 30 or 60
+    VideoCodec codec = VideoCodec::H264;
+    TimelineExportQuality quality = TimelineExportQuality::High;
+    uint32_t bitrateMbpsOverride = 0; // 0 = automatic from quality / size / fps
+    bool includeAudio = true;
+    bool includeCamera = true;
+    // Optional v0.7 compositor override (same semantics as ProjectExportOptions).
+    bool useCompositorOverride = false;
+    CompositorSettings compositorOverride{};
+    const std::atomic<bool>* cancelFlag = nullptr;
+    std::function<void(double)> progressCallback;
+    std::string tempFileTag;
+    // Only compute sizes / bitrate / estimated file size; no media is opened
+    // and no file is written.
+    bool estimateOnly = false;
+};
+
+struct TimelineExportEstimate {
+    int64_t duration100ns = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fps = 30;
+    VideoCodec codec = VideoCodec::H264;
+    TimelineExportQuality quality = TimelineExportQuality::High;
+    uint32_t videoBitrateMbps = 0;
+    uint32_t audioKbps = 0;
+    uint64_t estimatedSizeBytes = 0;
+    bool hevcSpaceSaving = false;
+};
+
+struct TimelineExportResult {
+    bool success = false;
+    bool cancelled = false;
+    ErrorInfo error{};
+    std::string outputPath;
+    uint64_t fileSizeBytes = 0;
+    // True when the request matched the v0.7 single-segment export exactly
+    // (one whole 1x primary clip, Original, source fps, H.264, High) and was
+    // delegated to ExportProjectToMp4 (byte-identical to v0.7 output).
+    bool usedFastPath = false;
+    bool compositorApplied = false;
+    TimelineExportEstimate estimate{};
+    uint64_t videoFramesWritten = 0;
+    uint64_t audioFramesWritten = 0;
+    std::vector<std::string> warnings;
+};
+
+struct TimelineExportRange {
+    int64_t start100ns = 0;
+    int64_t end100ns = 0;
+    int64_t Duration100ns() const noexcept { return end100ns - start100ns; }
+};
+
+// Validates option fields (fps, range, bitrate) against the timeline. Returns
+// the first problem found (Ok() when valid).
+ErrorInfo ValidateTimelineExportOptions(const TimelineExportOptions& options, const EditTimeline& timeline);
+
+// Effective [start, end) range on the output clock (clamped to the timeline).
+// Returns an empty range for invalid options.
+TimelineExportRange ResolveTimelineExportRange(const EditTimeline& timeline, const TimelineExportOptions& options) noexcept;
+
+// Output frame size for the given primary source size and resolution preset:
+// the source aspect is fitted inside the preset box (1920x1080 / 2560x1440 /
+// 3840x2160), even-aligned. Other-aspect clips are letterboxed by the renderer.
+Dimensions ResolveTimelineExportDimensions(
+    uint32_t primaryWidth,
+    uint32_t primaryHeight,
+    TimelineExportResolution resolution) noexcept;
+
+// Pure size estimate (no I/O). When primaryWidth/Height are 0 the first
+// source's probed dimensions (or 1920x1080 as a last resort) are used.
+Result<TimelineExportEstimate> EstimateTimelineExport(
+    const EditTimeline& timeline,
+    const TimelineExportOptions& options,
+    uint32_t primaryWidth = 0,
+    uint32_t primaryHeight = 0);
+
+// Resolution preset box (1920x1080, 2560x1440, 3840x2160); Original returns {0, 0}.
+Dimensions TimelineExportResolutionBox(TimelineExportResolution resolution) noexcept;
+
+// Exports the timeline of the .mortalsc package at packageDirUtf8.
+TimelineExportResult ExportEditTimelineToMp4(
+    const std::string& packageDirUtf8,
+    const EditTimeline& timeline,
+    const std::string& outputPathUtf8,
+    const TimelineExportOptions* options = nullptr);
+
+// True when the request reduces to the v0.7 single-segment export (used by
+// ExportEditTimelineToMp4 to delegate; exposed for tests / CLI hints).
+bool IsTimelineExportFastPathEligible(
+    const EditTimeline& timeline,
+    const TimelineExportOptions& options,
+    uint32_t primaryFpsNum,
+    uint32_t primaryFpsDen) noexcept;
+
+} // namespace mortalsc
