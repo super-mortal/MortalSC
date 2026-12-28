@@ -14353,11 +14353,12 @@ void TestV08TimelinePreviewSession() {
         const int offCyan25 = CountCyanPixels(rn.bgraPixels, rn.width, rn.height, 0, 0, rn.width, rn.height);
         const int offCyan80 = CountCyanPixels(rn.bgraPixels, rn.width, rn.height, 0, 0, rn.width, rn.height, 80);
         EXPECT_TRUE(offCyan80 <= 1);
-        // Margin report for both encoder paths: noise (software encoder, CI)
-        // against the ripple at the strict threshold. The top band excludes
-        // the camera PiP in the bottom-right corner.
+        // Margin report for both encoder paths: chroma noise of the software
+        // encoder (seen on CI at the bright camera PiP) against the ripple,
+        // both at the strict threshold; maxGap is the largest blue-over-red
+        // gap in the whole overlays-off frame.
         std::cout << "PREVIEW_OVERLAYS_OFF_V08 cyan25=" << offCyan25 << " cyan80=" << offCyan80
-                  << " maxGapTopBand=" << MaxBlueOverRedGap(rn.bgraPixels, rn.width, rn.height, 0, 0, rn.width, 110)
+                  << " maxGap=" << MaxBlueOverRedGap(rn.bgraPixels, rn.width, rn.height, 0, 0, rn.width, rn.height)
                   << " rippleCyan80=" << CountCyanPixels(rc.bgraPixels, rc.width, rc.height, 0, 0, rc.width, rc.height, 80) << "\n";
 
         // Backward jump re-seeks the (forward-only) camera reader without failing.
