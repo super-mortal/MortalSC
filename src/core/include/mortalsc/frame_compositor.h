@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mortalsc/cursor_motion.h"
+#include "mortalsc/motion_track.h"
 #include "mortalsc/types.h"
 
 #include <atomic>
@@ -14,6 +15,117 @@ namespace mortalsc {
 struct CompositorFrameState {
     EvaluatedCursorState cursor{};
     std::vector<ActiveKeyHint> keyHints;
+};
+
+// ---------------------------------------------------------------------------
+// v0.9 camera-motion compositing (Auto-Zoom, 3D perspective, opening)
+// ---------------------------------------------------------------------------
+
+// Quality tier of the motion pipeline. Degradation rules are explicit so the
+// preview and the export always agree:
+//   * hardware GPU: 2x supersampling when neither motion blur nor depth of
+//     field is active (both effects already average several samples per
+//     pixel), otherwise 1x; up to 8 motion-blur sub-frames (4 with DoF); DoF
+//     allowed.
+//   * WARP (software rasterizer): no supersampling, at most 2 sub-frames and
+//     no depth of field - the disc blur would exceed the frame budget by an
+//     order of magnitude on a CPU device.
+struct MotionQuality {
+    int supersample = 1;    // per axis: 1 or 2
+    int maxSubframes = 1;   // cap for EvaluateMotionFrame (1 = no blur)
+    bool allowDof = false;
+};
+MotionQuality ResolveMotionQuality(bool hardwareAccelerated, const MotionTrack& track) noexcept;
+
+// Row-major 3x3 projective matrix (homogeneous pixel coordinates).
+struct MotionHomography {
+    double m[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+
+    // out = (m * (x, y, 1)).xy / (m * (x, y, 1)).z; false when w == 0.
+    bool Apply(double x, double y, double& outX, double& outY) const noexcept;
+    MotionHomography Inverse() const noexcept;   // identity when singular
+};
+
+struct MotionHomographyInput {
+    uint32_t canvasWidth = 0;
+    uint32_t canvasHeight = 0;
+    // Zoom viewport in canvas pixels (ComputeMotionViewport) - the part of
+    // the 1x picture that fills the canvas.
+    MotionRectD viewport{};
+    // 3D pose (pitch / yaw / roll / perspective); the quad is uniformly
+    // enlarged (overscan) until it covers the whole canvas, so a 3D clip
+    // never exposes a black border.
+    double pitchDeg = 0.0;
+    double yawDeg = 0.0;
+    double rollDeg = 0.0;
+    double perspective = 0.0;
+    // Opening pose applied on top (no overscan: scale < 1 / offsets /
+    // rotation intentionally show the black canvas around the quad).
+    double screenScale = 1.0;
+    double screenOffsetX = 0.0;      // fraction of the canvas width
+    double screenOffsetY = 0.0;      // fraction of the canvas height
+    double screenPitchDeg = 0.0;
+    double screenYawDeg = 0.0;
+    double screenRollDeg = 0.0;
+    double screenPerspective = 0.0;
+};
+
+// Output pixel centre -> input texel centre homography of one screen-quad
+// pose (composition: zoom viewport -> 3D pose with overscan -> opening pose).
+// Pure CPU double math; the GPU warp uploads the result. `outOverscan`
+// (optional) receives the uniform coverage scale applied to the 3D quad.
+MotionHomography ComputeMotionHomography(
+    const MotionHomographyInput& input,
+    double* outOverscan = nullptr) noexcept;
+
+// Decal homography (output pixel centre -> poster texel centre) for the
+// first-frame poster of the opening sequence.
+MotionHomography ComputePosterHomography(
+    uint32_t canvasWidth,
+    uint32_t canvasHeight,
+    const PosterElementState& poster) noexcept;
+
+// Planar NV12 camera frame (tight Y plane + interleaved CbCr plane, same
+// layout as export_detail::CameraFrameStore) -> tightly packed B8G8R8A8 with
+// the identical BT.709 limited-range integer math as the compositor's own
+// NV12 -> BGRA conversion, so the GPU camera PiP shows the same colours as
+// the CPU PiP of the identity path.
+void ConvertPlanarNv12ToBgraBt709(
+    const uint8_t* yPlane,
+    const uint8_t* uvPlane,
+    uint32_t width,
+    uint32_t height,
+    std::vector<uint8_t>& outBgra);
+
+// One composited motion frame (NV12 in, NV12 or BGRA out). Evaluated by the
+// caller with EvaluateMotionFrame() so preview and export share the math.
+struct MotionCompositeRequest {
+    // Tight NV12 frame, width x height. Written back in place when
+    // writeNv12InPlace is true (like CompositeNv12FrameInPlace).
+    uint8_t* nv12Data = nullptr;
+    size_t nv12Bytes = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    CompositorFrameState frame{};        // cursor / clicks (source aligned) + key hints (canvas aligned)
+    CompositorSettings settings{};
+    MotionFrameState motion{};           // sub-frames, camera, poster
+    // Destination rect of the 1x picture inside the canvas (the letterbox
+    // the caller used for MotionEvalContext::letterbox).
+    FittedRect letterbox{};
+    int supersample = 1;                 // 1 or 2 (ResolveMotionQuality)
+    // First frame of the sequence: store the 1x picture as the poster decal.
+    bool capturePoster = false;
+    // Camera picture-in-picture (canvas aligned, drawn after the warp on the
+    // GPU so it stays stable while the screen picture zooms and tilts).
+    bool drawCameraPip = false;
+    const uint8_t* cameraBgra = nullptr; // tight B8G8R8A8 camera frame
+    uint32_t cameraWidth = 0;
+    uint32_t cameraHeight = 0;
+    PipLayout pip{};
+    bool cameraMirror = true;
+    // true: write NV12 back in place; false: fill *outBgra instead.
+    bool writeNv12InPlace = true;
+    std::vector<uint8_t>* outBgra = nullptr;
 };
 
 // Shared GPU Frame Compositor (Direct3D 11 + Direct2D 1.1 + DirectWrite).
@@ -56,6 +168,18 @@ public:
         uint32_t height,
         const CompositorFrameState& state,
         const CompositorSettings& settings);
+
+    // v0.9: letterboxed 1x picture + source-aligned cursor / click effects ->
+    // GPU perspective warp per motion-blur sub-frame (zoom viewport, 3D pose
+    // with overscan, opening pose, vignette, DoF) -> poster decal -> GPU
+    // camera PiP + canvas-aligned key hints -> NV12 / BGRA output. Fails with
+    // Direct3DError when the motion resources cannot be created (no silent
+    // degradation; callers fall back to the identity path only when the track
+    // is identity).
+    ErrorInfo CompositeMotionFrame(const MotionCompositeRequest& request);
+
+    // A poster decal has been captured for this compositor instance.
+    bool HasPoster() const noexcept;
 
 private:
     struct Impl;

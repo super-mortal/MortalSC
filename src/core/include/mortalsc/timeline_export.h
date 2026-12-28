@@ -54,6 +54,9 @@ struct TimelineExportOptions {
     uint32_t bitrateMbpsOverride = 0; // 0 = automatic from quality / size / fps
     bool includeAudio = true;
     bool includeCamera = true;
+    // v0.9: render the camera-motion track (Auto-Zoom, 3D, opening). true
+    // forces the v0.8 look (motion clips are ignored) for A/B comparison.
+    bool disableMotion = false;
     // Optional v0.7 compositor override (same semantics as ProjectExportOptions).
     bool useCompositorOverride = false;
     CompositorSettings compositorOverride{};
@@ -89,6 +92,14 @@ struct TimelineExportResult {
     // delegated to ExportProjectToMp4 (byte-identical to v0.7 output).
     bool usedFastPath = false;
     bool compositorApplied = false;
+    // v0.9 camera motion: frames that went through the GPU warp, the quality
+    // tier used (supersampling / max sub-frames) and whether the opening
+    // poster decal was captured.
+    bool motionApplied = false;
+    uint64_t motionFrames = 0;
+    int motionSupersample = 1;
+    int motionMaxSubframes = 1;
+    bool posterCaptured = false;
     TimelineExportEstimate estimate{};
     uint64_t videoFramesWritten = 0;
     uint64_t audioFramesWritten = 0;

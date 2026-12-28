@@ -21,6 +21,13 @@ namespace mortalsc {
 // source time -> NV12 -> BGRA for the UI surface. Audio is not part of this
 // session (the editor monitor is silent by design in v0.8.0).
 //
+// v0.9: when the timeline carries a camera-motion track (Auto-Zoom, 3D
+// perspective, opening) every non-black frame is evaluated through the shared
+// motion pipeline (same context, quality tier and sub-frame set as the export)
+// and composited by SharedFrameCompositor::CompositeMotionFrame. The opening
+// poster is captured once per timeline from output time 0, exactly like the
+// export's first frame.
+//
 // Thread-safety: Open / SetTimeline / RenderFrame may be called from any
 // thread; calls are serialized internally. Media Foundation objects are
 // created lazily on the thread that first renders, so the UI worker thread
@@ -40,6 +47,11 @@ struct TimelinePreviewFrameResult {
     bool blackFrame = false;
     bool cameraPipApplied = false;
     bool compositorApplied = false;
+    // v0.9 camera motion: the frame went through the GPU warp; sub-frame
+    // count (motion blur) and supersampling of the quality tier used.
+    bool motionApplied = false;
+    int motionSubframes = 1;
+    int supersample = 1;
     bool usedHardwareGpu = false;
     bool legacyCaptureMetadataMissing = false;
     std::vector<uint8_t> bgraPixels;  // tightly packed B8G8R8A8 (width * 4 stride)
@@ -53,6 +65,12 @@ struct TimelinePreviewOpenOptions {
     uint32_t width = 0;
     uint32_t height = 0;
     bool includeCamera = true;
+    // v0.9: render the camera-motion track (Auto-Zoom, 3D, opening) exactly
+    // as the export does; false shows the v0.8 look.
+    bool motionEnabled = true;
+    // Output frame rate the export will use; it sets the frame interval the
+    // motion-blur sub-frames are sampled over (integer or fractional fps).
+    double fps = 30.0;
     // Optional v0.7 compositor override (same semantics as ProjectExportOptions).
     bool useCompositorOverride = false;
     CompositorSettings compositorOverride{};
@@ -64,6 +82,7 @@ struct TimelinePreviewStats {
     uint64_t renderedFrames = 0;
     uint64_t cameraFrames = 0;     // frames that received the camera PiP
     uint64_t compositedFrames = 0; // frames that received GPU overlays
+    uint64_t motionFrames = 0;     // frames that went through the motion warp
     uint32_t openReaders = 0;
 };
 
@@ -107,6 +126,9 @@ public:
     bool HasCamera() const noexcept;
     bool HasOverlays() const noexcept;      // mouse / key event tracks present
     bool HasBakedCursorTrack() const noexcept;
+    // v0.9: the bound timeline carries a camera-motion track that is rendered
+    // (false for an identity track or when motionEnabled is off).
+    bool HasMotion() const noexcept;
     bool LegacyCaptureMetadataMissing() const noexcept;
     std::string ProjectName() const;
     const std::vector<std::string>& Warnings() const noexcept;

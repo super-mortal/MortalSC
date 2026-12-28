@@ -8,6 +8,7 @@
 #include "mortalsc/wav_writer.h"
 #include "export_shared.h"
 #include "mf_scope.h"
+#include "motion_pipeline.h"
 #include "nv12_normalize.h"
 #include "source_video_reader.h"
 
@@ -862,6 +863,8 @@ bool IsTimelineExportFastPathEligible(
     if (!source || source->kind != EditSourceKind::Screen || source->external) return false;
     if (source->duration100ns > 0 && clip.sourceOut100ns != source->duration100ns) return false;
     if (primaryFpsNum == 0) return false;
+    // A camera-motion track needs the GPU warp; the v0.7 exporter cannot render it.
+    if (!options.disableMotion && !IsMotionIdentity(timeline.motion)) return false;
     const uint32_t sourceFps = static_cast<uint32_t>(std::lround(
         static_cast<double>(primaryFpsNum) / static_cast<double>(std::max(1u, primaryFpsDen))));
     return sourceFps == options.fps;
@@ -1167,11 +1170,20 @@ TimelineExportResult ExportEditTimelineToMp4(
         !keyHintTrack.IsEmpty() && compositorSettings.keyHintsVisible &&
         compositorSettings.keyHintOpacity > 1e-3f;
     const bool needsCompositing = cursorOverlayWanted || clickOverlayWanted || keyHintOverlayWanted;
+    // v0.9 camera motion: every non-black frame goes through the GPU warp, so
+    // the compositor is mandatory (no silent degradation) and the camera PiP
+    // moves to the GPU path for the whole export to keep one look.
+    const bool motionActive = !opts.disableMotion && !IsMotionIdentity(timeline.motion);
+    const bool posterWanted = motionActive
+        && timeline.motion.opening.preset != OpeningPreset::None
+        && timeline.motion.opening.duration100ns > 0
+        && timeline.motion.opening.showPoster;
+    bool posterCaptured = false;
 
     ZeroPhaseSpringTrack cursorTrack;
     SharedFrameCompositor frameCompositor;
     bool compositorActive = false;
-    if (needsCompositing) {
+    if (needsCompositing || motionActive) {
         if (cursorOverlayWanted || clickOverlayWanted) {
             CursorCoordinateMapper mapper{};
             mapper.captureOriginX = (screenTrack && hasCaptureMetadata) ? screenTrack->captureOriginX : 0;
@@ -1202,11 +1214,18 @@ TimelineExportResult ExportEditTimelineToMp4(
         }
         ErrorInfo initErr = frameCompositor.Initialize(outW, outH);
         if (!initErr.Ok()) {
+            if (motionActive) {
+                res.error = ErrorInfo::Make(
+                    initErr.code, "运镜导出需要 GPU 合成器，初始化失败：" + initErr.message);
+                return res;
+            }
             res.warnings.push_back("GPU 共享帧合成器初始化失败，已降级为跳过光标与特效合成：" + initErr.message);
         } else {
             compositorActive = true;
         }
     }
+    const MotionQuality motionQuality = ResolveMotionQuality(
+        compositorActive && frameCompositor.IsHardwareAccelerated(), timeline.motion);
 
     // Camera PiP follows the primary screen source clock (frozen with Freeze clips).
     const ProjectTrack* cameraTrack = FindProjectTrack(manifest, ProjectTrackType::Camera);
@@ -1242,6 +1261,8 @@ TimelineExportResult ExportEditTimelineToMp4(
         ParsePipSize(cameraTrack ? cameraTrack->pipSize : std::string()));
     const bool camMirror = cameraTrack ? cameraTrack->pipMirror : false;
     uint64_t cameraPipFrames = 0;
+    uint64_t motionFrames = 0;
+    std::vector<uint8_t> cameraBgra; // GPU PiP upload buffer (motion path)
 
     // Audio mixer: package WAV tracks for the primary screen source, MP4 audio
     // for every other source. The binding follows the primary screen identity
@@ -1465,37 +1486,91 @@ TimelineExportResult ExportEditTimelineToMp4(
             FillNv12Black(frame.data(), frameBytes, outW, outH);
         }
 
-        // Camera PiP: the frame matching the mapped source time of the primary
-        // screen clip (Freeze clips: their frozen time, positioned once and then
-        // held). Black / external clips never draw the PiP. The stream is
-        // positioned through the same helper as the interactive preview, so a
-        // timeline whose source time runs backwards (repeated clips, speed
-        // changes) seeks the camera back instead of running ahead of it.
-        if (hasCamera && !isBlack && primarySegment) {
-            const int64_t camTargetTs = cameraReader.clock.InverseMapTrackTime100ns(
-                screenClock.MapTrackTime100ns(srcTime));
-            cameraReader.AdvanceCameraTo(static_cast<LONGLONG>(camTargetTs));
-            if (cameraReader.latest.valid) {
-                const bool composed = export_detail::CompositeCameraPipNv12Checked(
-                    frame.data(), frameBytes, outW, outH, cameraReader.latest, camPip, camMirror);
-                if (composed) ++cameraPipFrames;
-            }
-        }
-
+        // Overlays at the mapped source time (same evaluation for both paths).
+        CompositorFrameState frameState{};
         if (compositorActive && !isBlack && primarySegment) {
             const double frameTimeSec = static_cast<double>(srcTime) / 1e7;
-            CompositorFrameState frameState{};
             if (!cursorTrack.IsEmpty()) {
                 frameState.cursor = cursorTrack.Evaluate(frameTimeSec, compositorSettings);
             }
             if (!keyHintTrack.IsEmpty()) {
                 frameState.keyHints = keyHintTrack.Evaluate(frameTimeSec, compositorSettings);
             }
-            const bool hasOverlayToDraw =
-                frameState.cursor.visible ||
-                !frameState.cursor.activeClicks.empty() ||
-                !frameState.keyHints.empty();
-            if (hasOverlayToDraw) {
+        }
+        const bool hasOverlayToDraw =
+            frameState.cursor.visible ||
+            !frameState.cursor.activeClicks.empty() ||
+            !frameState.keyHints.empty();
+
+        // Camera PiP: the frame matching the mapped source time of the primary
+        // screen clip (Freeze clips: their frozen time, positioned once and then
+        // held). Black / external clips never draw the PiP. The stream is
+        // positioned through the same helper as the interactive preview, so a
+        // timeline whose source time runs backwards (repeated clips, speed
+        // changes) seeks the camera back instead of running ahead of it.
+        bool cameraFrameReady = false;
+        if (hasCamera && !isBlack && primarySegment) {
+            const int64_t camTargetTs = cameraReader.clock.InverseMapTrackTime100ns(
+                screenClock.MapTrackTime100ns(srcTime));
+            cameraReader.AdvanceCameraTo(static_cast<LONGLONG>(camTargetTs));
+            cameraFrameReady = cameraReader.latest.valid;
+        }
+
+        if (motionActive && !isBlack && havePicture) {
+            // v0.9: letterboxed 1x picture + source-aligned overlays -> GPU
+            // warp (zoom / 3D / opening, vignette, motion blur, DoF) -> poster
+            // -> GPU camera PiP + canvas-aligned key hints. One evaluation for
+            // preview and export (motion_pipeline.h); black frames stay black.
+            const SourceVideoReader* segRd = (seg.sourceIndex >= 0)
+                ? readersByPlanIndex[static_cast<size_t>(seg.sourceIndex)]
+                : nullptr;
+            const uint32_t picW = segRd ? segRd->frameW : outW;
+            const uint32_t picH = segRd ? segRd->frameH : outH;
+            const FittedRect letterbox = export_detail::LetterboxDstRect(picW, picH, outW, outH);
+            const bool drawPip = hasCamera && primarySegment && cameraFrameReady;
+            const EvaluatedCursorState* cursorPtr =
+                (primarySegment && frameState.cursor.visible) ? &frameState.cursor : nullptr;
+            const PipLayout* pipPtr = drawPip ? &camPip : nullptr;
+            const MotionEvalContext motionCtx = motion_pipeline::BuildMotionEvalContext(
+                outW, outH, letterbox, cursorPtr, pipPtr);
+            const motion_pipeline::MotionFramePlan plan = motion_pipeline::PlanMotionFrame(
+                timeline, frameCompositor, range.start100ns + outTs, outDur, motionCtx, true);
+
+            MotionCompositeRequest req{};
+            req.nv12Data = frame.data();
+            req.nv12Bytes = frameBytes;
+            req.width = outW;
+            req.height = outH;
+            req.frame = frameState;
+            req.settings = compositorSettings;
+            req.motion = plan.frame;
+            req.letterbox = letterbox;
+            req.supersample = plan.supersample;
+            req.capturePoster = posterWanted && !posterCaptured;
+            req.drawCameraPip = drawPip;
+            if (drawPip) {
+                const export_detail::CameraFrameStore& cam = cameraReader.latest;
+                ConvertPlanarNv12ToBgraBt709(cam.y.data(), cam.uv.data(), cam.width, cam.height, cameraBgra);
+                req.cameraBgra = cameraBgra.data();
+                req.cameraWidth = cam.width;
+                req.cameraHeight = cam.height;
+                req.pip = camPip;
+                req.cameraMirror = camMirror;
+            }
+            req.writeNv12InPlace = true;
+            ErrorInfo motionErr = frameCompositor.CompositeMotionFrame(req);
+            if (!motionErr.Ok()) return failExport(motionErr);
+            if (req.capturePoster) posterCaptured = true;
+            if (drawPip) ++cameraPipFrames;
+            ++motionFrames;
+        } else {
+            if (cameraFrameReady) {
+                const bool composed = export_detail::CompositeCameraPipNv12Checked(
+                    frame.data(), frameBytes, outW, outH, cameraReader.latest, camPip, camMirror);
+                if (composed) ++cameraPipFrames;
+            }
+
+            if (compositorActive && !isBlack && primarySegment && hasOverlayToDraw) {
                 ErrorInfo compErr = frameCompositor.CompositeNv12FrameInPlace(
                     frame.data(), frameBytes, outW, outH, frameState, compositorSettings);
                 if (!compErr.Ok()) return failExport(compErr);
@@ -1584,6 +1659,11 @@ TimelineExportResult ExportEditTimelineToMp4(
     res.outputPath = PathToUtf8(outputPath);
     res.fileSizeBytes = std::filesystem::file_size(outputPath, ec);
     res.compositorApplied = compositorActive;
+    res.motionApplied = motionActive;
+    res.motionFrames = motionFrames;
+    res.motionSupersample = motionActive ? motionQuality.supersample : 1;
+    res.motionMaxSubframes = motionActive ? motionQuality.maxSubframes : 1;
+    res.posterCaptured = posterCaptured;
     res.videoFramesWritten = videoFramesWritten;
     res.audioFramesWritten = audioFramesFed;
     reportProgress(1.0);
