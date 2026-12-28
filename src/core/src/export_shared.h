@@ -1,0 +1,194 @@
+#pragma once
+
+// Private core header: export primitives shared by the v0.7 single-segment
+// project export (project_export.cpp) and the v0.8 multi-clip timeline export
+// (timeline_export.cpp). Everything here was extracted verbatim from the v0.7
+// exporter so both paths keep byte-identical NV12 normalization, MP4 sink
+// setup, PCM sample layout and camera PiP compositing. Not part of the public
+// mortalsc API; include after <windows.h> / <mfreadwrite.h>.
+
+#include "mortalsc/config.h"
+#include "mortalsc/timeline.h"
+#include "mortalsc/types.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <codecapi.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <wrl/client.h>
+
+namespace mortalsc {
+namespace export_detail {
+
+using Microsoft::WRL::ComPtr;
+
+inline constexpr uint32_t kOutAudioSampleRate = 48000;
+inline constexpr uint32_t kOutAudioChannels = 2;
+inline constexpr uint32_t kOutAudioBitsPerSample = 16;
+inline constexpr uint32_t kOutAudioBlockAlign = kOutAudioChannels * (kOutAudioBitsPerSample / 8);
+inline constexpr int64_t kHnsPerSecond = 10'000'000LL;
+
+enum class ExportVideoCodec {
+    H264 = 0,
+    HEVC = 1
+};
+
+struct VideoStreamSpec {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fpsNum = 30;
+    uint32_t fpsDen = 1;
+    uint32_t bitrateMbps = 8;
+};
+
+struct ExportSink {
+    ComPtr<IMFSinkWriter> writer;
+    DWORD videoStreamIdx = 0;
+    DWORD audioStreamIdx = 0;
+    bool hasAudio = false;
+};
+
+// Creates an MP4 sink writer with one H.264/HEVC video stream (NV12 input) and
+// an optional AAC audio stream (48 kHz stereo 16-bit PCM input).
+ErrorInfo TryCreateExportSink(
+    const std::wstring& wideOutPath,
+    const VideoStreamSpec& vspec,
+    bool hasAudio,
+    bool enableHardwareTransforms,
+    ExportSink& out,
+    ExportVideoCodec codec = ExportVideoCodec::H264);
+
+// Copies a decoded NV12 sample into a tight, cropped, top-down NV12 sample
+// with the given output timestamp/duration (see NormalizeNv12Buffer).
+HRESULT BuildCleanNv12Sample(
+    IMFSample* srcSample,
+    uint32_t outW,
+    uint32_t outH,
+    uint32_t decodedW,
+    uint32_t decodedH,
+    LONG srcStride,
+    uint32_t cropX,
+    uint32_t cropY,
+    int64_t newTs100ns,
+    int64_t newDur100ns,
+    ComPtr<IMFSample>& outSample);
+
+// Wraps interleaved 48 kHz stereo 16-bit PCM into an MF sample.
+HRESULT BuildPcmSample(
+    const int16_t* pcmStereo,
+    uint32_t frameCount,
+    int64_t ts100ns,
+    int64_t dur100ns,
+    ComPtr<IMFSample>& outSample);
+
+// Wraps a tight top-down NV12 buffer into an MF sample.
+HRESULT BuildNv12SampleFromBuffer(
+    const uint8_t* nv12,
+    uint32_t width,
+    uint32_t height,
+    int64_t ts100ns,
+    int64_t dur100ns,
+    ComPtr<IMFSample>& outSample);
+
+// ---------------------------------------------------------------------------
+// Camera PiP compositing (CPU NV12 patch)
+// ---------------------------------------------------------------------------
+
+struct CameraFrameStore {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> y;  // width*height
+    std::vector<uint8_t> uv; // width*height/2 (interleaved CbCr)
+    bool valid = false;
+};
+
+bool CompositeCameraPipNv12Checked(
+    uint8_t* dst, size_t dstBytes, uint32_t outW, uint32_t outH,
+    const CameraFrameStore& cam,
+    const PipLayout& pip,
+    bool mirror);
+
+void CompositeCameraPipNv12(
+    uint8_t* dst, uint32_t outW, uint32_t outH,
+    const CameraFrameStore& cam,
+    const PipLayout& pip,
+    bool mirror);
+
+bool StoreNv12PlanesFromSample(
+    const uint8_t* data,
+    size_t len,
+    uint32_t width,
+    uint32_t height,
+    int32_t stride,
+    CameraFrameStore& out);
+
+struct CameraFrameReader {
+    ComPtr<IMFSourceReader> reader;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    LONG stride = 0;
+    LONGLONG nominalFrameDur = 0;
+    bool eos = false;
+    ComPtr<IMFSample> pending;
+    LONGLONG pendingTs = 0;
+    CameraFrameStore latest;
+    // Manifest TrackClockModel for the camera track (track time -> reference).
+    TrackClockModel clock{};
+
+    bool Open(const std::filesystem::path& p, std::string& error);
+    bool ReadNext();
+    bool StoreSample(IMFSample* sample);
+    // Advances the camera stream so the latest stored frame is the newest one
+    // with timestamp <= targetTs + tolerance.
+    bool AdvanceTo(LONGLONG targetTs);
+};
+
+// Returns true when the pending/latest camera frame is aligned enough to draw.
+bool HasCameraFrame(const CameraFrameReader& cam);
+
+// ---------------------------------------------------------------------------
+// Output naming
+// ---------------------------------------------------------------------------
+
+std::string SanitizeExportStem(const std::string& rawName);
+
+Result<std::string> ResolveExportOutputPath(
+    const std::string& projectDirUtf8,
+    const std::string& manifestName,
+    const std::string& requestedPathUtf8);
+
+// ---------------------------------------------------------------------------
+// v0.8: CPU NV12 scaler with letterbox (bilinear Y/UV, BT.709 neutral borders)
+// ---------------------------------------------------------------------------
+
+// Scales a tight top-down NV12 source (sw x sh) into a tight top-down NV12
+// destination (dw x dh), preserving the source aspect ratio: the picture is
+// fitted inside the destination and the remaining area is filled with video
+// black (Y=16, UV=128). dstBytes is the destination capacity (dw*dh*3/2).
+// When the source already matches the destination exactly the frame is copied.
+bool ScaleNv12Letterbox(
+    const uint8_t* src,
+    uint32_t sw,
+    uint32_t sh,
+    uint8_t* dst,
+    size_t dstBytes,
+    uint32_t dw,
+    uint32_t dh);
+
+// Fills a tight NV12 frame with video black (limited range Y=16, UV=128).
+void FillNv12Black(uint8_t* dst, size_t dstBytes, uint32_t width, uint32_t height);
+
+} // namespace export_detail
+} // namespace mortalsc
