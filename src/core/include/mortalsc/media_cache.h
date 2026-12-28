@@ -17,8 +17,10 @@ namespace mortalsc {
 // thumbnail strips with a bounded memory cache and an on-disk cache under
 // <UserProfile>\.mortalsc\cache\{waveform,thumbs}. Entries are keyed by media
 // path + size + mtime + request parameters; corrupt/missing entries are rebuilt
-// transparently. Extraction is cancel-safe (nothing partial is ever written)
-// and concurrency-safe (identical in-flight requests share one extraction).
+// transparently. Extraction is cancel-safe (nothing partial is ever written),
+// stall-safe (every decoder read is bounded: cancelled within ~50 ms, timed
+// out after ~10 s with the reader rebuilt) and concurrency-safe (identical
+// in-flight requests share one extraction).
 // ---------------------------------------------------------------------------
 
 struct WaveformRequest {
@@ -124,9 +126,11 @@ struct MediaCacheStats {
 };
 
 // Handle for an asynchronous request. Cancel() is cooperative: the worker
-// observes it at the next decode step and returns ErrorCode::Cancelled.
-// IsDone() turns true once the job finished its work, right before its callback
-// is invoked (a waiter signalled from inside the callback already sees it).
+// observes it at the next decode step -- every decode read polls the flag, so
+// a job blocked in a read reacts within ~50 ms -- and returns
+// ErrorCode::Cancelled. IsDone() turns true once the job finished its work,
+// right before its callback is invoked (a waiter signalled from inside the
+// callback already sees it).
 class MediaCacheRequest {
 public:
     void Cancel() noexcept { cancel_->store(true); }
@@ -145,6 +149,10 @@ using ThumbnailCallback = std::function<void(Result<ThumbnailStrip>)>;
 class MediaCache {
 public:
     explicit MediaCache(std::string cacheDirUtf8 = {});
+    // Stops the worker first: queued/running jobs are completed with Cancelled
+    // (callbacks on the worker) and the worker is joined, unless it is still
+    // busy after a bounded wait (e.g. disk I/O), in which case it is detached
+    // so destruction -- and process exit -- never blocks on it.
     ~MediaCache();
 
     MediaCache(const MediaCache&) = delete;
@@ -156,6 +164,10 @@ public:
     const std::string& CacheDirUtf8() const noexcept { return cacheDir_; }
 
     // --- synchronous API (blocking; safe to call from any thread) ---
+    // Every decoder read is bounded: it polls `cancelFlag` and times out
+    // after ~10 s (the reader is rebuilt up to twice, then the extraction
+    // fails with a timeout error), so a stalled decoder never blocks the
+    // caller indefinitely.
     Result<WaveformEnvelope> GetWaveform(const WaveformRequest& request, const std::atomic<bool>* cancelFlag = nullptr);
     Result<ThumbnailStrip> GetThumbnails(const ThumbnailRequest& request, const std::atomic<bool>* cancelFlag = nullptr);
 
@@ -175,16 +187,33 @@ public:
         uint32_t width,
         const std::atomic<bool>* cancelFlag = nullptr);
 
-    // --- asynchronous API (callback runs on a cache worker thread) ---
+    // --- asynchronous API ---
+    // Jobs run on the cache's single worker thread; every callback runs
+    // exactly once on that worker (never on the caller's thread and never
+    // inside another API call), even when the job is cancelled or the cache
+    // is destroyed with the job still queued.
     std::shared_ptr<MediaCacheRequest> RequestWaveformAsync(const WaveformRequest& request, WaveformCallback callback);
     std::shared_ptr<MediaCacheRequest> RequestThumbnailsAsync(const ThumbnailRequest& request, ThumbnailCallback callback);
+    // Jobs still waiting in the queue (a running job is not included).
     size_t PendingAsyncJobs() const noexcept;
 
     void SetMemoryCacheLimit(size_t maxEntries);
     void ClearMemoryCache();
-    // Marks every queued/running job cancelled; workers exit at their next check.
+    // Marks every queued/running job cancelled: the worker completes queued
+    // jobs with Cancelled immediately (callbacks on the worker, so they are
+    // pending when this returns and PendingAsyncJobs() reaches 0 only as they
+    // run); the running job exits at its next read.
     void CancelAllAsync();
     MediaCacheStats Stats() const;
+
+    // --- test seams for the read-stall handling (production: both 0) ---
+    // Number of upcoming decoder reads that never complete (emulates a
+    // stalled decoder so the timeout / cancel / rebuild paths are covered
+    // deterministically) and the timeout applied to those stalled reads
+    // (0 = the normal per-read timeout). Reads that answer keep the normal
+    // timeout.
+    static void SetReadStallTimeoutMsForTest(uint32_t timeoutMs) noexcept;
+    static void StallNextReadsForTest(uint32_t count) noexcept;
 
     // --- disk cache maintenance ---
     // Removes cache files (waveform / thumbnails) under cacheDirUtf8.
@@ -207,7 +236,10 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    // Shared with the worker thread and the queued jobs: the worker keeps the
+    // cache's state alive until it exits, even if it outlives MediaCache
+    // (detached after the bounded shutdown wait).
+    std::shared_ptr<Impl> impl_;
     std::string cacheDir_;
 };
 

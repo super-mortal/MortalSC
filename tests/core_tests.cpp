@@ -10768,35 +10768,243 @@ void TestV08MediaCache() {
         EXPECT_TRUE(cache.Stats().asyncJobs >= 4ull);
     }
 
-    // CancelAllAsync completes every queued job with Cancelled (callback once, IsDone)
+    // CancelAllAsync: queued jobs stay queued (flagged) and the worker completes
+    // them with Cancelled on its own thread -- never inline on the caller's
     {
         std::mutex m;
         std::condition_variable cv;
         int callbacks = 0;
         int cancelledCount = 0;
+        int onCaller = 0;
+        std::thread::id workerTid;
+        // Gate: callbacks of the queued jobs block here until the test has
+        // checked the state right after CancelAllAsync() (deterministic).
+        std::mutex gm;
+        std::condition_variable gcv;
+        bool gateOpen = false;
         std::vector<std::shared_ptr<MediaCacheRequest>> reqs;
         const uint64_t cancelledBefore = cache.Stats().cancelled;
+        const auto callerTid = std::this_thread::get_id();
         for (int i = 0; i < 8; ++i) {
             ThumbnailRequest hreq = tr;
             hreq.width = 96u + 2u * static_cast<uint32_t>(i); // fresh keys -> real extractions
-            reqs.push_back(cache.RequestThumbnailsAsync(hreq, [&](Result<ThumbnailStrip> r) {
+            reqs.push_back(cache.RequestThumbnailsAsync(hreq, [&, i](Result<ThumbnailStrip> r) {
+                if (i > 0) {
+                    std::unique_lock<std::mutex> gate(gm);
+                    gcv.wait(gate, [&]() { return gateOpen; });
+                }
                 std::lock_guard<std::mutex> lock(m);
                 ++callbacks;
+                workerTid = std::this_thread::get_id();
+                if (std::this_thread::get_id() == callerTid) ++onCaller;
                 if (!r.Ok() && r.error.code == ErrorCode::Cancelled) ++cancelledCount;
                 cv.notify_all();
             }));
         }
         EXPECT_TRUE(cache.PendingAsyncJobs() >= 1u);
         cache.CancelAllAsync();
-        EXPECT_EQ(cache.PendingAsyncJobs(), static_cast<size_t>(0));
+        // Nothing ran inside CancelAllAsync: at most the job that was already
+        // running has completed, the flagged jobs are still queued and are
+        // completed by the worker as it drains them.
+        {
+            std::lock_guard<std::mutex> lock(m);
+            EXPECT_TRUE(callbacks <= 1);
+            EXPECT_EQ(onCaller, 0);
+        }
+        EXPECT_TRUE(cache.PendingAsyncJobs() >= 6u);
+        {
+            std::lock_guard<std::mutex> gate(gm);
+            gateOpen = true;
+        }
+        gcv.notify_all();
         {
             std::unique_lock<std::mutex> lock(m);
             EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds(60), [&]() { return callbacks >= 8; }));
         }
         for (auto& r : reqs) EXPECT_TRUE(r->IsDone());
         EXPECT_EQ(callbacks, 8);
+        EXPECT_EQ(onCaller, 0);
+        EXPECT_TRUE(workerTid != callerTid);
         EXPECT_TRUE(cancelledCount >= 7); // the job already running may have completed
         EXPECT_TRUE(cache.Stats().cancelled >= cancelledBefore + 7ull);
+        EXPECT_EQ(cache.PendingAsyncJobs(), static_cast<size_t>(0));
+    }
+
+    // Destroying the cache while its worker is stuck in a read with jobs
+    // queued: the pending read observes the cancel within one poll, every job
+    // is completed with Cancelled on the worker, and the destructor joins
+    // promptly (it neither drains real work nor blocks on the read).
+    {
+        const std::filesystem::path dir = cacheDir / L"shutdown";
+        std::filesystem::create_directories(dir);
+        std::mutex m;
+        int callbacks = 0;
+        int cancelledCount = 0;
+        int okCount = 0;
+        int onCaller = 0;
+        std::vector<std::shared_ptr<MediaCacheRequest>> reqs;
+        const auto callerTid = std::this_thread::get_id();
+        // The first read of the running job never completes (stalled decoder).
+        MediaCache::StallNextReadsForTest(1);
+        MediaCache::SetReadStallTimeoutMsForTest(60000);
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            MediaCache sc(PathToUtf8(dir));
+            ThumbnailRequest hreq = tr;
+            hreq.width = 90;
+            for (int i = 0; i < 6; ++i) {
+                reqs.push_back(sc.RequestThumbnailsAsync(hreq, [&](Result<ThumbnailStrip> r) {
+                    std::lock_guard<std::mutex> lock(m);
+                    ++callbacks;
+                    if (r.Ok()) {
+                        ++okCount;
+                    } else if (r.error.code == ErrorCode::Cancelled) {
+                        ++cancelledCount;
+                    }
+                    if (std::this_thread::get_id() == callerTid) ++onCaller;
+                }));
+            }
+            // Job 1 has been picked up (it is now blocked in the stalled read).
+            for (int i = 0; i < 500 && sc.PendingAsyncJobs() != 5u; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            EXPECT_TRUE(sc.PendingAsyncJobs() == 5u);
+        }
+        const auto dtorMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        MediaCache::StallNextReadsForTest(0);
+        MediaCache::SetReadStallTimeoutMsForTest(0);
+        EXPECT_TRUE(dtorMs < 3000);
+        EXPECT_EQ(callbacks, 6);
+        EXPECT_EQ(cancelledCount, 6);
+        EXPECT_EQ(okCount, 0);
+        EXPECT_EQ(onCaller, 0);
+        for (auto& r : reqs) EXPECT_TRUE(r->IsDone());
+    }
+
+    // Stalled reads: one stall is timed out, the reader rebuilt and the
+    // extraction completes with the same result; persistent stalls fail with a
+    // timeout error after the rebuilds; a cancel interrupts a pending read
+    // without waiting for the timeout.
+    {
+        const std::filesystem::path dir = cacheDir / L"stall";
+        std::filesystem::create_directories(dir);
+        MediaCache sc(PathToUtf8(dir));
+        const auto msOf = [](std::chrono::steady_clock::time_point t0) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        };
+        const auto resetSeams = []() {
+            MediaCache::StallNextReadsForTest(0);
+            MediaCache::SetReadStallTimeoutMsForTest(0);
+        };
+        auto refWf = cache.GetWaveform(wr);
+        auto refTh = cache.GetThumbnails(tr);
+        EXPECT_TRUE(refWf.Ok() && refTh.Ok());
+
+        // Waveform: first read stalls once -> rebuild -> the pass restarts and completes.
+        MediaCache::SetReadStallTimeoutMsForTest(300);
+        MediaCache::StallNextReadsForTest(1);
+        const auto tw0 = std::chrono::steady_clock::now();
+        auto ws = sc.GetWaveform(wr);
+        const auto twMs = msOf(tw0);
+        resetSeams();
+        EXPECT_TRUE(ws.Ok());
+        EXPECT_TRUE(twMs >= 250);
+        EXPECT_TRUE(twMs < 10000);
+        if (ws.Ok() && refWf.Ok()) {
+            EXPECT_FALSE(ws.value.fromDiskCache || ws.value.fromMemoryCache);
+            EXPECT_EQ(ws.value.BinCount(), refWf.value.BinCount());
+            EXPECT_EQ(ws.value.decodedFrames, refWf.value.decodedFrames);
+            EXPECT_TRUE(ws.value.maxValues == refWf.value.maxValues);
+            EXPECT_TRUE(ws.value.minValues == refWf.value.minValues);
+        }
+
+        // Thumbnails: first read stalls once -> rebuild + re-seek -> identical frames.
+        MediaCache::SetReadStallTimeoutMsForTest(300);
+        MediaCache::StallNextReadsForTest(1);
+        const auto tt0 = std::chrono::steady_clock::now();
+        auto ts = sc.GetThumbnails(tr);
+        const auto ttMs = msOf(tt0);
+        resetSeams();
+        EXPECT_TRUE(ts.Ok());
+        EXPECT_TRUE(ttMs >= 250);
+        EXPECT_TRUE(ttMs < 10000);
+        if (ts.Ok() && refTh.Ok()) {
+            EXPECT_EQ(ts.value.thumbs.size(), refTh.value.thumbs.size());
+            bool same = ts.value.thumbs.size() == refTh.value.thumbs.size();
+            for (size_t i = 0; same && i < ts.value.thumbs.size(); ++i) {
+                same = ts.value.thumbs[i].time100ns == refTh.value.thumbs[i].time100ns &&
+                    ts.value.thumbs[i].bgra == refTh.value.thumbs[i].bgra;
+            }
+            EXPECT_TRUE(same);
+        }
+
+        // Persistent stalls (every read): initial reader + 2 rebuilds, then a timeout error.
+        WaveformRequest wq = wr;
+        wq.binsPerSecond = 61; // fresh key -> real extraction
+        ThumbnailRequest tq = tr;
+        tq.count = 7; // fresh key -> real extraction
+        constexpr int32_t kWaitTimeoutHr = static_cast<int32_t>(0x80070102); // HRESULT_FROM_WIN32(WAIT_TIMEOUT)
+        MediaCache::SetReadStallTimeoutMsForTest(200);
+        MediaCache::StallNextReadsForTest(1000);
+        const auto tp0 = std::chrono::steady_clock::now();
+        auto wfFail = sc.GetWaveform(wq);
+        const auto wfFailMs = msOf(tp0);
+        const auto tq0 = std::chrono::steady_clock::now();
+        auto thFail = sc.GetThumbnails(tq);
+        const auto thFailMs = msOf(tq0);
+        resetSeams();
+        EXPECT_FALSE(wfFail.Ok());
+        EXPECT_TRUE(wfFail.error.code == ErrorCode::MediaFoundationError);
+        EXPECT_TRUE(wfFail.error.message.find("超时") != std::string::npos);
+        EXPECT_TRUE(wfFail.error.hresult == kWaitTimeoutHr);
+        EXPECT_TRUE(wfFailMs >= 550 && wfFailMs < 10000);
+        EXPECT_FALSE(thFail.Ok());
+        EXPECT_TRUE(thFail.error.code == ErrorCode::MediaFoundationError);
+        EXPECT_TRUE(thFail.error.message.find("超时") != std::string::npos);
+        EXPECT_TRUE(thFail.error.hresult == kWaitTimeoutHr);
+        EXPECT_TRUE(thFailMs >= 550 && thFailMs < 10000);
+
+        // A cancel interrupts a pending (stalled) read within one poll instead
+        // of waiting for the 60 s timeout.
+        WaveformRequest wq2 = wr;
+        wq2.binsPerSecond = 62;
+        ThumbnailRequest tq2 = tr;
+        tq2.count = 9;
+        MediaCache::SetReadStallTimeoutMsForTest(60000);
+        MediaCache::StallNextReadsForTest(1000);
+        std::atomic<bool> cancelWf{false};
+        Result<WaveformEnvelope> wfC;
+        std::thread tw([&]() { wfC = sc.GetWaveform(wq2, &cancelWf); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const auto tc0 = std::chrono::steady_clock::now();
+        cancelWf.store(true);
+        tw.join();
+        const auto wfCancelMs = msOf(tc0);
+        std::atomic<bool> cancelTh{false};
+        Result<ThumbnailStrip> thC;
+        std::thread tt([&]() { thC = sc.GetThumbnails(tq2, &cancelTh); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const auto tc1 = std::chrono::steady_clock::now();
+        cancelTh.store(true);
+        tt.join();
+        const auto thCancelMs = msOf(tc1);
+        resetSeams();
+        EXPECT_FALSE(wfC.Ok());
+        EXPECT_TRUE(wfC.error.code == ErrorCode::Cancelled);
+        EXPECT_TRUE(wfCancelMs < 5000);
+        EXPECT_FALSE(thC.Ok());
+        EXPECT_TRUE(thC.error.code == ErrorCode::Cancelled);
+        EXPECT_TRUE(thCancelMs < 5000);
+        // Nothing partial was cached: every request above extracts again (and
+        // succeeds) once the decoder answers.
+        auto wfAgain = sc.GetWaveform(wq);
+        auto thAgain = sc.GetThumbnails(tq);
+        auto wfAgain2 = sc.GetWaveform(wq2);
+        auto thAgain2 = sc.GetThumbnails(tq2);
+        EXPECT_TRUE(wfAgain.Ok());
+        EXPECT_TRUE(thAgain.Ok() && thAgain.value.thumbs.size() == 7u);
+        EXPECT_TRUE(wfAgain2.Ok());
+        EXPECT_TRUE(thAgain2.Ok() && thAgain2.value.thumbs.size() == 9u);
     }
 
     // PurgeDiskCache: flags select the kinds; counters report files/bytes; entries rebuild afterwards
