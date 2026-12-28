@@ -105,7 +105,6 @@ struct TimelinePreviewSession::Impl {
     bool cameraOpenFailed = false;
     std::string cameraOpenError;
     bool cameraOpened = false;
-    int64_t cameraLastTargetTs = -1;
 
     std::vector<MouseEventRecord> mouseEvents;
     std::vector<KeyEventRecord> keyEvents;
@@ -164,7 +163,6 @@ struct TimelinePreviewSession::Impl {
         cameraOpened = false;
         cameraOpenFailed = false;
         cameraOpenError.clear();
-        cameraLastTargetTs = -1;
         mouseEvents.clear();
         keyEvents.clear();
         keyHintTrack = KeyHintTrack{};
@@ -630,18 +628,13 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
     }
 
     // Camera PiP: the frame matching the mapped source time of the primary
-    // screen clip (Freeze clips hold the frozen time). Random access: seek
-    // the camera stream backwards when the playhead moved back.
+    // screen clip (Freeze clips hold their frozen time), positioned with the
+    // export's shared helper: a target behind the current position seeks the
+    // camera stream back, an unchanged target holds the frame.
     if (impl_->hasCameraTrack && !isBlack && primarySegment && impl_->EnsureCameraOpen()) {
         const int64_t camTargetTs = impl_->cameraReader.clock.InverseMapTrackTime100ns(
             impl_->screenClock.MapTrackTime100ns(srcTime));
-        const int64_t tolerance = impl_->cameraReader.nominalFrameDur > 0
-            ? impl_->cameraReader.nominalFrameDur : (export_detail::kHnsPerSecond / 30);
-        if (impl_->cameraLastTargetTs >= 0 && camTargetTs < impl_->cameraLastTargetTs - tolerance) {
-            impl_->cameraReader.SeekTo(static_cast<LONGLONG>(std::max<int64_t>(0, camTargetTs - tolerance)));
-        }
-        impl_->cameraReader.AdvanceTo(static_cast<LONGLONG>(camTargetTs));
-        impl_->cameraLastTargetTs = camTargetTs;
+        impl_->cameraReader.AdvanceCameraTo(static_cast<LONGLONG>(camTargetTs));
         if (impl_->cameraReader.latest.valid) {
             const PipLayout camPip = ComputePipLayout(
                 impl_->outW, impl_->outH,

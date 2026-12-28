@@ -23,6 +23,13 @@ inline double LumaCodeCb(int frameIndex) { return 64.0 + ((frameIndex / 40) % 4)
 // Inverse of the code above for a decoded frame's mean luma / Cb (or -1 when
 // the values do not sit on the code grid within `tolerance`).
 int LumaDecodeFrameIndex(double meanY, double meanCb, double tolerance = 3.0);
+// Neutral frame code (Cb = Cr = 128): Y = 24 + (f % 60) * 3, unique for f < 60.
+// Unlike LumaCodeY it carries no chroma, so it survives the camera
+// picture-in-picture blend (an RGB round trip that clips saturated dark
+// colours) and the BGRA conversion unchanged; decoded from luma alone.
+inline double GreyCodeY(int frameIndex) { return 24.0 + (frameIndex % 60) * 3.0; }
+// Inverse of GreyCodeY for a decoded luma mean (or -1 off the code grid).
+int GreyDecodeFrameIndex(double meanY, double tolerance = 1.2);
 
 struct SynthToneWindow {
     double startSec = 0.0;
@@ -36,6 +43,9 @@ struct SynthMp4Spec {
     uint32_t fps = 30;
     uint32_t frameCount = 60;
     bool lumaCoded = true; // false: flat picture Y = flatLuma / Cb = Cr = 128
+    // true: flat neutral picture Y = GreyCodeY(f + codeOffset), Cb = Cr = 128
+    // (for pictures that only survive as luma, e.g. inside a camera PiP).
+    bool greyCoded = false;
     // Frame f encodes code (f + codeOffset): lets tests tell apart frames of
     // different clips (codes are unique below 160).
     uint32_t codeOffset = 0;
@@ -71,6 +81,24 @@ struct DecodedFrame {
     // Mean Cb per chroma row (height/2 entries, sampled around the centre
     // column); lets tests locate horizontal colour boundaries.
     std::vector<uint8_t> cbRows;
+    // Optional probe region (see DecodeMp4Frames): mean luma / Cb of the
+    // region plus its mean BGRA colour (through ConvertNv12FrameToBgra, the
+    // timeline preview's converter, so exported and preview pictures compare
+    // pixel-for-pixel). Zero without a probe.
+    double probeMeanY = 0.0;
+    double probeMeanCb = 0.0;
+    double probeMeanR = 0.0;
+    double probeMeanG = 0.0;
+    double probeMeanB = 0.0;
+};
+
+// Pixel region (luma coordinates, x1 / y1 exclusive) measured per frame by
+// DecodeMp4Frames, e.g. the interior of a camera picture-in-picture.
+struct LumaProbeRect {
+    int32_t x0 = 0;
+    int32_t y0 = 0;
+    int32_t x1 = 0;
+    int32_t y1 = 0;
 };
 
 struct DecodedVideo {
@@ -83,7 +111,13 @@ struct DecodedVideo {
 
 // Sequentially decodes every video frame (NV12) of an MP4. maxFrames == 0
 // decodes the whole file; otherwise decoding stops after that many frames.
-bool DecodeMp4Frames(const std::filesystem::path& mp4Path, DecodedVideo& out, uint32_t maxFrames = 0);
+// `probe` (optional) additionally measures the mean luma / Cb and the mean
+// BGRA colour of a pixel region per frame.
+bool DecodeMp4Frames(
+    const std::filesystem::path& mp4Path,
+    DecodedVideo& out,
+    uint32_t maxFrames = 0,
+    const LumaProbeRect* probe = nullptr);
 
 struct DecodedAudio {
     bool valid = false;

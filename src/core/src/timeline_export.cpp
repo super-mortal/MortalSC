@@ -1404,7 +1404,6 @@ TimelineExportResult ExportEditTimelineToMp4(
     int64_t freezeSrcTime = -1;
     uint64_t videoFramesWritten = 0;
     int64_t videoDurationTs = 0;
-    int64_t cameraLastTargetTs = -1;
     size_t segCursor = 0;
 
     for (uint64_t n = 0; n < totalVideoFrames; ++n) {
@@ -1466,16 +1465,16 @@ TimelineExportResult ExportEditTimelineToMp4(
             FillNv12Black(frame.data(), frameBytes, outW, outH);
         }
 
-        // Camera PiP: advance to the camera frame matching the mapped source time
-        // of the primary screen clip. Freeze clips advance once (to the frozen
-        // time) and then hold; Black / external clips never draw the PiP.
+        // Camera PiP: the frame matching the mapped source time of the primary
+        // screen clip (Freeze clips: their frozen time, positioned once and then
+        // held). Black / external clips never draw the PiP. The stream is
+        // positioned through the same helper as the interactive preview, so a
+        // timeline whose source time runs backwards (repeated clips, speed
+        // changes) seeks the camera back instead of running ahead of it.
         if (hasCamera && !isBlack && primarySegment) {
             const int64_t camTargetTs = cameraReader.clock.InverseMapTrackTime100ns(
                 screenClock.MapTrackTime100ns(srcTime));
-            if (seg.kind == EditClipKind::Media || cameraLastTargetTs < 0) {
-                cameraReader.AdvanceTo(static_cast<LONGLONG>(camTargetTs));
-                cameraLastTargetTs = camTargetTs;
-            }
+            cameraReader.AdvanceCameraTo(static_cast<LONGLONG>(camTargetTs));
             if (cameraReader.latest.valid) {
                 const bool composed = export_detail::CompositeCameraPipNv12Checked(
                     frame.data(), frameBytes, outW, outH, cameraReader.latest, camPip, camMirror);

@@ -14063,6 +14063,317 @@ void TestV08TimelinePreviewSession() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Camera PiP across non-monotonic source time and Freeze clips: the export
+// positions the camera stream with the preview's shared helper (seek back,
+// then advance; an unchanged target holds), so a repeated clip shows the
+// camera frames of its own source time, a Freeze clip shows and holds the
+// frame of its frozen time, and the exported MP4 matches the interactive
+// preview on every frame.
+// ---------------------------------------------------------------------------
+void TestV08CameraPipSeekParity() {
+    Fixture fx(L"mortalsc_v08_cam_seek");
+    SynthMp4Spec spec; // flat grey screen: only the PiP varies
+    spec.fps = 30;
+    spec.frameCount = 60;
+    spec.lumaCoded = false;
+    spec.flatLuma = 128;
+    EXPECT_TRUE(fx.MakeScreenWithSpec(spec, 2.0));
+    if (!fx.ready) return;
+    EXPECT_TRUE(fx.SaveManifest(30, 320, 180, 2.0)); // no overlays: only the PiP varies
+    // Neutral grey-coded camera track (code == frame index, no chroma: the
+    // code survives the PiP's RGB blend and the BGRA conversion unchanged).
+    {
+        SynthMp4Spec cspec;
+        cspec.width = 160;
+        cspec.height = 90;
+        cspec.fps = 30;
+        cspec.frameCount = 60;
+        cspec.greyCoded = true;
+        std::string err;
+        EXPECT_TRUE(CreateSynthMp4(fx.pkg / L"tracks" / L"camera.mp4", cspec, &err));
+        auto pmRes = ReadProjectManifest(PathToUtf8(fx.pkg));
+        EXPECT_TRUE(pmRes.Ok());
+        if (!pmRes.Ok()) return;
+        ProjectTrack ct{};
+        ct.id = "camera";
+        ct.type = ProjectTrackType::Camera;
+        ct.path = "tracks/camera.mp4";
+        ct.codec = "h264";
+        ct.width = 160;
+        ct.height = 90;
+        ct.fps = 30;
+        ct.pipPosition = "bottom_right";
+        ct.pipSize = "medium";
+        pmRes.value.tracks.push_back(ct);
+        EXPECT_TRUE(SaveProjectManifest(PathToUtf8(fx.pkg), pmRes.value, true).Ok());
+    }
+    const EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    const std::string pkg = PathToUtf8(fx.pkg);
+    const std::string srcId = tl.sources[0].id;
+
+    // Probe region: the interior of the PiP circle (inside the rim / border).
+    const PipLayout pip = ComputePipLayout(320, 180, CameraPosition::BottomRight, CameraSizePreset::Medium);
+    EXPECT_TRUE(pip.width >= 24);
+    if (pip.width < 24) return;
+    const int cx = pip.x + pip.width / 2;
+    const int cy = pip.y + pip.height / 2;
+    const int half = static_cast<int>(static_cast<double>(pip.width) * 0.35) - 4;
+    LumaProbeRect probe;
+    probe.x0 = cx - half;
+    probe.y0 = cy - half;
+    probe.x1 = cx + half;
+    probe.y1 = cy + half;
+
+    // The camera file as decoded: per frame its timestamp and code (the
+    // encoder may duplicate a frame, so the code is read back, not assumed).
+    // The picture shown for a camera track time is the newest decoded frame
+    // with ts <= t + half a frame (CameraFrameReader::AdvanceTo rule); the
+    // camera and screen clocks coincide for this fixture (offset 0, 1x).
+    std::vector<int64_t> camTs;
+    std::vector<int> camCode;
+    {
+        DecodedVideo camVid;
+        EXPECT_TRUE(DecodeMp4Frames(fx.pkg / L"tracks" / L"camera.mp4", camVid));
+        if (!camVid.valid) return;
+        EXPECT_EQ(camVid.frames.size(), 60u);
+        for (const DecodedFrame& f : camVid.frames) {
+            const int code = GreyDecodeFrameIndex(f.meanY);
+            EXPECT_TRUE(code >= 0);
+            if (!camTs.empty()) EXPECT_TRUE(f.ts100ns > camTs.back());
+            camTs.push_back(f.ts100ns);
+            camCode.push_back(code);
+        }
+        if (camCode.size() != 60) return;
+    }
+    const int64_t camFrameDur = camTs[1] - camTs[0];
+    EXPECT_EQ(camFrameDur, kSec / 30);
+    // Decoded camera frame index shown for a camera track time.
+    auto camIndexAt = [&](int64_t trackTs) -> int {
+        int idx = -1;
+        for (size_t i = 0; i < camTs.size() && camTs[i] <= trackTs + camFrameDur / 2; ++i) idx = static_cast<int>(i);
+        return idx;
+    };
+    auto expectedCamIndex = [&](const EditTimeline& t, int64_t timeline100ns) -> int {
+        const EditSourceTimeRef ref = MapOutputTimeToSource(t, timeline100ns);
+        if (!ref.source) return -1;
+        return camIndexAt(ref.source100ns);
+    };
+    auto expectedCam = [&](const EditTimeline& t, int64_t timeline100ns) -> int {
+        const int idx = expectedCamIndex(t, timeline100ns);
+        return idx >= 0 ? camCode[static_cast<size_t>(idx)] : -1;
+    };
+
+    struct RgbMean {
+        double r = 0, g = 0, b = 0;
+    };
+    auto rgbDist = [](const RgbMean& a, const RgbMean& b) {
+        return std::sqrt((a.r - b.r) * (a.r - b.r) + (a.g - b.g) * (a.g - b.g) + (a.b - b.b) * (a.b - b.b));
+    };
+    auto rgbMeanRect = [](const std::vector<uint8_t>& bgra, uint32_t w, const LumaProbeRect& r) {
+        RgbMean m;
+        double sr = 0, sg = 0, sb = 0;
+        size_t n = 0;
+        for (int32_t y = r.y0; y < r.y1; ++y) {
+            for (int32_t x = r.x0; x < r.x1; ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + static_cast<uint32_t>(x)) * 4u;
+                sb += bgra[off];
+                sg += bgra[off + 1];
+                sr += bgra[off + 2];
+                ++n;
+            }
+        }
+        m.r = sr / static_cast<double>(n);
+        m.g = sg / static_cast<double>(n);
+        m.b = sb / static_cast<double>(n);
+        return m;
+    };
+    // BGRA signature of every code through the preview's converter (as in
+    // TestV08TimelinePreviewSession); a measured probe region is decoded to
+    // the nearest signature within 4 (else -1). Grey codes are ~3.5 apart.
+    std::vector<RgbMean> sig(60);
+    {
+        std::vector<uint8_t> nv12(32 * 18 * 3 / 2);
+        std::vector<uint8_t> bgra;
+        for (int c = 0; c < 60; ++c) {
+            std::fill(nv12.begin(), nv12.begin() + 32 * 18, static_cast<uint8_t>(GreyCodeY(c)));
+            std::fill(nv12.begin() + 32 * 18, nv12.end(), static_cast<uint8_t>(128));
+            ConvertNv12FrameToBgra(nv12.data(), 32, 18, bgra);
+            EXPECT_EQ(bgra.size(), 32u * 18u * 4u);
+            sig[static_cast<size_t>(c)] = rgbMeanRect(bgra, 32, LumaProbeRect{0, 0, 32, 18});
+        }
+    }
+    auto decodeBgraCode = [&](const RgbMean& m) {
+        int best = -1;
+        double bestD = 1e9;
+        for (int c = 0; c < 60; ++c) {
+            const double d = rgbDist(m, sig[static_cast<size_t>(c)]);
+            if (d < bestD) {
+                bestD = d;
+                best = c;
+            }
+        }
+        return bestD <= 4.0 ? best : -1;
+    };
+
+    // Exports `t`, then checks every output frame: the PiP of the exported
+    // MP4 (probe measured in NV12 luma and as BGRA colour) and of the preview
+    // (BGRA) must both show the camera frame of the frame's mapped source
+    // time, and the exported probe colour must equal the preview's.
+    // `fastPath`: the request is the v0.7 single-clip export (delegated, no
+    // frame counter). Returns the preview's source-reader seek count.
+    auto runCase = [&](const char* what, const EditTimeline& t, const fs::path& out, bool fastPath) -> uint64_t {
+        EXPECT_TRUE(ValidateEditTimeline(t).empty());
+        const int64_t nFrames = t.Duration100ns() * 30 / kSec; // clips are multiples of 1/30 s
+        TimelineExportResult r = ExportTimeline(fx, t, out, TimelineExportOptions{});
+        EXPECT_TRUE(r.success);
+        EXPECT_EQ(r.usedFastPath, fastPath);
+        if (!r.success) {
+            std::cerr << "[v0.8] cam seek export failed (" << what << "): " << r.error.message << "\n";
+            return 0;
+        }
+        if (!fastPath) EXPECT_EQ(r.videoFramesWritten, static_cast<uint64_t>(nFrames));
+        DecodedVideo dv;
+        EXPECT_TRUE(DecodeMp4Frames(out, dv, 0, &probe));
+        EXPECT_EQ(dv.frames.size(), static_cast<size_t>(nFrames));
+        TimelinePreviewSession s;
+        EXPECT_TRUE(s.Open(pkg, t).Ok());
+        EXPECT_TRUE(s.HasCamera());
+        int exportMismatch = 0, previewMismatch = 0, parityMismatch = 0, pipMissing = 0;
+        double maxParity = 0.0;
+        for (int64_t n = 0; n < nFrames; ++n) {
+            const int64_t t100 = n * kSec / 30;
+            const int exp = expectedCam(t, t100);
+            EXPECT_TRUE(exp >= 0);
+            RgbMean expRgb{};
+            if (n < static_cast<int64_t>(dv.frames.size())) {
+                const DecodedFrame& df = dv.frames[static_cast<size_t>(n)];
+                expRgb.r = df.probeMeanR;
+                expRgb.g = df.probeMeanG;
+                expRgb.b = df.probeMeanB;
+                const int rgbCode = decodeBgraCode(expRgb);
+                const int yCode = GreyDecodeFrameIndex(df.probeMeanY);
+                if (rgbCode != exp || yCode != exp) {
+                    ++exportMismatch;
+                    std::cerr << "[v0.8] cam seek " << what << " export frame " << n << ": rgb=" << rgbCode << " y=" << yCode
+                              << " expected=" << exp << " (Y=" << df.probeMeanY << " Cb=" << df.probeMeanCb << " RGB=("
+                              << df.probeMeanR << "," << df.probeMeanG << "," << df.probeMeanB << "))\n";
+                }
+            }
+            auto pr = s.RenderFrame(t100);
+            EXPECT_TRUE(pr.success);
+            if (!pr.success) continue;
+            if (!pr.cameraPipApplied) ++pipMissing;
+            const RgbMean pv = rgbMeanRect(pr.bgraPixels, pr.width, probe);
+            const int prevCode = decodeBgraCode(pv);
+            if (prevCode != exp) {
+                ++previewMismatch;
+                std::cerr << "[v0.8] cam seek " << what << " preview frame " << n << ": code=" << prevCode
+                          << " expected=" << exp << "\n";
+            }
+            const double d = rgbDist(pv, expRgb);
+            maxParity = std::max(maxParity, d);
+            if (d > 2.0 || exp < 0) ++parityMismatch;
+        }
+        std::cout << "[v0.8] cam seek " << what << ": frames=" << nFrames << " exportMismatch=" << exportMismatch
+                  << " previewMismatch=" << previewMismatch << " parityMismatch=" << parityMismatch
+                  << " pipMissing=" << pipMissing << " maxParity=" << maxParity << "\n";
+        EXPECT_EQ(exportMismatch, 0);
+        EXPECT_EQ(previewMismatch, 0);
+        EXPECT_EQ(parityMismatch, 0);
+        EXPECT_EQ(pipMissing, 0);
+        EXPECT_TRUE(maxParity <= 2.0);
+        const TimelinePreviewStats st = s.Stats();
+        EXPECT_EQ(st.cameraFrames, static_cast<uint64_t>(nFrames));
+        EXPECT_EQ(st.renderedFrames, static_cast<uint64_t>(nFrames));
+        std::cout << "[v0.8] cam seek " << what << ": preview seeks=" << st.seeks << "\n";
+        // Playhead jumps of the interactive preview keep working after the
+        // sequential pass: back to the start, then to the end.
+        auto first = s.RenderFrame(kSec / 30);
+        EXPECT_TRUE(first.success);
+        EXPECT_EQ(decodeBgraCode(rgbMeanRect(first.bgraPixels, first.width, probe)), expectedCam(t, kSec / 30));
+        auto lastFrame = s.RenderFrame(t.Duration100ns() - 1);
+        EXPECT_TRUE(lastFrame.success);
+        EXPECT_EQ(decodeBgraCode(rgbMeanRect(lastFrame.bgraPixels, lastFrame.width, probe)),
+                  expectedCam(t, t.Duration100ns() - 1));
+        return st.seeks;
+    };
+
+    // 0. Uncut timeline (forward only): anchors the readback chain -- every
+    //    output frame n shows camera frame n of the decoded camera file. The
+    //    request is the v0.7 single-clip export (fast path), which must draw
+    //    the same PiP as the preview.
+    const uint64_t linearSeeks = runCase("linear", tl, fx.root / L"cam_seek_linear.mp4", true);
+
+    // A. Repeated clip through the edit operations: [0,1) src 0-1 s |
+    //    [1,1.5) src 1-1.5 s | [1.5,2) src 0-0.5 s (backwards) | [2,2.5) src 1.5-2 s.
+    {
+        auto split = SplitClip(tl, tl.clips[0].id, kSec);
+        EXPECT_TRUE(split.Ok());
+        auto repeat = InsertClipFromSource(split.value, srcId, 3 * kSec / 2, 0, kSec / 2, 1.0, "repeat");
+        EXPECT_TRUE(repeat.Ok());
+        if (!repeat.Ok()) return;
+        EXPECT_EQ(repeat.value.clips.size(), 4u);
+        EXPECT_EQ(repeat.value.clips[2].sourceIn100ns, 0);
+        EXPECT_EQ(repeat.value.clips[2].sourceOut100ns, kSec / 2);
+        EXPECT_EQ(repeat.value.Duration100ns(), 5 * kSec / 2);
+        // The source time jumps back by 1 s at 1.5 s: the camera must follow
+        // (camera frame at an exact multiple of the frame interval == index).
+        EXPECT_EQ(expectedCamIndex(repeat.value, 3 * kSec / 2 - 1), 45);
+        EXPECT_EQ(expectedCamIndex(repeat.value, 3 * kSec / 2), 0);
+        EXPECT_EQ(expectedCamIndex(repeat.value, 3 * kSec / 2 + 10 * (kSec / 30)), 10);
+        const uint64_t repeatSeeks = runCase("repeat", repeat.value, fx.root / L"cam_seek_repeat.mp4", false);
+        // The backward jump repositions the preview's screen reader as well.
+        EXPECT_TRUE(repeatSeeks > linearSeeks);
+    }
+
+    // B. Freeze clips: [0,1) src 0-1 s | Freeze at 1.5 s (ahead: advance once,
+    //    hold) | Freeze at 0.5 s (behind: seek back once, hold) | [2,3) src 1-2 s.
+    {
+        auto mediaClip = [](const char* id, const std::string& src, int64_t in, int64_t out, int64_t start) {
+            EditClip c;
+            c.id = id;
+            c.kind = EditClipKind::Media;
+            c.sourceId = src;
+            c.sourceIn100ns = in;
+            c.sourceOut100ns = out;
+            c.speed = 1.0;
+            c.timelineStart100ns = start;
+            c.duration100ns = out - in;
+            return c;
+        };
+        auto freezeClip = [](const char* id, const std::string& src, int64_t at, int64_t start, int64_t dur) {
+            EditClip c;
+            c.id = id;
+            c.kind = EditClipKind::Freeze;
+            c.sourceId = src;
+            c.sourceIn100ns = at;
+            c.sourceOut100ns = at;
+            c.timelineStart100ns = start;
+            c.duration100ns = dur;
+            return c;
+        };
+        EditTimeline frozen = tl;
+        frozen.clips = {
+            mediaClip("c1", srcId, 0, kSec, 0),
+            freezeClip("f1", srcId, 3 * kSec / 2, kSec, kSec / 2),
+            freezeClip("f2", srcId, kSec / 2, 3 * kSec / 2, kSec / 2),
+            mediaClip("c2", srcId, kSec, 2 * kSec, 2 * kSec),
+        };
+        EXPECT_EQ(frozen.Duration100ns(), 3 * kSec);
+        // Frozen time, not timeline time, selects the camera frame; the last
+        // media clip (src 1-2 s) continues from its own source time.
+        EXPECT_EQ(expectedCamIndex(frozen, 11 * kSec / 10), 45);
+        EXPECT_EQ(expectedCamIndex(frozen, 14 * kSec / 10 - 1), 45);
+        EXPECT_EQ(expectedCamIndex(frozen, 16 * kSec / 10), 15);
+        EXPECT_EQ(expectedCamIndex(frozen, 2 * kSec - 1), 15);
+        EXPECT_EQ(expectedCamIndex(frozen, 25 * kSec / 10), 45);
+        const uint64_t freezeSeeks = runCase("freeze", frozen, fx.root / L"cam_seek_freeze.mp4", false);
+        EXPECT_TRUE(freezeSeeks > linearSeeks);
+    }
+}
+
 // Media bin -> timeline: insert an existing source (no duplicate source rows).
 void TestV08InsertClipFromSource() {
     Fixture fx(L"mortalsc_v08_insert_src");
@@ -14239,6 +14550,7 @@ const V08TestEntry kV08Tests[] = {
     {"chroma", TestV08ChromaLayoutRegression},
     {"pip_chroma", TestV08PipChromaSampling},
     {"preview", TestV08TimelinePreviewSession},
+    {"cam_seek", TestV08CameraPipSeekParity},
     {"insert_source", TestV08InsertClipFromSource},
     {"editor_layout", TestV08EditorLayoutConfig},
 };

@@ -555,6 +555,7 @@ bool CameraFrameReader::Open(const std::filesystem::path& p, std::string& error)
         return false;
     }
     if (nominalFrameDur <= 0) nominalFrameDur = kHnsPerSecond / 30;
+    lastTargetTs = -1;
     return true;
 }
 
@@ -626,6 +627,18 @@ bool CameraFrameReader::AdvanceTo(LONGLONG targetTs) {
     return updated;
 }
 
+bool CameraFrameReader::AdvanceCameraTo(LONGLONG targetTs) {
+    const LONGLONG tolerance = nominalFrameDur > 0 ? nominalFrameDur : kHnsPerSecond / 30;
+    // Backward target: reposition one frame ahead of the wanted one, so the
+    // following forward pass lands on the newest frame <= target + tolerance
+    // exactly like a stream that never moved past it.
+    if (lastTargetTs >= 0 && targetTs < lastTargetTs - tolerance) {
+        SeekTo(std::max<LONGLONG>(0, targetTs - tolerance));
+    }
+    lastTargetTs = targetTs;
+    return AdvanceTo(targetTs);
+}
+
 void CameraFrameReader::SeekTo(LONGLONG targetTs) {
     if (!reader) return;
     PROPVARIANT pos;
@@ -636,6 +649,7 @@ void CameraFrameReader::SeekTo(LONGLONG targetTs) {
     PropVariantClear(&pos);
     pending.Reset();
     eos = false;
+    lastTargetTs = -1;
 }
 
 bool HasCameraFrame(const CameraFrameReader& cam) { return cam.latest.valid; }

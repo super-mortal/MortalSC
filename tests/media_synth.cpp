@@ -1,6 +1,7 @@
 #include "media_synth.h"
 
 #include "mortalsc/clip_exporter.h"
+#include "mortalsc/frame_compositor.h"
 #include "mortalsc/wav_writer.h"
 
 #ifndef NOMINMAX
@@ -224,14 +225,16 @@ bool WriteMp4WithTone(const std::filesystem::path& outPath, const SynthMp4Spec& 
     std::vector<uint8_t> nv12(totalBytes);
     for (uint32_t f = 0; f < spec.frameCount; ++f) {
         const int code = static_cast<int>(f + spec.codeOffset);
-        const uint8_t y = spec.lumaCoded ? static_cast<uint8_t>(LumaCodeY(code)) : spec.flatLuma;
+        const uint8_t y = spec.greyCoded ? static_cast<uint8_t>(GreyCodeY(code))
+            : (spec.lumaCoded ? static_cast<uint8_t>(LumaCodeY(code)) : spec.flatLuma);
         std::memset(nv12.data(), y, yBytes);
         const int splitUvRow = spec.chromaSplitRow >= 0 ? spec.chromaSplitRow / 2 : -1;
         const int uvRows = static_cast<int>(spec.height) / 2;
         for (int uvRow = 0; uvRow < uvRows; ++uvRow) {
             uint8_t* row = nv12.data() + yBytes + static_cast<size_t>(uvRow) * spec.width;
             const uint8_t cb = static_cast<uint8_t>(splitUvRow >= 0 && uvRow >= splitUvRow ? spec.chromaBottomCb
-                : (splitUvRow >= 0 ? spec.chromaTopCb : (spec.lumaCoded ? static_cast<uint8_t>(LumaCodeCb(code)) : 128)));
+                : (splitUvRow >= 0 ? spec.chromaTopCb
+                    : ((spec.lumaCoded && !spec.greyCoded) ? static_cast<uint8_t>(LumaCodeCb(code)) : 128)));
             for (uint32_t x = 0; x < spec.width; x += 2) {
                 row[x] = cb;
                 row[x + 1] = 128;
@@ -286,7 +289,7 @@ const BYTE* Nv12Row(const BYTE* data, const Nv12Layout& l, bool uvPlane, int64_t
 }
 
 void MeasureNv12Frame(
-    const BYTE* data, size_t len, const Nv12Layout& l, DecodedFrame& out)
+    const BYTE* data, size_t len, const Nv12Layout& l, DecodedFrame& out, const LumaProbeRect* probe)
 {
     const int64_t w = l.width;
     const int64_t h = l.height;
@@ -353,6 +356,47 @@ void MeasureNv12Frame(
     const double left = meanY(0, 0, bandW, h);
     const double right = meanY(w - bandW, 0, w, h);
     out.edgeMeanY = (left + right) / 2.0;
+    if (probe) {
+        const int64_t px0 = std::clamp<int64_t>(probe->x0, 0, w);
+        const int64_t py0 = std::clamp<int64_t>(probe->y0, 0, h);
+        const int64_t px1 = std::clamp<int64_t>(probe->x1, px0, w);
+        const int64_t py1 = std::clamp<int64_t>(probe->y1, py0, h);
+        out.probeMeanY = meanY(px0, py0, px1, py1);
+        out.probeMeanCb = meanCb(px0, py0, px1, py1);
+        // Mean BGRA colour through the timeline preview's converter: repack
+        // the visible picture (stride / aperture) into a packed NV12 frame.
+        if ((w & 1) == 0 && (h & 1) == 0) {
+            std::vector<uint8_t> packed(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u / 2u);
+            for (int64_t y = 0; y < h; ++y) {
+                std::memcpy(packed.data() + static_cast<size_t>(y) * static_cast<size_t>(w),
+                            Nv12Row(data, layout, false, y), static_cast<size_t>(w));
+            }
+            for (int64_t cy = 0; cy < h / 2; ++cy) {
+                std::memcpy(packed.data() + static_cast<size_t>(w * h + cy * w),
+                            Nv12Row(data, layout, true, cy), static_cast<size_t>(w));
+            }
+            std::vector<uint8_t> bgra;
+            mortalsc::ConvertNv12FrameToBgra(packed.data(), static_cast<uint32_t>(w), static_cast<uint32_t>(h), bgra);
+            if (bgra.size() == static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
+                double sr = 0.0, sg = 0.0, sb = 0.0;
+                int64_t count = 0;
+                for (int64_t y = py0; y < py1; ++y) {
+                    const uint8_t* px = bgra.data() + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(px0)) * 4u;
+                    for (int64_t x = px0; x < px1; ++x, px += 4) {
+                        sb += px[0];
+                        sg += px[1];
+                        sr += px[2];
+                        ++count;
+                    }
+                }
+                if (count > 0) {
+                    out.probeMeanR = sr / static_cast<double>(count);
+                    out.probeMeanG = sg / static_cast<double>(count);
+                    out.probeMeanB = sb / static_cast<double>(count);
+                }
+            }
+        }
+    }
 }
 
 } // namespace
@@ -370,6 +414,13 @@ int LumaDecodeFrameIndex(double meanY, double meanCb, double tolerance) {
         if (c == 3) return -1;
     }
     return cbCode * 40 + yCode;
+}
+
+int GreyDecodeFrameIndex(double meanY, double tolerance) {
+    const int code = static_cast<int>(std::lround((meanY - 24.0) / 3.0));
+    if (code < 0 || code > 59) return -1;
+    if (std::abs(meanY - GreyCodeY(code)) > tolerance) return -1;
+    return code;
 }
 
 bool CreateSynthMp4(const std::filesystem::path& outPath, const SynthMp4Spec& spec, std::string* error) {
@@ -391,7 +442,8 @@ bool CreateSynthMp4(const std::filesystem::path& outPath, const SynthMp4Spec& sp
     return ok;
 }
 
-bool DecodeMp4Frames(const std::filesystem::path& mp4Path, DecodedVideo& out, uint32_t maxFrames) {
+bool DecodeMp4Frames(
+    const std::filesystem::path& mp4Path, DecodedVideo& out, uint32_t maxFrames, const LumaProbeRect* probe) {
     out = DecodedVideo{};
     std::error_code ec;
     if (!std::filesystem::is_regular_file(mp4Path, ec)) {
@@ -487,7 +539,7 @@ bool DecodeMp4Frames(const std::filesystem::path& mp4Path, DecodedVideo& out, ui
                 BYTE* data = nullptr;
                 DWORD len = 0;
                 if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data) {
-                    MeasureNv12Frame(data, len, layout, df);
+                    MeasureNv12Frame(data, len, layout, df, probe);
                     buf->Unlock();
                 }
             }

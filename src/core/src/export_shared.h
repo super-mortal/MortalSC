@@ -146,17 +146,29 @@ struct CameraFrameReader {
     CameraFrameStore latest;
     // Manifest TrackClockModel for the camera track (track time -> reference).
     TrackClockModel clock{};
+    // Previous AdvanceCameraTo() target (track time, 100 ns); -1 = none yet.
+    LONGLONG lastTargetTs = -1;
 
     bool Open(const std::filesystem::path& p, std::string& error);
     bool ReadNext();
     bool StoreSample(IMFSample* sample);
-    // Advances the camera stream so the latest stored frame is the newest one
-    // with timestamp <= targetTs + tolerance.
+    // Advances the camera stream forward so the latest stored frame is the
+    // newest one with timestamp <= targetTs + tolerance. Forward only: once
+    // the stream moved past a frame it is never shown again (use
+    // AdvanceCameraTo for random access).
     bool AdvanceTo(LONGLONG targetTs);
-    // Random access for the interactive timeline preview: repositions the
-    // stream and drops the pending frame so a following AdvanceTo(target)
-    // also serves backward jumps (the export never needs this: it only
-    // advances forward).
+    // Positions the stream for `targetTs` (track time, 100 ns) with the same
+    // rules for the export and the interactive preview, so both draw the same
+    // camera picture-in-picture for a given mapped source time: when the
+    // stream already moved past the target (repeated clip, slower speed after
+    // a faster one, playhead moved back) it is seeked back first, then
+    // advanced forward. Calling it again with an unchanged target (every
+    // frame of a Freeze clip) is a no-op, so the picture holds. Returns true
+    // when a new frame was stored; `lastTargetTs` tracks the target.
+    bool AdvanceCameraTo(LONGLONG targetTs);
+    // Repositions the stream to targetTs and drops the pending frame so a
+    // following AdvanceTo(target) also serves targets behind the current
+    // position. Used by AdvanceCameraTo().
     void SeekTo(LONGLONG targetTs);
 };
 
