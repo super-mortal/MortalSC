@@ -8954,6 +8954,10 @@ namespace winrt::MortalSC::implementation
             bool wholeOk = false, rangeOk = false, importOk = false, relinkOk = false, cancelOk = false, layoutOk = false;
             bool refreshOk = false, closeOk = false;
             bool shortcutSheetOk = false;
+            // Step 0 records across timer ticks: the live recorder and the
+            // start of its ~1.2 s recording window.
+            std::shared_ptr<mortalsc::ScreenRecorder> recorder;
+            std::chrono::steady_clock::time_point recStart{};
         };
 
         std::string SmokeV08ReadFileBytes(const std::filesystem::path& path)
@@ -9048,34 +9052,58 @@ namespace winrt::MortalSC::implementation
             {
             case 0:
             {
-                // Synthetic project: short region recording with deterministic mouse
-                // events (same recipe as the v0.7 smoke) so the editor has composited
-                // frames to preview.
-                std::filesystem::remove_all(st->workDir, ec);
-                std::filesystem::create_directories(st->workDir, ec);
-                std::filesystem::create_directories(mortalsc::PathFromUtf8(st->exportDirUtf8), ec);
-                st->projPath = mortalsc::PathToUtf8(st->workDir / L"demo_v08.mortalsc");
+                if (!st->recorder)
+                {
+                    // Synthetic project: short region recording with deterministic mouse
+                    // events (same recipe as the v0.7 smoke) so the editor has composited
+                    // frames to preview. The recording spans timer ticks: this tick
+                    // starts the recorder, the first tick after the ~1.2 s window stops
+                    // it, so the UI thread keeps pumping instead of blocking in Sleep.
+                    std::filesystem::remove_all(st->workDir, ec);
+                    std::filesystem::create_directories(st->workDir, ec);
+                    std::filesystem::create_directories(mortalsc::PathFromUtf8(st->exportDirUtf8), ec);
+                    st->projPath = mortalsc::PathToUtf8(st->workDir / L"demo_v08.mortalsc");
 
-                mortalsc::RecordingConfig recCfg{};
-                recCfg.mode = mortalsc::CaptureMode::Region;
-                recCfg.region = mortalsc::RegionRect{ 100, 100, 640, 360 };
-                recCfg.fps = 30;
-                recCfg.resolutionPreset = mortalsc::ResolutionPreset::Original;
-                recCfg.codec = mortalsc::VideoCodec::H264;
-                recCfg.quality = mortalsc::QualityPreset::Medium;
-                recCfg.enableSystemAudio = false;
-                recCfg.enableMicrophone = false;
-                recCfg.projectMode = true;
-                recCfg.minimalMode = false;
-                recCfg.recordMouseEvents = true;
-                recCfg.recordKeysAndHints = false;
-                recCfg.outputPath = st->projPath;
+                    mortalsc::RecordingConfig recCfg{};
+                    recCfg.mode = mortalsc::CaptureMode::Region;
+                    recCfg.region = mortalsc::RegionRect{ 100, 100, 640, 360 };
+                    recCfg.fps = 30;
+                    recCfg.resolutionPreset = mortalsc::ResolutionPreset::Original;
+                    recCfg.codec = mortalsc::VideoCodec::H264;
+                    recCfg.quality = mortalsc::QualityPreset::Medium;
+                    recCfg.enableSystemAudio = false;
+                    recCfg.enableMicrophone = false;
+                    recCfg.projectMode = true;
+                    recCfg.minimalMode = false;
+                    recCfg.recordMouseEvents = true;
+                    recCfg.recordKeysAndHints = false;
+                    recCfg.outputPath = st->projPath;
 
-                mortalsc::ScreenRecorder rec;
-                auto startErr = rec.Start(recCfg);
-                if (!startErr.Ok()) { failNow("recorder_start_failed:" + startErr.message); return; }
-                Sleep(1200);
-                auto recRes = rec.Stop();
+                    st->recorder = std::make_shared<mortalsc::ScreenRecorder>();
+                    auto startErr = st->recorder->Start(recCfg);
+                    if (!startErr.Ok())
+                    {
+                        st->recorder.reset();
+                        failNow("recorder_start_failed:" + startErr.message);
+                        return;
+                    }
+                    st->recStart = std::chrono::steady_clock::now();
+                    st->wait = 0;
+                    return;
+                }
+                if (std::chrono::steady_clock::now() - st->recStart < std::chrono::milliseconds(1200))
+                {
+                    if (++st->wait > 48)
+                    {
+                        (void)st->recorder->Stop();
+                        st->recorder.reset();
+                        failNow("recorder_wait_timeout");
+                        return;
+                    }
+                    return;
+                }
+                auto recRes = st->recorder->Stop();
+                st->recorder.reset();
                 if (!recRes.success) { failNow("recorder_stop_failed:" + recRes.error.message); return; }
 
                 const std::filesystem::path pkg = mortalsc::PathFromUtf8(st->projPath);
