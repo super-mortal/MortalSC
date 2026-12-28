@@ -92,6 +92,11 @@ std::string GetLogsDirUtf8() {
     return PathToUtf8(p);
 }
 
+std::string GetMediaCacheDirUtf8() {
+    std::filesystem::path p = PathFromUtf8(GetConfigDirUtf8()) / L"cache";
+    return PathToUtf8(p);
+}
+
 std::string GetMemoFilePathUtf8() {
     std::filesystem::path p = PathFromUtf8(GetConfigDirUtf8()) / L"memo.txt";
     return PathToUtf8(p);

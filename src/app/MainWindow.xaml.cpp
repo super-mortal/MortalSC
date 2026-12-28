@@ -19,6 +19,13 @@
 #include "mortalsc/space_estimate.h"
 #include "mortalsc/wav_writer.h"
 
+// v0.8 timeline editor (header-only; compiled here because the project file
+// lists its translation units explicitly). Included before the `using namespace`
+// directives below: the headers use fully qualified names only.
+#include "TimelineEditorCommon.h"
+#include "TimelineEditorTimeline.h"
+#include "TimelineEditorWindow.h"
+
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -332,11 +339,12 @@ namespace winrt::MortalSC::implementation
         m_smokeOverlayMode = (cmdLine.find(L"--smoke-overlay") != std::wstring::npos);
         m_smokeV06Mode = (cmdLine.find(L"--smoke-v06") != std::wstring::npos);
         m_smokeV07Mode = (cmdLine.find(L"--smoke-v07") != std::wstring::npos);
+        m_smokeV08Mode = (cmdLine.find(L"--smoke-v08") != std::wstring::npos);
 
         // Load persistent config & ensure default folders exist (avoid mutating user files during smoke runs)
         auto cfgRes = mortalsc::LoadAppConfig();
         m_config = cfgRes.value;
-        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode)
+        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode)
         {
             mortalsc::EnsureDirectoryExists(mortalsc::GetConfigDirUtf8());
             mortalsc::EnsureDirectoryExists(mortalsc::GetLogsDirUtf8());
@@ -349,7 +357,7 @@ namespace winrt::MortalSC::implementation
         }
 
         // Crash recovery for the anti-distraction desktop guard (skipped in automated smoke runs).
-        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode)
+        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode && !m_smokeV08Mode)
         {
             if (m_desktopGuard.RecoverIfNeeded())
             {
@@ -586,6 +594,15 @@ namespace winrt::MortalSC::implementation
                 StopPreviewWorker();
                 CancelAndJoinClipExport();
                 CancelAndJoinProjectExport();
+                if (m_editorLayoutTimer) m_editorLayoutTimer.Stop();
+                if (m_timelineEditor)
+                {
+                    // v0.8 editor: cancel its export with a bounded wait, flush the
+                    // timeline, then release the window before the XAML core winds down.
+                    m_timelineEditor->Close(true);
+                    m_timelineEditor.reset();
+                }
+                FlushPendingEditorLayoutPersist();
                 ReleasePreviewMedia();
                 m_countdownOverlay.Cancel();
                 m_regionOverlay.Cancel();
@@ -632,6 +649,10 @@ namespace winrt::MortalSC::implementation
         {
             StartSmokeV07Mode(cmdLine);
         }
+        else if (m_smokeV08Mode)
+        {
+            StartSmokeV08Mode(cmdLine);
+        }
         else
         {
             // Bring up the live camera preview float window when enabled in persisted config.
@@ -669,6 +690,12 @@ namespace winrt::MortalSC::implementation
         StopPreviewWorker();
         CancelAndJoinClipExport();
         CancelAndJoinProjectExport();
+        if (m_timelineEditor)
+        {
+            m_timelineEditor->Close(true);
+            m_timelineEditor.reset();
+        }
+        if (m_editorLayoutTimer) m_editorLayoutTimer.Stop();
         if (m_stopRecordThread.joinable())
         {
             m_stopRecordThread.join();
@@ -5123,6 +5150,86 @@ namespace winrt::MortalSC::implementation
         }
     }
 
+    void MainWindow::OpenTimelineEditorButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (!m_completeIsProject || m_lastCompletedProjectPath.empty())
+        {
+            ShowMessageDialogAsync(L"剪辑台仅适用于 .mortalsc 工程", L"请先在媒体库中选择一个工程并打开，再进入剪辑台。");
+            return;
+        }
+        OpenTimelineEditorForProject(m_lastCompletedProjectPath);
+    }
+
+    void MainWindow::OpenTimelineEditorForProject(const std::string& packageDirUtf8)
+    {
+        if (packageDirUtf8.empty() || m_windowClosing.load()) return;
+        if (!std::filesystem::exists(mortalsc::PathFromUtf8(packageDirUtf8)))
+        {
+            ShowMessageDialogAsync(L"工程不存在", L"找不到工程目录，可能已被移动或删除。");
+            return;
+        }
+        if (m_timelineEditor && !m_timelineEditor->IsClosed())
+        {
+            // One editor window: switching the project re-targets the existing window.
+            m_timelineEditor->OpenProject(packageDirUtf8);
+            m_timelineEditor->Activate();
+            return;
+        }
+        m_timelineEditor.reset();
+
+        mortalsc::ui::TimelineEditorHost host{};
+        host.darkTheme = (RootGrid().ActualTheme() == ElementTheme::Dark);
+        host.automation = IsAutomationSmokeMode();
+        host.exportDirUtf8 = !m_editorExportDirOverrideUtf8.empty()
+            ? m_editorExportDirOverrideUtf8
+            : m_config.exportDir;
+        host.onLayoutChanged = [this](const mortalsc::EditorLayoutConfig& layout)
+        {
+            OnEditorLayoutChanged(layout);
+        };
+        host.onClosed = [this]()
+        {
+            // Fired from a dispatcher callback after the editor window has closed.
+            m_libraryDirty = true;
+            m_timelineEditor.reset();
+        };
+        host.onTimelineSaved = [this]() { m_libraryDirty = true; };
+        host.onExportFinished = [this]() { m_libraryDirty = true; };
+
+        auto editor = mortalsc::ui::TimelineEditorWindow::Create(packageDirUtf8, std::move(host), m_config.editor);
+        if (!editor)
+        {
+            ShowMessageDialogAsync(L"无法打开剪辑台", L"创建剪辑台窗口失败，请查看日志获取详细信息。");
+            return;
+        }
+        m_timelineEditor = editor;
+        m_libraryDirty = true;
+    }
+
+    void MainWindow::OnEditorLayoutChanged(const mortalsc::EditorLayoutConfig& layout)
+    {
+        m_config.editor = layout;
+        if (IsAutomationSmokeMode()) return;   // smoke drives persistence explicitly
+        m_editorLayoutDirty = true;
+        if (!m_editorLayoutTimer)
+        {
+            m_editorLayoutTimer = DispatcherQueue().CreateTimer();
+            m_editorLayoutTimer.Interval(std::chrono::milliseconds(400));
+            m_editorLayoutTimer.IsRepeating(false);
+            m_editorLayoutTimer.Tick([this](auto&&, auto&&) { FlushPendingEditorLayoutPersist(); });
+        }
+        m_editorLayoutTimer.Stop();
+        m_editorLayoutTimer.Start();
+    }
+
+    void MainWindow::FlushPendingEditorLayoutPersist()
+    {
+        if (m_editorLayoutTimer) m_editorLayoutTimer.Stop();
+        if (!m_editorLayoutDirty) return;
+        m_editorLayoutDirty = false;
+        PersistConfig();
+    }
+
     void MainWindow::ExportCompletedVideoButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
         if (m_completeIsProject)
@@ -6085,6 +6192,19 @@ namespace winrt::MortalSC::implementation
             actions.Spacing(6);
             actions.VerticalAlignment(VerticalAlignment::Center);
 
+            // v0.8: open the project in the timeline editor (projects only).
+            Button editorBtn;
+            if (secondaryBtnStyle) editorBtn.Style(secondaryBtnStyle);
+            editorBtn.Padding(Thickness{ 10, 6, 10, 6 });
+            editorBtn.FontSize(12);
+            editorBtn.Content(box_value(L"剪辑台"));
+            editorBtn.IsEnabled(entry.isProject && !entry.newerSchema && entry.mediaInfoValid);
+            ToolTipService::SetToolTip(editorBtn, box_value(L"在剪辑台中打开：时间线剪辑、变速、标记与导出"));
+            editorBtn.Click([this, filePath = entry.filePath](IInspectable const&, RoutedEventArgs const&)
+            {
+                OpenTimelineEditorForProject(filePath);
+            });
+
             Button openBtn;
             if (primaryBtnStyle) openBtn.Style(primaryBtnStyle);
             openBtn.Padding(Thickness{ 12, 6, 12, 6 });
@@ -6135,6 +6255,7 @@ namespace winrt::MortalSC::implementation
                 ConfirmDeleteLibraryEntry(filePath, fileName);
             });
 
+            actions.Children().Append(editorBtn);
             actions.Children().Append(openBtn);
             actions.Children().Append(renameBtn);
             actions.Children().Append(revealBtn);
@@ -8794,6 +8915,722 @@ namespace winrt::MortalSC::implementation
             StopPreviewWorker();
             std::filesystem::remove_all(workDir, ec);
             finish(allOk, allOk ? "" : "v07_smoke_check_failed");
+        });
+        m_smokeTimer.Start();
+    }
+
+    // =======================================================================
+    // v0.8 timeline editor automation smoke (--smoke-v08)
+    // Opens a synthetic project in the editor and drives edits, playback, media
+    // cache, save, export (whole / range / cancel), import + relink, layout memory
+    // and close through the public automation surface. Every stage is bounded by a
+    // wait budget; results are written as SMOKE_V08_* lines to mortalsc_smoke_v08.log.
+    // =======================================================================
+    namespace
+    {
+        struct SmokeV08State
+        {
+            int step = 0;
+            int wait = 0;
+            std::filesystem::path workDir;
+            std::string projPath;
+            std::string exportDirUtf8;
+            std::string manifestBefore;
+            std::string wholeExportPath;
+            std::string rangeExportPath;
+            std::string importSourceId;
+            std::string visualStates;
+            int64_t duration100 = 0;
+            int64_t playheadBefore = 0;
+            uint64_t framesBefore = 0;
+            int filesBeforeCancel = 0;
+            int wholePercent = 0;
+            int rangePercent = 0;
+            int cancelPercent = 0;
+            uint64_t wholeSize = 0;
+            uint64_t rangeSize = 0;
+            bool openOk = false, previewOk = false, splitOk = false, speedOk = false, undoRedoOk = false, mergeOk = false;
+            bool deleteOk = false, markerOk = false, playOk = false, visualsOk = false, saveOk = false, manifestUntouched = false;
+            bool wholeOk = false, rangeOk = false, importOk = false, relinkOk = false, cancelOk = false, layoutOk = false;
+            bool refreshOk = false, closeOk = false;
+            bool shortcutSheetOk = false;
+            // Step 0 records across timer ticks: the live recorder and the
+            // start of its ~1.2 s recording window.
+            std::shared_ptr<mortalsc::ScreenRecorder> recorder;
+            std::chrono::steady_clock::time_point recStart{};
+        };
+
+        std::string SmokeV08ReadFileBytes(const std::filesystem::path& path)
+        {
+            std::ifstream f(path, std::ios::binary);
+            if (!f) return {};
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            return ss.str();
+        }
+
+        int SmokeV08CountMp4(const std::string& dirUtf8, bool partialOnly)
+        {
+            int count = 0;
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(mortalsc::PathFromUtf8(dirUtf8), ec), end; !ec && it != end; it.increment(ec))
+            {
+                const std::wstring name = it->path().filename().wstring();
+                const bool partial = name.find(L".partial.mp4") != std::wstring::npos;
+                if (partialOnly ? partial : (name.size() > 4 && name.compare(name.size() - 4, 4, L".mp4") == 0 && !partial))
+                {
+                    ++count;
+                }
+            }
+            return count;
+        }
+    }
+
+    void MainWindow::StartSmokeV08Mode(const std::wstring&)
+    {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        const auto logPath = std::filesystem::path(exePath).parent_path() / L"mortalsc_smoke_v08.log";
+        {
+            std::ofstream log(logPath, std::ios::trunc);
+            log << "SMOKE_V08_START\n";
+        }
+        auto logLine = [logPath](const std::string& line)
+        {
+            std::ofstream log(logPath, std::ios::app);
+            log << line << "\n";
+            log.flush();
+        };
+        const auto tf = [](bool v) { return v ? "true" : "false"; };
+
+        auto st = std::make_shared<SmokeV08State>();
+        st->workDir = mortalsc::PathFromUtf8(mortalsc::GetConfigDirUtf8()) / L"smoke_v08_work";
+        st->exportDirUtf8 = mortalsc::PathToUtf8(st->workDir / L"export");
+        // Keep every smoke output inside the work directory (removed on finish).
+        m_editorExportDirOverrideUtf8 = st->exportDirUtf8;
+
+        auto finish = [this, logLine, st](bool ok, const std::string& reason)
+        {
+            if (m_smokeTimer) m_smokeTimer.Stop();
+            if (m_timelineEditor)
+            {
+                m_timelineEditor->Close(true);
+                m_timelineEditor.reset();
+            }
+            if (!ok)
+            {
+                logLine("SMOKE_V08_FAILED reason=" + reason);
+                App::SetExitCode(1);
+            }
+            else
+            {
+                logLine("SMOKE_V08_DONE");
+                App::SetExitCode(0);
+            }
+            std::error_code ec;
+            std::filesystem::remove_all(st->workDir, ec);
+            m_editorExportDirOverrideUtf8.clear();
+            m_allowTrueClose = true;
+            Close();
+        };
+
+        m_smokeTimer = DispatcherQueue().CreateTimer();
+        m_smokeTimer.Interval(std::chrono::milliseconds(250));
+        m_smokeTimer.IsRepeating(true);
+        m_smokeTimer.Tick([this, logLine, st, finish, tf](auto&&, auto&&)
+        {
+            using Editor = mortalsc::ui::TimelineEditorWindow;
+            const std::shared_ptr<Editor> ed = m_timelineEditor;
+            const bool alive = ed && !ed->IsClosed();
+            auto failNow = [&](const std::string& reason)
+            {
+                finish(false, reason + " step=" + std::to_string(st->step) +
+                    " status=" + (ed ? ed->StatusUtf8() : std::string("no_editor")));
+            };
+            std::error_code ec;
+            switch (st->step)
+            {
+            case 0:
+            {
+                if (!st->recorder)
+                {
+                    // Synthetic project: short region recording with deterministic mouse
+                    // events (same recipe as the v0.7 smoke) so the editor has composited
+                    // frames to preview. The recording spans timer ticks: this tick
+                    // starts the recorder, the first tick after the ~1.2 s window stops
+                    // it, so the UI thread keeps pumping instead of blocking in Sleep.
+                    std::filesystem::remove_all(st->workDir, ec);
+                    std::filesystem::create_directories(st->workDir, ec);
+                    std::filesystem::create_directories(mortalsc::PathFromUtf8(st->exportDirUtf8), ec);
+                    st->projPath = mortalsc::PathToUtf8(st->workDir / L"demo_v08.mortalsc");
+
+                    mortalsc::RecordingConfig recCfg{};
+                    recCfg.mode = mortalsc::CaptureMode::Region;
+                    recCfg.region = mortalsc::RegionRect{ 100, 100, 640, 360 };
+                    recCfg.fps = 30;
+                    recCfg.resolutionPreset = mortalsc::ResolutionPreset::Original;
+                    recCfg.codec = mortalsc::VideoCodec::H264;
+                    recCfg.quality = mortalsc::QualityPreset::Medium;
+                    recCfg.enableSystemAudio = false;
+                    recCfg.enableMicrophone = false;
+                    recCfg.projectMode = true;
+                    recCfg.minimalMode = false;
+                    recCfg.recordMouseEvents = true;
+                    recCfg.recordKeysAndHints = false;
+                    recCfg.outputPath = st->projPath;
+
+                    st->recorder = std::make_shared<mortalsc::ScreenRecorder>();
+                    auto startErr = st->recorder->Start(recCfg);
+                    if (!startErr.Ok())
+                    {
+                        st->recorder.reset();
+                        failNow("recorder_start_failed:" + startErr.message);
+                        return;
+                    }
+                    st->recStart = std::chrono::steady_clock::now();
+                    st->wait = 0;
+                    return;
+                }
+                if (std::chrono::steady_clock::now() - st->recStart < std::chrono::milliseconds(1200))
+                {
+                    if (++st->wait > 48)
+                    {
+                        (void)st->recorder->Stop();
+                        st->recorder.reset();
+                        failNow("recorder_wait_timeout");
+                        return;
+                    }
+                    return;
+                }
+                auto recRes = st->recorder->Stop();
+                st->recorder.reset();
+                if (!recRes.success) { failNow("recorder_stop_failed:" + recRes.error.message); return; }
+
+                const std::filesystem::path pkg = mortalsc::PathFromUtf8(st->projPath);
+                {
+                    std::ofstream mf(pkg / L"events" / L"mouse.jsonl", std::ios::binary | std::ios::trunc);
+                    mf << "{\"t\":0,\"type\":\"move\",\"x\":200,\"y\":200,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+                    mf << "{\"t\":300,\"type\":\"move\",\"x\":420,\"y\":280,\"button\":\"\",\"mods\":\"\",\"cursor\":12,\"visible\":true}\n";
+                    mf << "{\"t\":400,\"type\":\"down\",\"x\":420,\"y\":280,\"button\":\"left\",\"mods\":\"\",\"cursor\":12,\"visible\":true}\n";
+                    mf << "{\"t\":480,\"type\":\"up\",\"x\":420,\"y\":280,\"button\":\"left\",\"mods\":\"\",\"cursor\":12,\"visible\":true}\n";
+                    mf << "{\"t\":900,\"type\":\"move\",\"x\":500,\"y\":310,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+                }
+                st->manifestBefore = SmokeV08ReadFileBytes(pkg / L"project.json");
+
+                OpenTimelineEditorForProject(st->projPath);
+                if (!m_timelineEditor) { failNow("editor_create_failed"); return; }
+                const std::shared_ptr<Editor> ed0 = m_timelineEditor;
+                st->duration100 = ed0->Duration100ns();
+                const size_t clips = ed0->ClipCount();
+                const size_t sources = ed0->Timeline() ? ed0->Timeline()->sources.size() : 0;
+                st->openOk = clips == 1 && sources == 1 && st->duration100 > 0 && !ed0->TimelineFileExists();
+                logLine(std::string("SMOKE_V08_OPEN ok=") + tf(st->openOk) + " clips=" + std::to_string(clips) +
+                    " sources=" + std::to_string(sources) + " duration100ns=" + std::to_string(st->duration100) +
+                    " legacy_single_clip=" + tf(clips == 1) + " timeline_file_before=" + tf(ed0->TimelineFileExists()) +
+                    " automation=" + tf(IsAutomationSmokeMode()));
+                if (!st->openOk) { failNow("legacy_project_open_failed"); return; }
+                st->step = 1;
+                return;
+            }
+            case 1:
+            {
+                // First composited monitor frame (preview worker + session open).
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() == 0)
+                {
+                    if (++st->wait > 48) { failNow("preview_frame_timeout"); }
+                    return;
+                }
+                st->previewOk = ed->MonitorWidth() > 0 && ed->MonitorHeight() > 0;
+                logLine(std::string("SMOKE_V08_PREVIEW ok=") + tf(st->previewOk) +
+                    " w=" + std::to_string(ed->MonitorWidth()) + " h=" + std::to_string(ed->MonitorHeight()) +
+                    " gpu=" + tf(ed->LastFrameUsedGpu()) + " composited=" + tf(ed->LastFrameComposited()) +
+                    " pip=" + tf(ed->LastFrameHasPip()) + " frames=" + std::to_string(ed->FramesRendered()) +
+                    " low_res=" + tf(ed->LowResPreview()));
+                if (!st->previewOk) { failNow("preview_failed"); return; }
+
+                // Edit sequence through EditHistory: split -> speed -> undo/redo ->
+                // merge boundary -> ripple delete -> marker toggle.
+                ed->SetPlayhead100ns(st->duration100 / 3);
+                st->splitOk = ed->SplitAtPlayhead() && ed->ClipCount() == 2;
+                std::string secondId;
+                if (auto tl = ed->Timeline(); tl && tl->clips.size() == 2) secondId = tl->clips[1].id;
+                if (!secondId.empty())
+                {
+                    ed->SelectClipIds({ secondId });
+                    const bool set = ed->SetSpeedSelected(2.0);
+                    auto tl = ed->Timeline();
+                    st->speedOk = set && tl && tl->clips.size() == 2 && std::abs(tl->clips[1].speed - 2.0) < 1e-9;
+                }
+                ed->Undo();
+                {
+                    auto tl = ed->Timeline();
+                    st->undoRedoOk = ed->CanRedo() && tl && tl->clips.size() == 2 && std::abs(tl->clips[1].speed - 1.0) < 1e-9;
+                }
+                ed->Redo();
+                {
+                    auto tl = ed->Timeline();
+                    st->undoRedoOk = st->undoRedoOk && tl && tl->clips.size() == 2 && std::abs(tl->clips[1].speed - 2.0) < 1e-9;
+                }
+                ed->Undo();   // two adjacent 1x clips again
+                const int boundaries = ed->MergeBoundaryCount();
+                st->mergeOk = boundaries > 0 && ed->MergeBoundary(0) && ed->ClipCount() == 1;
+                ed->Undo();
+                if (auto tl = ed->Timeline(); tl && tl->clips.size() == 2) ed->SelectClipIds({ tl->clips[1].id });
+                st->deleteOk = ed->DeleteSelected() && ed->ClipCount() == 1;
+                ed->Undo();
+                ed->SetPlayhead100ns(st->duration100 / 2);
+                st->markerOk = ed->ToggleMarkerAtPlayhead() && ed->MarkerCount() == 1 &&
+                    ed->ToggleMarkerAtPlayhead() && ed->MarkerCount() == 0;
+                logLine(std::string("SMOKE_V08_EDITS split=") + tf(st->splitOk) + " speed=" + tf(st->speedOk) +
+                    " undo_redo=" + tf(st->undoRedoOk) + " merge=" + tf(st->mergeOk) +
+                    " ripple_delete=" + tf(st->deleteOk) + " marker=" + tf(st->markerOk) +
+                    " clips=" + std::to_string(ed->ClipCount()) + " markers=" + std::to_string(ed->MarkerCount()) +
+                    " can_undo=" + tf(ed->CanUndo()) + " can_redo=" + tf(ed->CanRedo()) + " dirty=" + tf(ed->IsDirty()));
+                if (!(st->splitOk && st->speedOk && st->undoRedoOk && st->mergeOk && st->deleteOk && st->markerOk))
+                {
+                    failNow("edit_sequence_failed");
+                    return;
+                }
+                st->step = 2;
+                return;
+            }
+            case 2:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                ed->SetPlayhead100ns(0);
+                st->playheadBefore = ed->Playhead100ns();
+                ed->SetPlaying(true);
+                st->step = 3;
+                st->wait = 0;
+                return;
+            }
+            case 3:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (++st->wait < 3) return;   // ~750 ms of playback
+                ed->SetPlaying(false);
+                const int64_t after = ed->Playhead100ns();
+                const bool moved = after > st->playheadBefore;
+                ed->StepPlayhead(10000000 / 30);   // one 30 fps frame
+                const bool stepped = ed->Playhead100ns() != after;
+                st->playOk = !ed->IsPlaying() && moved && stepped;
+                logLine(std::string("SMOKE_V08_PLAYBACK ok=") + tf(st->playOk) + " playing=" + tf(ed->IsPlaying()) +
+                    " moved=" + tf(moved) + " playhead100ns=" + std::to_string(after) + " stepped=" + tf(stepped) +
+                    " frames=" + std::to_string(ed->FramesRendered()));
+                if (!st->playOk) { failNow("playback_failed"); return; }
+                st->step = 4;
+                st->wait = 0;
+                return;
+            }
+            case 4:
+            {
+                // Waveform / thumbnail requests settle asynchronously (MediaCache::Shared()).
+                if (!alive) { failNow("editor_lost"); return; }
+                st->visualStates = ed->VisualStatesUtf8();
+                if (st->visualStates.find("loading") != std::string::npos)
+                {
+                    if (++st->wait > 48)
+                    {
+                        logLine("SMOKE_V08_VISUALS timeout states=" + st->visualStates);
+                        failNow("media_cache_timeout");
+                        return;
+                    }
+                    return;
+                }
+                const bool thumbReady = st->visualStates.find("thumb=ready") != std::string::npos;
+                const bool fileOk = st->visualStates.find("file=ok") != std::string::npos;
+                st->visualsOk = thumbReady && fileOk;
+                logLine(std::string("SMOKE_V08_VISUALS ok=") + tf(st->visualsOk) + " thumb_ready=" + tf(thumbReady) +
+                    " file_ok=" + tf(fileOk) + " states=" + st->visualStates);
+                if (!st->visualsOk) { failNow("media_cache_failed"); return; }
+                st->step = 5;
+                st->wait = 0;
+                return;
+            }
+            case 5:
+            {
+                // Save -> edit_timeline.json next to the untouched project.json.
+                if (!alive) { failNow("editor_lost"); return; }
+                const bool saved = ed->SaveNow();
+                const std::filesystem::path pkg = mortalsc::PathFromUtf8(st->projPath);
+                const bool fileExists = std::filesystem::exists(pkg / L"edit_timeline.json", ec);
+                st->manifestUntouched = !st->manifestBefore.empty() &&
+                    SmokeV08ReadFileBytes(pkg / L"project.json") == st->manifestBefore;
+                auto tlRes = mortalsc::LoadEditTimeline(st->projPath);
+                st->saveOk = saved && fileExists && !ed->IsDirty() && tlRes.Ok() &&
+                    tlRes.value.clips.size() == 2 && tlRes.value.markers.empty() && ed->TimelineFileExists();
+                logLine(std::string("SMOKE_V08_SAVE ok=") + tf(st->saveOk) + " saved=" + tf(saved) + " file=" + tf(fileExists) +
+                    " dirty=" + tf(ed->IsDirty()) + " clips=" + (tlRes.Ok() ? std::to_string(tlRes.value.clips.size()) : "n/a") +
+                    " project_json_untouched=" + tf(st->manifestUntouched));
+                if (!st->saveOk) { failNow("save_failed"); return; }
+                st->step = 6;
+                st->wait = 0;
+                return;
+            }
+            case 6:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (!ed->StartExport(false)) { failNow("export_whole_start_failed:" + ed->ExportErrorUtf8()); return; }
+                st->step = 7;
+                st->wait = 0;
+                return;
+            }
+            case 7:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                st->wholePercent = ed->ExportLastPercent();
+                if (ed->GetExportState() == Editor::ExportState::Running)
+                {
+                    if (++st->wait > 400) { ed->CancelExport(); failNow("export_whole_timeout"); return; }
+                    return;
+                }
+                st->wholeExportPath = ed->ExportOutputPathUtf8();
+                const auto state = ed->GetExportState();
+                const bool exists = !st->wholeExportPath.empty() && std::filesystem::exists(mortalsc::PathFromUtf8(st->wholeExportPath), ec);
+                st->wholeSize = exists ? std::filesystem::file_size(mortalsc::PathFromUtf8(st->wholeExportPath), ec) : 0;
+                auto ver = exists ? mortalsc::VerifyMp4File(st->wholeExportPath) : mortalsc::MediaVerificationResult{};
+                st->wholeOk = state == Editor::ExportState::Completed && ver.valid && st->wholeSize > 0 && st->wholePercent == 100;
+                logLine(std::string("SMOKE_V08_EXPORT_WHOLE ok=") + tf(st->wholeOk) + " state=" + std::to_string(static_cast<int>(state)) +
+                    " percent=" + std::to_string(st->wholePercent) + " valid=" + tf(ver.valid) + " size=" + std::to_string(st->wholeSize) +
+                    " error=" + ed->ExportErrorUtf8() + " path=" + st->wholeExportPath);
+                if (!st->wholeOk) { failNow("export_whole_failed"); return; }
+                st->step = 8;
+                st->wait = 0;
+                return;
+            }
+            case 8:
+            {
+                // Range export: select the first clip only (a strict sub-range of the timeline).
+                if (!alive) { failNow("editor_lost"); return; }
+                if (auto tl = ed->Timeline(); tl && !tl->clips.empty()) ed->SelectClipIds({ tl->clips.front().id });
+                if (!ed->StartExport(true)) { failNow("export_range_start_failed:" + ed->ExportErrorUtf8()); return; }
+                st->step = 9;
+                st->wait = 0;
+                return;
+            }
+            case 9:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                st->rangePercent = ed->ExportLastPercent();
+                if (ed->GetExportState() == Editor::ExportState::Running)
+                {
+                    if (++st->wait > 400) { ed->CancelExport(); failNow("export_range_timeout"); return; }
+                    return;
+                }
+                st->rangeExportPath = ed->ExportOutputPathUtf8();
+                const auto state = ed->GetExportState();
+                const bool exists = !st->rangeExportPath.empty() && std::filesystem::exists(mortalsc::PathFromUtf8(st->rangeExportPath), ec);
+                st->rangeSize = exists ? std::filesystem::file_size(mortalsc::PathFromUtf8(st->rangeExportPath), ec) : 0;
+                auto ver = exists ? mortalsc::VerifyMp4File(st->rangeExportPath) : mortalsc::MediaVerificationResult{};
+                const bool distinct = st->rangeExportPath != st->wholeExportPath;
+                st->rangeOk = state == Editor::ExportState::Completed && ver.valid && st->rangeSize > 0 && distinct;
+                logLine(std::string("SMOKE_V08_EXPORT_RANGE ok=") + tf(st->rangeOk) + " state=" + std::to_string(static_cast<int>(state)) +
+                    " percent=" + std::to_string(st->rangePercent) + " valid=" + tf(ver.valid) + " size=" + std::to_string(st->rangeSize) +
+                    " distinct=" + tf(distinct) + " error=" + ed->ExportErrorUtf8() + " path=" + st->rangeExportPath);
+                if (!st->rangeOk) { failNow("export_range_failed"); return; }
+                st->step = 10;
+                st->wait = 0;
+                return;
+            }
+            case 10:
+            {
+                // Reference-import the whole-timeline export at the end of the timeline.
+                if (!alive) { failNow("editor_lost"); return; }
+                ed->SetPlayhead100ns(ed->Duration100ns());
+                if (!ed->ImportMediaPath(st->wholeExportPath, mortalsc::ImportMediaMode::Reference))
+                {
+                    failNow("import_start_failed:" + ed->StatusUtf8());
+                    return;
+                }
+                st->step = 11;
+                st->wait = 0;
+                return;
+            }
+            case 11:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->ImportInProgress())
+                {
+                    if (++st->wait > 120) { failNow("import_timeout"); return; }
+                    return;
+                }
+                auto tl = ed->Timeline();
+                st->importSourceId.clear();
+                if (tl)
+                {
+                    for (const auto& s : tl->sources)
+                    {
+                        if (s.kind == mortalsc::EditSourceKind::External) st->importSourceId = s.id;
+                    }
+                }
+                st->importOk = tl && tl->sources.size() == 2 && tl->clips.size() == 3 && !st->importSourceId.empty();
+                logLine(std::string("SMOKE_V08_IMPORT ok=") + tf(st->importOk) + " sources=" + std::to_string(tl ? tl->sources.size() : 0) +
+                    " clips=" + std::to_string(tl ? tl->clips.size() : 0) + " external=" + tf(!st->importSourceId.empty()) +
+                    " dirty=" + tf(ed->IsDirty()) + " status=" + ed->StatusUtf8());
+                if (!st->importOk) { failNow("import_failed"); return; }
+                st->step = 12;
+                st->wait = 0;
+                return;
+            }
+            case 12:
+            {
+                // Relink the imported source to a moved copy of the same media.
+                if (!alive) { failNow("editor_lost"); return; }
+                const std::filesystem::path relinkTarget = st->workDir / L"relink_target.mp4";
+                std::filesystem::copy_file(mortalsc::PathFromUtf8(st->wholeExportPath), relinkTarget,
+                    std::filesystem::copy_options::overwrite_existing, ec);
+                if (ec) { failNow("relink_copy_failed"); return; }
+                if (!ed->RelinkSourcePath(st->importSourceId, mortalsc::PathToUtf8(relinkTarget)))
+                {
+                    failNow("relink_start_failed:" + ed->StatusUtf8());
+                    return;
+                }
+                st->step = 13;
+                st->wait = 0;
+                return;
+            }
+            case 13:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->ImportInProgress())
+                {
+                    if (++st->wait > 120) { failNow("relink_timeout"); return; }
+                    return;
+                }
+                auto tl = ed->Timeline();
+                st->relinkOk = tl && tl->sources.size() == 2;
+                if (tl)
+                {
+                    for (const auto& s : tl->sources)
+                    {
+                        if (s.id == st->importSourceId)
+                        {
+                            st->relinkOk = st->relinkOk && s.path.find("relink_target") != std::string::npos;
+                        }
+                    }
+                }
+                logLine(std::string("SMOKE_V08_RELINK ok=") + tf(st->relinkOk) + " status=" + ed->StatusUtf8());
+                if (!st->relinkOk) { failNow("relink_failed"); return; }
+                st->step = 14;
+                st->wait = 0;
+                return;
+            }
+            case 14:
+            {
+                // Cancel: append a black segment so the job is long enough to be
+                // interrupted after it reports progress, then start a whole export.
+                if (!alive) { failNow("editor_lost"); return; }
+                ed->SetPlayhead100ns(ed->Duration100ns());
+                const bool black = ed->InsertBlackAtPlayhead(20.0);
+                if (!black) { failNow("black_insert_failed"); return; }
+                st->filesBeforeCancel = SmokeV08CountMp4(st->exportDirUtf8, false);
+                if (!ed->StartExport(false)) { failNow("cancel_export_start_failed:" + ed->ExportErrorUtf8()); return; }
+                m_smokeTimer.Interval(std::chrono::milliseconds(50));
+                st->wait = 0;
+                logLine(std::string("SMOKE_V08_CANCEL_PREP black20s=") + tf(black) + " duration100ns=" + std::to_string(ed->Duration100ns()));
+                st->step = 15;
+                return;
+            }
+            case 15:
+            {
+                if (!alive) { m_smokeTimer.Interval(std::chrono::milliseconds(250)); failNow("editor_lost"); return; }
+                if (!ed->ExportThreadRunning())
+                {
+                    if (++st->wait > 60) { m_smokeTimer.Interval(std::chrono::milliseconds(250)); failNow("cancel_export_never_started"); return; }
+                    return;
+                }
+                st->cancelPercent = ed->ExportLastPercent();
+                if (st->cancelPercent > 0 || st->wait >= 40)   // saw progress, or 2 s of running
+                {
+                    m_smokeTimer.Interval(std::chrono::milliseconds(250));
+                    ed->CancelExport();
+                    st->step = 16;
+                    st->wait = 0;
+                    return;
+                }
+                ++st->wait;
+                return;
+            }
+            case 16:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                const auto state = ed->GetExportState();
+                if (state == Editor::ExportState::Running || ed->ExportThreadRunning())
+                {
+                    if (++st->wait > 40) { failNow("cancel_timeout"); return; }
+                    return;
+                }
+                const int partialLeft = SmokeV08CountMp4(st->exportDirUtf8, true);
+                const int filesAfter = SmokeV08CountMp4(st->exportDirUtf8, false);
+                st->cancelOk = state == Editor::ExportState::Cancelled && partialLeft == 0 && filesAfter == st->filesBeforeCancel;
+                ed->Undo();   // drop the black segment again
+                logLine(std::string("SMOKE_V08_CANCEL ok=") + tf(st->cancelOk) + " state=" + std::to_string(static_cast<int>(state)) +
+                    " percent=" + std::to_string(st->cancelPercent) + " partial_left=" + std::to_string(partialLeft) +
+                    " files_before=" + std::to_string(st->filesBeforeCancel) + " files_after=" + std::to_string(filesAfter) +
+                    " thread_running=" + tf(ed->ExportThreadRunning()) + " clips_after_undo=" + std::to_string(ed->ClipCount()));
+                if (!st->cancelOk) { failNow("cancel_cleanup_failed"); return; }
+                st->step = 17;
+                st->wait = 0;
+                return;
+            }
+            case 17:
+            {
+                // Layout memory: change every persisted setting, verify the host mirrors
+                // it into config.json, then reset to defaults.
+                if (!alive) { failNow("editor_lost"); return; }
+                ed->SetMediaBinWidth(333.0);
+                ed->SetInspectorWidth(401.0);
+                ed->SetTimelineHeight(321.0);
+                ed->SetMediaBinVisible(false);
+                ed->SetInspectorVisible(false);
+                ed->SetLowResPreview(false);
+                ed->SetSnapEnabled(false);
+                ed->SetZoom(123.0);
+                ed->SetShortcutSheetVisible(true);
+                const bool sheetShown = ed->ShortcutSheetVisible();
+                ed->SetShortcutSheetVisible(false);
+                const bool sheetHidden = !ed->ShortcutSheetVisible();
+                st->shortcutSheetOk = sheetShown && sheetHidden;
+                st->wait = 0;
+                // The editor delivers onLayoutChanged through its own 400 ms debounce
+                // timer; step 18 waits for that before checking host persistence.
+                st->step = 18;
+                return;
+            }
+            case 18:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                const bool mirrored = std::abs(m_config.editor.zoomPxPerSec - 123.0) < 0.01 && m_config.editor.mediaBinWidth == 333;
+                if (!mirrored)
+                {
+                    if (++st->wait > 48) { failNow("layout_debounce_timeout"); }
+                    return;
+                }
+                const auto l = ed->Layout();
+                const bool changed = l.mediaBinWidth == 333 && l.inspectorWidth == 401 && l.timelineHeight == 321 &&
+                    !l.mediaBinVisible && !l.inspectorVisible && !l.lowResPreview && !l.snapEnabled &&
+                    std::abs(l.zoomPxPerSec - 123.0) < 0.01;
+                PersistConfig();   // host mirrors editor layout into AppConfig.editor
+                auto cfg = mortalsc::LoadAppConfig();
+                const mortalsc::EditorLayoutConfig saved = cfg.Ok() ? cfg.value.editor : mortalsc::EditorLayoutConfig{};
+                const bool persisted = cfg.Ok() && saved.mediaBinWidth == 333 && saved.inspectorWidth == 401 && saved.timelineHeight == 321 &&
+                    !saved.mediaBinVisible && !saved.inspectorVisible && !saved.lowResPreview && !saved.snapEnabled &&
+                    std::abs(saved.zoomPxPerSec - 123.0) < 0.01;
+                ed->ResetLayout();   // fires onLayoutChanged synchronously
+                const auto d = ed->Layout();
+                const bool reset = d.mediaBinVisible && d.inspectorVisible && d.lowResPreview && d.snapEnabled &&
+                    d.mediaBinWidth == 280 && d.inspectorWidth == 320 && d.timelineHeight == 280 && std::abs(d.zoomPxPerSec - 80.0) < 0.01;
+                const bool hostReset = m_config.editor.mediaBinWidth == 280 && m_config.editor.mediaBinVisible && m_config.editor.snapEnabled;
+                st->layoutOk = changed && persisted && reset && hostReset && st->shortcutSheetOk;
+                logLine(std::string("SMOKE_V08_LAYOUT ok=") + tf(st->layoutOk) + " changed=" + tf(changed) + " persisted=" + tf(persisted) +
+                    " reset=" + tf(reset) + " host_reset=" + tf(hostReset) + " shortcut_sheet=" + tf(st->shortcutSheetOk) +
+                    " debounce_ticks=" + std::to_string(st->wait) +
+                    " bin_w=" + std::to_string(l.mediaBinWidth) + " insp_w=" + std::to_string(l.inspectorWidth) +
+                    " tl_h=" + std::to_string(l.timelineHeight) + " zoom=" + std::to_string(l.zoomPxPerSec) +
+                    " saved_bin_w=" + std::to_string(saved.mediaBinWidth) + " saved_zoom=" + std::to_string(saved.zoomPxPerSec) +
+                    " reset_bin_w=" + std::to_string(d.mediaBinWidth) + " reset_zoom=" + std::to_string(d.zoomPxPerSec));
+                if (!st->layoutOk) { failNow("layout_failed"); return; }
+                st->step = 19;
+                st->wait = 0;
+                return;
+            }
+            case 19:
+            {
+                // Preview mode switch must produce a fresh frame (full-res path).
+                if (!alive) { failNow("editor_lost"); return; }
+                ed->SetLowResPreview(false);
+                ed->SetPlayhead100ns(st->duration100 / 5);
+                st->framesBefore = ed->FramesRendered();
+                st->step = 20;
+                st->wait = 0;
+                return;
+            }
+            case 20:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() <= st->framesBefore)
+                {
+                    if (++st->wait > 48) { failNow("preview_refresh_timeout"); }
+                    return;
+                }
+                st->refreshOk = ed->MonitorWidth() > 0 && ed->MonitorHeight() > 0 && !ed->LowResPreview();
+                logLine(std::string("SMOKE_V08_REFRESH ok=") + tf(st->refreshOk) + " frames=" + std::to_string(ed->FramesRendered()) +
+                    " w=" + std::to_string(ed->MonitorWidth()) + " h=" + std::to_string(ed->MonitorHeight()) +
+                    " full_res=" + tf(!ed->LowResPreview()));
+                if (!st->refreshOk) { failNow("preview_refresh_failed"); return; }
+                st->step = 21;
+                st->wait = 0;
+                return;
+            }
+            case 21:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                ed->SetLowResPreview(true);
+                ed->SetPlayhead100ns(st->duration100 * 2 / 5);
+                st->framesBefore = ed->FramesRendered();
+                st->step = 22;
+                st->wait = 0;
+                return;
+            }
+            case 22:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() <= st->framesBefore)
+                {
+                    if (++st->wait > 48) { failNow("preview_refresh2_timeout"); }
+                    return;
+                }
+                st->refreshOk = st->refreshOk && ed->LowResPreview() && ed->MonitorWidth() > 0 && ed->MonitorHeight() > 0;
+                logLine(std::string("SMOKE_V08_REFRESH2 ok=") + tf(st->refreshOk) + " w=" + std::to_string(ed->MonitorWidth()) +
+                    " h=" + std::to_string(ed->MonitorHeight()) + " low_res=" + tf(ed->LowResPreview()));
+                if (!st->refreshOk) { failNow("preview_refresh2_failed"); return; }
+                st->step = 23;
+                st->wait = 0;
+                return;
+            }
+            case 23:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                ed->SaveNow();
+                ed->Close(true);
+                st->step = 24;
+                st->wait = 0;
+                return;
+            }
+            case 24:
+            {
+                // The host's onClosed callback releases its reference once the window is gone.
+                if (m_timelineEditor)
+                {
+                    if (++st->wait > 40) { failNow("editor_close_timeout"); return; }
+                    return;
+                }
+                st->closeOk = true;
+                logLine(std::string("SMOKE_V08_CLOSE ok=true host_released=") + tf(!m_timelineEditor) +
+                    " timeline_saved=" + tf(mortalsc::HasEditTimelineFile(st->projPath)));
+                st->step = 25;
+                return;
+            }
+            case 25:
+            {
+                const bool editsOk = st->splitOk && st->speedOk && st->undoRedoOk && st->mergeOk && st->deleteOk && st->markerOk;
+                const bool allOk = st->openOk && st->previewOk && editsOk && st->playOk && st->visualsOk && st->saveOk &&
+                    st->manifestUntouched && st->wholeOk && st->rangeOk && st->importOk && st->relinkOk && st->cancelOk &&
+                    st->layoutOk && st->refreshOk && st->closeOk;
+                logLine(std::string("SMOKE_V08_SUMMARY open=") + tf(st->openOk) + " preview=" + tf(st->previewOk) +
+                    " edits=" + tf(editsOk) + " playback=" + tf(st->playOk) + " cache=" + tf(st->visualsOk) +
+                    " save=" + tf(st->saveOk) + " project_json_untouched=" + tf(st->manifestUntouched) +
+                    " export_whole=" + tf(st->wholeOk) + " export_range=" + tf(st->rangeOk) + " import=" + tf(st->importOk) +
+                    " relink=" + tf(st->relinkOk) + " cancel=" + tf(st->cancelOk) + " layout=" + tf(st->layoutOk) +
+                    " preview_modes=" + tf(st->refreshOk) + " close=" + tf(st->closeOk) + " all=" + tf(allOk));
+                finish(allOk, allOk ? "" : "v08_smoke_check_failed");
+                return;
+            }
+            default:
+                failNow("unknown_step");
+                return;
+            }
         });
         m_smokeTimer.Start();
     }

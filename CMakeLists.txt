@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(MortalSC VERSION 0.7.0 LANGUAGES CXX)
+project(MortalSC VERSION 0.8.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -43,6 +43,11 @@ add_library(mortal_core STATIC
     src/core/src/wav_writer.cpp
     src/core/src/recovery.cpp
     src/core/src/file_uri.cpp
+    src/core/src/edit_timeline.cpp
+    src/core/src/media_cache.cpp
+    src/core/src/export_shared.cpp
+    src/core/src/timeline_export.cpp
+    src/core/src/timeline_preview.cpp
 )
 
 target_include_directories(mortal_core
@@ -124,6 +129,7 @@ target_link_libraries(mortalsc-cli PRIVATE mortal_core)
 # ---------------------------------------------------------------------------
 add_executable(mortal_core_tests
     tests/core_tests.cpp
+    tests/media_synth.cpp
 )
 
 target_compile_definitions(mortal_core_tests PRIVATE

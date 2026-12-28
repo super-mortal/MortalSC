@@ -2039,4 +2039,15 @@ bool Nv12ToBgraConversionsMatchForTest(
 
 } // namespace frame_compositor_test
 
+void ConvertNv12FrameToBgra(
+    const uint8_t* nv12,
+    uint32_t width,
+    uint32_t height,
+    std::vector<uint8_t>& outBgra)
+{
+    outBgra.clear();
+    if (!nv12 || width < 2 || height < 2) return;
+    ConvertNv12ToBgraBt709Paired(nv12, width, height, outBgra);
+}
+
 } // namespace mortalsc

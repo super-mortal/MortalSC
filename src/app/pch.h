@@ -6,6 +6,9 @@
 #include <unknwn.h>
 #include <restrictederrorinfo.h>
 #include <hstring.h>
+// Shell COM interfaces (IFileOpenDialog etc.). Included here, before any
+// `using namespace winrt`, so that `IUnknown` in the SDK headers stays unambiguous.
+#include <shobjidl.h>
 
 #undef GetCurrentTime
 

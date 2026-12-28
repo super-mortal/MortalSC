@@ -77,6 +77,16 @@ ErrorInfo LoadPngToBgraBuffer(
     uint32_t& outHeight,
     std::vector<uint8_t>& outBgra);
 
+// Converts a tightly packed NV12 (BT.709 limited range, Y plane + interleaved
+// CbCr plane, stride = width) frame into tightly packed BGRA32 (B8G8R8A8,
+// alpha 255, stride = width * 4). Pure CPU integer math, bit-identical to the
+// conversion used for the v0.7 preview and the timeline preview monitor.
+void ConvertNv12FrameToBgra(
+    const uint8_t* nv12,
+    uint32_t width,
+    uint32_t height,
+    std::vector<uint8_t>& outBgra);
+
 struct ProjectPreviewFrameResult {
     bool success = false;
     bool cancelled = false;
