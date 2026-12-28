@@ -214,5 +214,11 @@ bool ScaleNv12Letterbox(
 // Fills a tight NV12 frame with video black (limited range Y=16, UV=128).
 void FillNv12Black(uint8_t* dst, size_t dstBytes, uint32_t width, uint32_t height);
 
+// Destination rectangle (canvas pixels) of a sw x sh source letterboxed into
+// a dw x dh canvas - the exact rule ScaleNv12Letterbox applies (aspect-fit,
+// even-aligned, centred). Shared by the v0.9 motion pipeline so the zoom /
+// 3D viewport and the focus mapping use the real picture rectangle.
+FittedRect LetterboxDstRect(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) noexcept;
+
 } // namespace export_detail
 } // namespace mortalsc
