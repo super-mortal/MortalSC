@@ -8451,7 +8451,7 @@ void TestV08TimelineModel() {
         EXPECT_FALSE(ParseImportMediaMode("link", mode));
         EXPECT_EQ(std::string(ToString(ImportMediaMode::Reference)), std::string("reference"));
         EXPECT_TRUE(std::string(kEditTimelineFileName) == "edit_timeline.json");
-        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 1);
+        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 2);
         EXPECT_EQ(kEditTimeUnitsPerSecond, 10'000'000LL);
     }
 
@@ -8536,7 +8536,7 @@ void TestV08TimelineModel() {
         bad = tl; bad.sources[1].duration100ns = -1; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
         bad = tl; bad.clips[2].id = "clip-1"; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
         bad = tl; bad.clips[2].sourceId = "ghost"; EXPECT_TRUE(ValidateEditTimeline(bad).empty()); // Black ignores its source id
-        bad = tl; bad.schemaVersion = 2; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.schemaVersion = kCurrentEditTimelineSchemaVersion + 1; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
         bad = tl; bad.schemaVersion = 0; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
         bad = tl; bad.clips[1].sourceIn100ns = -1; EXPECT_FALSE(ValidateEditTimeline(bad).empty()); // Freeze negative
     }
@@ -9231,7 +9231,7 @@ void TestV08Persistence() {
         auto noSchema = ParseEditTimelineJson(R"({"sources":[],"clips":[],"markers":[]})");
         EXPECT_FALSE(noSchema.Ok());
         EXPECT_TRUE(noSchema.error.code == ErrorCode::InvalidArgument);
-        auto newer = ParseEditTimelineJson(R"({"schemaVersion": 2, "sources":[], "clips":[], "markers":[]})");
+        auto newer = ParseEditTimelineJson(R"({"schemaVersion": 3, "sources":[], "clips":[], "markers":[]})");
         EXPECT_FALSE(newer.Ok());
         EXPECT_TRUE(newer.error.code == ErrorCode::SchemaUnsupported);
         EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion": 0, "sources":[], "clips":[],"markers":[]})").Ok());
@@ -9341,7 +9341,7 @@ void TestV08Persistence() {
     }
     // Argument guards
     EXPECT_FALSE(SaveEditTimeline("", tl).Ok());
-    EditTimeline newerMem = tl; newerMem.schemaVersion = 2;
+    EditTimeline newerMem = tl; newerMem.schemaVersion = kCurrentEditTimelineSchemaVersion + 1;
     EXPECT_TRUE(SaveEditTimeline(pkgUtf8, newerMem).code == ErrorCode::SchemaUnsupported);
     EditTimeline olderMem = tl; olderMem.schemaVersion = 0;
     EXPECT_TRUE(SaveEditTimeline(pkgUtf8, olderMem).code == ErrorCode::InvalidArgument);

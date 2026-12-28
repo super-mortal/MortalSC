@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mortalsc/motion_track.h"
 #include "mortalsc/project.h"
 
 #include <atomic>
@@ -23,9 +24,16 @@ namespace mortalsc {
 // Packages without the file (every v0.6/v0.7 project) load as one whole
 // primary-screen clip via BuildLegacyTimelineFromManifest(). project.json is
 // never touched by this module, so v0.7 readers stay byte-compatible.
+//
+// Schema versions:
+//   1 - v0.8 multi-clip timeline (sources / clips / markers)
+//   2 - v0.9 adds the optional `motion` object (Auto-Zoom, 3D track,
+//       opening, effects). v1 files load with an empty motion track; the key
+//       is omitted when the track is empty, so motion-free projects stay
+//       byte-identical apart from the version number.
 // ---------------------------------------------------------------------------
 
-constexpr int kCurrentEditTimelineSchemaVersion = 1;
+constexpr int kCurrentEditTimelineSchemaVersion = 2;
 constexpr const char* kEditTimelineFileName = "edit_timeline.json";
 
 constexpr int64_t kEditTimeUnitsPerSecond = 10'000'000LL;
@@ -105,6 +113,9 @@ struct EditTimeline {
     std::vector<EditMediaSource> sources;  // insertion order
     std::vector<EditClip> clips;           // sorted by timelineStart, contiguous from 0
     std::vector<EditMarker> markers;       // sorted by timeline100ns
+    // v0.9 camera motion (output clock). Empty/identity for every v0.8
+    // project; ripple edit operations remap it together with the markers.
+    MotionTrack motion;
     // Runtime-only: true when synthesized from a package without edit_timeline.json.
     bool derivedFromLegacyProject = false;
 
@@ -354,7 +365,9 @@ Result<std::string> CopyMediaIntoPackage(
 // - missing/unknown schemaVersion -> InvalidArgument
 // - schemaVersion > kCurrentEditTimelineSchemaVersion -> SchemaUnsupported
 // - schemaVersion < 1 -> InvalidArgument
-// The result is normalized; inconsistent/invalid fields are rejected.
+// The result is normalized; inconsistent/invalid fields are rejected. The
+// optional `motion` object is parsed strictly (present keys must have the
+// expected type; absent keys keep their defaults) and validated.
 Result<EditTimeline> ParseEditTimelineJson(const std::string& jsonText);
 
 // Deterministic serialization (stable key order, stable number formatting).

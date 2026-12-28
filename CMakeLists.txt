@@ -44,6 +44,7 @@ add_library(mortal_core STATIC
     src/core/src/recovery.cpp
     src/core/src/file_uri.cpp
     src/core/src/edit_timeline.cpp
+    src/core/src/motion_track.cpp
     src/core/src/media_cache.cpp
     src/core/src/export_shared.cpp
     src/core/src/timeline_export.cpp

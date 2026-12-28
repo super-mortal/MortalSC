@@ -122,6 +122,60 @@ void RemapMarkers(std::vector<EditMarker>& markers, MapFn mapFn) {
     SortMarkers(markers);
 }
 
+// v0.9 motion clips are intervals, so they are clamped to the surviving
+// boundary instead of being dropped when an edit removes part of them; a
+// remnant shorter than 1 ms disappears with the removed content.
+
+// Removes [a, b): later motion clips shift left, clips inside vanish,
+// straddling clips shrink to the remaining part.
+void RemapMotionRemoved(MotionTrack& motion, int64_t a, int64_t b) {
+    const int64_t d = b - a;
+    RemapMotionTrackIntervals(
+        motion,
+        [a, b, d](int64_t p) -> std::optional<int64_t> {
+            if (p < a) return p;
+            if (p < b) return a;
+            return p - d;
+        },
+        [a, b, d](int64_t p) -> std::optional<int64_t> {
+            if (p <= a) return p;
+            if (p <= b) return a;
+            return p - d;
+        });
+}
+
+// Inserts `dur` at `pos`: motion clips starting at/after pos shift right, a
+// clip ending exactly at pos is not stretched, a clip straddling pos grows.
+void RemapMotionInserted(MotionTrack& motion, int64_t pos, int64_t dur) {
+    RemapMotionTrackIntervals(
+        motion,
+        [pos, dur](int64_t p) -> std::optional<int64_t> {
+            return p < pos ? p : p + dur;
+        },
+        [pos, dur](int64_t p) -> std::optional<int64_t> {
+            return p <= pos ? p : p + dur;
+        });
+}
+
+// Re-times [a, a + oldDur) to [a, a + newDur): motion clips inside are
+// rescaled with the content, later ones shift by the duration difference.
+void RemapMotionRescaled(MotionTrack& motion, int64_t a, int64_t oldDur, int64_t newDur) {
+    const double ratio = oldDur > 0 ? static_cast<double>(newDur) / static_cast<double>(oldDur) : 1.0;
+    const int64_t delta = newDur - oldDur;
+    RemapMotionTrackIntervals(
+        motion,
+        [a, oldDur, ratio, delta](int64_t p) -> std::optional<int64_t> {
+            if (p < a) return p;
+            if (p < a + oldDur) return a + RoundTo100ns(static_cast<double>(p - a) * ratio);
+            return p + delta;
+        },
+        [a, oldDur, ratio, delta](int64_t p) -> std::optional<int64_t> {
+            if (p <= a) return p;
+            if (p <= a + oldDur) return a + RoundTo100ns(static_cast<double>(p - a) * ratio);
+            return p + delta;
+        });
+}
+
 // Shift map for a removed interval [a, b): positions inside are dropped,
 // positions at/after b shift left by (b - a).
 std::optional<int64_t> MapRemoved(int64_t p, int64_t a, int64_t b) {
@@ -150,6 +204,8 @@ std::string MakeUniqueId(const EditTimeline& t, const char* prefix) {
     for (const auto& c : t.clips) note(c.id);
     for (const auto& s : t.sources) note(s.id);
     for (const auto& m : t.markers) note(m.id);
+    for (const auto& z : t.motion.zooms) note(z.id);
+    for (const auto& c : t.motion.clips3d) note(c.id);
     for (size_t n = 1;; ++n) {
         if (n >= used.size() || !used[n]) {
             return std::string(prefix) + "-" + std::to_string(n);
@@ -463,6 +519,18 @@ std::vector<ErrorInfo> ValidateEditTimeline(const EditTimeline& timeline) {
             if (!m.id.empty() && m.id == timeline.markers[j].id) add("标记 ID 重复：" + m.id);
         }
     }
+
+    // v0.9 motion track (ids must not collide with clips / sources / markers).
+    {
+        std::vector<std::string> reserved;
+        reserved.reserve(timeline.clips.size() + timeline.sources.size() + timeline.markers.size());
+        for (const auto& c : timeline.clips) reserved.push_back(c.id);
+        for (const auto& s : timeline.sources) reserved.push_back(s.id);
+        for (const auto& m : timeline.markers) reserved.push_back(m.id);
+        for (const ErrorInfo& e : ValidateMotionTrack(timeline.motion, total, reserved)) {
+            add(e.message);
+        }
+    }
     return problems;
 }
 
@@ -480,6 +548,7 @@ Result<EditTimeline> NormalizeEditTimeline(EditTimeline timeline) {
         [](const EditClip& a, const EditClip& b) { return a.timelineStart100ns < b.timelineStart100ns; });
     Relayout(timeline.clips);
     SortMarkers(timeline.markers);
+    timeline.motion.Sort();
 
     const std::vector<ErrorInfo> problems = ValidateEditTimeline(timeline);
     if (!problems.empty()) {
@@ -694,6 +763,7 @@ Result<EditTimeline> RippleTrimClip(
             clip.duration100ns = b - timeline100ns;
         }
         RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, a, timeline100ns); });
+        RemapMotionRemoved(next.motion, a, timeline100ns);
     } else {
         if (clip.kind == EditClipKind::Media) {
             const int64_t cut = MediaSourceTimeAt(clip, timeline100ns);
@@ -706,6 +776,7 @@ Result<EditTimeline> RippleTrimClip(
             clip.duration100ns = timeline100ns - a;
         }
         RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, timeline100ns, b); });
+        RemapMotionRemoved(next.motion, timeline100ns, b);
     }
     if (clip.duration100ns < kEditMinClipDuration100ns) {
         return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "修剪后片段时长不足 1 ms。");
@@ -723,6 +794,7 @@ Result<EditTimeline> RippleDeleteClip(const EditTimeline& timeline, const std::s
     EditTimeline next = timeline;
     next.clips.erase(next.clips.begin() + idx);
     RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, a, b); });
+    RemapMotionRemoved(next.motion, a, b);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -764,6 +836,7 @@ Result<EditTimeline> RippleDeleteRange(
     }
     next.clips = std::move(kept);
     RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, start100ns, end100ns); });
+    RemapMotionRemoved(next.motion, start100ns, end100ns);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -878,6 +951,7 @@ Result<EditTimeline> InsertClipAt(EditTimeline next, int64_t pos100ns, EditClip 
     RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> {
         return p < pos100ns ? std::optional<int64_t>(p) : std::optional<int64_t>(p + dur);
     });
+    RemapMotionInserted(next.motion, pos100ns, dur);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -1020,6 +1094,7 @@ Result<EditTimeline> SetClipSpeed(
         if (p < b) return a + RoundTo100ns(static_cast<double>(p - a) * static_cast<double>(newDur) / static_cast<double>(oldDur));
         return p + (newDur - oldDur);
     });
+    RemapMotionRescaled(next.motion, a, oldDur, newDur);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -1489,6 +1564,15 @@ Result<EditTimeline> ParseEditTimelineJson(const std::string& jsonText) {
         }
     }
 
+    // v0.9 (schema 2): optional camera motion track; absent = empty track.
+    if (const JsonValue* motion = root.Find("motion")) {
+        Result<MotionTrack> parsed = ParseMotionTrackJson(*motion);
+        if (!parsed.Ok()) {
+            return fail("edit_timeline.json 内容无效：" + parsed.error.message);
+        }
+        t.motion = std::move(parsed.value);
+    }
+
     auto normalized = NormalizeEditTimeline(std::move(t));
     if (!normalized.Ok()) {
         return Result<EditTimeline>::Failure(
@@ -1553,6 +1637,11 @@ std::string SerializeEditTimelineJson(const EditTimeline& timeline, int indent) 
         markers.Push(std::move(mv));
     }
     root["markers"] = std::move(markers);
+    // Omitted for an empty / identity track so motion-free projects keep the
+    // compact v0.8 layout.
+    if (!IsMotionIdentity(timeline.motion)) {
+        root["motion"] = MotionTrackToJson(timeline.motion);
+    }
     return SerializeJson(root, indent);
 }
 
@@ -1733,6 +1822,9 @@ std::string FormatEditTimelineSummary(const EditTimeline& timeline) {
         << " 个，标记 " << timeline.markers.size() << " 个，总时长 "
         << FormatDuration(static_cast<double>(timeline.Duration100ns()) / 1e7)
         << (timeline.derivedFromLegacyProject ? "（由 v0.6/v0.7 工程推导的单片段时间线）" : "");
+    if (!IsMotionIdentity(timeline.motion)) {
+        oss << "，" << FormatMotionSummary(timeline.motion);
+    }
     return oss.str();
 }
 
