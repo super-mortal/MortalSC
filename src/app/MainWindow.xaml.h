@@ -38,6 +38,13 @@
 #include <thread>
 #include <vector>
 
+namespace mortalsc::ui
+{
+    // v0.8 timeline editor window (header-only; defined in TimelineEditorWindow.h,
+    // compiled from MainWindow.xaml.cpp).
+    class TimelineEditorWindow;
+}
+
 namespace winrt::MortalSC::implementation
 {
     struct MainWindow : MainWindowT<MainWindow>
@@ -142,6 +149,11 @@ namespace winrt::MortalSC::implementation
         void SettingsRecordKeysToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void ExportProjectMp4Button_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OpenProjectFolderButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // v0.8 Timeline editor
+        void OpenTimelineEditorButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OpenTimelineEditorForProject(const std::string& packageDirUtf8);
+        void OnEditorLayoutChanged(const mortalsc::EditorLayoutConfig& layout);
+        void FlushPendingEditorLayoutPersist();
         // v0.7 Post-Production Compositor Controls
         void PreviewCompositorModeToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void ProjectPreviewScrubSlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
@@ -341,7 +353,7 @@ namespace winrt::MortalSC::implementation
         bool IsAutomationSmokeMode() const noexcept
         {
             return m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode ||
-                   m_smokeOverlayMode || m_smokeV06Mode || m_smokeV07Mode;
+                   m_smokeOverlayMode || m_smokeV06Mode || m_smokeV07Mode || m_smokeV08Mode;
         }
 
         // Recording lifecycle
@@ -388,6 +400,7 @@ namespace winrt::MortalSC::implementation
         void StartSmokeLibraryMode(const std::wstring& cmdLine);
         void StartSmokeOverlayMode(const std::wstring& cmdLine);
         void StartSmokeV06Mode(const std::wstring& cmdLine);
+        void StartSmokeV08Mode(const std::wstring& cmdLine);
         void CompleteSmokeLibraryVerification();
 
         static LRESULT CALLBACK WindowSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR subclassId, DWORD_PTR refData);
@@ -403,6 +416,7 @@ namespace winrt::MortalSC::implementation
         bool m_smokeOverlayMode{ false };
         bool m_smokeV06Mode{ false };
         bool m_smokeV07Mode{ false };
+        bool m_smokeV08Mode{ false };
         bool m_smokeHotkeyExitCleanupLogged{ false };
         bool m_stoppingInProgress{ false };
         ActiveView m_activeView{ ActiveView::Studio };
@@ -410,6 +424,10 @@ namespace winrt::MortalSC::implementation
         bool m_completeIsProject{ false };
 
         mortalsc::AppConfig m_config{};
+        // v0.8 timeline editor (one editor window at a time; owned by a shared_ptr)
+        std::shared_ptr<mortalsc::ui::TimelineEditorWindow> m_timelineEditor;
+        bool m_editorLayoutDirty{ false };
+        std::string m_editorExportDirOverrideUtf8;   // smoke runs: keep outputs inside the work dir
         mortalsc::CaptureMode m_captureMode{ mortalsc::CaptureMode::Screen };
         mortalsc::RegionRect m_selectedRegion{};
         bool m_hasSelectedRegion{ false };
@@ -540,6 +558,7 @@ namespace winrt::MortalSC::implementation
         winrt::Microsoft::UI::Dispatching::DispatcherQueue m_uiDispatcherQueue{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_previewThrottleTimer{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_compositorPersistTimer{ nullptr };
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_editorLayoutTimer{ nullptr };
         winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap m_previewBitmap{ nullptr };
         uint32_t m_previewBitmapW{ 0 };
         uint32_t m_previewBitmapH{ 0 };
