@@ -79,6 +79,12 @@ bool IsSecureDesktopName(const std::string& desktopNameUtf8) noexcept;
 // Used only for combo labels; typed characters are never logged.
 std::string VirtualKeyComboToken(uint32_t virtualKey);
 
+// Pure classification for the privacy-safe "typing" cadence pulse: true for
+// letters, digits, Space/Backspace and the US/ISO OEM punctuation keys (including
+// VK_OEM_102 `<>` on ISO keyboards). Enter/Tab, navigation, function keys, numpad
+// and modifiers are not typing-cadence keys. No character or scancode is involved.
+bool IsTypingCadenceKey(uint32_t virtualKey) noexcept;
+
 struct EventCaptureConfig {
     std::string eventsDirUtf8;
     const RecordingTimeline* timeline = nullptr;

@@ -4,10 +4,13 @@
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
 #include "mortalsc/config.h"
+#include "mortalsc/cursor_motion.h"
 #include "mortalsc/desktop_guard.h"
 #include "mortalsc/device_enumerator.h"
 #include "mortalsc/feature_support.h"
 #include "mortalsc/file_uri.h"
+#include "mortalsc/frame_compositor.h"
+#include "mortalsc/frame_compositor_test_hooks.h"
 #include "mortalsc/prompter.h"
 #include "mortalsc/hotkeys.h"
 #include "mortalsc/logger.h"
@@ -34,9 +37,15 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -6195,10 +6204,1987 @@ void TestV06Round3FrequencyAndMfraFixes() {
     }
 }
 
+// ===========================================================================
+// v0.7.0 Tests: Zero-Phase Spring Filter, Click Anchors, Vector Cursor,
+// Click Effects, Key-Hint Privacy/Layout, Bounded Cache, 40-Min 240Hz Perf,
+// Shared GPU Frame Compositor Pixel Verification & Preview/Export Parity
+// ===========================================================================
+
+void TestV07ZeroPhaseSpringAndClickAnchors() {
+    CursorCoordinateMapper mapper{};
+    mapper.outputWidth = 1920;
+    mapper.outputHeight = 1080;
+
+    // 1. Zero-phase symmetry & zero ramp lag.
+    {
+        std::vector<MouseEventRecord> events;
+        // Symmetric triangle trajectory: t=0..1s moves 200->1000, t=1..2s moves 1000->200.
+        for (int ms = 0; ms <= 2000; ms += 10) {
+            MouseEventRecord ev{};
+            ev.tMs = ms;
+            ev.type = "move";
+            const double frac = (ms <= 1000) ? (ms / 1000.0) : ((2000 - ms) / 1000.0);
+            ev.x = static_cast<int32_t>(std::lround(200.0 + 800.0 * frac));
+            ev.y = static_cast<int32_t>(std::lround(300.0 + 400.0 * frac));
+            ev.cursorShapeId = 1;
+            ev.visible = true;
+            events.push_back(ev);
+        }
+        for (auto preset : {CursorSmoothPreset::Fast, CursorSmoothPreset::Moderate, CursorSmoothPreset::Smooth}) {
+            ZeroPhaseSpringTrack track;
+            EXPECT_TRUE(track.Build(events, mapper, preset, 2.0).Ok());
+            EXPECT_FALSE(track.IsEmpty());
+            // Zero-phase symmetry: p(t) == p(2.0 - t)
+            for (double t : {0.25, 0.45, 0.65, 0.85}) {
+                float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+                EXPECT_TRUE(track.SamplePosition(t, x1, y1));
+                EXPECT_TRUE(track.SamplePosition(2.0 - t, x2, y2));
+                EXPECT_TRUE(std::abs(x1 - x2) < 1.5f);
+                EXPECT_TRUE(std::abs(y1 - y2) < 1.5f);
+            }
+            // Linear ramp midpoint (t=0.5s -> raw x=600, y=500): zero lag!
+            float xm = 0, ym = 0;
+            EXPECT_TRUE(track.SamplePosition(0.5, xm, ym));
+            EXPECT_TRUE(std::abs(xm - 600.0f) < 2.0f);
+            EXPECT_TRUE(std::abs(ym - 500.0f) < 2.0f);
+        }
+    }
+
+    // 2. High-frequency micro-jitter suppression monotonic across 4 presets.
+    {
+        std::vector<MouseEventRecord> jitter;
+        for (int ms = 0; ms <= 2000; ms += 4) {
+            MouseEventRecord ev{};
+            ev.tMs = ms;
+            ev.type = "move";
+            const double t = ms / 1000.0;
+            const double baseX = 300.0 + 200.0 * t;
+            const double noise = 14.0 * std::sin(2.0 * 3.14159265 * 35.0 * t);
+            ev.x = static_cast<int32_t>(std::lround(baseX + noise));
+            ev.y = static_cast<int32_t>(std::lround(400.0 + noise * 0.7));
+            ev.cursorShapeId = 1;
+            ev.visible = true;
+            jitter.push_back(ev);
+        }
+        auto measureRms = [&](CursorSmoothPreset p) -> double {
+            ZeroPhaseSpringTrack tr;
+            EXPECT_TRUE(tr.Build(jitter, mapper, p, 2.0).Ok());
+            double sqSum = 0.0;
+            int count = 0;
+            for (double t = 0.25; t <= 1.75; t += 0.005) {
+                float x = 0, y = 0;
+                tr.SamplePosition(t, x, y);
+                const double idealX = 300.0 + 200.0 * t;
+                const double dx = static_cast<double>(x) - idealX;
+                sqSum += dx * dx;
+                ++count;
+            }
+            return std::sqrt(sqSum / std::max(1, count));
+        };
+        const double rmsRaw = measureRms(CursorSmoothPreset::Raw);
+        const double rmsFast = measureRms(CursorSmoothPreset::Fast);
+        const double rmsMod = measureRms(CursorSmoothPreset::Moderate);
+        const double rmsSmooth = measureRms(CursorSmoothPreset::Smooth);
+        EXPECT_TRUE(rmsRaw > 5.0);
+        EXPECT_TRUE(rmsRaw > rmsFast);
+        EXPECT_TRUE(rmsFast > rmsMod);
+        EXPECT_TRUE(rmsMod > rmsSmooth);
+        EXPECT_TRUE(rmsSmooth < 1.5);
+    }
+
+    // 3. Exact click-moment anchor zero-deviation across all 4 presets (including close clicks & sharp turns).
+    {
+        std::vector<MouseEventRecord> evs;
+        auto add = [&](int64_t tMs, const char* type, int32_t x, int32_t y, const char* btn = "") {
+            MouseEventRecord e{};
+            e.tMs = tMs;
+            e.type = type;
+            e.x = x;
+            e.y = y;
+            e.button = btn;
+            e.cursorShapeId = 1;
+            e.visible = true;
+            evs.push_back(e);
+        };
+        add(0, "move", 100, 100);
+        add(250, "move", 620, 440);
+        add(300, "down", 620, 440, "left");   // sharp stop + click #1
+        add(340, "up", 620, 440, "left");
+        add(380, "down", 650, 455, "right");  // rapid second click 80ms later (#2)
+        add(420, "up", 650, 455, "right");
+        add(600, "move", 180, 90);
+        add(620, "down", 180, 90, "middle");  // fast jump + click #3
+        add(700, "up", 180, 90, "middle");
+        add(1000, "move", 900, 700);
+
+        CompositorSettings cs{};
+        cs.clickBounceEnabled = true;
+        cs.motionTiltEnabled = true;
+
+        struct AnchorCheck { double t; float x; float y; };
+        const AnchorCheck checks[] = {
+            {0.300, 620.0f, 440.0f},
+            {0.380, 650.0f, 455.0f},
+            {0.620, 180.0f, 90.0f}
+        };
+
+        for (auto preset : {CursorSmoothPreset::Raw, CursorSmoothPreset::Fast, CursorSmoothPreset::Moderate, CursorSmoothPreset::Smooth}) {
+            ZeroPhaseSpringTrack tr;
+            EXPECT_TRUE(tr.Build(evs, mapper, preset, 1.0).Ok());
+            for (const auto& ck : checks) {
+                const EvaluatedCursorState st = tr.Evaluate(ck.t, cs);
+                EXPECT_TRUE(st.hasData);
+                EXPECT_TRUE(std::abs(st.x - ck.x) < 0.01f);
+                EXPECT_TRUE(std::abs(st.y - ck.y) < 0.01f);
+                EXPECT_TRUE(std::isfinite(st.x) && std::isfinite(st.y));
+
+                // N4: verify underlying SamplePosition (bypassing Evaluate snap)
+                // converges accurately at click instant and stays smooth across +/- 4.2ms.
+                float sx0 = 0.0f, sy0 = 0.0f;
+                float sxPrev = 0.0f, syPrev = 0.0f;
+                float sxNext = 0.0f, syNext = 0.0f;
+                tr.SamplePosition(ck.t, sx0, sy0);
+                tr.SamplePosition(ck.t - 0.0042, sxPrev, syPrev);
+                tr.SamplePosition(ck.t + 0.0042, sxNext, syNext);
+                EXPECT_TRUE(std::abs(sx0 - ck.x) < 0.75f);
+                EXPECT_TRUE(std::abs(sy0 - ck.y) < 0.75f);
+                EXPECT_TRUE(std::isfinite(sxPrev) && std::isfinite(syPrev));
+                EXPECT_TRUE(std::isfinite(sxNext) && std::isfinite(syNext));
+                // Adjacent 4.2ms step must remain continuous (no artificial teleport spike).
+                EXPECT_TRUE(std::hypot(sx0 - sxPrev, sy0 - syPrev) < 35.0f);
+                EXPECT_TRUE(std::hypot(sxNext - sx0, syNext - sy0) < 35.0f);
+            }
+        }
+    }
+
+    // 3b. N4: Ultra-rapid 8ms double-click overlap must not double-add residuals or overshoot.
+    {
+        std::vector<MouseEventRecord> rapidEvs;
+        for (int ms = 0; ms <= 800; ms += 4) {
+            MouseEventRecord e{};
+            e.tMs = ms;
+            e.type = "move";
+            const double t = static_cast<double>(ms) / 1000.0;
+            e.x = static_cast<int32_t>(std::lround(300.0 + 400.0 * t));
+            e.y = static_cast<int32_t>(std::lround(260.0 + 80.0 * t));
+            e.cursorShapeId = 1;
+            e.visible = true;
+            rapidEvs.push_back(e);
+        }
+        MouseEventRecord c1{};
+        c1.tMs = 400; c1.type = "down"; c1.button = "left"; c1.x = 420; c1.y = 300; c1.cursorShapeId = 12; c1.visible = true;
+        MouseEventRecord c2{};
+        c2.tMs = 408; c2.type = "down"; c2.button = "left"; c2.x = 500; c2.y = 340; c2.cursorShapeId = 12; c2.visible = true;
+        rapidEvs.push_back(c1);
+        rapidEvs.push_back(c2);
+
+        ZeroPhaseSpringTrack rapidTr;
+        EXPECT_TRUE(rapidTr.Build(rapidEvs, mapper, CursorSmoothPreset::Smooth, 0.8).Ok());
+        float rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0, rxMid = 0, ryMid = 0;
+        rapidTr.SamplePosition(0.400, rx1, ry1);
+        rapidTr.SamplePosition(0.408, rx2, ry2);
+        rapidTr.SamplePosition(0.404, rxMid, ryMid);
+        EXPECT_TRUE(std::isfinite(rx1) && std::isfinite(ry1));
+        EXPECT_TRUE(std::isfinite(rx2) && std::isfinite(ry2));
+        EXPECT_TRUE(std::isfinite(rxMid) && std::isfinite(ryMid));
+        // Midpoint between 8ms clicks must stay bounded (no residual double-stacking overshoot).
+        EXPECT_TRUE(rxMid >= 400.0f && rxMid <= 525.0f);
+        EXPECT_TRUE(ryMid >= 285.0f && ryMid <= 355.0f);
+        const auto ev1 = rapidTr.Evaluate(0.400, CompositorSettings{});
+        const auto ev2 = rapidTr.Evaluate(0.408, CompositorSettings{});
+        EXPECT_TRUE(std::abs(ev1.x - 420.0f) < 0.01f && std::abs(ev1.y - 300.0f) < 0.01f);
+        EXPECT_TRUE(std::abs(ev2.x - 500.0f) < 0.01f && std::abs(ev2.y - 340.0f) < 0.01f);
+    }
+
+    // 4. Edge cases: empty, single sample, duplicate timestamps.
+    {
+        ZeroPhaseSpringTrack empty;
+        EXPECT_TRUE(empty.Build({}, mapper, CursorSmoothPreset::Smooth, 1.0).Ok());
+        EXPECT_TRUE(empty.IsEmpty());
+        EXPECT_FALSE(empty.Evaluate(0.5, CompositorSettings{}).hasData);
+
+        MouseEventRecord single{};
+        single.tMs = 200;
+        single.type = "move";
+        single.x = 500;
+        single.y = 300;
+        single.cursorShapeId = 1;
+        single.visible = true;
+        ZeroPhaseSpringTrack one;
+        EXPECT_TRUE(one.Build({single, single}, mapper, CursorSmoothPreset::Smooth, 0.5).Ok());
+        const auto st = one.Evaluate(0.25, CompositorSettings{});
+        EXPECT_TRUE(st.hasData);
+        EXPECT_TRUE(std::abs(st.x - 500.0f) < 0.01f);
+        EXPECT_TRUE(std::abs(st.y - 300.0f) < 0.01f);
+    }
+
+    // 5. Follow lag & stop-settle per preset (quantified): constant-velocity
+    //    tracking has no positional lag (zero-phase), a hard stop settles within
+    //    a preset-dependent window without overshoot, ordering Fast < Moderate
+    //    < Smooth. Numbers are printed for the README / release notes.
+    {
+        std::vector<MouseEventRecord> evs;
+        // 1000 px/s from t=0.2 s to t=1.0 s (x: 200 -> 1000), then an abrupt stop; idle until 2.0 s.
+        for (int ms = 200; ms <= 1000; ms += 8) {
+            MouseEventRecord ev{};
+            ev.tMs = ms;
+            ev.type = "move";
+            ev.x = 200 + (ms - 200);
+            ev.y = 500;
+            ev.cursorShapeId = 1;
+            ev.visible = true;
+            evs.push_back(ev);
+        }
+        struct PresetCase { CursorSmoothPreset preset; const char* name; double maxSettleMs; };
+        const PresetCase cases[] = {
+            {CursorSmoothPreset::Fast,     "Fast",     90.0},
+            {CursorSmoothPreset::Moderate, "Moderate", 160.0},
+            {CursorSmoothPreset::Smooth,   "Smooth",   320.0},
+        };
+        double prevSettleMs = 0.0;
+        for (const PresetCase& c : cases) {
+            ZeroPhaseSpringTrack tr;
+            EXPECT_TRUE(tr.Build(evs, mapper, c.preset, 2.0).Ok());
+            EXPECT_FALSE(tr.IsEmpty());
+
+            // Constant-velocity lag at t=0.6 s (raw x = 600): a causal filter trails here.
+            float x = 0, y = 0;
+            EXPECT_TRUE(tr.SamplePosition(0.6, x, y));
+            const double lagPx = 600.0 - static_cast<double>(x);
+
+            // Stop: overshoot past x=1000 after the stop and the settle time
+            // (first instant from which |x-1000| stays below 0.5 px).
+            bool sampled = true;
+            double overshootPx = 0.0;
+            double settleMs = -1.0;
+            for (double t = 1.0; t <= 1.6; t += 0.002) {
+                sampled = tr.SamplePosition(t, x, y) && sampled;
+                overshootPx = std::max(overshootPx, static_cast<double>(x) - 1000.0);
+            }
+            EXPECT_TRUE(sampled);
+            for (double t = 1.0; t <= 1.6 && settleMs < 0.0; t += 0.002) {
+                bool settled = true;
+                for (double u = t; u <= 1.6; u += 0.01) {
+                    float sx = 0, sy = 0;
+                    tr.SamplePosition(u, sx, sy);
+                    if (std::abs(sx - 1000.0f) >= 0.5f) { settled = false; break; }
+                }
+                if (settled) settleMs = (t - 1.0) * 1000.0;
+            }
+            std::cout << "SPRING_SETTLE preset=" << c.name
+                      << " followLagPx=" << lagPx
+                      << " stopSettleMs=" << settleMs
+                      << " overshootPx=" << overshootPx << "\n";
+            EXPECT_TRUE(std::abs(lagPx) < 2.0);      // zero-phase: no visible follow lag while moving
+            EXPECT_TRUE(overshootPx < 2.0);          // hard stop never visibly overshoots
+            EXPECT_TRUE(settleMs >= 0.0 && settleMs < c.maxSettleMs);
+            EXPECT_TRUE(settleMs > prevSettleMs);    // Fast < Moderate < Smooth
+            prevSettleMs = settleMs;
+        }
+    }
+}
+
+void TestV07IdleFadeTiltBounceAndShapeMapping() {
+    CursorCoordinateMapper mapper{};
+    mapper.outputWidth = 1280;
+    mapper.outputHeight = 720;
+
+    // Move rightward rapidly 0..0.4s, stop at (600, 300), stay idle 0.4..3.5s, move leftward at 3.5..4.0s.
+    std::vector<MouseEventRecord> evs;
+    for (int ms = 0; ms <= 400; ms += 10) {
+        MouseEventRecord e{};
+        e.tMs = ms;
+        e.type = "move";
+        e.x = 100 + ms * 2; // 2000 px/s rightward
+        e.y = 300;
+        e.cursorShapeId = 1;
+        e.visible = true;
+        evs.push_back(e);
+    }
+    {
+        MouseEventRecord d{};
+        d.tMs = 450; d.type = "down"; d.x = 900; d.y = 300; d.button = "left"; d.cursorShapeId = 12; d.visible = true;
+        evs.push_back(d);
+        MouseEventRecord u = d;
+        u.tMs = 550; u.type = "up";
+        evs.push_back(u);
+    }
+    for (int ms = 3500; ms <= 4000; ms += 10) {
+        MouseEventRecord e{};
+        e.tMs = ms;
+        e.type = "move";
+        e.x = 900 - (ms - 3500) * 2; // -2000 px/s leftward
+        e.y = 300;
+        e.cursorShapeId = 2;
+        e.visible = true;
+        evs.push_back(e);
+    }
+
+    ZeroPhaseSpringTrack track;
+    EXPECT_TRUE(track.Build(evs, mapper, CursorSmoothPreset::Fast, 4.0).Ok());
+
+    CompositorSettings cs{};
+    cs.cursorScale = 2.0f;
+    cs.idleHideEnabled = true;
+    cs.idleHideTimeoutSec = 1.0f;
+    cs.idleFadeDurationSec = 0.4f;
+    cs.motionTiltEnabled = true;
+    cs.clickBounceEnabled = true;
+
+    // Rightward motion -> positive tilt within (2, 18]
+    const auto movingRight = track.Evaluate(0.20, cs);
+    EXPECT_TRUE(movingRight.visible);
+    EXPECT_TRUE(movingRight.tiltDegrees > 2.0f && movingRight.tiltDegrees <= 18.01f);
+    EXPECT_EQ(movingRight.shape, ResolvedCursorShape::Arrow);
+
+    // Held press -> compressed bounceScale < 0.90, shape switches to Hand (12)
+    const auto pressed = track.Evaluate(0.51, cs);
+    EXPECT_TRUE(pressed.buttonDown);
+    EXPECT_TRUE(pressed.bounceScale < 0.90f);
+    EXPECT_TRUE(std::abs(pressed.scale - cs.cursorScale * pressed.bounceScale) < 1e-3f);
+    EXPECT_EQ(pressed.shape, ResolvedCursorShape::Hand);
+
+    // Idle auto-hide progression: last activity was up at 0.55s; timeout 1.0s -> starts fading at 1.55s, gone by 1.95s
+    const auto beforeTimeout = track.Evaluate(1.40, cs);
+    EXPECT_TRUE(beforeTimeout.visible);
+    EXPECT_TRUE(beforeTimeout.opacity > 0.99f);
+
+    const auto midFade = track.Evaluate(1.75, cs);
+    EXPECT_TRUE(midFade.opacity > 0.05f && midFade.opacity < 0.95f);
+
+    const auto fadedOut = track.Evaluate(2.20, cs);
+    EXPECT_FALSE(fadedOut.visible);
+    EXPECT_TRUE(fadedOut.opacity < 1e-3f);
+
+    // Disabling idleHide keeps cursor visible at t=2.20s
+    CompositorSettings noIdle = cs;
+    noIdle.idleHideEnabled = false;
+    EXPECT_TRUE(track.Evaluate(2.20, noIdle).visible);
+
+    // Resumed leftward motion -> visible again, negative tilt, IBeam shape (2)
+    const auto movingLeft = track.Evaluate(3.75, cs);
+    EXPECT_TRUE(movingLeft.visible);
+    EXPECT_TRUE(movingLeft.opacity > 0.99f);
+    EXPECT_TRUE(movingLeft.tiltDegrees < -2.0f && movingLeft.tiltDegrees >= -18.01f);
+    EXPECT_EQ(movingLeft.shape, ResolvedCursorShape::IBeam);
+
+    // Disabled tilt & bounce
+    CompositorSettings staticCs = cs;
+    staticCs.motionTiltEnabled = false;
+    staticCs.clickBounceEnabled = false;
+    EXPECT_TRUE(std::abs(track.Evaluate(0.20, staticCs).tiltDegrees) < 1e-5f);
+    EXPECT_TRUE(std::abs(track.Evaluate(0.51, staticCs).bounceScale - 1.0f) < 1e-5f);
+
+    // Shape mapping coverage (Auto + all manual overrides)
+    EXPECT_EQ(ResolveCursorShape(1, CursorShapeOverride::Auto), ResolvedCursorShape::Arrow);
+    EXPECT_EQ(ResolveCursorShape(2, CursorShapeOverride::Auto), ResolvedCursorShape::IBeam);
+    EXPECT_EQ(ResolveCursorShape(4, CursorShapeOverride::Auto), ResolvedCursorShape::Cross);
+    EXPECT_EQ(ResolveCursorShape(10, CursorShapeOverride::Auto), ResolvedCursorShape::Grab);
+    EXPECT_EQ(ResolveCursorShape(11, CursorShapeOverride::Auto), ResolvedCursorShape::Forbidden);
+    EXPECT_EQ(ResolveCursorShape(12, CursorShapeOverride::Auto), ResolvedCursorShape::Hand);
+    EXPECT_EQ(ResolveCursorShape(15, CursorShapeOverride::Auto), ResolvedCursorShape::TouchDot);
+    EXPECT_EQ(ResolveCursorShape(999, CursorShapeOverride::Auto), ResolvedCursorShape::Arrow);
+    EXPECT_EQ(ResolveCursorShape(1, CursorShapeOverride::Hidden), ResolvedCursorShape::None);
+    EXPECT_EQ(ResolveCursorShape(1, CursorShapeOverride::TouchDot), ResolvedCursorShape::TouchDot);
+    EXPECT_EQ(ResolveCursorShape(1, CursorShapeOverride::Grab), ResolvedCursorShape::Grab);
+    EXPECT_EQ(ResolveCursorShape(1, CursorShapeOverride::Forbidden), ResolvedCursorShape::Forbidden);
+
+    // Coordinate mapping with region origin & aspect-fit letterbox
+    CursorCoordinateMapper regionMap{};
+    regionMap.captureOriginX = 160;
+    regionMap.captureOriginY = 100;
+    regionMap.captureWidth = 640;
+    regionMap.captureHeight = 360;
+    regionMap.outputWidth = 1280;
+    regionMap.outputHeight = 720;
+    float mx = 0, my = 0;
+    regionMap.MapToCanvas(480.0, 280.0, mx, my); // center of region -> center of 1280x720
+    EXPECT_TRUE(std::abs(mx - 640.0f) < 0.01f);
+    EXPECT_TRUE(std::abs(my - 360.0f) < 0.01f);
+}
+
+void TestV07ClickEffectsKeyHintsPrivacyAndBounds() {
+    // Settings clamping & color parsing
+    CompositorSettings dirty{};
+    dirty.cursorScale = 99.0f;
+    dirty.idleHideTimeoutSec = -5.0f;
+    dirty.clickOpacity = 2.5f;
+    dirty.clickRadiusPx = 500.0f;
+    dirty.keyHintFontSize = 2.0f;
+    dirty.keyHintOpacity = -1.0f;
+    const CompositorSettings clean = SanitizeCompositorSettings(dirty);
+    EXPECT_TRUE(std::abs(clean.cursorScale - 6.0f) < 1e-4f);
+    EXPECT_TRUE(std::abs(clean.idleHideTimeoutSec - 0.2f) < 1e-4f);
+    EXPECT_TRUE(std::abs(clean.clickOpacity - 1.0f) < 1e-4f);
+    EXPECT_TRUE(std::abs(clean.clickRadiusPx - 160.0f) < 1e-4f);
+    EXPECT_TRUE(std::abs(clean.keyHintFontSize - 12.0f) < 1e-4f);
+    EXPECT_TRUE(std::abs(clean.keyHintOpacity - 0.1f) < 1e-4f);
+
+    uint32_t parsedCol = 0;
+    EXPECT_TRUE(ParseRgbHex("#00D4FF", parsedCol));
+    EXPECT_EQ(parsedCol, 0x00D4FFFFu);
+    EXPECT_EQ(FormatRgbHex(parsedCol), std::string("#00D4FF"));
+    EXPECT_TRUE(ParseRgbHex("#3B82F680", parsedCol));
+    EXPECT_EQ(parsedCol, 0x3B82F680u);
+    EXPECT_FALSE(ParseRgbHex("#ZZZZZZ", parsedCol));
+    EXPECT_FALSE(ParseRgbHex("#12345", parsedCol));
+
+    // N9: KeyHintPosition strict parsing (no undocumented "top"/"bottom" alias)
+    KeyHintPosition khPos = KeyHintPosition::BottomCenter;
+    EXPECT_TRUE(ParseKeyHintPosition("bottom-center", khPos) && khPos == KeyHintPosition::BottomCenter);
+    EXPECT_TRUE(ParseKeyHintPosition("bottom-left", khPos) && khPos == KeyHintPosition::BottomLeft);
+    EXPECT_TRUE(ParseKeyHintPosition("bottom-right", khPos) && khPos == KeyHintPosition::BottomRight);
+    EXPECT_TRUE(ParseKeyHintPosition("top-center", khPos) && khPos == KeyHintPosition::TopCenter);
+    EXPECT_FALSE(ParseKeyHintPosition("top", khPos));
+    EXPECT_FALSE(ParseKeyHintPosition("bottom", khPos));
+
+    // All 4 click styles & left/right/middle buttons
+    std::vector<MouseEventRecord> clickEvs;
+    {
+        MouseEventRecord e{};
+        e.tMs = 500; e.type = "down"; e.x = 300; e.y = 200; e.button = "right"; e.cursorShapeId = 1; e.visible = true;
+        clickEvs.push_back(e);
+    }
+    CursorCoordinateMapper mapper{};
+    mapper.outputWidth = 640;
+    mapper.outputHeight = 360;
+    ZeroPhaseSpringTrack clickTrack;
+    EXPECT_TRUE(clickTrack.Build(clickEvs, mapper, CursorSmoothPreset::Raw, 2.0).Ok());
+
+    for (auto style : {ClickEffectStyle::Ripple, ClickEffectStyle::SoftGlow, ClickEffectStyle::DoubleRing, ClickEffectStyle::FocusFlash}) {
+        CompositorSettings cs{};
+        cs.clickEffect = style;
+        cs.clickOpacity = 0.9f;
+        cs.clickRadiusPx = 48.0f;
+        const auto active = clickTrack.Evaluate(0.55, cs);
+        EXPECT_EQ(active.activeClicks.size(), static_cast<size_t>(1));
+        if (!active.activeClicks.empty()) {
+            EXPECT_TRUE(active.activeClicks[0].isSecondaryButton);
+            EXPECT_EQ(active.activeClicks[0].style, style);
+            EXPECT_TRUE(active.activeClicks[0].progress > 0.0f && active.activeClicks[0].progress < 1.0f);
+        }
+        // Expired after duration
+        const auto expired = clickTrack.Evaluate(0.50 + ClickEffectDurationSec(style) + 0.05, cs);
+        EXPECT_TRUE(expired.activeClicks.empty());
+    }
+    // None disables click effects
+    {
+        CompositorSettings noneCs{};
+        noneCs.clickEffect = ClickEffectStyle::None;
+        EXPECT_TRUE(clickTrack.Evaluate(0.55, noneCs).activeClicks.empty());
+    }
+
+    // Key-hint privacy enforcement & strict whitelist (N5)
+    KeyEventRecord parsedKey{};
+    EXPECT_TRUE(ParseKeyEventJsonLine("{\"t\":500,\"kind\":\"combo\",\"mods\":\"Ctrl+Shift\",\"combo\":\"Ctrl+Shift+S\"}", parsedKey));
+    EXPECT_EQ(parsedKey.kind, std::string("combo"));
+    EXPECT_EQ(parsedKey.combo, std::string("Ctrl+Shift+S"));
+    EXPECT_TRUE(ParseKeyEventJsonLine("{\"t\":520,\"kind\":\"combo\",\"mods\":\"Alt\",\"combo\":\"Alt+F4\"}", parsedKey));
+    EXPECT_TRUE(ParseKeyEventJsonLine("{\"t\":540,\"kind\":\"typing\",\"mods\":\"\",\"combo\":\"\"}", parsedKey));
+    EXPECT_EQ(parsedKey.kind, std::string("typing"));
+    EXPECT_TRUE(parsedKey.combo.empty() && parsedKey.mods.empty());
+
+    // Strict rejection: typing line carrying smuggled mods/combo or extra text field is rejected!
+    EXPECT_FALSE(ParseKeyEventJsonLine("{\"t\":600,\"kind\":\"typing\",\"mods\":\"secret\",\"combo\":\"my_password\"}", parsedKey));
+    EXPECT_FALSE(ParseKeyEventJsonLine("{\"t\":610,\"kind\":\"typing\",\"text\":\"hello\"}", parsedKey));
+    EXPECT_FALSE(ParseKeyEventJsonLine("{\"t\":620,\"kind\":\"combo\",\"mods\":\"Ctrl\",\"combo\":\"Ctrl+password\"}", parsedKey));
+    EXPECT_FALSE(ParseKeyEventJsonLine("{\"t\":630,\"kind\":\"combo\",\"mods\":\"Ctrl\",\"combo\":\"Ctrl+S\",\"text\":\"leak\"}", parsedKey));
+    EXPECT_FALSE(ParseKeyEventJsonLine("{\"t\":700,\"kind\":\"combo\",\"mods\":\"\",\"combo\":\"hello world password\"}", parsedKey));
+    EXPECT_FALSE(ParseKeyEventJsonLine("{\"t\":700,\"kind\":\"text\",\"mods\":\"\",\"combo\":\"abc\"}", parsedKey));
+
+    KeyHintTrack kt;
+    std::vector<KeyEventRecord> kEvs;
+    {
+        KeyEventRecord k1{}; k1.tMs = 500; k1.kind = "combo"; k1.mods = "Ctrl+Shift"; k1.combo = "Ctrl+Shift+S";
+        KeyEventRecord k2{}; k2.tMs = 1000; k2.kind = "typing";
+        KeyEventRecord k3{}; k3.tMs = 1250; k3.kind = "typing";
+        kEvs = {k1, k2, k3};
+    }
+    kt.Build(kEvs);
+    EXPECT_EQ(kt.ItemCount(), static_cast<size_t>(2)); // two close typing pulses merged into one span!
+
+    CompositorSettings kcs{};
+    kcs.keyHintsVisible = true;
+    kcs.keyHintOpacity = 0.9f;
+    const auto activeCombo = kt.Evaluate(0.70, kcs);
+    EXPECT_EQ(activeCombo.size(), static_cast<size_t>(1));
+    if (!activeCombo.empty()) {
+        EXPECT_FALSE(activeCombo[0].isTypingIndicator);
+        EXPECT_EQ(activeCombo[0].keycaps.size(), static_cast<size_t>(3));
+        EXPECT_EQ(activeCombo[0].keycaps[0], std::string("Ctrl"));
+        EXPECT_EQ(activeCombo[0].keycaps[2], std::string("S"));
+    }
+    const auto activeTyping = kt.Evaluate(1.30, kcs);
+    EXPECT_TRUE(!activeTyping.empty());
+    bool foundTyping = false;
+    for (const auto& h : activeTyping) {
+        if (h.isTypingIndicator) {
+            foundTyping = true;
+            EXPECT_TRUE(h.keycaps.empty());
+        }
+    }
+    EXPECT_TRUE(foundTyping);
+
+    // Hidden toggle yields 0 active hints
+    kcs.keyHintsVisible = false;
+    EXPECT_TRUE(kt.Evaluate(0.70, kcs).empty());
+
+    // Layout rect stays strictly inside canvas for all 4 positions
+    for (auto pos : {KeyHintPosition::BottomCenter, KeyHintPosition::BottomLeft, KeyHintPosition::BottomRight, KeyHintPosition::TopCenter}) {
+        const KeyHintRect r = ComputeKeyHintPillRect(1280, 720, 220.0f, 44.0f, pos, 28.0f);
+        EXPECT_TRUE(r.x >= 4.0f && r.y >= 4.0f);
+        EXPECT_TRUE(r.x + r.width <= 1280.0f - 4.0f);
+        EXPECT_TRUE(r.y + r.height <= 720.0f - 4.0f);
+    }
+}
+
+void TestV07SchemaCompatManifestAndAppConfig() {
+    // Legacy v0.6 project.json without compositor block or capture metadata:
+    // raw manifest parses cleanly, and ResolveEffectiveProjectCompositor defaults
+    // cursor/click OFF with an explicit notice (P0-1).
+    const std::string legacyJson =
+        "{\"schemaVersion\":1,\"projectId\":\"p06\",\"name\":\"Legacy\",\"sourceClientVersion\":\"0.6.0\","
+        "\"width\":1280,\"height\":720,\"fps\":60,"
+        "\"tracks\":[{\"id\":\"screen\",\"type\":\"screen\",\"path\":\"tracks/screen.mp4\",\"width\":1920,\"height\":1080,\"cursorMode\":\"none\"}]}";
+    auto legacyRes = ParseProjectManifestJson(legacyJson);
+    EXPECT_TRUE(legacyRes.Ok());
+    EXPECT_FALSE(legacyRes.value.hasCompositorSettings);
+    EXPECT_FALSE(ScreenTrackHasCaptureMetadata(legacyRes.value));
+    const ResolvedProjectCompositor legacyResolved = ResolveEffectiveProjectCompositor(legacyRes.value);
+    EXPECT_TRUE(legacyResolved.legacyCaptureMetadataMissing);
+    EXPECT_FALSE(legacyResolved.settings.cursorEnabled);
+    EXPECT_EQ(legacyResolved.settings.clickEffect, ClickEffectStyle::None);
+    EXPECT_TRUE(!legacyResolved.notice.empty());
+    // Manual override on legacy project is respected while still surfacing offset notice.
+    CompositorSettings manualOn{};
+    manualOn.cursorEnabled = true;
+    manualOn.clickEffect = ClickEffectStyle::Ripple;
+    const ResolvedProjectCompositor legacyManual = ResolveEffectiveProjectCompositor(legacyRes.value, &manualOn);
+    EXPECT_TRUE(legacyManual.legacyCaptureMetadataMissing);
+    EXPECT_TRUE(legacyManual.settings.cursorEnabled);
+    EXPECT_EQ(legacyManual.settings.clickEffect, ClickEffectStyle::Ripple);
+    EXPECT_TRUE(!legacyManual.notice.empty());
+    // B1: a legacy manifest (hasCompositorSettings == false) must serialize WITHOUT a
+    // compositor block so Read -> Save roundtrips never persist the enabled defaults.
+    {
+        const std::string legacyReserialized = SerializeProjectManifestJson(legacyRes.value);
+        EXPECT_TRUE(legacyReserialized.find("\"compositor\"") == std::string::npos);
+        auto legacyAgain = ParseProjectManifestJson(legacyReserialized);
+        EXPECT_TRUE(legacyAgain.Ok());
+        EXPECT_FALSE(legacyAgain.value.hasCompositorSettings);
+        const ResolvedProjectCompositor againResolved = ResolveEffectiveProjectCompositor(legacyAgain.value);
+        EXPECT_FALSE(againResolved.settings.cursorEnabled);
+        EXPECT_EQ(againResolved.settings.clickEffect, ClickEffectStyle::None);
+        EXPECT_TRUE(!againResolved.notice.empty());
+    }
+
+    // v0.7 manifest roundtrip with custom compositor & capture origin/size.
+    ProjectManifest m{};
+    m.projectId = "p07";
+    m.name = "V07Roundtrip";
+    m.width = 1280;
+    m.height = 720;
+    m.fps = 60;
+    // Explicitly saved v0.7 settings (as written by the recorder / UI panel).
+    m.hasCompositorSettings = true;
+    m.compositor.cursorShape = CursorShapeOverride::Hand;
+    m.compositor.cursorScale = 2.75f;
+    m.compositor.smoothPreset = CursorSmoothPreset::Smooth;
+    m.compositor.idleHideTimeoutSec = 1.8f;
+    m.compositor.clickEffect = ClickEffectStyle::DoubleRing;
+    m.compositor.clickColorRgba = 0x10B981FFu;
+    m.compositor.clickOpacity = 0.72f;
+    m.compositor.clickRadiusPx = 64.0f;
+    m.compositor.keyHintsVisible = false;
+    m.compositor.keyHintFontSize = 24.0f;
+    m.compositor.keyHintOpacity = 0.65f;
+    m.compositor.keyHintPosition = KeyHintPosition::TopCenter;
+    ProjectTrack st{};
+    st.id = "screen";
+    st.type = ProjectTrackType::Screen;
+    st.path = "tracks/screen.mp4";
+    st.cursorMode = "none";
+    st.hasCaptureMetadata = true;
+    st.captureOriginX = 160;
+    st.captureOriginY = 90;
+    st.captureWidth = 640;
+    st.captureHeight = 360;
+    m.tracks.push_back(st);
+
+    const std::string json = SerializeProjectManifestJson(m);
+    auto rt = ParseProjectManifestJson(json);
+    EXPECT_TRUE(rt.Ok());
+    EXPECT_TRUE(rt.value.hasCompositorSettings);
+    EXPECT_TRUE(ScreenTrackHasCaptureMetadata(rt.value));
+    const ResolvedProjectCompositor v07Resolved = ResolveEffectiveProjectCompositor(rt.value);
+    EXPECT_FALSE(v07Resolved.legacyCaptureMetadataMissing);
+    EXPECT_TRUE(v07Resolved.notice.empty());
+    EXPECT_EQ(rt.value.compositor.cursorShape, CursorShapeOverride::Hand);
+    EXPECT_TRUE(std::abs(rt.value.compositor.cursorScale - 2.75f) < 1e-3f);
+    EXPECT_EQ(rt.value.compositor.smoothPreset, CursorSmoothPreset::Smooth);
+    EXPECT_EQ(rt.value.compositor.clickEffect, ClickEffectStyle::DoubleRing);
+    EXPECT_EQ(rt.value.compositor.clickColorRgba, 0x10B981FFu);
+    EXPECT_FALSE(rt.value.compositor.keyHintsVisible);
+    EXPECT_EQ(rt.value.compositor.keyHintPosition, KeyHintPosition::TopCenter);
+    const ProjectTrack* rtScreen = FindProjectTrack(rt.value, ProjectTrackType::Screen);
+    EXPECT_TRUE(rtScreen != nullptr);
+    if (rtScreen) {
+        EXPECT_TRUE(rtScreen->hasCaptureMetadata);
+        EXPECT_EQ(rtScreen->captureOriginX, 160);
+        EXPECT_EQ(rtScreen->captureOriginY, 90);
+        EXPECT_EQ(rtScreen->captureWidth, 640u);
+        EXPECT_EQ(rtScreen->captureHeight, 360u);
+    }
+
+    // AppConfig v0.7 roundtrip (including N7 idleFadeDurationSec & forceCursorOnBakedTrack).
+    AppConfig cfg = MakeDefaultAppConfig();
+    cfg.compositorDefaults.smoothPreset = CursorSmoothPreset::Fast;
+    cfg.compositorDefaults.cursorScale = 1.75f;
+    cfg.compositorDefaults.idleFadeDurationSec = 0.65f;
+    cfg.compositorDefaults.forceCursorOnBakedTrack = true;
+    cfg.compositorDefaults.clickEffect = ClickEffectStyle::FocusFlash;
+    cfg.compositorDefaults.clickColorRgba = 0x3B82F6FFu;
+    cfg.compositorDefaults.keyHintPosition = KeyHintPosition::BottomLeft;
+    const AppConfig cfgRt = ParseAppConfigFromJson(SerializeAppConfigToJson(cfg));
+    EXPECT_EQ(cfgRt.compositorDefaults.smoothPreset, CursorSmoothPreset::Fast);
+    EXPECT_TRUE(std::abs(cfgRt.compositorDefaults.cursorScale - 1.75f) < 1e-3f);
+    EXPECT_TRUE(std::abs(cfgRt.compositorDefaults.idleFadeDurationSec - 0.65f) < 1e-3f);
+    EXPECT_TRUE(cfgRt.compositorDefaults.forceCursorOnBakedTrack);
+    EXPECT_EQ(cfgRt.compositorDefaults.clickEffect, ClickEffectStyle::FocusFlash);
+    EXPECT_EQ(cfgRt.compositorDefaults.clickColorRgba, 0x3B82F6FFu);
+    EXPECT_EQ(cfgRt.compositorDefaults.keyHintPosition, KeyHintPosition::BottomLeft);
+
+    // N-R1: semi-transparent click colors keep their alpha through FormatRgbHex and
+    // manifest / AppConfig persistence; opaque colors stay in the compact form.
+    EXPECT_EQ(FormatRgbHex(0x3B82F6FFu), std::string("#3B82F6"));
+    EXPECT_EQ(FormatRgbHex(0x3B82F680u), std::string("#3B82F680"));
+    uint32_t alphaParsed = 0;
+    EXPECT_TRUE(ParseRgbHex("#3B82F680", alphaParsed));
+    EXPECT_EQ(alphaParsed, 0x3B82F680u);
+    {
+        ProjectManifest am = m;
+        am.compositor.clickColorRgba = 0x10B98180u;
+        const std::string alphaJson = SerializeProjectManifestJson(am);
+        EXPECT_TRUE(alphaJson.find("\"clickColor\": \"#10B98180\"") != std::string::npos);
+        auto alphaRt = ParseProjectManifestJson(alphaJson);
+        EXPECT_TRUE(alphaRt.Ok());
+        EXPECT_EQ(alphaRt.value.compositor.clickColorRgba, 0x10B98180u);
+        EXPECT_EQ(FormatRgbHex(alphaRt.value.compositor.clickColorRgba), std::string("#10B98180"));
+    }
+    {
+        AppConfig acfg = MakeDefaultAppConfig();
+        acfg.compositorDefaults.clickColorRgba = 0x3B82F680u;
+        const std::string acfgJson = SerializeAppConfigToJson(acfg);
+        EXPECT_TRUE(acfgJson.find("\"compositorClickColor\": \"#3B82F680\"") != std::string::npos);
+        const AppConfig acfgRt = ParseAppConfigFromJson(acfgJson);
+        EXPECT_EQ(acfgRt.compositorDefaults.clickColorRgba, 0x3B82F680u);
+        // Alpha == 0 is sanitized to opaque (never a fully invisible click color).
+        AppConfig zcfg = MakeDefaultAppConfig();
+        zcfg.compositorDefaults.clickColorRgba = 0x3B82F600u;
+        const AppConfig zcfgRt = ParseAppConfigFromJson(SerializeAppConfigToJson(zcfg));
+        EXPECT_EQ(zcfgRt.compositorDefaults.clickColorRgba & 0xFFu, 0xFFu);
+    }
+
+    // N-R4: explicit privacy-safe typing-cadence key set (letters, digits, Space,
+    // Backspace, US/ISO OEM punctuation incl. VK_OEM_102); Enter/Tab/modifiers/
+    // navigation/function/numpad keys and reserved VK ranges are excluded.
+    for (uint32_t vk = 'A'; vk <= 'Z'; ++vk) EXPECT_TRUE(IsTypingCadenceKey(vk));
+    for (uint32_t vk = '0'; vk <= '9'; ++vk) EXPECT_TRUE(IsTypingCadenceKey(vk));
+    for (uint32_t vk : std::initializer_list<uint32_t>{VK_SPACE, VK_BACK, VK_OEM_1, VK_OEM_PLUS, VK_OEM_COMMA,
+                                                        VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_2, VK_OEM_3, VK_OEM_4,
+                                                        VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_102}) {
+        EXPECT_TRUE(IsTypingCadenceKey(vk));
+    }
+    for (uint32_t vk : std::initializer_list<uint32_t>{VK_RETURN, VK_TAB, VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN,
+                                                        VK_ESCAPE, VK_DELETE, VK_HOME, VK_LEFT, VK_F1, VK_F24,
+                                                        VK_NUMPAD0, VK_NUMPAD9, VK_DECIMAL, 0xC1u, 0xE0u, 0xE3u}) {
+        EXPECT_FALSE(IsTypingCadenceKey(vk));
+    }
+
+    const AppConfig oldCfg = ParseAppConfigFromJson("{\"fps\":30,\"theme\":\"light\"}");
+    EXPECT_EQ(oldCfg.compositorDefaults.smoothPreset, CursorSmoothPreset::Moderate);
+    EXPECT_TRUE(oldCfg.compositorDefaults.cursorEnabled);
+    EXPECT_FALSE(oldCfg.compositorDefaults.forceCursorOnBakedTrack);
+}
+
+// B1 regression: legacy v0.6 projects (no compositor block, no capture metadata)
+// must stay "cursor/click OFF with notice" across every automatic save path
+// (SaveProjectManifest re-save, RenameProjectPackage, crash recovery, derived
+// projects), while an explicit user enable and new v0.7 recordings persist their
+// settings across save / rename / reopen. Covers region / multi-monitor / primary
+// screen legacy scenarios.
+void TestV07LegacyProjectSaveRoundtripsKeepCompositorBlockFree() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / L"mortalsc_v07_legacy_roundtrip_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    auto assertLegacyDefaults = [&](const std::filesystem::path& dir) {
+        std::string text;
+        {
+            std::ifstream ifs(dir / L"project.json", std::ios::binary);
+            text.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        }
+        EXPECT_TRUE(!text.empty());
+        EXPECT_TRUE(text.find("\"compositor\"") == std::string::npos);
+        auto mRes = ReadProjectManifest(PathToUtf8(dir));
+        EXPECT_TRUE(mRes.Ok());
+        if (!mRes.Ok()) return;
+        EXPECT_FALSE(mRes.value.hasCompositorSettings);
+        EXPECT_FALSE(ScreenTrackHasCaptureMetadata(mRes.value));
+        const ResolvedProjectCompositor resolved = ResolveEffectiveProjectCompositor(mRes.value);
+        EXPECT_TRUE(resolved.legacyCaptureMetadataMissing);
+        EXPECT_FALSE(resolved.settings.cursorEnabled);
+        EXPECT_EQ(resolved.settings.clickEffect, ClickEffectStyle::None);
+        EXPECT_TRUE(!resolved.notice.empty());
+        // Desktop client passes app defaults; that must not re-enable overlays either.
+        CompositorSettings appDefaults{};
+        const ResolvedProjectCompositor withDefaults = ResolveEffectiveProjectCompositor(mRes.value, nullptr, &appDefaults);
+        EXPECT_FALSE(withDefaults.settings.cursorEnabled);
+        EXPECT_EQ(withDefaults.settings.clickEffect, ClickEffectStyle::None);
+        EXPECT_TRUE(!withDefaults.notice.empty());
+    };
+
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        const std::string suffix = std::to_string(scenario);
+        const std::filesystem::path proj = root / (L"legacy_rt_" + std::to_wstring(scenario) + L".mortalsc");
+        EXPECT_TRUE(CreateProjectLayout(PathToUtf8(proj)).Ok());
+        // Raw legacy v0.6 manifest: no compositor block, no captureOrigin/captureWidth/Height.
+        {
+            std::ofstream jf(proj / L"project.json", std::ios::binary | std::ios::trunc);
+            jf << "{\"schemaVersion\":1,\"projectId\":\"legacy-rt-" << scenario << "\",\"name\":\"Legacy" << scenario
+               << "\",\"sourceClientVersion\":\"0.6.0\",\"durationSec\":1.2,\"width\":1280,\"height\":720,\"fps\":30,"
+               << "\"videoCodec\":\"h264\",\"tracks\":[{\"id\":\"screen\",\"type\":\"screen\",\"path\":\"tracks/screen.mp4\","
+               << "\"codec\":\"h264\",\"width\":1920,\"height\":1080,\"fps\":30,\"cursorMode\":\"none\"}]}\n";
+        }
+        assertLegacyDefaults(proj);
+
+        // 1. Read -> Save (the common denominator of every automatic re-save path).
+        {
+            auto mRes = ReadProjectManifest(PathToUtf8(proj));
+            EXPECT_TRUE(mRes.Ok());
+            ProjectManifest m = mRes.value;
+            m.durationSec = 1.5; // unrelated field update only
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(proj), m, true).Ok());
+        }
+        assertLegacyDefaults(proj);
+
+        // 2. Recording-library rename -> Read -> Save under the new package name.
+        const std::string renamedName = "RenamedLegacy" + suffix;
+        EXPECT_TRUE(RenameProjectPackage(PathToUtf8(proj), renamedName).Ok());
+        const std::filesystem::path renamed = root / PathFromUtf8(renamedName + ".mortalsc");
+        EXPECT_TRUE(std::filesystem::exists(renamed / L"project.json", ec));
+        EXPECT_FALSE(std::filesystem::exists(proj, ec));
+        assertLegacyDefaults(renamed);
+        {
+            auto rn = ReadProjectManifest(PathToUtf8(renamed));
+            EXPECT_TRUE(rn.Ok());
+            EXPECT_EQ(rn.value.name, renamedName);
+        }
+
+        // 3. Crash recovery save path on a copy of the block-free manifest
+        //    (staging must be the sibling "<output>.partial" of the final output).
+        {
+            const std::filesystem::path staging = root / (L"Recovered" + std::to_wstring(scenario) + L".mortalsc.partial");
+            EXPECT_TRUE(CreateProjectLayout(PathToUtf8(staging)).Ok());
+            std::filesystem::copy_file(renamed / L"project.json", staging / L"project.json",
+                std::filesystem::copy_options::overwrite_existing, ec);
+            WriteBinaryFile(staging / L"tracks" / L"screen.mp4", MakeSampleFmp4Bytes(2, 9));
+            const std::filesystem::path recoveryDir = root / L"recovery";
+            RecoveryJournal j{};
+            j.sessionId = "legacy-rt-" + suffix;
+            j.state = RecoveryJournalState::Recording;
+            j.projectMode = true;
+            j.outputPath = PathToUtf8(root / (L"Recovered" + std::to_wstring(scenario) + L".mortalsc"));
+            j.stagingPath = PathToUtf8(staging);
+            j.activeDuration100ns = 1'500'000;
+            j.width = 1280;
+            j.height = 720;
+            j.fps = 30;
+            j.codec = "h264";
+            EXPECT_TRUE(WriteRecoveryJournal(PathToUtf8(recoveryDir), j).Ok());
+            RecoverSessionResult rr = RecoverUnfinishedSession(PathToUtf8(recoveryDir), j);
+            EXPECT_TRUE(rr.success);
+            const std::filesystem::path recovered = PathFromUtf8(rr.finalPath);
+            EXPECT_TRUE(std::filesystem::exists(recovered / L"project.json", ec));
+            assertLegacyDefaults(recovered);
+            auto rm = ReadProjectManifest(rr.finalPath);
+            EXPECT_TRUE(rm.Ok());
+            EXPECT_TRUE(rm.value.recovered);
+        }
+
+        // 4. Derived project (e.g. audio project derived from a legacy source) copies
+        //    the source compositor state verbatim -> still block-free / OFF.
+        {
+            auto srcRes = ReadProjectManifest(PathToUtf8(renamed));
+            EXPECT_TRUE(srcRes.Ok());
+            ProjectManifest am{};
+            am.projectId = "derived-" + suffix;
+            am.name = "Derived" + suffix;
+            am.width = srcRes.value.width;
+            am.height = srcRes.value.height;
+            am.fps = srcRes.value.fps;
+            am.videoCodec = srcRes.value.videoCodec;
+            am.compositor = srcRes.value.compositor;
+            am.hasCompositorSettings = srcRes.value.hasCompositorSettings;
+            if (const auto* t = FindProjectTrack(srcRes.value, ProjectTrackType::Screen)) am.tracks.push_back(*t);
+            const std::filesystem::path derived = root / (L"Derived" + std::to_wstring(scenario) + L".mortalsc");
+            EXPECT_TRUE(CreateProjectLayout(PathToUtf8(derived)).Ok());
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(derived), am, true).Ok());
+            assertLegacyDefaults(derived);
+        }
+
+        // 5. Explicit user enable (UI panel / PersistProjectCompositorSettings): the
+        //    block is written, survives rename + reopen, and keeps the offset notice.
+        {
+            auto mRes = ReadProjectManifest(PathToUtf8(renamed));
+            EXPECT_TRUE(mRes.Ok());
+            ProjectManifest m = mRes.value;
+            m.compositor = SanitizeCompositorSettings(m.compositor);
+            m.compositor.cursorEnabled = true;
+            m.compositor.clickEffect = ClickEffectStyle::Ripple;
+            m.compositor.cursorScale = 1.75f;
+            m.hasCompositorSettings = true;
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(renamed), m, true).Ok());
+            const std::string enabledName = "EnabledLegacy" + suffix;
+            EXPECT_TRUE(RenameProjectPackage(PathToUtf8(renamed), enabledName).Ok());
+            const std::filesystem::path enabled = root / PathFromUtf8(enabledName + ".mortalsc");
+            auto en = ReadProjectManifest(PathToUtf8(enabled));
+            EXPECT_TRUE(en.Ok());
+            EXPECT_TRUE(en.value.hasCompositorSettings);
+            EXPECT_TRUE(en.value.compositor.cursorEnabled);
+            EXPECT_EQ(en.value.compositor.clickEffect, ClickEffectStyle::Ripple);
+            EXPECT_TRUE(std::abs(en.value.compositor.cursorScale - 1.75f) < 1e-3f);
+            const ResolvedProjectCompositor resolved = ResolveEffectiveProjectCompositor(en.value);
+            EXPECT_TRUE(resolved.legacyCaptureMetadataMissing);
+            EXPECT_TRUE(resolved.settings.cursorEnabled);
+            EXPECT_EQ(resolved.settings.clickEffect, ClickEffectStyle::Ripple);
+            EXPECT_TRUE(!resolved.notice.empty());
+        }
+    }
+
+    // 6. New v0.7 recording (recorder sets hasCompositorSettings = true and writes
+    //    capture metadata): settings persist across save / rename / reopen and stay
+    //    enabled without any legacy notice.
+    {
+        const std::filesystem::path proj = root / L"v07_new.mortalsc";
+        EXPECT_TRUE(CreateProjectLayout(PathToUtf8(proj)).Ok());
+        ProjectManifest m{};
+        m.projectId = "v07-new";
+        m.name = "V07New";
+        m.width = 1920;
+        m.height = 1080;
+        m.fps = 60;
+        m.videoCodec = "h264";
+        m.sourceClientVersion = "0.7.0";
+        m.hasCompositorSettings = true;
+        ProjectTrack st{};
+        st.id = "screen";
+        st.type = ProjectTrackType::Screen;
+        st.path = "tracks/screen.mp4";
+        st.codec = "h264";
+        st.width = 1920;
+        st.height = 1080;
+        st.fps = 60.0;
+        st.cursorMode = "none";
+        st.hasCaptureMetadata = true;
+        st.captureWidth = 1920;
+        st.captureHeight = 1080;
+        m.tracks.push_back(st);
+        EXPECT_TRUE(SaveProjectManifest(PathToUtf8(proj), m, true).Ok());
+        {
+            auto rt = ReadProjectManifest(PathToUtf8(proj));
+            EXPECT_TRUE(rt.Ok());
+            EXPECT_TRUE(rt.value.hasCompositorSettings);
+            EXPECT_EQ(rt.value.compositor.cursorEnabled, CompositorSettings{}.cursorEnabled);
+            EXPECT_EQ(rt.value.compositor.clickEffect, CompositorSettings{}.clickEffect);
+            const ResolvedProjectCompositor resolved = ResolveEffectiveProjectCompositor(rt.value);
+            EXPECT_TRUE(resolved.settings.cursorEnabled);
+            EXPECT_TRUE(resolved.notice.empty());
+        }
+        // Panel customization (incl. semi-transparent color) -> rename -> reopen.
+        {
+            auto cur = ReadProjectManifest(PathToUtf8(proj));
+            EXPECT_TRUE(cur.Ok());
+            ProjectManifest mm = cur.value;
+            mm.compositor.clickEffect = ClickEffectStyle::SoftGlow;
+            mm.compositor.clickColorRgba = 0x3B82F680u;
+            mm.hasCompositorSettings = true;
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(proj), mm, true).Ok());
+            EXPECT_TRUE(RenameProjectPackage(PathToUtf8(proj), "V07Renamed").Ok());
+            auto rt = ReadProjectManifest(PathToUtf8(root / L"V07Renamed.mortalsc"));
+            EXPECT_TRUE(rt.Ok());
+            EXPECT_TRUE(rt.value.hasCompositorSettings);
+            EXPECT_TRUE(rt.value.compositor.cursorEnabled);
+            EXPECT_EQ(rt.value.compositor.clickEffect, ClickEffectStyle::SoftGlow);
+            EXPECT_EQ(rt.value.compositor.clickColorRgba, 0x3B82F680u);
+            const ResolvedProjectCompositor resolved = ResolveEffectiveProjectCompositor(rt.value);
+            EXPECT_FALSE(resolved.legacyCaptureMetadataMissing);
+            EXPECT_TRUE(resolved.notice.empty());
+            EXPECT_TRUE(resolved.settings.cursorEnabled);
+            EXPECT_EQ(resolved.settings.clickEffect, ClickEffectStyle::SoftGlow);
+        }
+    }
+
+    std::filesystem::remove_all(root, ec);
+}
+
+void TestV07LongDurationPerfBoundedCacheAndCancel() {
+    CursorCoordinateMapper mapper{};
+    mapper.outputWidth = 1920;
+    mapper.outputHeight = 1080;
+
+    // Synthesize a 40-minute (2400s) mouse trajectory with 240 Hz sampling target (120,000 raw events + 120 clicks).
+    std::vector<MouseEventRecord> longEvs;
+    longEvs.reserve(120200);
+    for (int i = 0; i < 120000; ++i) {
+        MouseEventRecord e{};
+        e.tMs = static_cast<int64_t>(i) * 20; // 50 Hz raw events across 40 minutes -> resampled to 240 Hz (576,001 samples)
+        e.type = "move";
+        const double t = static_cast<double>(e.tMs) / 1000.0;
+        e.x = static_cast<int32_t>(960.0 + 500.0 * std::sin(t * 0.5) + 8.0 * std::sin(t * 25.0));
+        e.y = static_cast<int32_t>(540.0 + 300.0 * std::cos(t * 0.37));
+        e.cursorShapeId = 1;
+        e.visible = true;
+        longEvs.push_back(e);
+        if (i > 0 && (i % 1000) == 0) {
+            MouseEventRecord c = e;
+            c.type = "down";
+            c.button = "left";
+            longEvs.push_back(c);
+        }
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    ZeroPhaseSpringTrack longTrack;
+    ErrorInfo err = longTrack.Build(longEvs, mapper, CursorSmoothPreset::Moderate, 2400.0);
+    const auto t1 = std::chrono::steady_clock::now();
+    const double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double memMb = static_cast<double>(longTrack.EstimatedMemoryBytes()) / (1024.0 * 1024.0);
+
+    EXPECT_TRUE(err.Ok());
+    EXPECT_TRUE(longTrack.SampleCount() >= 576000u);
+    EXPECT_TRUE(elapsedMs < 3000.0);
+    EXPECT_TRUE(memMb < 32.0);
+    std::cout << "PERF_40MIN_240HZ samples=" << longTrack.SampleCount()
+              << " buildMs=" << elapsedMs
+              << " memMB=" << memMb << "\n";
+
+    // Spot-check click anchor precision across the 40-minute timeline.
+    for (size_t idx : {size_t(0), longTrack.Clicks().size() / 2, longTrack.Clicks().size() - 1}) {
+        const auto& c = longTrack.Clicks()[idx];
+        const auto st = longTrack.Evaluate(c.timeSec, CompositorSettings{});
+        EXPECT_TRUE(std::abs(st.x - c.x) < 0.01f);
+        EXPECT_TRUE(std::abs(st.y - c.y) < 0.01f);
+    }
+
+    // Immediate cancellation & mid-build cancellation leave zero stale state (N5).
+    std::atomic<bool> preCancel{true};
+    ZeroPhaseSpringTrack cancelledTrack;
+    ErrorInfo cancelErr = cancelledTrack.Build(longEvs, mapper, CursorSmoothPreset::Smooth, 2400.0, &preCancel);
+    EXPECT_EQ(cancelErr.code, ErrorCode::Cancelled);
+    EXPECT_TRUE(cancelledTrack.IsEmpty());
+    EXPECT_EQ(cancelledTrack.SampleCount(), static_cast<size_t>(0));
+    EXPECT_TRUE(cancelledTrack.Clicks().empty());
+
+    // Pre-populate a track, then cancel a rebuild -> all internal vectors cleared consistently.
+    {
+        ZeroPhaseSpringTrack reuseTrack;
+        EXPECT_TRUE(reuseTrack.Build(longEvs, mapper, CursorSmoothPreset::Fast, 2.0).Ok());
+        EXPECT_FALSE(reuseTrack.IsEmpty());
+        std::atomic<bool> midCancel{false};
+        std::thread canceler([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            midCancel.store(true);
+        });
+        ErrorInfo midErr = reuseTrack.Build(longEvs, mapper, CursorSmoothPreset::Smooth, 2400.0, &midCancel);
+        canceler.join();
+        if (midErr.code == ErrorCode::Cancelled) {
+            EXPECT_TRUE(reuseTrack.IsEmpty());
+            EXPECT_EQ(reuseTrack.SampleCount(), static_cast<size_t>(0));
+            EXPECT_TRUE(reuseTrack.Clicks().empty());
+        }
+    }
+
+    // Bounded LRU cache evicts entries to enforce maxBytes ceiling.
+    CursorTrackCache cache(2u * 1024u * 1024u); // 2 MB cap
+    std::vector<MouseEventRecord> shortEvs;
+    for (int ms = 0; ms <= 30000; ms += 50) {
+        MouseEventRecord e{};
+        e.tMs = ms; e.type = "move"; e.x = 100 + (ms % 500); e.y = 200; e.cursorShapeId = 1; e.visible = true;
+        shortEvs.push_back(e);
+    }
+    for (int k = 0; k < 40; ++k) {
+        auto tr = cache.GetOrBuild("proj-" + std::to_string(k), shortEvs, mapper, CursorSmoothPreset::Moderate, 30.0, nullptr);
+        EXPECT_TRUE(tr != nullptr);
+        EXPECT_TRUE(cache.CurrentBytes() <= cache.MaxBytes());
+    }
+    EXPECT_TRUE(cache.EntryCount() > 0 && cache.EntryCount() < 40);
+}
+
+// Helper: generates a real playable synthetic solid-color H.264 MP4 via Media Foundation
+// (hardware preferred, software fallback) for headless pixel & export parity testing.
+bool CreateSyntheticSolidMp4(
+    const std::filesystem::path& outPath,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    uint32_t frameCount,
+    uint8_t yVal,
+    uint8_t uVal,
+    uint8_t vVal,
+    bool varyLumaPerFrame = false)   // Y = 16 + (frame % 40) * 5: the frame index can be read back from the gray level
+{
+    HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(comHr);
+    HRESULT mfHr = MFStartup(MF_VERSION);
+    if (FAILED(mfHr)) {
+        if (comInit) CoUninitialize();
+        return false;
+    }
+
+    auto tryWrite = [&](bool hw) -> bool {
+        std::error_code ec;
+        std::filesystem::remove(outPath, ec);
+        Microsoft::WRL::ComPtr<IMFAttributes> attrs;
+        if (FAILED(MFCreateAttributes(&attrs, 3))) return false;
+        attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hw ? TRUE : FALSE);
+        attrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+        attrs->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
+
+        Microsoft::WRL::ComPtr<IMFSinkWriter> writer;
+        if (FAILED(MFCreateSinkWriterFromURL(outPath.wstring().c_str(), nullptr, attrs.Get(), &writer))) return false;
+
+        Microsoft::WRL::ComPtr<IMFMediaType> outType;
+        MFCreateMediaType(&outType);
+        outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        outType->SetUINT32(MF_MT_AVG_BITRATE, 4'000'000u);
+        outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, width, height);
+        MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, fps, 1);
+        MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        DWORD streamIdx = 0;
+        if (FAILED(writer->AddStream(outType.Get(), &streamIdx))) return false;
+
+        Microsoft::WRL::ComPtr<IMFMediaType> inType;
+        MFCreateMediaType(&inType);
+        inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, width, height);
+        MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, fps, 1);
+        MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        inType->SetUINT32(MF_MT_DEFAULT_STRIDE, width);
+        if (FAILED(writer->SetInputMediaType(streamIdx, inType.Get(), nullptr))) return false;
+        if (FAILED(writer->BeginWriting())) return false;
+
+        const size_t yBytes = static_cast<size_t>(width) * height;
+        const size_t uvBytes = static_cast<size_t>(width) * (height / 2);
+        const size_t totalBytes = yBytes + uvBytes;
+        const LONGLONG dur = 10'000'000LL / static_cast<LONGLONG>(fps);
+
+        for (uint32_t f = 0; f < frameCount; ++f) {
+            Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
+            if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(totalBytes), &buf))) return false;
+            BYTE* dst = nullptr;
+            if (FAILED(buf->Lock(&dst, nullptr, nullptr)) || !dst) return false;
+            std::memset(dst, varyLumaPerFrame ? static_cast<uint8_t>(16 + (f % 40u) * 5u) : yVal, yBytes);
+            for (size_t i = 0; i < uvBytes; i += 2) {
+                dst[yBytes + i] = uVal;
+                dst[yBytes + i + 1] = vVal;
+            }
+            buf->Unlock();
+            buf->SetCurrentLength(static_cast<DWORD>(totalBytes));
+            Microsoft::WRL::ComPtr<IMFSample> sample;
+            MFCreateSample(&sample);
+            sample->AddBuffer(buf.Get());
+            sample->SetSampleTime(static_cast<LONGLONG>(f) * dur);
+            sample->SetSampleDuration(dur);
+            if (FAILED(writer->WriteSample(streamIdx, sample.Get()))) return false;
+        }
+        return SUCCEEDED(writer->Finalize());
+    };
+
+    bool ok = tryWrite(true);
+    if (!ok) ok = tryWrite(false);
+
+    MFShutdown();
+    if (comInit) CoUninitialize();
+    return ok;
+}
+
+void TestV07SharedGpuCompositorPixelAndExportParity() {
+    // Part A: Direct GPU SharedFrameCompositor pixel verification (shapes, scaling, 4 click styles, key hints)
+    {
+        const uint32_t W = 320, H = 180;
+        std::vector<uint8_t> blank(W * H * 4u, 0);
+        for (size_t i = 0; i < W * H; ++i) {
+            blank[i * 4u + 0] = 24;  // B
+            blank[i * 4u + 1] = 24;  // G
+            blank[i * 4u + 2] = 24;  // R
+            blank[i * 4u + 3] = 255; // A
+        }
+
+        SharedFrameCompositor comp;
+        EXPECT_TRUE(comp.Initialize(W, H).Ok());
+        EXPECT_TRUE(comp.IsInitialized());
+
+        auto countChangedInRect = [&](const std::vector<uint8_t>& img, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, int thresh = 18) -> int {
+            int changed = 0;
+            for (uint32_t y = y0; y < std::min(y1, H); ++y) {
+                for (uint32_t x = x0; x < std::min(x1, W); ++x) {
+                    const size_t off = (static_cast<size_t>(y) * W + x) * 4u;
+                    const int d = std::abs(int(img[off]) - 24) + std::abs(int(img[off + 1]) - 24) + std::abs(int(img[off + 2]) - 24);
+                    if (d > thresh) ++changed;
+                }
+            }
+            return changed;
+        };
+
+        // Scale 1.0x vs 3.0x vector cursor pixel coverage
+        CompositorFrameState st1{};
+        st1.cursor.hasData = true;
+        st1.cursor.visible = true;
+        st1.cursor.x = 120.0f;
+        st1.cursor.y = 60.0f;
+        st1.cursor.opacity = 1.0f;
+        st1.cursor.scale = 1.0f;
+        st1.cursor.shape = ResolvedCursorShape::Arrow;
+        std::vector<uint8_t> out1x, out3x;
+        EXPECT_TRUE(comp.CompositeBgraFrame(blank.data(), blank.size(), W, H, st1, CompositorSettings{}, out1x).Ok());
+        st1.cursor.scale = 3.0f;
+        EXPECT_TRUE(comp.CompositeBgraFrame(blank.data(), blank.size(), W, H, st1, CompositorSettings{}, out3x).Ok());
+        const int pix1x = countChangedInRect(out1x, 100, 40, 220, 160);
+        const int pix3x = countChangedInRect(out3x, 100, 40, 220, 160);
+        EXPECT_TRUE(pix1x > 40);
+        EXPECT_TRUE(pix3x > pix1x * 3);
+
+        // All 7 vector cursor shapes draw distinct pixels; None draws 0 pixels
+        for (auto sh : {ResolvedCursorShape::Arrow, ResolvedCursorShape::Hand, ResolvedCursorShape::IBeam,
+                        ResolvedCursorShape::Cross, ResolvedCursorShape::Grab, ResolvedCursorShape::Forbidden,
+                        ResolvedCursorShape::TouchDot}) {
+            CompositorFrameState s{};
+            s.cursor.hasData = true;
+            s.cursor.visible = true;
+            s.cursor.x = 160.0f;
+            s.cursor.y = 90.0f;
+            s.cursor.opacity = 1.0f;
+            s.cursor.scale = 1.5f;
+            s.cursor.shape = sh;
+            std::vector<uint8_t> out;
+            EXPECT_TRUE(comp.CompositeBgraFrame(blank.data(), blank.size(), W, H, s, CompositorSettings{}, out).Ok());
+            EXPECT_TRUE(countChangedInRect(out, 110, 40, 210, 140) > 25);
+        }
+        {
+            CompositorFrameState hidden{};
+            hidden.cursor.visible = false;
+            std::vector<uint8_t> out;
+            EXPECT_TRUE(comp.CompositeBgraFrame(blank.data(), blank.size(), W, H, hidden, CompositorSettings{}, out).Ok());
+            EXPECT_EQ(countChangedInRect(out, 0, 0, W, H, 2), 0);
+        }
+
+        // All 4 click effects render custom cyan color (#00D4FF) around click center
+        for (auto style : {ClickEffectStyle::Ripple, ClickEffectStyle::SoftGlow, ClickEffectStyle::DoubleRing, ClickEffectStyle::FocusFlash}) {
+            CompositorFrameState cs{};
+            ActiveClickEffect fx{};
+            fx.x = 160.0f;
+            fx.y = 90.0f;
+            fx.progress = 0.30f;
+            fx.radiusPx = 42.0f;
+            fx.opacity = 0.95f;
+            fx.colorRgba = 0x00D4FFFFu; // bright cyan
+            fx.style = style;
+            cs.cursor.activeClicks.push_back(fx);
+            std::vector<uint8_t> out;
+            EXPECT_TRUE(comp.CompositeBgraFrame(blank.data(), blank.size(), W, H, cs, CompositorSettings{}, out).Ok());
+            int cyanCount = 0;
+            for (uint32_t y = 30; y < 150; ++y) {
+                for (uint32_t x = 100; x < 220; ++x) {
+                    const size_t off = (static_cast<size_t>(y) * W + x) * 4u;
+                    if (out[off + 0] > 90 && out[off + 1] > 75 && out[off + 0] > out[off + 2] + 30) {
+                        ++cyanCount;
+                    }
+                }
+            }
+            EXPECT_TRUE(cyanCount > 30);
+        }
+
+        // Key-hint capsule renders in bottom region for BottomCenter and top region for TopCenter
+        {
+            CompositorFrameState ks{};
+            ActiveKeyHint h{};
+            h.isTypingIndicator = false;
+            h.keycaps = {"Ctrl", "Shift", "S"};
+            h.displayLabel = "Ctrl + Shift + S";
+            h.opacity = 0.92f;
+            ks.keyHints.push_back(h);
+
+            CompositorSettings botSet{};
+            botSet.keyHintsVisible = true;
+            botSet.keyHintFontSize = 18.0f;
+            botSet.keyHintPosition = KeyHintPosition::BottomCenter;
+            std::vector<uint8_t> outBot;
+            EXPECT_TRUE(comp.CompositeBgraFrame(blank.data(), blank.size(), W, H, ks, botSet, outBot).Ok());
+            const int botInBottom = countChangedInRect(outBot, 40, 100, 280, 178, 12);
+            const int botInTop = countChangedInRect(outBot, 40, 2, 280, 70, 12);
+            EXPECT_TRUE(botInBottom > 200);
+            EXPECT_EQ(botInTop, 0);
+
+            CompositorSettings topSet = botSet;
+            topSet.keyHintPosition = KeyHintPosition::TopCenter;
+            std::vector<uint8_t> outTop;
+            EXPECT_TRUE(comp.CompositeBgraFrame(blank.data(), blank.size(), W, H, ks, topSet, outTop).Ok());
+            const int topInTop = countChangedInRect(outTop, 40, 2, 280, 80, 12);
+            const int topInBottom = countChangedInRect(outTop, 40, 100, 280, 178, 12);
+            EXPECT_TRUE(topInTop > 200);
+            EXPECT_EQ(topInBottom, 0);
+        }
+    }
+
+    // Part B: End-to-end synthetic .mortalsc project export -> extract frames -> verify
+    // vector cursor, click ripple, idle fade-out, key capsule, baked-cursor guard, and Preview/Export parity!
+    {
+        const std::filesystem::path root = std::filesystem::temp_directory_path() / L"mortalsc_v07_parity_test";
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+        const std::filesystem::path projDir = root / L"synth_v07.mortalsc";
+        EXPECT_TRUE(CreateProjectLayout(PathToUtf8(projDir)).Ok());
+
+        const uint32_t W = 320, H = 180, FPS = 30;
+        const bool createdMp4 = CreateSyntheticSolidMp4(
+            projDir / L"tracks" / L"screen.mp4", W, H, FPS, 60, 32, 128, 128);
+        EXPECT_TRUE(createdMp4);
+        if (createdMp4) {
+            // Write mouse events: move to (160, 90) & click at t=500ms, then idle until 2000ms.
+            {
+                std::ofstream mf(projDir / L"events" / L"mouse.jsonl", std::ios::binary | std::ios::trunc);
+                mf << "{\"t\":0,\"type\":\"move\",\"x\":80,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+                mf << "{\"t\":450,\"type\":\"move\",\"x\":160,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+                mf << "{\"t\":500,\"type\":\"down\",\"x\":160,\"y\":90,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+                mf << "{\"t\":560,\"type\":\"up\",\"x\":160,\"y\":90,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+            }
+            // Write key shortcut combo at t=300ms (full opacity at t=0.60s, cleanly faded out before t=1.80s).
+            {
+                std::ofstream kf(projDir / L"events" / L"keys.jsonl", std::ios::binary | std::ios::trunc);
+                kf << "{\"t\":300,\"kind\":\"combo\",\"mods\":\"Ctrl+Shift\",\"combo\":\"Ctrl+Shift+S\"}\n";
+            }
+
+            ProjectManifest pm{};
+            pm.schemaVersion = 1;
+            pm.projectId = "v07-parity";
+            pm.name = "V07Parity";
+            pm.durationSec = 2.0;
+            pm.width = W;
+            pm.height = H;
+            pm.fps = FPS;
+            pm.videoCodec = "h264";
+            pm.keyHintsEnabled = true;
+            pm.recordKeysAndHints = true;
+            pm.mouseTrackEnabled = true;
+            pm.hasCompositorSettings = true; // explicit v0.7 settings block
+            pm.compositor.cursorEnabled = true;
+            pm.compositor.cursorScale = 2.0f;
+            pm.compositor.smoothPreset = CursorSmoothPreset::Moderate;
+            pm.compositor.idleHideEnabled = true;
+            pm.compositor.idleHideTimeoutSec = 0.45f; // fades out after 0.56 + 0.45 + 0.35 = 1.36s
+            pm.compositor.clickEffect = ClickEffectStyle::Ripple;
+            pm.compositor.clickColorRgba = 0x00D4FFFFu; // cyan ripple
+            pm.compositor.clickOpacity = 0.95f;
+            pm.compositor.clickRadiusPx = 40.0f;
+            pm.compositor.keyHintsVisible = true;
+            pm.compositor.keyHintFontSize = 16.0f;
+            pm.compositor.keyHintOpacity = 0.92f;
+            pm.compositor.keyHintPosition = KeyHintPosition::BottomCenter;
+
+            ProjectTrack st{};
+            st.id = "screen"; st.type = ProjectTrackType::Screen; st.path = "tracks/screen.mp4";
+            st.codec = "h264"; st.width = W; st.height = H; st.fps = FPS; st.cursorMode = "none";
+            st.hasCaptureMetadata = true; st.captureOriginX = 0; st.captureOriginY = 0;
+            st.captureWidth = W; st.captureHeight = H;
+            pm.tracks.push_back(st);
+            ProjectTrack mt{};
+            mt.id = "mouse_events"; mt.type = ProjectTrackType::MouseEvents; mt.path = "events/mouse.jsonl"; mt.codec = "jsonl";
+            pm.tracks.push_back(mt);
+            ProjectTrack kt{};
+            kt.id = "key_events"; kt.type = ProjectTrackType::KeyEvents; kt.path = "events/keys.jsonl"; kt.codec = "jsonl";
+            pm.tracks.push_back(kt);
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(projDir), pm, true).Ok());
+
+            // 1. Render preview frame at t=0.60s (cursor + cyan click ripple + bottom key capsule active!)
+            const ProjectPreviewFrameResult prevRes = RenderProjectPreviewFrame(PathToUtf8(projDir), 0.60);
+            EXPECT_TRUE(prevRes.success);
+            EXPECT_EQ(prevRes.width, W);
+            EXPECT_EQ(prevRes.height, H);
+
+            // 2. Export MP4 using the same SharedFrameCompositor pipeline.
+            const std::filesystem::path expMp4 = root / L"v07_exported.mp4";
+            const ProjectExportResult expRes = ExportProjectToMp4(PathToUtf8(projDir), PathToUtf8(expMp4));
+            EXPECT_TRUE(expRes.success);
+            EXPECT_FALSE(expRes.videoCopiedOnly);
+            EXPECT_TRUE(expRes.compositorApplied);
+
+            const MediaVerificationResult ver = VerifyMp4File(PathToUtf8(expMp4));
+            EXPECT_TRUE(ver.valid);
+            EXPECT_EQ(ver.videoWidth, W);
+            EXPECT_EQ(ver.videoHeight, H);
+
+            // 3. Extract frame at t=0.60s and compare pixels with preview frame (preview-export parity!).
+            const std::filesystem::path frameActivePng = root / L"frame_active.png";
+            EXPECT_TRUE(ExtractMp4FrameToPng(PathToUtf8(expMp4), PathToUtf8(frameActivePng), 0.60).Ok());
+            uint32_t ew = 0, eh = 0;
+            std::vector<uint8_t> expBgra;
+            EXPECT_TRUE(LoadPngToBgraBuffer(PathToUtf8(frameActivePng), ew, eh, expBgra).Ok());
+            EXPECT_EQ(ew, W);
+            EXPECT_EQ(eh, H);
+
+            if (prevRes.success && expBgra.size() == prevRes.bgraPixels.size()) {
+                double sumAbsDiff = 0.0;
+                int cyanInExport = 0;
+                int cursorBrightInExport = 0;
+                int keyCapsuleInExport = 0;
+                for (uint32_t y = 0; y < H; ++y) {
+                    for (uint32_t x = 0; x < W; ++x) {
+                        const size_t off = (static_cast<size_t>(y) * W + x) * 4u;
+                        sumAbsDiff += std::abs(int(expBgra[off]) - int(prevRes.bgraPixels[off])) +
+                                      std::abs(int(expBgra[off + 1]) - int(prevRes.bgraPixels[off + 1])) +
+                                      std::abs(int(expBgra[off + 2]) - int(prevRes.bgraPixels[off + 2]));
+                        // Check cyan ripple ring around (160, 90)
+                        if (x >= 110 && x <= 210 && y >= 40 && y <= 140) {
+                            if (expBgra[off + 0] > 70 && expBgra[off + 0] > expBgra[off + 2] + 25) {
+                                ++cyanInExport;
+                            }
+                            if (expBgra[off + 0] > 180 && expBgra[off + 1] > 180 && expBgra[off + 2] > 180) {
+                                ++cursorBrightInExport;
+                            }
+                        }
+                        // Check key-hint capsule in bottom-center region (y >= 120)
+                        if (y >= 120 && x >= 70 && x <= 250) {
+                            if (expBgra[off + 0] > 80 && expBgra[off + 1] > 80 && expBgra[off + 2] > 80) {
+                                ++keyCapsuleInExport;
+                            }
+                        }
+                    }
+                }
+                const double meanChannelDiff = sumAbsDiff / static_cast<double>(W * H * 3u);
+                EXPECT_TRUE(meanChannelDiff < 8.0); // tight parity despite lossy H.264 encode!
+                EXPECT_TRUE(cyanInExport > 20);
+                EXPECT_TRUE(cursorBrightInExport > 20);
+                EXPECT_TRUE(keyCapsuleInExport > 40);
+                std::cout << "PARITY_V07 meanChannelDiff=" << meanChannelDiff
+                          << " cyanPx=" << cyanInExport
+                          << " cursorPx=" << cursorBrightInExport
+                          << " keyPx=" << keyCapsuleInExport << "\n";
+            }
+
+            // 4. Extract frame at t=1.80s (past idle timeout 0.56 + 0.45 + 0.35 = 1.36s & key hint end 1.75s):
+            // cursor and key hint must be faded out!
+            const std::filesystem::path frameIdlePng = root / L"frame_idle.png";
+            EXPECT_TRUE(ExtractMp4FrameToPng(PathToUtf8(expMp4), PathToUtf8(frameIdlePng), 1.80).Ok());
+            uint32_t iw = 0, ih = 0;
+            std::vector<uint8_t> idleBgra;
+            EXPECT_TRUE(LoadPngToBgraBuffer(PathToUtf8(frameIdlePng), iw, ih, idleBgra).Ok());
+            if (idleBgra.size() == W * H * 4u) {
+                int brightAroundCursor = 0;
+                for (uint32_t y = 60; y < 145; ++y) {
+                    for (uint32_t x = 140; x < 210; ++x) {
+                        const size_t off = (static_cast<size_t>(y) * W + x) * 4u;
+                        if (idleBgra[off + 0] > 120 || idleBgra[off + 1] > 120 || idleBgra[off + 2] > 120) {
+                            ++brightAroundCursor;
+                        }
+                    }
+                }
+                EXPECT_EQ(brightAroundCursor, 0);
+            }
+
+            // 4b (N-R3): cancelling while the compositor loop is running must report
+            // cancelled, leave no output and remove the staging temp file.
+            {
+                const std::filesystem::path cancelOut = root / L"v07_cancel_composite.mp4";
+                std::atomic<bool> cancel{false};
+                ProjectExportOptions cancelOpts{};
+                cancelOpts.cancelFlag = &cancel;
+                cancelOpts.progressCallback = [&](double p) {
+                    if (p > 0.05 && p < 0.9) cancel.store(true);
+                };
+                const ProjectExportResult cancelRes = ExportProjectToMp4(PathToUtf8(projDir), PathToUtf8(cancelOut), &cancelOpts);
+                EXPECT_FALSE(cancelRes.success);
+                EXPECT_TRUE(cancelRes.cancelled);
+                EXPECT_EQ(cancelRes.error.code, ErrorCode::Cancelled);
+                EXPECT_FALSE(cancelRes.compositorApplied);
+                EXPECT_FALSE(std::filesystem::exists(cancelOut, ec));
+                EXPECT_FALSE(std::filesystem::exists(PathFromUtf8(PathToUtf8(cancelOut) + ".partial.mp4"), ec));
+            }
+
+            // 5. Baked-cursor safety guard: cursorMode="baked" warns & skips vector cursor unless forced.
+            pm.tracks[0].cursorMode = "baked";
+            pm.compositor.clickEffect = ClickEffectStyle::None;
+            pm.compositor.keyHintsVisible = false;
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(projDir), pm, true).Ok());
+            const std::filesystem::path bakedOut = root / L"v07_baked_guard.mp4";
+            const ProjectExportResult bakedRes = ExportProjectToMp4(PathToUtf8(projDir), PathToUtf8(bakedOut));
+            EXPECT_TRUE(bakedRes.success);
+            EXPECT_FALSE(bakedRes.compositorApplied);
+            bool sawBakedWarn = false;
+            for (const auto& w : bakedRes.warnings) {
+                if (w.find("baked") != std::string::npos) sawBakedWarn = true;
+            }
+            EXPECT_TRUE(sawBakedWarn);
+        }
+
+        // Part C (P0-1): Legacy v0.6 project regression (missing capture metadata & compositor block).
+        // Covers: (1) region offset coords with 1920x1080 screen -> 1280x720 output,
+        // (2) multi-monitor negative coords, (3) primary fullscreen legacy project.
+        // Verifies default preview & export keep cursor/click OFF + emit warning, while manual override works.
+        for (int scenario = 0; scenario < 3; ++scenario) {
+            const std::filesystem::path legacyProj = root / (L"legacy_v06_" + std::to_wstring(scenario) + L".mortalsc");
+            EXPECT_TRUE(CreateProjectLayout(PathToUtf8(legacyProj)).Ok());
+            const bool madeLegacyMp4 = CreateSyntheticSolidMp4(
+                legacyProj / L"tracks" / L"screen.mp4", W, H, FPS, 36, 32, 128, 128);
+            EXPECT_TRUE(madeLegacyMp4);
+            if (!madeLegacyMp4) continue;
+
+            // Mouse events: scenario 0 = region offset, 1 = multi-monitor negative coords, 2 = primary fullscreen coords.
+            const int32_t mx = (scenario == 0) ? 740 : (scenario == 1 ? -640 : 160);
+            const int32_t my = (scenario == 0) ? 420 : (scenario == 1 ? -200 : 90);
+            {
+                std::ofstream mf(legacyProj / L"events" / L"mouse.jsonl", std::ios::binary | std::ios::trunc);
+                mf << "{\"t\":0,\"type\":\"move\",\"x\":" << mx << ",\"y\":" << my << ",\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+                mf << "{\"t\":400,\"type\":\"down\",\"x\":" << mx << ",\"y\":" << my << ",\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+                mf << "{\"t\":460,\"type\":\"up\",\"x\":" << mx << ",\"y\":" << my << ",\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+            }
+            // Write raw legacy v0.6 manifest JSON (no compositor block, no captureOrigin/captureWidth/Height).
+            const uint32_t manifestW = (scenario == 0) ? 1280u : W;
+            const uint32_t manifestH = (scenario == 0) ? 720u : H;
+            const uint32_t screenW = (scenario == 0) ? 1920u : W;
+            const uint32_t screenH = (scenario == 0) ? 1080u : H;
+            {
+                std::ofstream jf(legacyProj / L"project.json", std::ios::binary | std::ios::trunc);
+                jf << "{\"schemaVersion\":1,\"projectId\":\"legacy-v06-" << scenario << "\",\"name\":\"LegacyV06_" << scenario
+                   << "\",\"sourceClientVersion\":\"0.6.0\",\"durationSec\":1.2,\"width\":" << manifestW
+                   << ",\"height\":" << manifestH << ",\"fps\":30,\"videoCodec\":\"h264\",\"mouseTrackEnabled\":true,"
+                   << "\"tracks\":["
+                   << "{\"id\":\"screen\",\"type\":\"screen\",\"path\":\"tracks/screen.mp4\",\"codec\":\"h264\",\"width\":"
+                   << screenW << ",\"height\":" << screenH << ",\"fps\":30,\"cursorMode\":\"none\"},"
+                   << "{\"id\":\"mouse_events\",\"type\":\"mouse_events\",\"path\":\"events/mouse.jsonl\",\"codec\":\"jsonl\"}"
+                   << "]}\n";
+            }
+
+            // Default preview must NOT draw cursor/click and must flag legacy missing metadata + warning.
+            const ProjectPreviewFrameResult legPrev = RenderProjectPreviewFrame(PathToUtf8(legacyProj), 0.45);
+            EXPECT_TRUE(legPrev.success);
+            EXPECT_TRUE(legPrev.legacyCaptureMetadataMissing);
+            EXPECT_FALSE(legPrev.compositorApplied);
+            bool sawLegacyPrevWarn = false;
+            for (const auto& w : legPrev.warnings) {
+                if (w.find("采集区域元数据") != std::string::npos) sawLegacyPrevWarn = true;
+            }
+            EXPECT_TRUE(sawLegacyPrevWarn);
+
+            // Default export must stay fast-copy without compositing and emit warning.
+            const std::filesystem::path legExpOut = root / (L"legacy_default_" + std::to_wstring(scenario) + L".mp4");
+            const ProjectExportResult legExp = ExportProjectToMp4(PathToUtf8(legacyProj), PathToUtf8(legExpOut));
+            EXPECT_TRUE(legExp.success);
+            EXPECT_FALSE(legExp.compositorApplied);
+            EXPECT_TRUE(legExp.videoCopiedOnly);
+            bool sawLegacyExpWarn = false;
+            for (const auto& w : legExp.warnings) {
+                if (w.find("采集区域元数据") != std::string::npos) sawLegacyExpWarn = true;
+            }
+            EXPECT_TRUE(sawLegacyExpWarn);
+
+            // Manual enable override on primary-screen legacy project (scenario 2) renders cursor & still warns.
+            if (scenario == 2) {
+                CompositorSettings manualCs{};
+                manualCs.cursorEnabled = true;
+                manualCs.cursorScale = 2.0f;
+                manualCs.clickEffect = ClickEffectStyle::Ripple;
+                const ProjectPreviewFrameResult manPrev = RenderProjectPreviewFrame(PathToUtf8(legacyProj), 0.45, &manualCs);
+                EXPECT_TRUE(manPrev.success);
+                EXPECT_TRUE(manPrev.legacyCaptureMetadataMissing);
+                EXPECT_TRUE(manPrev.compositorApplied);
+                bool sawManWarn = false;
+                for (const auto& w : manPrev.warnings) {
+                    if (w.find("采集区域元数据") != std::string::npos) sawManWarn = true;
+                }
+                EXPECT_TRUE(sawManWarn);
+
+                ProjectExportOptions manOpts{};
+                manOpts.useCompositorOverride = true;
+                manOpts.compositorOverride = manualCs;
+                const std::filesystem::path manExpOut = root / L"legacy_manual_2.mp4";
+                const ProjectExportResult manExp = ExportProjectToMp4(PathToUtf8(legacyProj), PathToUtf8(manExpOut), &manOpts);
+                EXPECT_TRUE(manExp.success);
+                EXPECT_TRUE(manExp.compositorApplied);
+                EXPECT_FALSE(manExp.videoCopiedOnly);
+            }
+        }
+
+        // Part E (N-R3): a compositing-required project whose screen track cannot be
+        // decoded must fail cleanly (no silent raw fallback), leave any pre-existing
+        // destination untouched and remove the staging temp file.
+        {
+            const std::filesystem::path badProj = root / L"v07_undecodable.mortalsc";
+            EXPECT_TRUE(CreateProjectLayout(PathToUtf8(badProj)).Ok());
+            // ftyp-only MP4: no moov/moof, nothing decodable.
+            WriteBinaryFile(badProj / L"tracks" / L"screen.mp4", std::vector<uint8_t>{
+                0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0x00, 0x00, 0x02, 0x00,
+                'i', 's', 'o', 'm', 'm', 'p', '4', '2', 'x', 'x', 'x', 'x'});
+            {
+                std::ofstream mf(badProj / L"events" / L"mouse.jsonl", std::ios::binary | std::ios::trunc);
+                mf << "{\"t\":0,\"type\":\"move\",\"x\":80,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+                mf << "{\"t\":400,\"type\":\"down\",\"x\":160,\"y\":90,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+            }
+            ProjectManifest bm{};
+            bm.schemaVersion = 1;
+            bm.projectId = "v07-undecodable";
+            bm.name = "Undecodable";
+            bm.durationSec = 1.0;
+            bm.width = W;
+            bm.height = H;
+            bm.fps = FPS;
+            bm.videoCodec = "h264";
+            bm.hasCompositorSettings = true;
+            bm.compositor.cursorEnabled = true;
+            bm.compositor.clickEffect = ClickEffectStyle::Ripple;
+            ProjectTrack st{};
+            st.id = "screen"; st.type = ProjectTrackType::Screen; st.path = "tracks/screen.mp4";
+            st.codec = "h264"; st.width = W; st.height = H; st.fps = FPS; st.cursorMode = "none";
+            st.hasCaptureMetadata = true; st.captureOriginX = 0; st.captureOriginY = 0;
+            st.captureWidth = W; st.captureHeight = H;
+            bm.tracks.push_back(st);
+            ProjectTrack mt{};
+            mt.id = "mouse_events"; mt.type = ProjectTrackType::MouseEvents; mt.path = "events/mouse.jsonl"; mt.codec = "jsonl";
+            bm.tracks.push_back(mt);
+            EXPECT_TRUE(SaveProjectManifest(PathToUtf8(badProj), bm, true).Ok());
+
+            const std::filesystem::path badOut = root / L"v07_undecodable_out.mp4";
+            WriteBinaryFile(badOut, std::vector<uint8_t>{9, 8, 7, 6});
+            const ProjectExportResult badRes = ExportProjectToMp4(PathToUtf8(badProj), PathToUtf8(badOut));
+            EXPECT_FALSE(badRes.success);
+            EXPECT_FALSE(badRes.cancelled);
+            EXPECT_FALSE(badRes.compositorApplied);
+            EXPECT_TRUE(!badRes.error.message.empty());
+            {
+                std::ifstream ifs(badOut, std::ios::binary);
+                std::vector<uint8_t> got((std::istreambuf_iterator<char>(ifs)), {});
+                EXPECT_TRUE(got == std::vector<uint8_t>({9, 8, 7, 6}));
+            }
+            EXPECT_FALSE(std::filesystem::exists(PathFromUtf8(PathToUtf8(badOut) + ".partial.mp4"), ec));
+        }
+
+        // Part D (N3): Negative-stride NV12 row reversal + non-zero aperture crop & 1080p composite timing.
+        {
+            // Construct a 12x8 NV12 buffer with stride=16 (bottom-up: -16), cropX=2, cropY=2 -> out 8x4.
+            const uint32_t decW = 12, decH = 8, absStride = 16;
+            const uint32_t outW = 8, outH = 4, cropX = 2, cropY = 2;
+            std::vector<uint8_t> src(absStride * decH + absStride * (decH / 2), 0);
+            // Tag each logical top-down row r in bottom-up storage (stored at row decH - 1 - r) with value 20 + r*10 + col.
+            for (uint32_t r = 0; r < decH; ++r) {
+                const uint32_t storedRow = decH - 1u - r;
+                for (uint32_t c = 0; c < decW; ++c) {
+                    src[storedRow * absStride + c] = static_cast<uint8_t>(20 + r * 10 + c);
+                }
+            }
+            for (uint32_t r = 0; r < decH / 2; ++r) {
+                const uint32_t storedRow = (decH / 2) - 1u - r;
+                for (uint32_t c = 0; c < decW; ++c) {
+                    src[absStride * decH + storedRow * absStride + c] = static_cast<uint8_t>(100 + r * 10 + c);
+                }
+            }
+            std::vector<uint8_t> dst;
+            EXPECT_TRUE(project_export_test::NormalizeNv12BufferForTest(
+                src.data(), src.size(), outW, outH, decW, decH, -static_cast<int32_t>(absStride), cropX, cropY, dst));
+            EXPECT_EQ(dst.size(), static_cast<size_t>(outW * outH * 3u / 2u));
+            for (uint32_t y = 0; y < outH; ++y) {
+                for (uint32_t x = 0; x < outW; ++x) {
+                    EXPECT_EQ(dst[y * outW + x], static_cast<uint8_t>(20 + (cropY + y) * 10 + (cropX + x)));
+                }
+            }
+            for (uint32_t y = 0; y < outH / 2; ++y) {
+                for (uint32_t x = 0; x < outW; ++x) {
+                    EXPECT_EQ(dst[outW * outH + y * outW + x], static_cast<uint8_t>(100 + (cropY / 2 + y) * 10 + (cropX + x)));
+                }
+            }
+
+            // N-R2: bottom-up crop needs exactly absStride*srcPlaneH + absStride*(srcUvH - uvCropY)
+            // = 16*8 + 16*3 = 176 bytes (UV rows live at the start of the UV plane); a source of
+            // exactly that size must normalize identically instead of being raw-copied.
+            {
+                std::vector<uint8_t> dstTight;
+                EXPECT_TRUE(project_export_test::NormalizeNv12BufferForTest(
+                    src.data(), 176, outW, outH, decW, decH, -static_cast<int32_t>(absStride), cropX, cropY, dstTight));
+                EXPECT_TRUE(dstTight == dst);
+            }
+            // One byte short -> explicit failure, never a raw-copy fallback (would be unflipped garbage).
+            {
+                std::vector<uint8_t> dstShort;
+                EXPECT_FALSE(project_export_test::NormalizeNv12BufferForTest(
+                    src.data(), 175, outW, outH, decW, decH, -static_cast<int32_t>(absStride), cropX, cropY, dstShort));
+            }
+            // Top-down strided crop of the same storage (no flip) reads storage rows directly.
+            {
+                std::vector<uint8_t> dstTd;
+                EXPECT_TRUE(project_export_test::NormalizeNv12BufferForTest(
+                    src.data(), src.size(), outW, outH, decW, decH, static_cast<int32_t>(absStride), cropX, cropY, dstTd));
+                EXPECT_TRUE(dstTd != dst);
+                for (uint32_t y = 0; y < outH; ++y) {
+                    for (uint32_t x = 0; x < outW; ++x) {
+                        EXPECT_EQ(dstTd[y * outW + x], static_cast<uint8_t>(20 + (decH - 1u - (cropY + y)) * 10 + (cropX + x)));
+                    }
+                }
+                for (uint32_t y = 0; y < outH / 2; ++y) {
+                    for (uint32_t x = 0; x < outW; ++x) {
+                        EXPECT_EQ(dstTd[outW * outH + y * outW + x],
+                                  static_cast<uint8_t>(100 + ((decH / 2) - 1u - (cropY / 2 + y)) * 10 + (cropX + x)));
+                    }
+                }
+            }
+            // Top-down cropped but undersized source -> explicit failure.
+            {
+                std::vector<uint8_t> dstShortTd;
+                EXPECT_FALSE(project_export_test::NormalizeNv12BufferForTest(
+                    src.data(), 100, outW, outH, decW, decH, static_cast<int32_t>(absStride), cropX, cropY, dstShortTd));
+            }
+            // Plain top-down, uncropped, tight-stride truncated source -> prefix copied + neutral fill.
+            {
+                const uint32_t tightW = 8, tightH = 4;
+                std::vector<uint8_t> tightSrc(static_cast<size_t>(tightW) * tightH * 3u / 2u, 0);
+                for (size_t i = 0; i < tightSrc.size(); ++i) tightSrc[i] = static_cast<uint8_t>(i + 1u);
+                const size_t truncated = tightSrc.size() - 10;
+                std::vector<uint8_t> tightDst;
+                EXPECT_TRUE(project_export_test::NormalizeNv12BufferForTest(
+                    tightSrc.data(), truncated, tightW, tightH, tightW, tightH,
+                    static_cast<int32_t>(tightW), 0, 0, tightDst));
+                EXPECT_EQ(tightDst.size(), tightSrc.size());
+                for (size_t i = 0; i < truncated; ++i) EXPECT_EQ(tightDst[i], tightSrc[i]);
+                for (size_t i = truncated; i < tightSrc.size(); ++i) EXPECT_EQ(tightDst[i], 0x80);
+                // Bottom-up tight-stride truncated source cannot be raw-copied either -> failure.
+                std::vector<uint8_t> tightDstBu;
+                EXPECT_FALSE(project_export_test::NormalizeNv12BufferForTest(
+                    tightSrc.data(), truncated, tightW, tightH, tightW, tightH,
+                    -static_cast<int32_t>(tightW), 0, 0, tightDstBu));
+            }
+
+            // SharedFrameCompositor invalid-dimension check & 1080p timing benchmark.
+            SharedFrameCompositor perfComp;
+            EXPECT_FALSE(perfComp.Initialize(0, 0).Ok());
+            EXPECT_FALSE(perfComp.IsInitialized());
+            EXPECT_TRUE(perfComp.Initialize(1920, 1080).Ok());
+            EXPECT_TRUE(perfComp.IsInitialized());
+            std::vector<uint8_t> nv12Frame(1920u * 1080u * 3u / 2u, 128);
+            CompositorFrameState pState{};
+            pState.cursor.hasData = true;
+            pState.cursor.visible = true;
+            pState.cursor.x = 960.0f;
+            pState.cursor.y = 540.0f;
+            pState.cursor.opacity = 1.0f;
+            pState.cursor.scale = 1.5f;
+            pState.cursor.shape = ResolvedCursorShape::Arrow;
+            ActiveClickEffect pFx{};
+            pFx.x = 960.0f; pFx.y = 540.0f; pFx.progress = 0.35f; pFx.radiusPx = 48.0f;
+            pFx.opacity = 0.85f; pFx.colorRgba = 0xFF6B35FFu; pFx.style = ClickEffectStyle::Ripple;
+            pState.cursor.activeClicks.push_back(pFx);
+            // Warmup 1 frame, measure 10 frames.
+            EXPECT_TRUE(perfComp.CompositeNv12FrameInPlace(nv12Frame.data(), nv12Frame.size(), 1920, 1080, pState, CompositorSettings{}).Ok());
+            const auto pt0 = std::chrono::steady_clock::now();
+            for (int f = 0; f < 10; ++f) {
+                EXPECT_TRUE(perfComp.CompositeNv12FrameInPlace(nv12Frame.data(), nv12Frame.size(), 1920, 1080, pState, CompositorSettings{}).Ok());
+            }
+            const auto pt1 = std::chrono::steady_clock::now();
+            const double avg1080pMs = std::chrono::duration<double, std::milli>(pt1 - pt0).count() / 10.0;
+            std::cout << "PERF_1080P_NV12_COMPOSITE avgMs=" << avg1080pMs
+                      << " hwGpu=" << (perfComp.IsHardwareAccelerated() ? 1 : 0) << "\n";
+        }
+
+        std::filesystem::remove_all(root, ec);
+    }
+}
+
+// v0.7.1 scrub latency fix: the preview session keeps ONE MF Source Reader for
+// its lifetime, serves forward steps by sequential reads, short rewinds and
+// parameter drags from a bounded recent-frame ring, and seeks only for jumps.
+// The synthetic 1080p clip encodes the frame index in the luma so a wrong frame
+// selection (ring / sequential / seek path) is detectable from the pixel value.
+void TestV07ScrubSessionDecoderReuseAndRing() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / L"mortalsc_v07_scrub_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path projDir = root / L"synth_scrub.mortalsc";
+    EXPECT_TRUE(CreateProjectLayout(PathToUtf8(projDir)).Ok());
+
+    const uint32_t W = 1920, H = 1080, FPS = 30, FRAMES = 60; // 2.0 s clip
+    const bool created = CreateSyntheticSolidMp4(
+        projDir / L"tracks" / L"screen.mp4", W, H, FPS, FRAMES, 32, 128, 128, true);
+    EXPECT_TRUE(created);
+    if (!created) {
+        std::filesystem::remove_all(root, ec);
+        return;
+    }
+
+    ProjectManifest pm{};
+    pm.schemaVersion = 1;
+    pm.projectId = "v07-scrub";
+    pm.name = "V07Scrub";
+    pm.durationSec = static_cast<double>(FRAMES) / FPS;
+    pm.width = W;
+    pm.height = H;
+    pm.fps = FPS;
+    pm.videoCodec = "h264";
+    pm.mouseTrackEnabled = false;
+    pm.keyHintsEnabled = false;
+    ProjectTrack screenTrack{};
+    screenTrack.id = "screen"; screenTrack.type = ProjectTrackType::Screen; screenTrack.path = "tracks/screen.mp4";
+    screenTrack.codec = "h264"; screenTrack.width = W; screenTrack.height = H; screenTrack.fps = FPS; screenTrack.cursorMode = "none";
+    screenTrack.hasCaptureMetadata = true; screenTrack.captureOriginX = 0; screenTrack.captureOriginY = 0;
+    screenTrack.captureWidth = W; screenTrack.captureHeight = H;
+    pm.tracks.push_back(screenTrack);
+    EXPECT_TRUE(SaveProjectManifest(PathToUtf8(projDir), pm, true).Ok());
+
+    CompositorSettings clean{};   // base frame only: no cursor / click / key overlays
+    clean.cursorEnabled = false;
+    clean.clickEffect = ClickEffectStyle::None;
+    clean.keyHintsVisible = false;
+
+    auto meanGray = [&](const ProjectPreviewFrameResult& r) -> double {
+        const size_t px = static_cast<size_t>(r.width) * r.height;
+        if (!r.success || px == 0 || r.bgraPixels.size() < px * 4u) return -1.0;
+        double sum = 0.0;
+        for (size_t i = 0; i < px * 4u; i += 4u) sum += r.bgraPixels[i]; // B == G == R for neutral chroma
+        return sum / static_cast<double>(px);
+    };
+    // Frame selection rule (unchanged from v0.7.0): first frame with ts >= t - 10 ms, clamped to the last frame.
+    auto expectedFrame = [&](double t) -> uint32_t {
+        const double fpos = (t * 1e7 - 100'000.0) * static_cast<double>(FPS) / 1e7;
+        long long f = static_cast<long long>(std::ceil(fpos - 1e-9));
+        if (f < 0) f = 0;
+        if (f > static_cast<long long>(FRAMES - 1)) f = FRAMES - 1;
+        return static_cast<uint32_t>(f);
+    };
+    auto expectedGray = [&](double t) -> double {
+        const int y = 16 + static_cast<int>(expectedFrame(t) % 40u) * 5;
+        return std::clamp(((y - 16) * 298 + 128) >> 8, 0, 255);
+    };
+    auto checkFrameAt = [&](const ProjectPreviewFrameResult& r, double t) -> bool {
+        const bool okDims = r.success && r.width == W && r.height == H;
+        const double g = meanGray(r);
+        const bool okFrame = std::abs(g - expectedGray(t)) < 3.0; // adjacent frames differ by ~5.8 gray levels
+        return okDims && okFrame;
+    };
+    auto nowMs = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+
+    ProjectPreviewSession session;
+    EXPECT_FALSE(session.IsOpen());
+    EXPECT_FALSE(session.RenderFrame(0.5, clean).success);   // closed session: clean InvalidState, no crash
+    EXPECT_TRUE(session.Open(PathToUtf8(projDir)).Ok());
+    EXPECT_TRUE(session.IsOpen());
+    EXPECT_EQ(session.Width(), W);
+    EXPECT_EQ(session.Height(), H);
+    EXPECT_TRUE(std::abs(session.DurationSec() - 2.0) < 0.05);
+
+    // A. Cold first frame: exactly one reader + one seek.
+    double t0 = nowMs();
+    const ProjectPreviewFrameResult rA = session.RenderFrame(0.50, clean);
+    const double coldMs = nowMs() - t0;
+    EXPECT_TRUE(checkFrameAt(rA, 0.50));
+    ProjectPreviewDecodeStats st = session.DecodeStats();
+    EXPECT_EQ(st.readerCreates, 1u);
+    EXPECT_EQ(st.seeks, 1u);
+    EXPECT_TRUE(st.ringCapacity >= 4u && st.ringCapacity <= 64u);
+    EXPECT_TRUE(st.frameIntervalHns > 0);
+
+    // B. Forward drag 0.6 -> 1.4 s in 0.1 s steps: sequential reads only, no seek, no new reader.
+    double fwdSum = 0.0;
+    int fwdN = 0;
+    for (int k = 6; k <= 14; ++k) {
+        const double t = k / 10.0;
+        t0 = nowMs();
+        const ProjectPreviewFrameResult r = session.RenderFrame(t, clean);
+        if (fwdN > 0) fwdSum += nowMs() - t0;
+        ++fwdN;
+        EXPECT_TRUE(checkFrameAt(r, t));
+    }
+    const double fwdAvgMs = fwdSum / static_cast<double>(std::max(1, fwdN - 1));
+    st = session.DecodeStats();
+    EXPECT_EQ(st.readerCreates, 1u);
+    EXPECT_EQ(st.seeks, 1u);              // forward steps never seek
+    EXPECT_TRUE(st.framesDecoded > FRAMES / 4u);
+
+    // C. Parameter drag at the same t: served from the ring / cached base frame, identical pixels.
+    {
+        const ProjectPreviewDecodeStats before = session.DecodeStats();
+        t0 = nowMs();
+        const ProjectPreviewFrameResult r1 = session.RenderFrame(1.4, clean);
+        CompositorSettings tuned = clean;
+        tuned.cursorScale = 1.75f;
+        const ProjectPreviewFrameResult r2 = session.RenderFrame(1.4, tuned);
+        const double ringAvgMs = (nowMs() - t0) / 2.0;
+        EXPECT_TRUE(checkFrameAt(r1, 1.4));
+        EXPECT_TRUE(checkFrameAt(r2, 1.4));
+        EXPECT_TRUE(r1.bgraPixels == r2.bgraPixels);
+        st = session.DecodeStats();
+        EXPECT_TRUE(st.ringHits >= before.ringHits + 2u);
+        EXPECT_EQ(st.framesDecoded, before.framesDecoded);
+        EXPECT_EQ(st.seeks, before.seeks);
+        EXPECT_TRUE(ringAvgMs < coldMs);
+
+        // D. Short rewind inside the ring window: ring hits, no decoder work, no seek.
+        const ProjectPreviewDecodeStats beforeD = st;
+        for (int k = 13; k >= 10; --k) {
+            EXPECT_TRUE(checkFrameAt(session.RenderFrame(k / 10.0, clean), k / 10.0));
+        }
+        st = session.DecodeStats();
+        EXPECT_TRUE(st.ringHits >= beforeD.ringHits + 4u);
+        EXPECT_EQ(st.framesDecoded, beforeD.framesDecoded);
+        EXPECT_EQ(st.seeks, beforeD.seeks);
+
+        // E. Rewind beyond the ring window (0.1 s from ~1.0 s): exactly one seek, same reader.
+        const ProjectPreviewDecodeStats beforeE = st;
+        EXPECT_TRUE(checkFrameAt(session.RenderFrame(0.1, clean), 0.1));
+        st = session.DecodeStats();
+        EXPECT_EQ(st.seeks, beforeE.seeks + 1u);
+        EXPECT_EQ(st.readerCreates, 1u);
+
+        // F. Large forward jump (1.8 s ahead > 1 s cap): one seek instead of decoding every frame.
+        const ProjectPreviewDecodeStats beforeF = st;
+        EXPECT_TRUE(checkFrameAt(session.RenderFrame(1.9, clean), 1.9));
+        st = session.DecodeStats();
+        EXPECT_EQ(st.seeks, beforeF.seeks + 1u);
+        EXPECT_EQ(st.readerCreates, 1u);
+        EXPECT_TRUE(st.framesDecoded < beforeF.framesDecoded + FRAMES);   // not a full sequential walk
+
+        // G. Near the clip end and past it: always a frame (the old path could fail here).
+        for (double t : {1.99, 2.0, 2.5, 10.0}) {
+            const ProjectPreviewFrameResult r = session.RenderFrame(t, clean);
+            EXPECT_TRUE(r.success);
+            EXPECT_TRUE(std::abs(meanGray(r) - expectedGray(1.99)) < 3.0);   // clamps to the last frame
+        }
+
+        // H. Parity with the one-shot renderer (fresh session, direct seek) at several times.
+        for (double t : {0.3, 1.2, 1.95}) {
+            const ProjectPreviewFrameResult s = session.RenderFrame(t, clean);
+            const ProjectPreviewFrameResult o = RenderProjectPreviewFrame(PathToUtf8(projDir), t, &clean);
+            EXPECT_TRUE(s.success && o.success);
+            EXPECT_TRUE(std::abs(meanGray(s) - meanGray(o)) < 2.0);   // same source frame
+        }
+
+        // I. Pre-set cancel flag: cancelled result, Cancelled error code.
+        std::atomic<bool> cancel{true};
+        const ProjectPreviewFrameResult rI = session.RenderFrame(0.5, clean, &cancel);
+        EXPECT_FALSE(rI.success);
+        EXPECT_TRUE(rI.cancelled);
+        EXPECT_EQ(rI.error.code, ErrorCode::Cancelled);
+
+        // J. Close -> invalid state; reopen -> fresh stats, one new reader, correct frame.
+        const ProjectPreviewDecodeStats stTotal = session.DecodeStats();
+        EXPECT_EQ(stTotal.readerCreates, 1u);   // one reader for the whole scrub sequence above
+        session.Close();
+        EXPECT_FALSE(session.IsOpen());
+        EXPECT_FALSE(session.RenderFrame(0.5, clean).success);
+        EXPECT_TRUE(session.Open(PathToUtf8(projDir)).Ok());
+        EXPECT_TRUE(checkFrameAt(session.RenderFrame(0.5, clean), 0.5));
+        st = session.DecodeStats();
+        EXPECT_EQ(st.readerCreates, 1u);   // per-Open statistics
+        session.Close();
+
+        std::cout << "PERF_SCRUB_1080P coldMs=" << coldMs
+                  << " fwdStepAvgMs=" << fwdAvgMs
+                  << " ringHitAvgMs=" << ringAvgMs
+                  << " seeksTotal=" << stTotal.seeks
+                  << " ringHitsTotal=" << stTotal.ringHits
+                  << " ringCapacity=" << stTotal.ringCapacity
+                  << " hwGpu=" << (rA.usedHardwareGpu ? 1 : 0) << "\n";
+        // Forward drag steps must stay far below the old one-reader-per-frame path (~1000 ms at 1080p).
+        EXPECT_TRUE(fwdAvgMs < 150.0);
+    }
+
+    // K. Cancel from another thread mid-render: returns promptly (cancelled or a
+    //    complete frame), the thread joins, and the session stays reusable.
+    {
+        ProjectPreviewSession s2;
+        EXPECT_TRUE(s2.Open(PathToUtf8(projDir)).Ok());
+        std::atomic<bool> midCancel{false};
+        ProjectPreviewFrameResult rMid{};
+        std::thread worker([&]() { rMid = s2.RenderFrame(1.5, clean, &midCancel); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        midCancel.store(true);
+        const double j0 = nowMs();
+        worker.join();
+        EXPECT_TRUE(nowMs() - j0 < 2000.0);
+        EXPECT_TRUE(rMid.success || rMid.cancelled);
+        EXPECT_TRUE(checkFrameAt(s2.RenderFrame(0.5, clean), 0.5));
+        s2.Close();
+    }
+
+    std::filesystem::remove_all(root, ec);
+}
+
+// The preview-only 2x2-paired NV12 -> BGRA conversion must be bit-identical to
+// the export conversion (preview/export parity is guaranteed by construction).
+void TestV07Nv12ToBgraPairedConversionBitIdentity() {
+    uint32_t lcg = 0x12345678u;
+    auto nextByte = [&]() -> uint8_t {
+        lcg = lcg * 1664525u + 1013904223u;
+        return static_cast<uint8_t>(lcg >> 24);
+    };
+    struct Size { uint32_t w; uint32_t h; };
+    const Size sizes[] = {
+        {2, 2}, {4, 2}, {2, 4}, {16, 5}, {64, 64}, {320, 180}, {640, 360}, {1920, 1080},
+    };
+    for (const Size& s : sizes) {
+        std::vector<uint8_t> nv12(static_cast<size_t>(s.w) * s.h * 3u / 2u);
+        for (auto& b : nv12) b = nextByte();
+        std::vector<uint8_t> reference;
+        const bool match = frame_compositor_test::Nv12ToBgraConversionsMatchForTest(nv12.data(), s.w, s.h, reference);
+        EXPECT_TRUE(match);
+        EXPECT_EQ(reference.size(), static_cast<size_t>(s.w) * s.h * 4u);
+        // Non-vacuous: output carries varied colours and an opaque alpha plane.
+        bool varied = false;
+        for (size_t i = 4; i < reference.size() && !varied; i += 4) varied = (reference[i] != reference[0]);
+        EXPECT_TRUE(varied);
+        bool opaque = true;
+        for (size_t i = 3; i < reference.size(); i += 4) opaque = opaque && (reference[i] == 255u);
+        EXPECT_TRUE(opaque);
+    }
+    // Independent value check for one pixel (BT.709 limited range, same integer math as the export path).
+    {
+        const uint8_t px[6] = {126, 180, 200, 90, 170, 240};   // 2x2: Y0 Y1 Y2 Y3 | U V
+        std::vector<uint8_t> reference;
+        EXPECT_TRUE(frame_compositor_test::Nv12ToBgraConversionsMatchForTest(px, 2, 2, reference));
+        auto expected = [&](uint8_t yv) -> std::array<int, 3> {
+            const int Y = static_cast<int>(yv) - 16;
+            const int U = 170 - 128;
+            const int V = 240 - 128;
+            const int c = Y * 298;
+            return {std::clamp((c + 541 * U + 128) >> 8, 0, 255),
+                    std::clamp((c - 55 * U - 136 * V + 128) >> 8, 0, 255),
+                    std::clamp((c + 459 * V + 128) >> 8, 0, 255)};
+        };
+        const uint8_t ys[4] = {126, 180, 200, 90};
+        for (int k = 0; k < 4; ++k) {
+            const auto e = expected(ys[k]);
+            EXPECT_EQ(reference[k * 4u + 0u], static_cast<uint8_t>(e[0]));
+            EXPECT_EQ(reference[k * 4u + 1u], static_cast<uint8_t>(e[1]));
+            EXPECT_EQ(reference[k * 4u + 2u], static_cast<uint8_t>(e[2]));
+            EXPECT_EQ(reference[k * 4u + 3u], 255u);
+        }
+    }
+    // Invalid inputs are rejected instead of producing garbage.
+    {
+        std::vector<uint8_t> reference{1, 2, 3};
+        EXPECT_FALSE(frame_compositor_test::Nv12ToBgraConversionsMatchForTest(nullptr, 4, 4, reference));
+        EXPECT_TRUE(reference.empty());
+        EXPECT_FALSE(frame_compositor_test::Nv12ToBgraConversionsMatchForTest(
+            std::vector<uint8_t>(64, 0x80).data(), 1, 4, reference));
+        EXPECT_FALSE(frame_compositor_test::Nv12ToBgraConversionsMatchForTest(
+            std::vector<uint8_t>(64, 0x80).data(), 4, 0, reference));
+    }
+}
+
 } // namespace
 
 int main() {
-    std::cout << "=== Running MortalSC Core Unit Tests ===\n";
+    std::cout << "=== Running MortalSC Core Unit Tests ===" << std::endl;
     TestUtf8RoundtripAndPaths();
     TestConfigValidation();
     TestDimensionsAndAspectFit();
@@ -6249,6 +8235,25 @@ int main() {
     TestV06Round2Fixes();
     TestV06VerifierDurationConsistency();
     TestV06Round3FrequencyAndMfraFixes();
+    std::cout << "[v0.7] Running v0.7 tests..." << std::endl;
+    TestV07ZeroPhaseSpringAndClickAnchors();
+    std::cout << "[v0.7] Spring/Anchor OK" << std::endl;
+    TestV07IdleFadeTiltBounceAndShapeMapping();
+    std::cout << "[v0.7] Idle/Tilt/Shape OK" << std::endl;
+    TestV07ClickEffectsKeyHintsPrivacyAndBounds();
+    std::cout << "[v0.7] Click/KeyHints OK" << std::endl;
+    TestV07SchemaCompatManifestAndAppConfig();
+    std::cout << "[v0.7] Schema/Config OK" << std::endl;
+    TestV07LegacyProjectSaveRoundtripsKeepCompositorBlockFree();
+    std::cout << "[v0.7] Legacy Save Roundtrip OK" << std::endl;
+    TestV07LongDurationPerfBoundedCacheAndCancel();
+    std::cout << "[v0.7] 40min Perf/Cache OK" << std::endl;
+    TestV07SharedGpuCompositorPixelAndExportParity();
+    std::cout << "[v0.7] GPU Parity OK" << std::endl;
+    TestV07ScrubSessionDecoderReuseAndRing();
+    std::cout << "[v0.7] Scrub Session Decoder/Ring OK" << std::endl;
+    TestV07Nv12ToBgraPairedConversionBitIdentity();
+    std::cout << "[v0.7] NV12->BGRA Paired Bit-Identity OK" << std::endl;
 
     std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
     return (g_failed == 0) ? 0 : 1;

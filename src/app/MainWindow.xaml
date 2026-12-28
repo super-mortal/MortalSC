@@ -1910,12 +1910,15 @@
                         BorderBrush="{ThemeResource BorderSubtleBrush}"
                         BorderThickness="1"
                         CornerRadius="12"
-                        Height="230">
+                        Height="250">
                     <Grid>
                         <MediaPlayerElement x:Name="PreviewPlayer"
                                             AreTransportControlsEnabled="True"
                                             AutoPlay="False"
                                             Stretch="Uniform" />
+                        <Image x:Name="CompositedPreviewImage"
+                               Visibility="Collapsed"
+                               Stretch="Uniform" />
                         <StackPanel x:Name="PreviewFallbackPanel"
                                     Visibility="Collapsed"
                                     HorizontalAlignment="Center"
@@ -1933,6 +1936,300 @@
                                        HorizontalAlignment="Center" />
                         </StackPanel>
                     </Grid>
+                </Border>
+
+                <!-- v0.7 Shared GPU Compositor Preview Bar (Project Mode) -->
+                <Border x:Name="ProjectPreviewBar"
+                        Visibility="Collapsed"
+                        Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="12,8">
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ToggleSwitch x:Name="PreviewCompositorModeToggle"
+                                      Grid.Column="0"
+                                      OnContent="合成预览"
+                                      OffContent="原轨播放"
+                                      IsOn="True"
+                                      MinWidth="0"
+                                      Toggled="PreviewCompositorModeToggle_Toggled" />
+                        <Slider x:Name="ProjectPreviewScrubSlider"
+                                Grid.Column="1"
+                                Minimum="0"
+                                Maximum="1"
+                                StepFrequency="0.05"
+                                Value="0"
+                                VerticalAlignment="Center"
+                                ValueChanged="ProjectPreviewScrubSlider_ValueChanged" />
+                        <TextBlock x:Name="ProjectPreviewTimeText"
+                                   Grid.Column="2"
+                                   Text="00:00.0 / 00:00.0"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="11.5"
+                                   Foreground="{ThemeResource TextSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <Border Grid.Column="3"
+                                Background="{ThemeResource AccentSubtleBrush}"
+                                BorderBrush="{ThemeResource AccentBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="999"
+                                Padding="8,2"
+                                VerticalAlignment="Center">
+                            <TextBlock x:Name="ProjectPreviewEngineBadge"
+                                       Text="GPU 共享合成器"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource AccentPrimaryBrush}" />
+                        </Border>
+                    </Grid>
+                </Border>
+
+                <!-- v0.7 Post-Production Vector Cursor, Spring Filter, Click Effects & Key Hints Card -->
+                <Border x:Name="ProjectCompositorCard"
+                        Visibility="Collapsed"
+                        Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="16,14">
+                    <StackPanel Spacing="12">
+                        <Grid>
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <FontIcon FontFamily="{StaticResource IconFontFamily}"
+                                          Glyph="&#xE8B0;"
+                                          FontSize="14"
+                                          Foreground="{ThemeResource AccentPrimaryBrush}" />
+                                <TextBlock Text="后期高清矢量光标、弹簧防抖、点击动效与按键提示"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="14"
+                                           FontWeight="SemiBold"
+                                           Foreground="{ThemeResource TextPrimaryBrush}" />
+                            </StackPanel>
+                            <Button x:Name="ResetCompositorButton"
+                                    Style="{StaticResource SecondaryButtonStyle}"
+                                    HorizontalAlignment="Right"
+                                    Padding="10,4"
+                                    Content="恢复默认"
+                                    Click="ResetCompositorButton_Click" />
+                        </Grid>
+
+                        <TextBlock x:Name="CompBakedCursorNoticeText"
+                                   Visibility="Collapsed"
+                                   Text="检测到源屏幕轨已包含原始硬件光标，已默认跳过后期矢量光标绘制以避免重影。"
+                                   FontSize="11.5"
+                                   Foreground="{ThemeResource AccentPrimaryBrush}"
+                                   TextWrapping="Wrap" />
+
+                        <!-- Cursor & Zero-Phase Spring Row -->
+                        <Border Background="{ThemeResource SurfaceElevatedBrush}"
+                                BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="9"
+                                Padding="12,10">
+                            <StackPanel Spacing="10">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <ToggleSwitch x:Name="CompCursorEnabledToggle"
+                                                  Grid.Column="0"
+                                                  Header="后期矢量光标"
+                                                  OnContent="开启"
+                                                  OffContent="关闭"
+                                                  IsOn="True"
+                                                  MinWidth="0"
+                                                  Toggled="CompCursorEnabledToggle_Toggled" />
+                                    <StackPanel Grid.Column="1" Spacing="4">
+                                        <TextBlock Text="光标形态" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                                        <ComboBox x:Name="CompCursorShapeCombo"
+                                                  HorizontalAlignment="Stretch"
+                                                  SelectionChanged="CompCursorShapeCombo_SelectionChanged">
+                                            <ComboBoxItem Content="自动还原系统光标" Tag="auto" />
+                                            <ComboBoxItem Content="隐藏光标" Tag="hidden" />
+                                            <ComboBoxItem Content="箭头指针" Tag="arrow" />
+                                            <ComboBoxItem Content="手型点击" Tag="hand" />
+                                            <ComboBoxItem Content="文本 I-Beam" Tag="ibeam" />
+                                            <ComboBoxItem Content="十字准星" Tag="cross" />
+                                            <ComboBoxItem Content="抓手" Tag="grab" />
+                                            <ComboBoxItem Content="禁用标识" Tag="forbidden" />
+                                            <ComboBoxItem Content="触控圆点" Tag="touch" />
+                                        </ComboBox>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2" Spacing="4">
+                                        <TextBlock Text="零相位弹簧防抖" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                                        <StackPanel Orientation="Horizontal" Spacing="4">
+                                            <Button x:Name="CompSmoothRawBtn" Content="原始" Padding="9,5" Click="CompSmoothRawBtn_Click" />
+                                            <Button x:Name="CompSmoothFastBtn" Content="快速" Padding="9,5" Click="CompSmoothFastBtn_Click" />
+                                            <Button x:Name="CompSmoothModBtn" Content="适中" Padding="9,5" Click="CompSmoothModBtn_Click" />
+                                            <Button x:Name="CompSmoothSmoothBtn" Content="平滑" Padding="9,5" Click="CompSmoothSmoothBtn_Click" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Grid>
+
+                                <Grid ColumnSpacing="14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="2">
+                                        <Grid>
+                                            <TextBlock Text="光标无损缩放 (0.25× ~ 6×)" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                                            <TextBlock x:Name="CompCursorScaleText" Text="1.00×" HorizontalAlignment="Right" FontFamily="{StaticResource MonoFontFamily}" FontSize="11.5" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                        </Grid>
+                                        <Slider x:Name="CompCursorScaleSlider" Minimum="0.25" Maximum="6.0" StepFrequency="0.05" Value="1.0" ValueChanged="CompCursorScaleSlider_ValueChanged" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Spacing="2">
+                                        <Grid>
+                                            <TextBlock Text="静止自动淡出超时 (0.2s ~ 8.0s)" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                                            <TextBlock x:Name="CompIdleTimeoutText" Text="3.0s" HorizontalAlignment="Right" FontFamily="{StaticResource MonoFontFamily}" FontSize="11.5" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                        </Grid>
+                                        <Slider x:Name="CompIdleTimeoutSlider" Minimum="0.2" Maximum="8.0" StepFrequency="0.1" Value="3.0" ValueChanged="CompIdleTimeoutSlider_ValueChanged" />
+                                    </StackPanel>
+                                </Grid>
+
+                                <StackPanel Orientation="Horizontal" Spacing="20">
+                                    <ToggleSwitch x:Name="CompIdleHideToggle" OnContent="静止淡出：开" OffContent="静止淡出：关" IsOn="True" MinWidth="0" Toggled="CompIdleHideToggle_Toggled" />
+                                    <ToggleSwitch x:Name="CompMotionTiltToggle" OnContent="惯性微倾角：开" OffContent="惯性微倾角：关" IsOn="True" MinWidth="0" Toggled="CompMotionTiltToggle_Toggled" />
+                                    <ToggleSwitch x:Name="CompClickBounceToggle" OnContent="按下回弹：开" OffContent="按下回弹：关" IsOn="True" MinWidth="0" Toggled="CompClickBounceToggle_Toggled" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Click Visual Effects Row -->
+                        <Border Background="{ThemeResource SurfaceElevatedBrush}"
+                                BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="9"
+                                Padding="12,10">
+                            <StackPanel Spacing="10">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="180" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="4">
+                                        <TextBlock Text="点击视觉特效" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                                        <ComboBox x:Name="CompClickEffectCombo"
+                                                  HorizontalAlignment="Stretch"
+                                                  SelectionChanged="CompClickEffectCombo_SelectionChanged">
+                                            <ComboBoxItem Content="关闭特效" Tag="none" />
+                                            <ComboBoxItem Content="涟漪扩散" Tag="ripple" />
+                                            <ComboBoxItem Content="柔和光晕" Tag="glow" />
+                                            <ComboBoxItem Content="弹性双环" Tag="double-ring" />
+                                            <ComboBoxItem Content="聚焦微闪" Tag="flash" />
+                                        </ComboBox>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Spacing="4">
+                                        <Grid>
+                                            <TextBlock Text="点击特效颜色" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                                            <TextBlock x:Name="CompClickColorHexText" Text="#FF6B35" HorizontalAlignment="Right" FontFamily="{StaticResource MonoFontFamily}" FontSize="11.5" Foreground="{ThemeResource TextSecondaryBrush}" />
+                                        </Grid>
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <Button x:Name="CompClickColorOrangeBtn" Content="暖橙" Padding="9,5" Click="CompClickColorOrangeBtn_Click" />
+                                            <Button x:Name="CompClickColorBlueBtn" Content="天蓝" Padding="9,5" Click="CompClickColorBlueBtn_Click" />
+                                            <Button x:Name="CompClickColorGreenBtn" Content="翠绿" Padding="9,5" Click="CompClickColorGreenBtn_Click" />
+                                            <Button x:Name="CompClickColorPurpleBtn" Content="紫罗兰" Padding="9,5" Click="CompClickColorPurpleBtn_Click" />
+                                            <Button x:Name="CompClickColorWhiteBtn" Content="纯白" Padding="9,5" Click="CompClickColorWhiteBtn_Click" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Grid>
+
+                                <Grid ColumnSpacing="14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="2">
+                                        <Grid>
+                                            <TextBlock Text="点击特效不透明度" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                                            <TextBlock x:Name="CompClickOpacityText" Text="85%" HorizontalAlignment="Right" FontFamily="{StaticResource MonoFontFamily}" FontSize="11.5" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                        </Grid>
+                                        <Slider x:Name="CompClickOpacitySlider" Minimum="0" Maximum="100" StepFrequency="5" Value="85" ValueChanged="CompClickOpacitySlider_ValueChanged" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Spacing="2">
+                                        <Grid>
+                                            <TextBlock Text="扩散尺寸 (12 ~ 160 px)" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                                            <TextBlock x:Name="CompClickSizeText" Text="36 px" HorizontalAlignment="Right" FontFamily="{StaticResource MonoFontFamily}" FontSize="11.5" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                        </Grid>
+                                        <Slider x:Name="CompClickSizeSlider" Minimum="12" Maximum="160" StepFrequency="2" Value="36" ValueChanged="CompClickSizeSlider_ValueChanged" />
+                                    </StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Screen Key-Hint Capsule Layer Row -->
+                        <Border Background="{ThemeResource SurfaceElevatedBrush}"
+                                BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="9"
+                                Padding="12,10">
+                            <StackPanel Spacing="10">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="180" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <ToggleSwitch x:Name="CompKeyHintsVisibleToggle"
+                                                  Grid.Column="0"
+                                                  Header="屏幕按键提示胶囊"
+                                                  OnContent="显示"
+                                                  OffContent="已隐藏"
+                                                  IsOn="True"
+                                                  MinWidth="0"
+                                                  Toggled="CompKeyHintsVisibleToggle_Toggled" />
+                                    <StackPanel Grid.Column="1" Spacing="4">
+                                        <TextBlock Text="显示位置" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                                        <ComboBox x:Name="CompKeyHintPosCombo"
+                                                  HorizontalAlignment="Stretch"
+                                                  SelectionChanged="CompKeyHintPosCombo_SelectionChanged">
+                                            <ComboBoxItem Content="底部居中" Tag="bottom-center" />
+                                            <ComboBoxItem Content="左下角" Tag="bottom-left" />
+                                            <ComboBoxItem Content="右下角" Tag="bottom-right" />
+                                            <ComboBoxItem Content="顶部居中" Tag="top-center" />
+                                        </ComboBox>
+                                    </StackPanel>
+                                    <TextBlock x:Name="CompKeyHintsStatusText"
+                                               Grid.Column="2"
+                                               Text="仅当录制时开启了按键提示轨时生效，绝不记录或显示键入正文。"
+                                               FontSize="11.5"
+                                               Foreground="{ThemeResource TextSecondaryBrush}"
+                                               TextWrapping="Wrap"
+                                               VerticalAlignment="Center" />
+                                </Grid>
+
+                                <Grid ColumnSpacing="14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="2">
+                                        <Grid>
+                                            <TextBlock Text="胶囊字号 (12 ~ 40 px)" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                                            <TextBlock x:Name="CompKeyHintSizeText" Text="18 px" HorizontalAlignment="Right" FontFamily="{StaticResource MonoFontFamily}" FontSize="11.5" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                        </Grid>
+                                        <Slider x:Name="CompKeyHintSizeSlider" Minimum="12" Maximum="40" StepFrequency="1" Value="18" ValueChanged="CompKeyHintSizeSlider_ValueChanged" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Spacing="2">
+                                        <Grid>
+                                            <TextBlock Text="胶囊不透明度" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" />
+                                            <TextBlock x:Name="CompKeyHintOpacityText" Text="88%" HorizontalAlignment="Right" FontFamily="{StaticResource MonoFontFamily}" FontSize="11.5" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                        </Grid>
+                                        <Slider x:Name="CompKeyHintOpacitySlider" Minimum="10" Maximum="100" StepFrequency="2" Value="88" ValueChanged="CompKeyHintOpacitySlider_ValueChanged" />
+                                    </StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
                 </Border>
 
                 <!-- Telemetry Metadata Chips -->

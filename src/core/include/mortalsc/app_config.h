@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mortalsc/cursor_motion.h"
 #include "mortalsc/hotkeys.h"
 #include "mortalsc/types.h"
 
@@ -79,6 +80,9 @@ struct AppConfig {
     int32_t memoY = -1;
     int32_t memoWidth = 420;
     int32_t memoHeight = 260;
+
+    // v0.7 default post-production cursor, spring smoothing, click effects & key hints
+    CompositorSettings compositorDefaults{};
 };
 
 // Resolves persisted hotkey strings into validated bindings, falling back to defaults per action.

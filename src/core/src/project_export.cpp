@@ -2,10 +2,13 @@
 
 #include "mortalsc/app_paths.h"
 #include "mortalsc/config.h"
+#include "mortalsc/cursor_motion.h"
+#include "mortalsc/frame_compositor.h"
 #include "mortalsc/mp4_duration.h"
 #include "mortalsc/project_export_hooks.h"
 #include "mortalsc/timeline.h"
 #include "mortalsc/wav_writer.h"
+#include "nv12_normalize.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -210,6 +213,136 @@ ErrorInfo TryCreateExportSink(
     return ErrorInfo::Success();
 }
 
+} // namespace
+
+// NV12 layout helpers live outside the anonymous namespace so the interactive
+// preview scrub decoder (frame_compositor.cpp) can share the exact same
+// stride/crop semantics as the export path (see nv12_normalize.h).
+bool NormalizeNv12Buffer(
+    const uint8_t* srcData,
+    size_t srcLen,
+    uint32_t outW,
+    uint32_t outH,
+    uint32_t decodedW,
+    uint32_t decodedH,
+    LONG srcStride,
+    uint32_t cropX,
+    uint32_t cropY,
+    uint8_t* dstData,
+    size_t dstTotalBytes)
+{
+    if (!srcData || !dstData || outW < 2 || outH < 2 || (outW & 1u) != 0 || (outH & 1u) != 0) {
+        return false;
+    }
+    const size_t yPlaneBytes = static_cast<size_t>(outW) * outH;
+    const size_t uvPlaneBytes = static_cast<size_t>(outW) * (outH / 2);
+    if (dstTotalBytes < yPlaneBytes + uvPlaneBytes) {
+        return false;
+    }
+
+    const bool bottomUp = (srcStride < 0);
+    const size_t absStride = (srcStride != 0)
+        ? static_cast<size_t>(bottomUp ? -srcStride : srcStride)
+        : static_cast<size_t>(decodedW);
+    const uint32_t evenCropX = (cropX & ~1u);
+    const uint32_t evenCropY = (cropY & ~1u);
+    const size_t srcPlaneH = std::max<size_t>(decodedH, static_cast<size_t>(evenCropY) + outH);
+    const size_t srcUvH = srcPlaneH / 2;
+    const size_t uvCropY = evenCropY / 2;
+    // The Y plane must always be spanned completely (the UV plane starts after it),
+    // but the UV rows actually touched depend on the storage order: top-down reads
+    // rows uvCropY .. uvCropY + outH/2, while bottom-up storage keeps logical UV row
+    // u at storage row (srcUvH - 1 - u), so only the first (srcUvH - uvCropY) rows
+    // at the start of the UV plane are needed (N-R2: tightened, was srcUvH).
+    const size_t neededUvRows = bottomUp ? (srcUvH - uvCropY) : (uvCropY + outH / 2);
+    const size_t requiredSrcBytes = absStride * srcPlaneH + absStride * neededUvRows;
+
+    // Fast path: the source layout is already identical to the destination (plain
+    // top-down, uncropped, tight stride). A fully present buffer is copied as-is; a
+    // truncated tail is copied up to its end and padded with neutral NV12 values.
+    if (!bottomUp && evenCropX == 0 && evenCropY == 0 &&
+        absStride == outW && srcPlaneH == outH && srcLen > 0) {
+        const size_t copyLen = std::min<size_t>(yPlaneBytes + uvPlaneBytes, srcLen);
+        std::memcpy(dstData, srcData, copyLen);
+        if (copyLen < yPlaneBytes + uvPlaneBytes) {
+            std::memset(dstData + copyLen, 0x80, (yPlaneBytes + uvPlaneBytes) - copyLen);
+        }
+        return true;
+    }
+
+    if (absStride >= static_cast<size_t>(evenCropX) + 2u && srcLen >= requiredSrcBytes) {
+        const size_t copyRow = std::min<size_t>(outW, absStride - evenCropX);
+        for (uint32_t y = 0; y < outH; ++y) {
+            const size_t sy = bottomUp
+                ? (srcPlaneH - 1u - (static_cast<size_t>(evenCropY) + y))
+                : (static_cast<size_t>(evenCropY) + y);
+            uint8_t* dstRow = dstData + static_cast<size_t>(y) * outW;
+            std::memcpy(dstRow, srcData + sy * absStride + evenCropX, copyRow);
+            if (copyRow < outW) {
+                std::memset(dstRow + copyRow, 16, outW - copyRow);
+            }
+        }
+        const uint8_t* srcUv = srcData + absStride * srcPlaneH;
+        uint8_t* dstUv = dstData + yPlaneBytes;
+        for (uint32_t y = 0; y < outH / 2; ++y) {
+            const size_t sy = bottomUp
+                ? (srcUvH - 1u - (uvCropY + y))
+                : (uvCropY + y);
+            uint8_t* dstRow = dstUv + static_cast<size_t>(y) * outW;
+            std::memcpy(dstRow, srcUv + sy * absStride + evenCropX, copyRow);
+            if (copyRow < outW) {
+                std::memset(dstRow + copyRow, 0x80, outW - copyRow);
+            }
+        }
+        return true;
+    }
+
+    // Any other layout (bottom-up, cropped or strided) with an undersized/invalid
+    // source cannot be raw-copied without producing unflipped/uncropped garbage;
+    // report failure so the caller surfaces an explicit error (N-R2).
+    return false;
+}
+
+void InspectMfVideoType(
+    IMFMediaType* mt,
+    UINT32& codedW,
+    UINT32& codedH,
+    LONG& stride,
+    UINT32& cropX,
+    UINT32& cropY,
+    UINT32& visW,
+    UINT32& visH)
+{
+    if (!mt) return;
+    MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &codedW, &codedH);
+    UINT32 rawStride = 0;
+    if (SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride))) {
+        stride = static_cast<LONG>(rawStride);
+    } else if (codedW >= 2) {
+        stride = static_cast<LONG>(codedW);
+    }
+    MFVideoArea area{};
+    UINT32 areaSize = 0;
+    if (SUCCEEDED(mt->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), &areaSize)) &&
+        areaSize == sizeof(area) && area.Area.cx >= 2 && area.Area.cy >= 2) {
+        const UINT32 ox = static_cast<UINT32>(std::max<INT32>(0, area.OffsetX.value)) & ~1u;
+        const UINT32 oy = static_cast<UINT32>(std::max<INT32>(0, area.OffsetY.value)) & ~1u;
+        cropX = (ox + 2u <= codedW) ? ox : 0u;
+        cropY = (oy + 2u <= codedH) ? oy : 0u;
+        visW = std::min<UINT32>(static_cast<UINT32>(area.Area.cx), codedW - cropX);
+        visH = std::min<UINT32>(static_cast<UINT32>(area.Area.cy), codedH - cropY);
+    } else {
+        cropX = 0;
+        cropY = 0;
+        if (visW < 2 || visH < 2 || visW > codedW || visH > codedH) {
+            visW = codedW;
+            visH = codedH;
+        }
+    }
+}
+
+namespace {
+
 HRESULT BuildCleanNv12Sample(
     IMFSample* srcSample,
     uint32_t outW,
@@ -217,6 +350,8 @@ HRESULT BuildCleanNv12Sample(
     uint32_t decodedW,
     uint32_t decodedH,
     LONG srcStride,
+    uint32_t cropX,
+    uint32_t cropY,
     int64_t newTs100ns,
     int64_t newDur100ns,
     ComPtr<IMFSample>& outSample)
@@ -253,32 +388,17 @@ HRESULT BuildCleanNv12Sample(
         return FAILED(hr) ? hr : E_FAIL;
     }
 
-    const size_t absStride = (srcStride > 0) ? static_cast<size_t>(srcStride) : static_cast<size_t>(decodedW);
-    const size_t srcPlaneH = std::max<size_t>(decodedH, outH);
-    const size_t requiredSrcBytes = absStride * srcPlaneH + absStride * (outH / 2);
-
-    if (absStride == outW && srcPlaneH == outH && srcLen >= dstTotalBytes) {
-        std::memcpy(dstData, srcData, dstTotalBytes);
-    } else if (srcLen >= requiredSrcBytes) {
-        const size_t copyRow = std::min<size_t>(outW, absStride);
-        for (uint32_t y = 0; y < outH; ++y) {
-            std::memcpy(dstData + static_cast<size_t>(y) * outW, srcData + static_cast<size_t>(y) * absStride, copyRow);
-        }
-        const BYTE* srcUv = srcData + absStride * srcPlaneH;
-        BYTE* dstUv = dstData + yPlaneBytes;
-        for (uint32_t y = 0; y < outH / 2; ++y) {
-            std::memcpy(dstUv + static_cast<size_t>(y) * outW, srcUv + static_cast<size_t>(y) * absStride, copyRow);
-        }
-    } else {
-        const size_t copyLen = std::min<size_t>(dstTotalBytes, srcLen);
-        std::memcpy(dstData, srcData, copyLen);
-        if (copyLen < dstTotalBytes) {
-            std::memset(dstData + copyLen, 0x80, dstTotalBytes - copyLen);
-        }
-    }
+    const bool normalized = NormalizeNv12Buffer(
+        srcData, srcLen, outW, outH, decodedW, decodedH, srcStride, cropX, cropY, dstData, dstTotalBytes);
 
     dstBuf->Unlock();
     srcBuf->Unlock();
+    if (!normalized) {
+        // N-R2: never hand the encoder a raw / un-normalized (unflipped, uncropped or
+        // undersized) source buffer; surface an explicit error instead so the export
+        // fails cleanly rather than emitting corrupted frames.
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
     dstBuf->SetCurrentLength(static_cast<DWORD>(dstTotalBytes));
 
     ComPtr<IMFSample> sample;
@@ -1110,6 +1230,75 @@ ProjectExportResult ExportProjectToMp4(
         }
     }
 
+    // v0.7 post-production compositor setup (mouse cursor + zero-phase spring +
+    // click effects + privacy-safe key-hint capsules).
+    const ResolvedProjectCompositor resolvedCompositor = ResolveEffectiveProjectCompositor(
+        manifest,
+        (opts && opts->useCompositorOverride) ? &opts->compositorOverride : nullptr);
+    CompositorSettings compositorSettings = resolvedCompositor.settings;
+    const bool screenHasBakedCursor = (screenTrack && screenTrack->cursorMode == "baked");
+    const bool hasCaptureMetadata = !resolvedCompositor.legacyCaptureMetadataMissing;
+
+    std::vector<MouseEventRecord> mouseEvents;
+    const ProjectTrack* mouseTrack = FindProjectTrack(manifest, ProjectTrackType::MouseEvents);
+    const bool mouseTrackAllowed = (!mouseTrack || mouseTrack->enabled);
+    const std::filesystem::path mousePath = projectDir / PathFromUtf8(
+        (mouseTrack && !mouseTrack->path.empty()) ? mouseTrack->path : std::string("events/mouse.jsonl"));
+    if (mouseTrackAllowed &&
+        std::filesystem::exists(mousePath, ec) && std::filesystem::is_regular_file(mousePath, ec)) {
+        auto mEvRes = LoadMouseEventsJsonl(PathToUtf8(mousePath), opts ? opts->cancelFlag : nullptr);
+        if (mEvRes.Ok()) {
+            mouseEvents = std::move(mEvRes.value);
+        } else if (mEvRes.error.code == ErrorCode::Cancelled) {
+            res.cancelled = true;
+            res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+            return res;
+        }
+    }
+
+    if (!resolvedCompositor.notice.empty() && !mouseEvents.empty()) {
+        res.warnings.push_back(resolvedCompositor.notice);
+    }
+
+    std::vector<KeyEventRecord> keyEvents;
+    KeyHintTrack keyHintTrack;
+    const ProjectTrack* keyTrack = FindProjectTrack(manifest, ProjectTrackType::KeyEvents);
+    const bool keyTrackAllowed = (!keyTrack || keyTrack->enabled);
+    const std::filesystem::path keyPath = projectDir / PathFromUtf8(
+        (keyTrack && !keyTrack->path.empty()) ? keyTrack->path : std::string("events/keys.jsonl"));
+    if (keyTrackAllowed &&
+        std::filesystem::exists(keyPath, ec) && std::filesystem::is_regular_file(keyPath, ec)) {
+        auto kEvRes = LoadKeyEventsJsonl(PathToUtf8(keyPath), opts ? opts->cancelFlag : nullptr);
+        if (kEvRes.Ok()) {
+            keyEvents = std::move(kEvRes.value);
+            keyHintTrack.Build(keyEvents);
+        } else if (kEvRes.error.code == ErrorCode::Cancelled) {
+            res.cancelled = true;
+            res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+            return res;
+        }
+    }
+
+    if (screenHasBakedCursor && !compositorSettings.forceCursorOnBakedTrack &&
+        compositorSettings.cursorEnabled && !mouseEvents.empty()) {
+        res.warnings.push_back("源屏幕轨已包含原始硬件光标（cursorMode=baked），已默认跳过后期矢量光标绘制以避免重影。");
+        compositorSettings.cursorEnabled = false;
+    }
+
+    const bool cursorOverlayWanted =
+        !mouseEvents.empty() &&
+        compositorSettings.cursorEnabled &&
+        compositorSettings.cursorShape != CursorShapeOverride::Hidden;
+    const bool clickOverlayWanted =
+        !mouseEvents.empty() &&
+        compositorSettings.clickEffect != ClickEffectStyle::None &&
+        compositorSettings.clickOpacity > 1e-3f;
+    const bool keyHintOverlayWanted =
+        !keyHintTrack.IsEmpty() &&
+        compositorSettings.keyHintsVisible &&
+        compositorSettings.keyHintOpacity > 1e-3f;
+    const bool needsCompositing = cursorOverlayWanted || clickOverlayWanted || keyHintOverlayWanted;
+
     std::string sanitizedTempTag;
     if (opts && !opts->tempFileTag.empty()) {
         sanitizedTempTag.reserve(opts->tempFileTag.size());
@@ -1250,9 +1439,9 @@ ProjectExportResult ExportProjectToMp4(
         return res;
     };
 
-    // Fast path: no audio/camera tracks -> copy the fragmented screen track directly as a
-    // playable standard MP4 (fMP4 with moov before fragments).
-    if (audioEntries.empty() && !cameraFileExists) {
+    // Fast path: no audio/camera tracks and no active v0.7 compositor overlays ->
+    // copy the fragmented screen track directly as a playable standard MP4.
+    if (audioEntries.empty() && !cameraFileExists && !needsCompositing) {
         const bool cameraEnabledMissing = (cameraTrack != nullptr && cameraTrack->enabled);
         return doFastCopy(false, false, cameraEnabledMissing, cameraTrackDisabled);
     }
@@ -1318,16 +1507,23 @@ ProjectExportResult ExportProjectToMp4(
         return res;
     }
     UINT32 decodedW = vspec.width, decodedH = vspec.height;
+    UINT32 cropX = 0, cropY = 0;
+    UINT32 visW = rawW, visH = rawH;
     LONG decodedStride = static_cast<LONG>(vspec.width);
     {
+        MFVideoArea natArea{};
+        UINT32 natAreaSize = 0;
+        if (SUCCEEDED(nativeVid->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&natArea), sizeof(natArea), &natAreaSize)) &&
+            natAreaSize == sizeof(natArea) && natArea.Area.cx >= 2 && natArea.Area.cy >= 2) {
+            cropX = static_cast<UINT32>(std::max<INT32>(0, natArea.OffsetX.value)) & ~1u;
+            cropY = static_cast<UINT32>(std::max<INT32>(0, natArea.OffsetY.value)) & ~1u;
+            visW = static_cast<UINT32>(natArea.Area.cx);
+            visH = static_cast<UINT32>(natArea.Area.cy);
+        }
         ComPtr<IMFMediaType> curVidType;
         if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curVidType)) && curVidType) {
-            MFGetAttributeSize(curVidType.Get(), MF_MT_FRAME_SIZE, &decodedW, &decodedH);
-            UINT32 rawStride = 0;
-            if (SUCCEEDED(curVidType->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride))) {
-                decodedStride = static_cast<LONG>(rawStride);
-            }
-            const Dimensions decAligned = AlignEvenDimensions(decodedW, decodedH);
+            InspectMfVideoType(curVidType.Get(), decodedW, decodedH, decodedStride, cropX, cropY, visW, visH);
+            const Dimensions decAligned = AlignEvenDimensions(visW, visH);
             vspec.width = decAligned.width;
             vspec.height = decAligned.height;
         }
@@ -1364,7 +1560,59 @@ ProjectExportResult ExportProjectToMp4(
             res.warnings.push_back("摄像头轨无法解码，导出为无摄像头画面：" + camOpenErr);
         }
     }
-    if (!hasAudio && !hasCamera) {
+    if (!hasAudio && !hasCamera && !needsCompositing) {
+        reader.Reset();
+        return doFastCopy(
+            !audioEntries.empty(),
+            cameraUnusable,
+            cameraTrack && cameraTrack->enabled && !cameraFileExists,
+            cameraTrackDisabled && !cameraFileExists);
+    }
+
+    // Prepare v0.7 zero-phase spring trajectory & shared GPU frame compositor.
+    ZeroPhaseSpringTrack cursorTrack;
+    SharedFrameCompositor frameCompositor;
+    bool compositorActive = false;
+    if (needsCompositing) {
+        if (cursorOverlayWanted || clickOverlayWanted) {
+            CursorCoordinateMapper mapper{};
+            mapper.captureOriginX = (screenTrack && hasCaptureMetadata) ? screenTrack->captureOriginX : 0;
+            mapper.captureOriginY = (screenTrack && hasCaptureMetadata) ? screenTrack->captureOriginY : 0;
+            if (screenTrack && screenTrack->captureWidth > 0 && screenTrack->captureHeight > 0) {
+                mapper.captureWidth = screenTrack->captureWidth;
+                mapper.captureHeight = screenTrack->captureHeight;
+            } else if (screenTrack && screenTrack->width > 0 && screenTrack->height > 0) {
+                mapper.captureWidth = screenTrack->width;
+                mapper.captureHeight = screenTrack->height;
+            } else {
+                mapper.captureWidth = vspec.width;
+                mapper.captureHeight = vspec.height;
+            }
+            mapper.outputWidth = vspec.width;
+            mapper.outputHeight = vspec.height;
+            ErrorInfo buildErr = cursorTrack.Build(
+                mouseEvents,
+                mapper,
+                compositorSettings.smoothPreset,
+                manifest.durationSec,
+                opts ? opts->cancelFlag : nullptr);
+            if (!buildErr.Ok()) {
+                reader.Reset();
+                res.cancelled = (buildErr.code == ErrorCode::Cancelled);
+                res.error = res.cancelled
+                    ? ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。")
+                    : buildErr;
+                return res;
+            }
+        }
+        ErrorInfo initErr = frameCompositor.Initialize(vspec.width, vspec.height);
+        if (!initErr.Ok()) {
+            res.warnings.push_back("GPU 共享帧合成器初始化失败，已降级为跳过光标与特效合成：" + initErr.message);
+        } else {
+            compositorActive = true;
+        }
+    }
+    if (!hasAudio && !hasCamera && !compositorActive) {
         reader.Reset();
         return doFastCopy(
             !audioEntries.empty(),
@@ -1513,11 +1761,8 @@ ProjectExportResult ExportProjectToMp4(
         if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)) {
             ComPtr<IMFMediaType> curVidType;
             if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curVidType)) && curVidType) {
-                MFGetAttributeSize(curVidType.Get(), MF_MT_FRAME_SIZE, &decodedW, &decodedH);
-                UINT32 rawStride = 0;
-                if (SUCCEEDED(curVidType->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride))) {
-                    decodedStride = static_cast<LONG>(rawStride);
-                }
+                UINT32 newVisW = vspec.width, newVisH = vspec.height;
+                InspectMfVideoType(curVidType.Get(), decodedW, decodedH, decodedStride, cropX, cropY, newVisW, newVisH);
             }
         }
         if (!sample) continue;
@@ -1539,7 +1784,7 @@ ProjectExportResult ExportProjectToMp4(
         }
         ComPtr<IMFSample> cleanSample;
         hr = BuildCleanNv12Sample(sample.Get(), vspec.width, vspec.height, decodedW, decodedH, decodedStride,
-            outTs, sampleDur, cleanSample);
+            cropX, cropY, outTs, sampleDur, cleanSample);
         if (FAILED(hr) || !cleanSample) {
             return failExport(ErrorInfo::Make(ErrorCode::MediaFoundationError, "准备导出视频帧失败：" + FormatHResult(hr), hr));
         }
@@ -1561,7 +1806,54 @@ ProjectExportResult ExportProjectToMp4(
                         } else {
                             ++cameraCompositeFailures;
                         }
+                    } else {
+                        ++cameraCompositeFailures;
                     }
+                } else {
+                    ++cameraCompositeFailures;
+                }
+            }
+        }
+        if (compositorActive) {
+            const double frameTimeSec = static_cast<double>(outTs) / 1e7;
+            CompositorFrameState frameState{};
+            if (!cursorTrack.IsEmpty()) {
+                frameState.cursor = cursorTrack.Evaluate(frameTimeSec, compositorSettings);
+            }
+            if (!keyHintTrack.IsEmpty()) {
+                frameState.keyHints = keyHintTrack.Evaluate(frameTimeSec, compositorSettings);
+            }
+            const bool hasOverlayToDraw =
+                frameState.cursor.visible ||
+                !frameState.cursor.activeClicks.empty() ||
+                !frameState.keyHints.empty();
+            if (hasOverlayToDraw) {
+                // Buffer/lock failures are fatal for the export (failExport below), so
+                // there is no "partially composited" outcome to warn about (N-R3).
+                ComPtr<IMFMediaBuffer> cleanBuf;
+                HRESULT bufHr = cleanSample->GetBufferByIndex(0, &cleanBuf);
+                if (FAILED(bufHr) || !cleanBuf) {
+                    return failExport(ErrorInfo::Make(
+                        ErrorCode::MediaFoundationError,
+                        "合成阶段无法获取导出视频帧缓冲：" + FormatHResult(bufHr),
+                        bufHr));
+                }
+                BYTE* dstData = nullptr;
+                DWORD dstLen = 0;
+                HRESULT lockHr = cleanBuf->Lock(&dstData, nullptr, &dstLen);
+                if (FAILED(lockHr) || !dstData) {
+                    return failExport(ErrorInfo::Make(
+                        ErrorCode::MediaFoundationError,
+                        "合成阶段无法锁定导出视频帧缓冲：" + FormatHResult(lockHr),
+                        lockHr));
+                }
+                ErrorInfo compErr = frameCompositor.CompositeNv12FrameInPlace(
+                    dstData, static_cast<size_t>(dstLen),
+                    vspec.width, vspec.height,
+                    frameState, compositorSettings);
+                cleanBuf->Unlock();
+                if (!compErr.Ok()) {
+                    return failExport(compErr);
                 }
             }
         }
@@ -1652,11 +1944,33 @@ ProjectExportResult ExportProjectToMp4(
     res.outputPath = PathToUtf8(outputPath);
     res.fileSizeBytes = std::filesystem::file_size(outputPath, ec);
     res.videoCopiedOnly = false;
+    // Compositing failures abort the export above, so reaching here with an active
+    // compositor means every frame that needed overlays was composited (N-R3).
+    res.compositorApplied = compositorActive;
     reportProgress(1.0);
     return res;
 }
 
 namespace project_export_test {
+
+bool NormalizeNv12BufferForTest(
+    const uint8_t* srcData,
+    size_t srcLen,
+    uint32_t outW,
+    uint32_t outH,
+    uint32_t decodedW,
+    uint32_t decodedH,
+    int32_t srcStride,
+    uint32_t cropX,
+    uint32_t cropY,
+    std::vector<uint8_t>& outNv12)
+{
+    outNv12.assign(static_cast<size_t>(outW) * outH * 3u / 2u, 0);
+    return NormalizeNv12Buffer(
+        srcData, srcLen, outW, outH, decodedW, decodedH,
+        static_cast<LONG>(srcStride), cropX, cropY,
+        outNv12.data(), outNv12.size());
+}
 
 bool CompositePipNv12(
     uint8_t* dst,

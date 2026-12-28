@@ -324,6 +324,35 @@ std::string VirtualKeyComboToken(uint32_t vk) {
     }
 }
 
+bool IsTypingCadenceKey(uint32_t vk) noexcept {
+    // N-R4: explicit set (no reserved VK ranges). OEM keys covered:
+    //   VK_OEM_1 `;:`   VK_OEM_PLUS `=+`   VK_OEM_COMMA `,`   VK_OEM_MINUS `-`
+    //   VK_OEM_PERIOD `.`   VK_OEM_2 `/?`   VK_OEM_3 `` `~ ``   VK_OEM_4 `[{`
+    //   VK_OEM_5 `\|`  VK_OEM_6 `]}`   VK_OEM_7 `'"`   VK_OEM_102 `<>` (ISO)
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        return true;
+    }
+    switch (vk) {
+        case VK_SPACE:
+        case VK_BACK:
+        case VK_OEM_1:
+        case VK_OEM_PLUS:
+        case VK_OEM_COMMA:
+        case VK_OEM_MINUS:
+        case VK_OEM_PERIOD:
+        case VK_OEM_2:
+        case VK_OEM_3:
+        case VK_OEM_4:
+        case VK_OEM_5:
+        case VK_OEM_6:
+        case VK_OEM_7:
+        case VK_OEM_102:
+            return true;
+        default:
+            return false;
+    }
+}
+
 InputEventCapture::InputEventCapture() = default;
 InputEventCapture::~InputEventCapture() { Stop(); }
 
@@ -395,6 +424,8 @@ void InputEventCapture::CaptureLoop() {
     std::array<bool, 256> prevKeyDown{};
     bool hadMouseSample = false;
     int64_t lastMoveEmitMs = -10000;
+    int64_t lastTypingEmitMs = -10000;
+    int64_t lastActiveMotionMs = -10000;
 
     const int buttonVks[6] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2, 0};
     const char* buttonNames[6] = {"left", "right", "middle", "x1", "x2", ""};
@@ -453,7 +484,7 @@ void InputEventCapture::CaptureLoop() {
 
             const bool changed = !hadMouseSample || pt.x != lastPt.x || pt.y != lastPt.y ||
                                  visible != lastVisible || shape != lastCursor || modsStr != lastMods;
-            const bool enoughTime = (tMs - lastMoveEmitMs) >= 16;
+            const bool enoughTime = (tMs - lastMoveEmitMs) >= 4;
             if (!emitted && changed && enoughTime) {
                 MouseEventRecord ev{};
                 ev.tMs = tMs;
@@ -469,6 +500,7 @@ void InputEventCapture::CaptureLoop() {
                 lastMoveEmitMs = tMs;
             }
             if (emitted) {
+                lastActiveMotionMs = tMs;
                 mouseOut.flush();
             }
             lastPt = pt;
@@ -490,14 +522,32 @@ void InputEventCapture::CaptureLoop() {
                 if (down && !prevKeyDown[static_cast<size_t>(vk)]) {
                     const bool hasMod = HasAnyModifier(mods);
                     if (!hasMod) {
+                        // Optional privacy-safe typing cadence pulse (no character/VK/scancode stored).
+                        const bool isTypingKey = IsTypingCadenceKey(static_cast<uint32_t>(vk));
+                        if (isTypingKey && (tMs - lastTypingEmitMs) >= 220) {
+                            if (checkPasswordContext()) {
+                                ++keyEventsSuppressed_;
+                            } else {
+                                KeyEventRecord ev{};
+                                ev.tMs = tMs;
+                                ev.kind = "typing";
+                                keyOut << FormatKeyEventJsonLine(ev) << "\n";
+                                ++keyEventsWritten_;
+                                keyOut.flush();
+                                lastTypingEmitMs = tMs;
+                            }
+                        }
+                        prevKeyDown[static_cast<size_t>(vk)] = down;
                         continue;
                     }
                     const std::string token = VirtualKeyComboToken(static_cast<uint32_t>(vk));
                     if (token.empty()) {
+                        prevKeyDown[static_cast<size_t>(vk)] = down;
                         continue;
                     }
                     if (checkPasswordContext()) {
                         ++keyEventsSuppressed_;
+                        prevKeyDown[static_cast<size_t>(vk)] = down;
                         continue;
                     }
                     KeyEventRecord ev{};
@@ -514,7 +564,10 @@ void InputEventCapture::CaptureLoop() {
             (void)anyKeyDown;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        // Adaptive polling: 4 ms (~250 Hz) during active pointer motion/clicks for
+        // smooth spring capture, relaxing to 8 ms (~125 Hz) when idle to minimize CPU.
+        const int sleepMs = (tMs - lastActiveMotionMs <= 250) ? 4 : 8;
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
     }
 
     if (mouseOut.is_open()) {

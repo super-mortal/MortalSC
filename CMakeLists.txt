@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(MortalSC VERSION 0.6.0 LANGUAGES CXX)
+project(MortalSC VERSION 0.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,6 +37,8 @@ add_library(mortal_core STATIC
     src/core/src/mp4_duration.cpp
     src/core/src/project.cpp
     src/core/src/project_export.cpp
+    src/core/src/cursor_motion.cpp
+    src/core/src/frame_compositor.cpp
     src/core/src/recording_events.cpp
     src/core/src/wav_writer.cpp
     src/core/src/recovery.cpp
@@ -70,6 +72,7 @@ target_link_libraries(mortal_core
     PUBLIC
         d3d11
         d2d1
+        dwrite
         dxgi
         windowscodecs
         mfplat

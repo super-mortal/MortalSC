@@ -151,6 +151,34 @@ Result<ProjectManifest> ParseProjectManifestJson(const std::string& jsonText) {
     m.mouseTrackEnabled = root.GetBool("mouseTrackEnabled", true);
     m.sourceClientVersion = root.GetString("sourceClientVersion", "0.6.0");
 
+    const JsonValue* compVal = root.Find("compositor");
+    if (compVal && compVal->IsObject()) {
+        CompositorSettings cs{};
+        cs.cursorEnabled = compVal->GetBool("cursorEnabled", cs.cursorEnabled);
+        ParseCursorShapeOverride(compVal->GetString("cursorShape", {}), cs.cursorShape);
+        cs.cursorScale = static_cast<float>(compVal->GetNumber("cursorScale", cs.cursorScale));
+        ParseCursorSmoothPreset(compVal->GetString("smoothPreset", {}), cs.smoothPreset);
+        cs.idleHideEnabled = compVal->GetBool("idleHideEnabled", cs.idleHideEnabled);
+        cs.idleHideTimeoutSec = static_cast<float>(compVal->GetNumber("idleHideTimeoutSec", cs.idleHideTimeoutSec));
+        cs.idleFadeDurationSec = static_cast<float>(compVal->GetNumber("idleFadeDurationSec", cs.idleFadeDurationSec));
+        cs.motionTiltEnabled = compVal->GetBool("motionTiltEnabled", cs.motionTiltEnabled);
+        cs.clickBounceEnabled = compVal->GetBool("clickBounceEnabled", cs.clickBounceEnabled);
+        ParseClickEffectStyle(compVal->GetString("clickEffect", {}), cs.clickEffect);
+        ParseRgbHex(compVal->GetString("clickColor", {}), cs.clickColorRgba);
+        cs.clickOpacity = static_cast<float>(compVal->GetNumber("clickOpacity", cs.clickOpacity));
+        cs.clickRadiusPx = static_cast<float>(compVal->GetNumber("clickRadiusPx", cs.clickRadiusPx));
+        cs.keyHintsVisible = compVal->GetBool("keyHintsVisible", cs.keyHintsVisible);
+        cs.keyHintFontSize = static_cast<float>(compVal->GetNumber("keyHintFontSize", cs.keyHintFontSize));
+        cs.keyHintOpacity = static_cast<float>(compVal->GetNumber("keyHintOpacity", cs.keyHintOpacity));
+        ParseKeyHintPosition(compVal->GetString("keyHintPosition", {}), cs.keyHintPosition);
+        cs.forceCursorOnBakedTrack = compVal->GetBool("forceCursorOnBakedTrack", cs.forceCursorOnBakedTrack);
+        m.compositor = SanitizeCompositorSettings(cs);
+        m.hasCompositorSettings = true;
+    } else {
+        m.compositor = SanitizeCompositorSettings(CompositorSettings{});
+        m.hasCompositorSettings = false;
+    }
+
     const JsonValue* tracksVal = root.Find("tracks");
     if (tracksVal && tracksVal->IsArray()) {
         for (const auto& tv : tracksVal->arrayVal) {
@@ -184,6 +212,16 @@ Result<ProjectManifest> ParseProjectManifestJson(const std::string& jsonText) {
             }
             t.offset100ns = tv.GetInt("offset100ns", 0);
             t.cursorMode = tv.GetString("cursorMode", {});
+            t.captureOriginX = static_cast<int32_t>(tv.GetInt("captureOriginX", 0));
+            t.captureOriginY = static_cast<int32_t>(tv.GetInt("captureOriginY", 0));
+            t.captureWidth = static_cast<uint32_t>(std::max<int64_t>(0, tv.GetInt("captureWidth", 0)));
+            t.captureHeight = static_cast<uint32_t>(std::max<int64_t>(0, tv.GetInt("captureHeight", 0)));
+            const bool hasCapKeys =
+                tv.Find("captureOriginX") != nullptr ||
+                tv.Find("captureOriginY") != nullptr ||
+                tv.Find("captureWidth") != nullptr ||
+                tv.Find("captureHeight") != nullptr;
+            t.hasCaptureMetadata = hasCapKeys && (t.captureWidth > 0 && t.captureHeight > 0);
             t.pipPosition = tv.GetString("pipPosition", {});
             t.pipSize = tv.GetString("pipSize", {});
             t.pipMirror = tv.GetBool("pipMirror", false);
@@ -225,6 +263,37 @@ std::string SerializeProjectManifestJson(const ProjectManifest& manifest) {
     root["mouseTrackEnabled"] = JsonValue::MakeBool(manifest.mouseTrackEnabled);
     root["sourceClientVersion"] = JsonValue::MakeString(manifest.sourceClientVersion);
 
+    // The compositor block is persisted only when the project explicitly saved
+    // v0.7 settings (new v0.7 recordings or an explicit UI/CLI enable). Legacy
+    // v0.6 projects parse with hasCompositorSettings == false, and every
+    // Read -> Save roundtrip (rename, crash recovery, derived projects) must keep
+    // them block-free so ResolveEffectiveProjectCompositor still applies the
+    // conservative "cursor/click OFF + notice" default instead of silently
+    // persisting the enabled defaults as if the user had saved them.
+    if (manifest.hasCompositorSettings) {
+        const CompositorSettings cs = SanitizeCompositorSettings(manifest.compositor);
+        JsonValue cj = JsonValue::MakeObject();
+        cj["cursorEnabled"] = JsonValue::MakeBool(cs.cursorEnabled);
+        cj["cursorShape"] = JsonValue::MakeString(ToString(cs.cursorShape));
+        cj["cursorScale"] = JsonValue::MakeNumber(cs.cursorScale);
+        cj["smoothPreset"] = JsonValue::MakeString(ToString(cs.smoothPreset));
+        cj["idleHideEnabled"] = JsonValue::MakeBool(cs.idleHideEnabled);
+        cj["idleHideTimeoutSec"] = JsonValue::MakeNumber(cs.idleHideTimeoutSec);
+        cj["idleFadeDurationSec"] = JsonValue::MakeNumber(cs.idleFadeDurationSec);
+        cj["motionTiltEnabled"] = JsonValue::MakeBool(cs.motionTiltEnabled);
+        cj["clickBounceEnabled"] = JsonValue::MakeBool(cs.clickBounceEnabled);
+        cj["clickEffect"] = JsonValue::MakeString(ToString(cs.clickEffect));
+        cj["clickColor"] = JsonValue::MakeString(FormatRgbHex(cs.clickColorRgba));
+        cj["clickOpacity"] = JsonValue::MakeNumber(cs.clickOpacity);
+        cj["clickRadiusPx"] = JsonValue::MakeNumber(cs.clickRadiusPx);
+        cj["keyHintsVisible"] = JsonValue::MakeBool(cs.keyHintsVisible);
+        cj["keyHintFontSize"] = JsonValue::MakeNumber(cs.keyHintFontSize);
+        cj["keyHintOpacity"] = JsonValue::MakeNumber(cs.keyHintOpacity);
+        cj["keyHintPosition"] = JsonValue::MakeString(ToString(cs.keyHintPosition));
+        cj["forceCursorOnBakedTrack"] = JsonValue::MakeBool(cs.forceCursorOnBakedTrack);
+        root["compositor"] = std::move(cj);
+    }
+
     JsonValue tracks = JsonValue::MakeArray();
     for (const auto& t : manifest.tracks) {
         JsonValue tj = JsonValue::MakeObject();
@@ -240,6 +309,13 @@ std::string SerializeProjectManifestJson(const ProjectManifest& manifest) {
         tj["sourceTimeScale"] = JsonValue::MakeNumber(t.sourceTimeScale);
         tj["offset100ns"] = JsonValue::MakeNumber(static_cast<double>(t.offset100ns));
         tj["cursorMode"] = JsonValue::MakeString(t.cursorMode);
+        if (t.type == ProjectTrackType::Screen &&
+            (t.hasCaptureMetadata || t.captureOriginX != 0 || t.captureOriginY != 0 || t.captureWidth != 0 || t.captureHeight != 0)) {
+            tj["captureOriginX"] = JsonValue::MakeNumber(static_cast<double>(t.captureOriginX));
+            tj["captureOriginY"] = JsonValue::MakeNumber(static_cast<double>(t.captureOriginY));
+            tj["captureWidth"] = JsonValue::MakeNumber(static_cast<double>(t.captureWidth));
+            tj["captureHeight"] = JsonValue::MakeNumber(static_cast<double>(t.captureHeight));
+        }
         tj["pipPosition"] = JsonValue::MakeString(t.pipPosition);
         tj["pipSize"] = JsonValue::MakeString(t.pipSize);
         tj["pipMirror"] = JsonValue::MakeBool(t.pipMirror);
@@ -330,7 +406,22 @@ ErrorInfo SaveProjectManifest(
     if (!dirErr.Ok()) {
         return dirErr;
     }
-    return WriteLocalTextFileUtf8(PathToUtf8(manifestPath), SerializeProjectManifestJson(manifest));
+    // Atomic write: write temp file then replace project.json so an interrupted
+    // save never leaves a truncated manifest behind.
+    const std::filesystem::path tmpPath = dir / L"project.json.tmp";
+    ErrorInfo writeErr = WriteLocalTextFileUtf8(PathToUtf8(tmpPath), SerializeProjectManifestJson(manifest));
+    if (!writeErr.Ok()) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+        return writeErr;
+    }
+    ErrorInfo repErr = ReplaceFileAtomically(PathToUtf8(tmpPath), PathToUtf8(manifestPath));
+    if (!repErr.Ok()) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+        return repErr;
+    }
+    return ErrorInfo::Success();
 }
 
 ErrorInfo CreateProjectLayout(const std::string& projectDirUtf8) {
@@ -459,6 +550,47 @@ const ProjectTrack* FindProjectTrack(const ProjectManifest& manifest, ProjectTra
         }
     }
     return nullptr;
+}
+
+bool ScreenTrackHasCaptureMetadata(const ProjectManifest& manifest) noexcept {
+    const ProjectTrack* screen = FindProjectTrack(manifest, ProjectTrackType::Screen);
+    if (!screen) return false;
+    return screen->hasCaptureMetadata || (screen->captureWidth > 0 && screen->captureHeight > 0);
+}
+
+ResolvedProjectCompositor ResolveEffectiveProjectCompositor(
+    const ProjectManifest& manifest,
+    const CompositorSettings* explicitOverride,
+    const CompositorSettings* appDefaults)
+{
+    ResolvedProjectCompositor out{};
+    const bool hasCap = ScreenTrackHasCaptureMetadata(manifest);
+    out.legacyCaptureMetadataMissing = !hasCap;
+
+    if (explicitOverride != nullptr) {
+        out.settings = SanitizeCompositorSettings(*explicitOverride);
+        if (!hasCap && (out.settings.cursorEnabled || out.settings.clickEffect != ClickEffectStyle::None)) {
+            out.notice = "旧版工程缺少采集区域元数据，当前已按手动设置启用后期光标/点击，若原录制为区域、窗口、多屏或缩放输出，位置可能存在偏移。";
+        }
+        return out;
+    }
+
+    if (manifest.hasCompositorSettings) {
+        out.settings = SanitizeCompositorSettings(manifest.compositor);
+        if (!hasCap && (out.settings.cursorEnabled || out.settings.clickEffect != ClickEffectStyle::None)) {
+            out.notice = "旧版工程缺少采集区域元数据，当前沿用工程已保存的后期光标/点击设置，若原录制为区域、窗口、多屏或缩放输出，位置可能存在偏移。";
+        }
+        return out;
+    }
+
+    // No explicit override and no saved v0.7 compositor block in manifest.
+    out.settings = SanitizeCompositorSettings(appDefaults ? *appDefaults : manifest.compositor);
+    if (!hasCap) {
+        out.settings.cursorEnabled = false;
+        out.settings.clickEffect = ClickEffectStyle::None;
+        out.notice = "旧版工程缺少采集区域元数据，已默认关闭后期光标/点击以避免位置偏移；可在合成面板或通过 CLI 参数手动开启。";
+    }
+    return out;
 }
 
 std::string ResolveProjectOutputDirectory(

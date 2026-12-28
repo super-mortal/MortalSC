@@ -11,8 +11,10 @@
 #include "mortalsc/app_config.h"
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
+#include "mortalsc/cursor_motion.h"
 #include "mortalsc/desktop_guard.h"
 #include "mortalsc/device_enumerator.h"
+#include "mortalsc/frame_compositor.h"
 #include "mortalsc/hotkeys.h"
 #include "mortalsc/markers.h"
 #include "mortalsc/recorder.h"
@@ -25,11 +27,13 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -138,6 +142,33 @@ namespace winrt::MortalSC::implementation
         void SettingsRecordKeysToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void ExportProjectMp4Button_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OpenProjectFolderButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // v0.7 Post-Production Compositor Controls
+        void PreviewCompositorModeToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void ProjectPreviewScrubSlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
+        void ResetCompositorButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompCursorEnabledToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompCursorShapeCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
+        void CompSmoothRawBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompSmoothFastBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompSmoothModBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompSmoothSmoothBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompCursorScaleSlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
+        void CompIdleTimeoutSlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
+        void CompIdleHideToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompMotionTiltToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompClickBounceToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompClickEffectCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
+        void CompClickColorOrangeBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompClickColorBlueBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompClickColorGreenBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompClickColorPurpleBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompClickColorWhiteBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompClickOpacitySlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
+        void CompClickSizeSlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
+        void CompKeyHintsVisibleToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void CompKeyHintPosCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
+        void CompKeyHintSizeSlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
+        void CompKeyHintOpacitySlider_ValueChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
         void LibraryUndoDeleteButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void SettingsMicCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
         void ThemeDarkBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -285,6 +316,34 @@ namespace winrt::MortalSC::implementation
         void PromptRecoverUnfinishedSessions();
         void ExportCurrentProjectToMp4();
 
+        // v0.7 Shared GPU Frame Compositor preview & project settings helpers
+        void SyncCompositorUiFromState();
+        void ApplyCompositorSmoothButtonStyles();
+        void ApplyCompositorClickColorButtonStyles();
+        void OnProjectCompositorSettingChanged(bool persistToManifest, bool fromSlider = false);
+        void PersistProjectCompositorSettings();
+        void ScheduleCompositorPersist(bool immediate);
+        void FlushPendingCompositorPersist();
+        void ScheduleCompositedPreviewRender(bool immediate);
+        // `cancelInFlight` = true: abort the render currently executing on the
+        // worker (immediate parameter/project changes); false: only replace the
+        // pending slot so a slow in-flight frame still completes (throttled drags).
+        void RequestCompositedPreviewRender(bool cancelInFlight);
+        void CancelCompositedPreview();
+        void StopPreviewWorker();
+        // Runs on the dedicated preview worker thread. `uiDq` is the UI thread's
+        // DispatcherQueue captured on the UI thread and passed in by value; the
+        // loop must never touch the non-agile WinUI Window (e.g. DispatcherQueue())
+        // or any non-thread-safe UI member from the background thread.
+        void PreviewWorkerLoop(winrt::Microsoft::UI::Dispatching::DispatcherQueue uiDq);
+        void UpdatePreviewModeVisibility();
+        void StartSmokeV07Mode(const std::wstring& cmdLine);
+        bool IsAutomationSmokeMode() const noexcept
+        {
+            return m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode ||
+                   m_smokeOverlayMode || m_smokeV06Mode || m_smokeV07Mode;
+        }
+
         // Recording lifecycle
         void BeginRecordingWorkflow();
         void LaunchActualRecording();
@@ -343,6 +402,7 @@ namespace winrt::MortalSC::implementation
         bool m_smokeLibraryMode{ false };
         bool m_smokeOverlayMode{ false };
         bool m_smokeV06Mode{ false };
+        bool m_smokeV07Mode{ false };
         bool m_smokeHotkeyExitCleanupLogged{ false };
         bool m_stoppingInProgress{ false };
         ActiveView m_activeView{ ActiveView::Studio };
@@ -437,6 +497,52 @@ namespace winrt::MortalSC::implementation
         std::atomic<bool> m_endSessionHandled{ false };
         std::thread m_clipExportThread;
         std::vector<mortalsc::RecordingMarker> m_completedMarkers;
+
+        // v0.7 Shared GPU Frame Compositor preview state (bounded & cancellable, single worker)
+        struct PendingPreviewRequest {
+            uint64_t epoch{ 0 };
+            std::string projectPath;
+            double timeSec{ 0.0 };
+            mortalsc::CompositorSettings settings{};
+            std::shared_ptr<std::atomic<bool>> cancelFlag;
+            bool closeSessionOnly{ false };
+        };
+        mortalsc::CompositorSettings m_projectCompositor{};
+        bool m_suppressCompositorEvents{ true };
+        bool m_compositedPreviewActive{ true };
+        double m_previewScrubTimeSec{ 0.0 };
+        bool m_compositorPersistDirty{ false };
+        bool m_compositorConfigDirty{ false };
+        // Epoch (not per-request sequence): bumped only when the preview target is
+        // cancelled/replaced wholesale (project switch, plain-MP4 result, shutdown).
+        // Frames produced inside the same epoch are delivered in request order by
+        // the single FIFO worker, so every completed frame is at least as new as
+        // what is on screen and is displayed; only frames from a stale epoch drop.
+        std::atomic<uint64_t> m_previewRenderEpoch{ 0 };
+        // One cancel flag shared by the in-flight render and the newest pending
+        // request. Throttled scrub/parameter requests keep it (they never abort an
+        // in-flight frame); immediate requests and CancelCompositedPreview set it
+        // and hand out a fresh one.
+        std::shared_ptr<std::atomic<bool>> m_activePreviewCancel;
+        std::mutex m_previewReqMutex;
+        std::condition_variable m_previewReqCv;
+        bool m_previewWorkerStop{ false };
+        bool m_hasPendingPreviewReq{ false };
+        PendingPreviewRequest m_pendingPreviewReq{};
+        std::thread m_previewWorkerThread;
+        // Throttle state (UI thread only): `pending` marks a coalesced event that
+        // still has to be rendered; the repeating timer issues at most one request
+        // per interval and stops itself once nothing is pending, so the next event
+        // is a leading edge again (first event of a drag renders immediately).
+        bool m_previewThrottlePending{ false };
+        // Cached on the UI thread in the constructor; handed to the preview worker
+        // by value so the worker never calls Window::DispatcherQueue() itself (B2).
+        winrt::Microsoft::UI::Dispatching::DispatcherQueue m_uiDispatcherQueue{ nullptr };
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_previewThrottleTimer{ nullptr };
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_compositorPersistTimer{ nullptr };
+        winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap m_previewBitmap{ nullptr };
+        uint32_t m_previewBitmapW{ 0 };
+        uint32_t m_previewBitmapH{ 0 };
 
         mortalsc::ui::TrayIconManager m_tray;
         mortalsc::ui::RegionSelectorOverlay m_regionOverlay;

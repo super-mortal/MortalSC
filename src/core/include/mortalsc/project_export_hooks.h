@@ -68,5 +68,18 @@ std::string ResolveExportOutputPathForTest(
     const std::string& requestedPathUtf8,
     std::string& error);
 
+// Test seam for NV12 stride/bottom-up/aperture normalization in project export.
+bool NormalizeNv12BufferForTest(
+    const uint8_t* srcData,
+    size_t srcLen,
+    uint32_t outW,
+    uint32_t outH,
+    uint32_t decodedW,
+    uint32_t decodedH,
+    int32_t srcStride,
+    uint32_t cropX,
+    uint32_t cropY,
+    std::vector<uint8_t>& outNv12);
+
 } // namespace project_export_test
 } // namespace mortalsc

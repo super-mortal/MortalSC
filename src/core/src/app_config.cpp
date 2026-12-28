@@ -381,6 +381,7 @@ AppConfig MakeDefaultAppConfig() {
     cfg.memoY = -1;
     cfg.memoWidth = 420;
     cfg.memoHeight = 260;
+    cfg.compositorDefaults = SanitizeCompositorSettings(CompositorSettings{});
     return cfg;
 }
 
@@ -493,7 +494,28 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
     oss << "  \"memoX\": " << config.memoX << ",\n";
     oss << "  \"memoY\": " << config.memoY << ",\n";
     oss << "  \"memoWidth\": " << config.memoWidth << ",\n";
-    oss << "  \"memoHeight\": " << config.memoHeight << "\n";
+    oss << "  \"memoHeight\": " << config.memoHeight << ",\n";
+    {
+        const CompositorSettings cs = SanitizeCompositorSettings(config.compositorDefaults);
+        oss << "  \"compositorCursorEnabled\": " << (cs.cursorEnabled ? "true" : "false") << ",\n";
+        oss << "  \"compositorCursorShape\": \"" << ToString(cs.cursorShape) << "\",\n";
+        oss << "  \"compositorCursorScale\": " << std::setprecision(6) << cs.cursorScale << ",\n";
+        oss << "  \"compositorSmoothPreset\": \"" << ToString(cs.smoothPreset) << "\",\n";
+        oss << "  \"compositorIdleHideEnabled\": " << (cs.idleHideEnabled ? "true" : "false") << ",\n";
+        oss << "  \"compositorIdleHideTimeoutSec\": " << std::setprecision(6) << cs.idleHideTimeoutSec << ",\n";
+        oss << "  \"compositorIdleFadeDurationSec\": " << std::setprecision(6) << cs.idleFadeDurationSec << ",\n";
+        oss << "  \"compositorMotionTiltEnabled\": " << (cs.motionTiltEnabled ? "true" : "false") << ",\n";
+        oss << "  \"compositorClickBounceEnabled\": " << (cs.clickBounceEnabled ? "true" : "false") << ",\n";
+        oss << "  \"compositorClickEffect\": \"" << ToString(cs.clickEffect) << "\",\n";
+        oss << "  \"compositorClickColor\": \"" << FormatRgbHex(cs.clickColorRgba) << "\",\n";
+        oss << "  \"compositorClickOpacity\": " << std::setprecision(6) << cs.clickOpacity << ",\n";
+        oss << "  \"compositorClickRadiusPx\": " << std::setprecision(6) << cs.clickRadiusPx << ",\n";
+        oss << "  \"compositorKeyHintsVisible\": " << (cs.keyHintsVisible ? "true" : "false") << ",\n";
+        oss << "  \"compositorKeyHintFontSize\": " << std::setprecision(6) << cs.keyHintFontSize << ",\n";
+        oss << "  \"compositorKeyHintOpacity\": " << std::setprecision(6) << cs.keyHintOpacity << ",\n";
+        oss << "  \"compositorKeyHintPosition\": \"" << ToString(cs.keyHintPosition) << "\",\n";
+        oss << "  \"compositorForceCursorOnBakedTrack\": " << (cs.forceCursorOnBakedTrack ? "true" : "false") << "\n";
+    }
     oss << "}\n";
     return oss.str();
 }
@@ -674,6 +696,54 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
     }
     if (getInt("memoHeight", num)) {
         cfg.memoHeight = static_cast<int32_t>(std::clamp<int64_t>(num, 120, 1200));
+    }
+
+    // v0.7 compositor defaults (missing in older configs -> safe defaults).
+    {
+        CompositorSettings cs = cfg.compositorDefaults;
+        getBool("compositorCursorEnabled", cs.cursorEnabled);
+        std::string tmpStr;
+        getStr("compositorCursorShape", tmpStr, false);
+        if (!tmpStr.empty()) ParseCursorShapeOverride(tmpStr, cs.cursorShape);
+        if (getDouble("compositorCursorScale", dbl) && std::isfinite(dbl)) {
+            cs.cursorScale = static_cast<float>(dbl);
+        }
+        tmpStr.clear();
+        getStr("compositorSmoothPreset", tmpStr, false);
+        if (!tmpStr.empty()) ParseCursorSmoothPreset(tmpStr, cs.smoothPreset);
+        getBool("compositorIdleHideEnabled", cs.idleHideEnabled);
+        if (getDouble("compositorIdleHideTimeoutSec", dbl) && std::isfinite(dbl)) {
+            cs.idleHideTimeoutSec = static_cast<float>(dbl);
+        }
+        if (getDouble("compositorIdleFadeDurationSec", dbl) && std::isfinite(dbl)) {
+            cs.idleFadeDurationSec = static_cast<float>(dbl);
+        }
+        getBool("compositorMotionTiltEnabled", cs.motionTiltEnabled);
+        getBool("compositorClickBounceEnabled", cs.clickBounceEnabled);
+        tmpStr.clear();
+        getStr("compositorClickEffect", tmpStr, false);
+        if (!tmpStr.empty()) ParseClickEffectStyle(tmpStr, cs.clickEffect);
+        tmpStr.clear();
+        getStr("compositorClickColor", tmpStr, false);
+        if (!tmpStr.empty()) ParseRgbHex(tmpStr, cs.clickColorRgba);
+        if (getDouble("compositorClickOpacity", dbl) && std::isfinite(dbl)) {
+            cs.clickOpacity = static_cast<float>(dbl);
+        }
+        if (getDouble("compositorClickRadiusPx", dbl) && std::isfinite(dbl)) {
+            cs.clickRadiusPx = static_cast<float>(dbl);
+        }
+        getBool("compositorKeyHintsVisible", cs.keyHintsVisible);
+        if (getDouble("compositorKeyHintFontSize", dbl) && std::isfinite(dbl)) {
+            cs.keyHintFontSize = static_cast<float>(dbl);
+        }
+        if (getDouble("compositorKeyHintOpacity", dbl) && std::isfinite(dbl)) {
+            cs.keyHintOpacity = static_cast<float>(dbl);
+        }
+        tmpStr.clear();
+        getStr("compositorKeyHintPosition", tmpStr, false);
+        if (!tmpStr.empty()) ParseKeyHintPosition(tmpStr, cs.keyHintPosition);
+        getBool("compositorForceCursorOnBakedTrack", cs.forceCursorOnBakedTrack);
+        cfg.compositorDefaults = SanitizeCompositorSettings(cs);
     }
 
     // Compact HEVC only applies to HEVC; ignore stale true value saved with H.264.
