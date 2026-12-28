@@ -204,7 +204,7 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
 # 自动化 UI v0.7 冒烟测试：.mortalsc 工程录制 + 合成鼠标点击/快捷键事件 + v0.7 后期控件调节与清单持久化 + GPU 共享帧合成器预览渲染 + 合成导出 MP4 校验
 .\build\app\Release\MortalSC.exe --smoke-v07
 
-# 自动化 UI v0.8 冒烟测试：打开 v0.7 工程进入三栏时间线编辑器 → GPU 逐帧预览首帧 → 分割/变速/撤销重做/合并/波纹删除/标记 → 播放与逐帧步进 → 媒体区缩略图 → 保存 edit_timeline.json（project.json 不变）→ 整个时间线与所选范围导出 MP4 → 引用导入与重新链接 → 导出取消清理 → 布局持久化/恢复默认 → 原画与流畅预览刷新 → 关闭释放宿主；日志写入 mortalsc_smoke_v08.log（失败时返回非零退出码并输出 SMOKE_V08_FAILED 原因，约 70 秒）
+# 自动化 UI v0.8 冒烟测试：打开 v0.7 工程进入三栏时间线编辑器 → GPU 逐帧预览首帧 → 分割/变速/撤销重做/合并/波纹删除/标记 → 播放与逐帧步进 → 媒体区缩略图 → 保存 edit_timeline.json（project.json 不变）→ 整个时间线与所选范围导出 MP4 → 引用导入与重新链接 → 导出取消清理 → 布局持久化/恢复默认 → 原画与流畅预览刷新 → 关闭释放宿主；日志写入 mortalsc_smoke_v08.log（失败时返回非零退出码并输出 SMOKE_V08_FAILED 原因，通常 10–70 秒，取决于机器与缓存状态）
 .\build\app\Release\MortalSC.exe --smoke-v08
 ```
 
