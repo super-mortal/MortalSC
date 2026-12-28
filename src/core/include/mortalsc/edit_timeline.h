@@ -298,6 +298,9 @@ struct ImportMediaOutcome {
 // Imports media (copy into the package's media/ folder, or reference in
 // place) and inserts it as a new Media clip. Probes the media via Media
 // Foundation; fails with an actionable error for missing/invalid media.
+// A copy made by this call is removed again when the import fails; a media
+// file that already lived inside the package is referenced as-is and is
+// never deleted on any failure path.
 Result<ImportMediaOutcome> ImportMedia(
     const EditTimeline& timeline,
     const ImportMediaRequest& request,
@@ -305,6 +308,8 @@ Result<ImportMediaOutcome> ImportMedia(
 
 // Points `sourceId` at a new media file (re-probes metadata). Paths inside
 // the package become package-relative; others are stored as absolute references.
+// Media clips reaching past the new media end are clamped to it; a Freeze
+// clip whose frozen frame time lies past the new media end is moved to it.
 Result<EditTimeline> RelinkSource(
     const EditTimeline& timeline,
     const std::string& sourceId,
@@ -321,11 +326,14 @@ Result<EditTimeline> ProbeEditSource(
 
 // Copies an external media file into <package>/media/ with a collision-free
 // name; returns the package-relative path. Existing package files are never
-// overwritten.
+// overwritten. A file already inside the package is returned as-is without
+// copying; `outCreatedNew` (optional) then reports false and is true only
+// when this call wrote a new file, so callers know which copies they own.
 Result<std::string> CopyMediaIntoPackage(
     const std::string& packageDirUtf8,
     const std::string& mediaPathUtf8,
-    const std::atomic<bool>* cancelFlag = nullptr);
+    const std::atomic<bool>* cancelFlag = nullptr,
+    bool* outCreatedNew = nullptr);
 
 // ---------------------------------------------------------------------------
 // Persistence (edit_timeline.json)
@@ -351,7 +359,9 @@ Result<EditTimeline> LoadEditTimeline(const std::string& packageDirUtf8);
 // Atomically writes edit_timeline.json (temp file + replace). Mirrors
 // SaveProjectManifest: an existing file with a newer schemaVersion is never
 // overwritten (SchemaUnsupported), and allowOverwrite == false refuses any
-// existing file.
+// existing file. An existing file that cannot be read back (sharing
+// violation, I/O error) or does not parse is never overwritten either
+// (IoError / InvalidArgument): the previous edit history is preserved.
 ErrorInfo SaveEditTimeline(
     const std::string& packageDirUtf8,
     const EditTimeline& timeline,

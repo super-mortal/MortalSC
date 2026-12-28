@@ -9316,6 +9316,29 @@ void TestV08Persistence() {
     EXPECT_TRUE(ReadFileBytes(etl, corruptBytes));
     if (corruptBytes.size() != 10) std::cerr << "[v0.8] corrupt edit_timeline.json size " << corruptBytes.size() << " (expected 10)\n";
     EXPECT_TRUE(corruptBytes.size() == 10); // "{ not json" left untouched
+    // Existing file locked by another process (no sharing) -> IoError, never
+    // overwritten; after the lock is released the same save succeeds.
+    {
+        std::error_code rmEc;
+        fs::remove(etl, rmEc); // drop the corrupt file from the previous block
+        EXPECT_TRUE(SaveEditTimeline(pkgUtf8, tl, true).Ok());
+        std::vector<uint8_t> lockedBytes;
+        EXPECT_TRUE(ReadFileBytes(etl, lockedBytes));
+        HANDLE lock = CreateFileW(etl.wstring().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        EXPECT_TRUE(lock != INVALID_HANDLE_VALUE);
+        if (lock != INVALID_HANDLE_VALUE) {
+            ErrorInfo lockedErr = SaveEditTimeline(pkgUtf8, tl, true);
+            EXPECT_FALSE(lockedErr.Ok());
+            EXPECT_TRUE(lockedErr.code == ErrorCode::IoError);
+            EXPECT_TRUE(lockedErr.message.find("拒绝覆盖") != npos);
+            CloseHandle(lock);
+            std::vector<uint8_t> afterLock;
+            EXPECT_TRUE(ReadFileBytes(etl, afterLock));
+            EXPECT_TRUE(lockedBytes == afterLock);
+            EXPECT_TRUE(SaveEditTimeline(pkgUtf8, tl, true).Ok());
+        }
+    }
     // Argument guards
     EXPECT_FALSE(SaveEditTimeline("", tl).Ok());
     EditTimeline newerMem = tl; newerMem.schemaVersion = 2;
@@ -9890,16 +9913,41 @@ void TestV08ImportRelink() {
             EXPECT_EQ(in.value.clips[1].sourceOut100ns, in.value.sources[1].duration100ns);
             EXPECT_TRUE(ValidateEditSourceFiles(in.value, pkgUtf8).empty());
         }
-        // A freeze frame keeps its frozen source time (only Media clips are clamped)
+        // A freeze frame keeps its frozen source time while it still lies inside
+        // the new media (only past-the-end times are clamped)
         auto fz = InsertFreezeFrame(refTl, refTl.clips[1].id, 3000 * kMs, 200 * kMs); // 1 s into clips[1]
         EXPECT_TRUE(fz.Ok());
         if (!fz.Ok()) return;
         auto fzr = RelinkSource(fz.value, refSrc, shortUtf8, pkgUtf8);
         EXPECT_TRUE(fzr.Ok());
         if (fzr.Ok()) {
+            const int64_t shortDur0 = fzr.value.sources[1].duration100ns;
             EXPECT_TRUE(fzr.value.clips[2].kind == EditClipKind::Freeze);
-            EXPECT_EQ(fzr.value.clips[2].sourceIn100ns, kSec);
-            EXPECT_EQ(fzr.value.clips[1].sourceOut100ns, fzr.value.sources[1].duration100ns);
+            EXPECT_EQ(fzr.value.clips[2].sourceIn100ns, std::min(kSec, shortDur0));
+            EXPECT_EQ(fzr.value.clips[2].sourceOut100ns, fzr.value.clips[2].sourceIn100ns);
+            EXPECT_EQ(fzr.value.clips[1].sourceOut100ns, shortDur0);
+        }
+        // A freeze frame whose time lies past the new media end is moved onto
+        // the new media end (last frame), sourceOut mirrors sourceIn
+        auto fzFar = InsertFreezeFrame(refTl, refTl.clips[1].id, 3500 * kMs, 200 * kMs); // 1.5 s into clips[1]
+        EXPECT_TRUE(fzFar.Ok());
+        if (fzFar.Ok()) {
+            auto fzr2 = RelinkSource(fzFar.value, refSrc, shortUtf8, pkgUtf8);
+            EXPECT_TRUE(fzr2.Ok());
+            if (fzr2.Ok()) {
+                const int64_t shortDur = fzr2.value.sources[1].duration100ns;
+                EXPECT_TRUE(shortDur >= 900 * kMs && shortDur <= 1100 * kMs);
+                EXPECT_TRUE(shortDur < 1500 * kMs);
+                EXPECT_TRUE(fzr2.value.clips[2].kind == EditClipKind::Freeze);
+                EXPECT_EQ(fzr2.value.clips[2].sourceIn100ns, shortDur);
+                EXPECT_EQ(fzr2.value.clips[2].sourceOut100ns, shortDur);
+                EXPECT_EQ(fzr2.value.clips[2].duration100ns, 200 * kMs);
+                EXPECT_EQ(fzr2.value.clips[2].timelineStart100ns, 2 * kSec + shortDur); // clips[1] shrank to the new media
+                EXPECT_EQ(fzr2.value.clips[1].sourceOut100ns, shortDur); // [0, 1.5 s) -> [0, 1 s)
+                EXPECT_EQ(fzr2.value.clips[3].sourceIn100ns, 0);         // [1.5 s, 2 s) past the end -> [0, 1 s)
+                EXPECT_EQ(fzr2.value.clips[3].sourceOut100ns, shortDur);
+                EXPECT_TRUE(ValidateEditTimeline(fzr2.value).empty());
+            }
         }
         // ProbeEditSource refreshes metadata in place
         EditTimeline stale = refTl;
@@ -9968,6 +10016,117 @@ void TestV08ImportRelink() {
         // Black clips need no file
         EditTimeline black = InsertBlack(base, kSec, 300 * kMs).value;
         EXPECT_TRUE(ValidateEditSourceFiles(black, pkgUtf8).empty());
+    }
+
+    // B1: only a copy created by the import itself is removed on failure. A
+    // media file that already lives inside the package is referenced as-is
+    // and survives every failure path (probe / cancel / insert).
+    {
+        const fs::path inPkgJunk = mediaDir / L"broken.mp4";
+        {
+            std::ofstream o(inPkgJunk, std::ios::binary | std::ios::trunc);
+            o << "definitely not an mp4";
+        }
+        const size_t before = CountFiles(mediaDir);
+        ImportMediaRequest ip;
+        ip.packageDirUtf8 = pkgUtf8;
+        ip.mediaPathUtf8 = PathToUtf8(inPkgJunk);
+        ip.mode = ImportMediaMode::Copy;
+        bool createdNew = true;
+        auto refOnly = CopyMediaIntoPackage(pkgUtf8, ip.mediaPathUtf8, nullptr, &createdNew);
+        EXPECT_TRUE(refOnly.Ok());
+        EXPECT_FALSE(createdNew); // already inside the package: nothing written
+        EXPECT_EQ(refOnly.value, std::string("media/broken.mp4"));
+        // Probe failure (corrupt file): the pre-existing package file must stay.
+        auto e = ImportMedia(base, ip);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_TRUE(e.error.code == ErrorCode::InvalidArgument);
+        EXPECT_TRUE(fs::is_regular_file(inPkgJunk, ec));
+        EXPECT_EQ(CountFiles(mediaDir), before);
+        // Cancellation during the probe: ditto.
+        std::atomic<bool> cancelled{true};
+        auto ce = ImportMedia(base, ip, &cancelled);
+        EXPECT_FALSE(ce.Ok());
+        EXPECT_TRUE(ce.error.code == ErrorCode::Cancelled);
+        EXPECT_TRUE(fs::is_regular_file(inPkgJunk, ec));
+        EXPECT_EQ(CountFiles(mediaDir), before);
+        // Same for a healthy in-package file: referenced as-is, no second copy, kept on cancel.
+        ip.mediaPathUtf8 = PathToUtf8(mediaDir / L"ext.mp4");
+        auto kept = ImportMedia(base, ip, &cancelled);
+        EXPECT_FALSE(kept.Ok());
+        EXPECT_TRUE(kept.error.code == ErrorCode::Cancelled);
+        EXPECT_TRUE(fs::is_regular_file(mediaDir / L"ext.mp4", ec));
+        EXPECT_EQ(CountFiles(mediaDir), before);
+        // Insert failure (the input timeline has a gap at the insert position):
+        // the copy this call made is removed again, every other file is kept.
+        EditTimeline gapped = tl; // clips[0] [0, 2 s), clips[1] [2 s, 3.5 s)
+        gapped.clips[0].duration100ns = kSec; // -> gap [1 s, 2 s)
+        ImportMediaRequest gi;
+        gi.packageDirUtf8 = pkgUtf8;
+        gi.mediaPathUtf8 = extUtf8;
+        gi.mode = ImportMediaMode::Copy;
+        gi.atTimeline100ns = kSec + 500 * kMs; // inside the gap
+        auto gf = ImportMedia(gapped, gi);
+        EXPECT_FALSE(gf.Ok());
+        EXPECT_TRUE(gf.error.code == ErrorCode::InvalidArgument);
+        EXPECT_TRUE(gf.error.message.find("插入位置") != npos);
+        EXPECT_EQ(CountFiles(mediaDir), before); // the copy this call made was removed again
+        EXPECT_TRUE(fs::is_regular_file(mediaDir / L"ext.mp4", ec));
+        EXPECT_TRUE(fs::is_regular_file(mediaDir / L"ext_2.mp4", ec));
+        EXPECT_TRUE(fs::is_regular_file(mediaDir / L"ext_3.mp4", ec));
+        EXPECT_TRUE(fs::is_regular_file(inPkgJunk, ec));
+        // The same request on the valid timeline succeeds and keeps its copy.
+        auto okImp = ImportMedia(base, gi);
+        EXPECT_TRUE(okImp.Ok());
+        EXPECT_EQ(CountFiles(mediaDir), before + 1);
+        if (okImp.Ok()) {
+            EXPECT_TRUE(okImp.value.copied);
+            EXPECT_TRUE(okImp.value.storedPathUtf8.rfind("media/ext", 0) == 0);
+            EXPECT_TRUE(fs::is_regular_file(fx.pkg / PathFromUtf8(okImp.value.storedPathUtf8), ec));
+            EXPECT_EQ(okImp.value.timeline.clips[1].timelineStart100ns, 1500 * kMs);
+            EXPECT_EQ(okImp.value.timeline.clips.size(), static_cast<size_t>(3));
+            EXPECT_TRUE(ValidateEditTimeline(okImp.value.timeline).empty());
+        }
+        // CopyMediaIntoPackage: createdNew is true only for a file this call wrote
+        {
+            const size_t n0 = CountFiles(mediaDir);
+            bool fresh = false;
+            auto c = CopyMediaIntoPackage(pkgUtf8, extUtf8, nullptr, &fresh);
+            EXPECT_TRUE(c.Ok());
+            EXPECT_TRUE(fresh);
+            EXPECT_EQ(CountFiles(mediaDir), n0 + 1);
+            bool fresh2 = true;
+            auto inside = CopyMediaIntoPackage(pkgUtf8, PathToUtf8(fx.pkg / PathFromUtf8(c.value)), nullptr, &fresh2);
+            EXPECT_TRUE(inside.Ok());
+            EXPECT_FALSE(fresh2); // already inside the package: nothing written
+            EXPECT_EQ(inside.value, c.value);
+            EXPECT_EQ(CountFiles(mediaDir), n0 + 1);
+            bool cancelledNew = true;
+            std::atomic<bool> stop{true};
+            auto cn = CopyMediaIntoPackage(pkgUtf8, extUtf8, &stop, &cancelledNew);
+            EXPECT_FALSE(cn.Ok());
+            EXPECT_TRUE(cn.error.code == ErrorCode::Cancelled);
+            EXPECT_FALSE(cancelledNew);
+            EXPECT_EQ(CountFiles(mediaDir), n0 + 1); // no partial file left behind
+            // A pre-existing file next in the naming sequence is never overwritten
+            // (nor removed): the copy simply gets another name and the old bytes stay.
+            const fs::path taken = PathFromUtf8(BuildUniqueExportFilePath(extUtf8, PathToUtf8(mediaDir)));
+            {
+                std::ofstream o(taken, std::ios::binary | std::ios::trunc);
+                o << "x";
+            }
+            bool takenFlag = true;
+            auto pre = CopyMediaIntoPackage(pkgUtf8, extUtf8, nullptr, &takenFlag);
+            EXPECT_TRUE(pre.Ok());
+            EXPECT_TRUE(takenFlag);
+            EXPECT_TRUE(PathFromUtf8(pre.value).filename() != taken.filename()); // another name was picked
+            EXPECT_EQ(CountFiles(mediaDir), n0 + 3);
+            {
+                std::ifstream i(taken, std::ios::binary);
+                std::string s((std::istreambuf_iterator<char>(i)), std::istreambuf_iterator<char>());
+                EXPECT_EQ(s, std::string("x"));
+            }
+        }
     }
 }
 

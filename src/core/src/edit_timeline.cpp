@@ -1081,8 +1081,10 @@ Result<EditTimeline> RemoveUnusedSources(const EditTimeline& timeline) {
 Result<std::string> CopyMediaIntoPackage(
     const std::string& packageDirUtf8,
     const std::string& mediaPathUtf8,
-    const std::atomic<bool>* cancelFlag)
+    const std::atomic<bool>* cancelFlag,
+    bool* outCreatedNew)
 {
+    if (outCreatedNew) *outCreatedNew = false;
     if (packageDirUtf8.empty()) {
         return Result<std::string>::Failure(ErrorCode::InvalidArgument, "工程目录为空，无法复制媒体文件。");
     }
@@ -1108,11 +1110,18 @@ Result<std::string> CopyMediaIntoPackage(
     if (AreSameFilePath(mediaPathUtf8, PathToUtf8(dst))) {
         return Result<std::string>::Success(PackageRelativeUtf8(dst, pkg));
     }
+    // Collision-free naming guarantees `dst` is free; if something appeared
+    // there in the meantime it is never overwritten (nor removed on failure).
+    if (std::filesystem::exists(dst, ec)) {
+        return Result<std::string>::Failure(ErrorCode::IoError, "目标文件已存在，拒绝覆盖：" + PathToUtf8(dst));
+    }
 
     std::ifstream in(src, std::ios::binary);
     std::ofstream out(dst, std::ios::binary | std::ios::trunc);
     if (!in.is_open() || !out.is_open()) {
-        std::filesystem::remove(dst, ec);
+        out.close();
+        in.close();
+        std::filesystem::remove(dst, ec); // `dst` did not exist before this call
         return Result<std::string>::Failure(ErrorCode::IoError, "无法打开文件进行复制：" + PathToUtf8(dst));
     }
     constexpr size_t kChunk = 4u * 1024u * 1024u;
@@ -1138,6 +1147,7 @@ Result<std::string> CopyMediaIntoPackage(
         std::filesystem::remove(dst, ec);
         return Result<std::string>::Failure(ErrorCode::IoError, "复制媒体文件失败：" + PathToUtf8(dst));
     }
+    if (outCreatedNew) *outCreatedNew = true;
     return Result<std::string>::Success(PackageRelativeUtf8(dst, pkg));
 }
 
@@ -1148,22 +1158,33 @@ Result<EditMediaSource> BuildImportedSource(
     const std::string& displayName,
     const std::string& packageDirUtf8,
     ImportMediaMode mode,
-    const std::atomic<bool>* cancelFlag)
+    const std::atomic<bool>* cancelFlag,
+    bool* outCopiedNew)
 {
+    if (outCopiedNew) *outCopiedNew = false;
     EditMediaSource src{};
     src.kind = EditSourceKind::External;
     src.displayName = displayName.empty() ? PathToUtf8(PathFromUtf8(mediaFileUtf8).stem()) : displayName;
     src.originalPath = AbsolutePathUtf8(mediaFileUtf8);
     if (mode == ImportMediaMode::Copy) {
-        auto copied = CopyMediaIntoPackage(packageDirUtf8, mediaFileUtf8, cancelFlag);
+        bool createdNew = false;
+        auto copied = CopyMediaIntoPackage(packageDirUtf8, mediaFileUtf8, cancelFlag, &createdNew);
         if (!copied.Ok()) return Result<EditMediaSource>::Failure(copied.error);
         src.path = copied.value;
         src.external = false;
+        if (outCopiedNew) *outCopiedNew = createdNew;
     } else {
         src.path = AbsolutePathUtf8(mediaFileUtf8);
         src.external = true;
     }
     return Result<EditMediaSource>::Success(std::move(src));
+}
+
+// Removes a package copy that the caller created in this operation (never a
+// media file that already lived inside the package).
+void RemoveOwnedPackageCopy(const std::string& pathUtf8) {
+    std::error_code rmEc;
+    std::filesystem::remove(PathFromUtf8(pathUtf8), rmEc);
 }
 
 ErrorInfo ProbeIntoSource(EditMediaSource& src, const std::string& resolvedPathUtf8, const std::atomic<bool>* cancelFlag) {
@@ -1230,18 +1251,17 @@ Result<ImportMediaOutcome> ImportMedia(
         stem = PathToUtf8(media.stem());
     }
 
-    auto srcRes = BuildImportedSource(mediaFileUtf8, request.displayName.empty() ? stem : request.displayName, request.packageDirUtf8, request.mode, cancelFlag);
+    bool createdNewCopy = false;
+    auto srcRes = BuildImportedSource(mediaFileUtf8, request.displayName.empty() ? stem : request.displayName, request.packageDirUtf8, request.mode, cancelFlag, &createdNewCopy);
     if (!srcRes.Ok()) return Result<ImportMediaOutcome>::Failure(srcRes.error);
     EditMediaSource src = std::move(srcRes.value);
     auto resolved = ResolveEditSourcePathUtf8(src, request.packageDirUtf8);
     if (!resolved.Ok()) return Result<ImportMediaOutcome>::Failure(resolved.error);
     ErrorInfo probeErr = ProbeIntoSource(src, resolved.value, cancelFlag);
     if (!probeErr.Ok()) {
-        // Do not leave an orphaned copy behind on an invalid import.
-        if (!src.external) {
-            std::error_code rmEc;
-            std::filesystem::remove(PathFromUtf8(resolved.value), rmEc);
-        }
+        // Only the copy this call made is removed; a file that already lived
+        // inside the package (referenced as-is by Copy mode) is never deleted.
+        if (createdNewCopy) RemoveOwnedPackageCopy(resolved.value);
         return Result<ImportMediaOutcome>::Failure(probeErr);
     }
 
@@ -1263,10 +1283,8 @@ Result<ImportMediaOutcome> ImportMedia(
     if (at < 0 || at > total) at = total;
     auto inserted = InsertClipAt(std::move(next), at, clip);
     if (!inserted.Ok()) {
-        if (!src.external) {
-            std::error_code rmEc;
-            std::filesystem::remove(PathFromUtf8(resolved.value), rmEc);
-        }
+        // Same rule as above: undo only the copy this call made.
+        if (createdNewCopy) RemoveOwnedPackageCopy(resolved.value);
         return Result<ImportMediaOutcome>::Failure(inserted.error);
     }
     ImportMediaOutcome outcome{};
@@ -1318,11 +1336,18 @@ Result<EditTimeline> RelinkSource(
     if (!resolved.Ok()) return Result<EditTimeline>::Failure(resolved.error);
     ErrorInfo probeErr = ProbeIntoSource(src, resolved.value, cancelFlag);
     if (!probeErr.Ok()) return Result<EditTimeline>::Failure(probeErr);
-    // Clips that pointed past the new media end are clamped to it.
+    // Clips that pointed past the new media end are clamped to it. Freeze
+    // clips keep their frozen frame time unless it lies beyond the new media
+    // (the last frame is frozen instead); sourceOut always mirrors sourceIn.
     for (auto& c : next.clips) {
-        if (c.sourceId != src.id || c.kind != EditClipKind::Media) continue;
-        if (c.sourceIn100ns > src.duration100ns) c.sourceIn100ns = 0;
-        if (c.sourceOut100ns > src.duration100ns) c.sourceOut100ns = src.duration100ns;
+        if (c.sourceId != src.id) continue;
+        if (c.kind == EditClipKind::Media) {
+            if (c.sourceIn100ns > src.duration100ns) c.sourceIn100ns = 0;
+            if (c.sourceOut100ns > src.duration100ns) c.sourceOut100ns = src.duration100ns;
+        } else if (c.kind == EditClipKind::Freeze) {
+            if (c.sourceIn100ns > src.duration100ns) c.sourceIn100ns = src.duration100ns;
+            c.sourceOut100ns = c.sourceIn100ns;
+        }
     }
     return Finish(std::move(next));
 }
@@ -1556,6 +1581,27 @@ Result<EditTimeline> LoadEditTimeline(const std::string& packageDirUtf8) {
     return normalized;
 }
 
+namespace {
+
+// Strict read of an existing edit_timeline.json. Unlike ReadLocalTextFileUtf8
+// (which yields an empty string for a file it cannot open), a file that exists
+// but cannot be read back is an IoError, so SaveEditTimeline never overwrites
+// data it was unable to inspect.
+Result<std::string> ReadExistingTimelineText(const std::string& pathUtf8) {
+    std::ifstream ifs(PathFromUtf8(pathUtf8), std::ios::binary);
+    if (!ifs.is_open()) {
+        return Result<std::string>::Failure(ErrorCode::IoError, "无法打开现有文件：" + pathUtf8);
+    }
+    std::ostringstream buffer;
+    buffer << ifs.rdbuf();
+    if (ifs.bad()) {
+        return Result<std::string>::Failure(ErrorCode::IoError, "读取现有文件失败：" + pathUtf8);
+    }
+    return Result<std::string>::Success(buffer.str());
+}
+
+} // namespace
+
 ErrorInfo SaveEditTimeline(
     const std::string& packageDirUtf8,
     const EditTimeline& timeline,
@@ -1583,15 +1629,19 @@ ErrorInfo SaveEditTimeline(
         if (!allowOverwrite) {
             return ErrorInfo::Make(ErrorCode::InvalidArgument, "edit_timeline.json 已存在。");
         }
-        auto existing = ReadLocalTextFileUtf8(target);
-        if (existing.Ok()) {
-            auto parsed = ParseEditTimelineJson(existing.value);
-            if (!parsed.Ok() && parsed.error.code == ErrorCode::SchemaUnsupported) {
+        // The existing file is inspected before it is replaced: an unreadable
+        // (locked / I/O error) or invalid edit_timeline.json is never overwritten,
+        // so the previous edit history cannot be lost to a blind write.
+        auto existing = ReadExistingTimelineText(target);
+        if (!existing.Ok()) {
+            return ErrorInfo::Make(ErrorCode::IoError, "无法读取现有 edit_timeline.json，拒绝覆盖：" + existing.error.message);
+        }
+        auto parsed = ParseEditTimelineJson(existing.value);
+        if (!parsed.Ok()) {
+            if (parsed.error.code == ErrorCode::SchemaUnsupported) {
                 return parsed.error;
             }
-            if (!parsed.Ok()) {
-                return ErrorInfo::Make(ErrorCode::InvalidArgument, "现有 edit_timeline.json 无效，拒绝覆盖：" + parsed.error.message);
-            }
+            return ErrorInfo::Make(ErrorCode::InvalidArgument, "现有 edit_timeline.json 无效，拒绝覆盖：" + parsed.error.message);
         }
     }
     ErrorInfo dirErr = EnsureDirectoryExists(packageDirUtf8);
