@@ -21,6 +21,11 @@ std::string GetConfigFilePathUtf8();
 // Returns the MortalSC logs directory: <UserProfile>\.mortalsc\logs
 std::string GetLogsDirUtf8();
 
+// Returns the root of the v0.8 media analysis disk cache:
+// <UserProfile>\.mortalsc\cache (subfolders waveform/ and thumbs/). Honors
+// MORTALSC_PROFILE_ROOT like every other profile path.
+std::string GetMediaCacheDirUtf8();
+
 // Local-only note/prompt document paths inside <UserProfile>\.mortalsc (never uploaded/logged).
 std::string GetMemoFilePathUtf8();      // <UserProfile>\.mortalsc\memo.txt
 std::string GetPrompterFilePathUtf8();  // <UserProfile>\.mortalsc\prompter.txt

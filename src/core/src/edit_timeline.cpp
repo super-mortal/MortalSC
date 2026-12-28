@@ -1,0 +1,1625 @@
+#include "mortalsc/edit_timeline.h"
+
+#include "mortalsc/app_paths.h"
+#include "mortalsc/clip_exporter.h"
+#include "mortalsc/json_lite.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace mortalsc {
+
+namespace {
+
+constexpr const char* kMediaSubdir = "media";
+
+const char* KindName(EditClipKind kind) noexcept {
+    switch (kind) {
+        case EditClipKind::Media: return "media";
+        case EditClipKind::Freeze: return "freeze";
+        case EditClipKind::Black: return "black";
+    }
+    return "media";
+}
+
+int64_t RoundTo100ns(double v) noexcept {
+    if (!std::isfinite(v)) return 0;
+    return static_cast<int64_t>(std::llround(v));
+}
+
+bool IsSpeedValid(double speed) noexcept {
+    return std::isfinite(speed) && speed >= kEditMinClipSpeed && speed <= kEditMaxClipSpeed;
+}
+
+// Output duration of a Media clip: round((out - in) / speed).
+int64_t MediaDuration100ns(int64_t in100ns, int64_t out100ns, double speed) noexcept {
+    if (out100ns <= in100ns || !IsSpeedValid(speed)) return 0;
+    return RoundTo100ns(static_cast<double>(out100ns - in100ns) / speed);
+}
+
+// Source time of an output position inside a Media clip (exact rational map
+// from the clip start, never accumulated -> no drift).
+int64_t MediaSourceTimeAt(const EditClip& clip, int64_t timeline100ns) noexcept {
+    const int64_t local = timeline100ns - clip.timelineStart100ns;
+    if (local <= 0) return clip.sourceIn100ns;
+    return clip.sourceIn100ns + RoundTo100ns(static_cast<double>(local) * clip.speed);
+}
+
+bool IsPackageRelativePath(const std::string& rel) {
+    if (rel.empty()) return false;
+    const std::filesystem::path p = PathFromUtf8(rel);
+    if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) return false;
+    for (const auto& part : p) {
+        if (part == L"..") return false;
+    }
+    return true;
+}
+
+std::string FormatDuration(double seconds) {
+    if (!std::isfinite(seconds) || seconds < 0.0) seconds = 0.0;
+    const int64_t totalTenths = static_cast<int64_t>(std::llround(seconds * 10.0));
+    const int64_t h = totalTenths / 36000;
+    const int64_t m = (totalTenths / 600) % 60;
+    const int64_t s = (totalTenths / 10) % 60;
+    const int64_t t = totalTenths % 10;
+    char buf[32];
+    if (h > 0) {
+        std::snprintf(buf, sizeof(buf), "%lld:%02lld:%02lld.%lld",
+            static_cast<long long>(h), static_cast<long long>(m), static_cast<long long>(s), static_cast<long long>(t));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%lld:%02lld.%lld",
+            static_cast<long long>(m), static_cast<long long>(s), static_cast<long long>(t));
+    }
+    return std::string(buf);
+}
+
+ErrorInfo JoinProblems(const std::vector<ErrorInfo>& problems) {
+    std::string joined;
+    for (size_t i = 0; i < problems.size(); ++i) {
+        if (i > 0) joined += "；";
+        joined += problems[i].message;
+    }
+    return ErrorInfo::Make(ErrorCode::InvalidArgument, joined);
+}
+
+// Rebuilds the contiguous output layout after durations are final.
+void Relayout(std::vector<EditClip>& clips) {
+    int64_t pos = 0;
+    for (auto& c : clips) {
+        c.timelineStart100ns = pos;
+        pos += c.duration100ns;
+    }
+}
+
+void SortMarkers(std::vector<EditMarker>& markers) {
+    std::stable_sort(markers.begin(), markers.end(), [](const EditMarker& a, const EditMarker& b) {
+        if (a.timeline100ns != b.timeline100ns) return a.timeline100ns < b.timeline100ns;
+        return a.id < b.id;
+    });
+}
+
+// Applies a position map to markers: nullopt drops the marker. Results are re-sorted.
+template <typename MapFn>
+void RemapMarkers(std::vector<EditMarker>& markers, MapFn mapFn) {
+    std::vector<EditMarker> out;
+    out.reserve(markers.size());
+    for (auto& m : markers) {
+        std::optional<int64_t> mapped = mapFn(m.timeline100ns);
+        if (!mapped) continue;
+        m.timeline100ns = *mapped;
+        out.push_back(std::move(m));
+    }
+    markers = std::move(out);
+    SortMarkers(markers);
+}
+
+// Shift map for a removed interval [a, b): positions inside are dropped,
+// positions at/after b shift left by (b - a).
+std::optional<int64_t> MapRemoved(int64_t p, int64_t a, int64_t b) {
+    if (p < a) return p;
+    if (p < b) return std::nullopt;
+    return p - (b - a);
+}
+
+// Smallest free "<prefix>-<n>" id (n >= 1) not used by any clip/source/marker.
+std::string MakeUniqueId(const EditTimeline& t, const char* prefix) {
+    std::vector<bool> used;
+    auto note = [&](const std::string& id) {
+        const std::string p = std::string(prefix) + "-";
+        if (id.size() <= p.size() || id.compare(0, p.size(), p) != 0) return;
+        int64_t n = 0;
+        bool ok = true;
+        for (size_t i = p.size(); i < id.size(); ++i) {
+            if (id[i] < '0' || id[i] > '9') { ok = false; break; }
+            n = n * 10 + (id[i] - '0');
+            if (n > 10'000'000) { ok = false; break; }
+        }
+        if (!ok || n < 1) return;
+        if (static_cast<size_t>(n) >= used.size()) used.resize(static_cast<size_t>(n) + 1, false);
+        used[static_cast<size_t>(n)] = true;
+    };
+    for (const auto& c : t.clips) note(c.id);
+    for (const auto& s : t.sources) note(s.id);
+    for (const auto& m : t.markers) note(m.id);
+    for (size_t n = 1;; ++n) {
+        if (n >= used.size() || !used[n]) {
+            return std::string(prefix) + "-" + std::to_string(n);
+        }
+    }
+}
+
+int ClipIndexById(const EditTimeline& t, const std::string& clipId) {
+    for (size_t i = 0; i < t.clips.size(); ++i) {
+        if (t.clips[i].id == clipId) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int SourceIndexById(const EditTimeline& t, const std::string& sourceId) {
+    for (size_t i = 0; i < t.sources.size(); ++i) {
+        if (t.sources[i].id == sourceId) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+ErrorInfo ClipNotFoundError(const EditTimeline& t, const std::string& clipId) {
+    (void)t;
+    return ErrorInfo::Make(ErrorCode::InvalidArgument, "时间线中不存在 ID 为 \"" + clipId + "\" 的片段。");
+}
+
+// Splits clips[idx] at an interior position. Returns the index of the right
+// part, or -1 when pos is at/outside the clip bounds (no split needed/possible).
+int SplitClipAtIndex(std::vector<EditClip>& clips, int idx, int64_t pos100ns) {
+    EditClip& c = clips[static_cast<size_t>(idx)];
+    if (pos100ns <= c.timelineStart100ns || pos100ns >= c.TimelineEnd100ns()) return -1;
+    EditClip right = c;
+    const int64_t leftDur = pos100ns - c.timelineStart100ns;
+    switch (c.kind) {
+        case EditClipKind::Media: {
+            const int64_t cut = MediaSourceTimeAt(c, pos100ns);
+            if (cut <= c.sourceIn100ns || cut >= c.sourceOut100ns) return -1;
+            right.sourceIn100ns = cut;
+            c.sourceOut100ns = cut;
+            c.duration100ns = MediaDuration100ns(c.sourceIn100ns, c.sourceOut100ns, c.speed);
+            right.duration100ns = MediaDuration100ns(right.sourceIn100ns, right.sourceOut100ns, right.speed);
+            break;
+        }
+        case EditClipKind::Freeze:
+        case EditClipKind::Black:
+        default:
+            c.duration100ns = leftDur;
+            right.duration100ns = right.duration100ns - leftDur;
+            break;
+    }
+    right.id.clear(); // caller assigns fresh ids
+    if (right.duration100ns < kEditMinClipDuration100ns || c.duration100ns < kEditMinClipDuration100ns) {
+        return -1;
+    }
+    clips.insert(clips.begin() + idx + 1, right);
+    return idx + 1;
+}
+
+Result<EditTimeline> Finish(EditTimeline t) {
+    if (t.schemaVersion != kCurrentEditTimelineSchemaVersion) {
+        t.schemaVersion = kCurrentEditTimelineSchemaVersion;
+    }
+    return NormalizeEditTimeline(std::move(t));
+}
+
+// Resolves an absolute path for a media reference and makes it UTF-8.
+std::string AbsolutePathUtf8(const std::string& pathUtf8) {
+    std::error_code ec;
+    std::filesystem::path p = PathFromUtf8(pathUtf8);
+    if (!p.is_absolute()) {
+        p = std::filesystem::absolute(p, ec);
+    }
+    if (ec) return PathToUtf8(PathFromUtf8(pathUtf8).lexically_normal());
+    return PathToUtf8(std::filesystem::weakly_canonical(p, ec).lexically_normal());
+}
+
+// True when `path` lies inside `dir` (both absolute, lexical comparison after
+// canonicalization when possible).
+bool IsPathInside(const std::filesystem::path& path, const std::filesystem::path& dir) {
+    std::error_code ec;
+    std::filesystem::path cPath = std::filesystem::weakly_canonical(path, ec);
+    if (ec) cPath = path.lexically_normal();
+    std::filesystem::path cDir = std::filesystem::weakly_canonical(dir, ec);
+    if (ec) cDir = dir.lexically_normal();
+    auto rel = cPath.lexically_relative(cDir);
+    if (rel.empty() || rel.is_absolute()) return false;
+    for (const auto& part : rel) {
+        if (part == L"..") return false;
+    }
+    return true;
+}
+
+void FillSourceFromProbe(EditMediaSource& src, const MediaProbeInfo& probe) {
+    src.width = probe.videoWidth;
+    src.height = probe.videoHeight;
+    src.fps = probe.nominalFps;
+    src.duration100ns = RoundTo100ns(probe.durationSeconds * 1e7);
+    src.hasAudio = probe.hasAudio;
+    src.videoCodec = probe.videoCodec;
+    src.audioCodec = probe.audioCodec;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Strings
+// ---------------------------------------------------------------------------
+
+const char* ToString(EditClipKind kind) noexcept { return KindName(kind); }
+
+bool ParseEditClipKind(const std::string& text, EditClipKind& out) noexcept {
+    if (text == "media") { out = EditClipKind::Media; return true; }
+    if (text == "freeze") { out = EditClipKind::Freeze; return true; }
+    if (text == "black") { out = EditClipKind::Black; return true; }
+    return false;
+}
+
+const char* ToString(EditSourceKind kind) noexcept {
+    return kind == EditSourceKind::Screen ? "screen" : "external";
+}
+
+bool ParseEditSourceKind(const std::string& text, EditSourceKind& out) noexcept {
+    if (text == "screen") { out = EditSourceKind::Screen; return true; }
+    if (text == "external") { out = EditSourceKind::External; return true; }
+    return false;
+}
+
+const char* ToString(EditTrimSide side) noexcept {
+    return side == EditTrimSide::Before ? "before" : "after";
+}
+
+bool ParseEditTrimSide(const std::string& text, EditTrimSide& out) noexcept {
+    if (text == "before") { out = EditTrimSide::Before; return true; }
+    if (text == "after") { out = EditTrimSide::After; return true; }
+    return false;
+}
+
+const char* ToString(ImportMediaMode mode) noexcept {
+    return mode == ImportMediaMode::Copy ? "copy" : "reference";
+}
+
+bool ParseImportMediaMode(const std::string& text, ImportMediaMode& out) noexcept {
+    if (text == "copy") { out = ImportMediaMode::Copy; return true; }
+    if (text == "reference") { out = ImportMediaMode::Reference; return true; }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// EditTimeline helpers
+// ---------------------------------------------------------------------------
+
+int64_t EditTimeline::Duration100ns() const noexcept {
+    if (clips.empty()) return 0;
+    return clips.back().TimelineEnd100ns();
+}
+
+const EditClip* EditTimeline::FindClip(const std::string& id) const noexcept {
+    for (const auto& c : clips) {
+        if (c.id == id) return &c;
+    }
+    return nullptr;
+}
+
+const EditMediaSource* EditTimeline::FindSource(const std::string& id) const noexcept {
+    for (const auto& s : sources) {
+        if (s.id == id) return &s;
+    }
+    return nullptr;
+}
+
+int EditTimeline::FindClipIndexAt(int64_t timeline100ns) const noexcept {
+    if (timeline100ns < 0 || clips.empty()) return -1;
+    // binary search: first clip with end > t
+    size_t lo = 0, hi = clips.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (clips[mid].TimelineEnd100ns() <= timeline100ns) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo >= clips.size()) return -1;
+    if (clips[lo].timelineStart100ns > timeline100ns) return -1;
+    return static_cast<int>(lo);
+}
+
+const EditClip* EditTimeline::ClipAt(int64_t timeline100ns) const noexcept {
+    const int idx = FindClipIndexAt(timeline100ns);
+    return idx < 0 ? nullptr : &clips[static_cast<size_t>(idx)];
+}
+
+const EditMediaSource* EditTimeline::PrimaryScreenSource() const noexcept {
+    for (const auto& s : sources) {
+        if (s.kind == EditSourceKind::Screen) return &s;
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Validation / normalization
+// ---------------------------------------------------------------------------
+
+std::vector<ErrorInfo> ValidateEditTimeline(const EditTimeline& timeline) {
+    std::vector<ErrorInfo> problems;
+    auto add = [&](std::string msg) {
+        problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, std::move(msg)));
+    };
+
+    if (timeline.schemaVersion < 1 || timeline.schemaVersion > kCurrentEditTimelineSchemaVersion) {
+        add("edit_timeline.json schemaVersion 无效：" + std::to_string(timeline.schemaVersion));
+    }
+
+    for (const auto& s : timeline.sources) {
+        if (s.id.empty()) add("媒体来源缺少 ID。");
+        if (s.path.empty()) add("媒体来源 " + s.id + " 缺少路径。");
+        if (!s.external && !s.path.empty() && !IsPackageRelativePath(s.path)) {
+            add("媒体来源 " + s.id + " 的包内路径无效（必须为相对路径且不含 ..）：" + s.path);
+        }
+        if (s.duration100ns < 0) add("媒体来源 " + s.id + " 的时长为负数。");
+    }
+    for (size_t i = 0; i < timeline.sources.size(); ++i) {
+        for (size_t j = i + 1; j < timeline.sources.size(); ++j) {
+            if (timeline.sources[i].id == timeline.sources[j].id) {
+                add("媒体来源 ID 重复：" + timeline.sources[i].id);
+            }
+        }
+    }
+
+    for (size_t i = 0; i < timeline.clips.size(); ++i) {
+        const EditClip& c = timeline.clips[i];
+        const std::string tag = "片段 " + (c.id.empty() ? std::string("#" + std::to_string(i)) : c.id);
+        if (c.id.empty()) add("片段 #" + std::to_string(i) + " 缺少 ID。");
+        if (c.timelineStart100ns < 0) add(tag + " 的时间线起点为负数。");
+        if (c.duration100ns < kEditMinClipDuration100ns) {
+            add(tag + " 的时长过短（最短 1 ms）。");
+        } else if (c.duration100ns > kEditMaxClipDuration100ns) {
+            add(tag + " 的时长超过 12 小时上限。");
+        }
+        switch (c.kind) {
+            case EditClipKind::Media: {
+                if (c.sourceId.empty()) { add(tag + " 缺少媒体来源。"); break; }
+                const EditMediaSource* src = timeline.FindSource(c.sourceId);
+                if (!src) { add(tag + " 引用了不存在的媒体来源 " + c.sourceId + "。"); break; }
+                if (c.sourceIn100ns < 0) add(tag + " 的源入点为负数。");
+                if (c.sourceOut100ns <= c.sourceIn100ns) add(tag + " 的源出点必须大于入点。");
+                if (!IsSpeedValid(c.speed)) {
+                    add(tag + " 的速度无效（允许 1x~100x）：" + std::to_string(c.speed));
+                }
+                if (src->duration100ns > 0 && c.sourceOut100ns > src->duration100ns + kEditTimeUnitsPerSecond / 30) {
+                    add(tag + " 的源出点超出媒体时长。");
+                }
+                break;
+            }
+            case EditClipKind::Freeze: {
+                if (c.sourceId.empty()) { add(tag + " 缺少媒体来源。"); break; }
+                if (!timeline.FindSource(c.sourceId)) add(tag + " 引用了不存在的媒体来源 " + c.sourceId + "。");
+                if (c.sourceIn100ns < 0) add(tag + " 的冻结帧时间为负数。");
+                break;
+            }
+            case EditClipKind::Black:
+                break;
+        }
+        if (i > 0) {
+            const EditClip& prev = timeline.clips[i - 1];
+            if (prev.TimelineEnd100ns() != c.timelineStart100ns) {
+                add(tag + " 与前一片段不连续（预期起点 " + std::to_string(prev.TimelineEnd100ns()) +
+                    "，实际 " + std::to_string(c.timelineStart100ns) + "）。");
+            }
+        } else if (c.timelineStart100ns != 0) {
+            add(tag + " 必须从时间线 0 开始。");
+        }
+    }
+    for (size_t i = 0; i < timeline.clips.size(); ++i) {
+        for (size_t j = i + 1; j < timeline.clips.size(); ++j) {
+            if (!timeline.clips[i].id.empty() && timeline.clips[i].id == timeline.clips[j].id) {
+                add("片段 ID 重复：" + timeline.clips[i].id);
+            }
+        }
+    }
+
+    const int64_t total = timeline.Duration100ns();
+    for (size_t i = 0; i < timeline.markers.size(); ++i) {
+        const EditMarker& m = timeline.markers[i];
+        if (m.id.empty()) add("标记 #" + std::to_string(i) + " 缺少 ID。");
+        if (m.timeline100ns < 0 || m.timeline100ns > total) {
+            add("标记 " + m.id + " 的位置超出时间线范围。");
+        }
+        if (i > 0 && timeline.markers[i - 1].timeline100ns > m.timeline100ns) {
+            add("标记未按时间排序：" + m.id);
+        }
+        for (size_t j = i + 1; j < timeline.markers.size(); ++j) {
+            if (!m.id.empty() && m.id == timeline.markers[j].id) add("标记 ID 重复：" + m.id);
+        }
+    }
+    return problems;
+}
+
+Result<EditTimeline> NormalizeEditTimeline(EditTimeline timeline) {
+    timeline.schemaVersion = kCurrentEditTimelineSchemaVersion;
+    for (auto& c : timeline.clips) {
+        if (c.kind == EditClipKind::Media) {
+            c.duration100ns = MediaDuration100ns(c.sourceIn100ns, c.sourceOut100ns, c.speed);
+        } else {
+            // Freeze / Black clips are always 1x with an explicit duration.
+            c.speed = 1.0;
+        }
+    }
+    std::stable_sort(timeline.clips.begin(), timeline.clips.end(),
+        [](const EditClip& a, const EditClip& b) { return a.timelineStart100ns < b.timelineStart100ns; });
+    Relayout(timeline.clips);
+    SortMarkers(timeline.markers);
+
+    const std::vector<ErrorInfo> problems = ValidateEditTimeline(timeline);
+    if (!problems.empty()) {
+        return Result<EditTimeline>::Failure(JoinProblems(problems));
+    }
+    return Result<EditTimeline>::Success(std::move(timeline));
+}
+
+Result<std::string> ResolveEditSourcePathUtf8(
+    const EditMediaSource& source,
+    const std::string& packageDirUtf8)
+{
+    if (source.path.empty()) {
+        return Result<std::string>::Failure(ErrorCode::InvalidArgument, "媒体来源 " + source.id + " 缺少路径。");
+    }
+    const std::filesystem::path p = PathFromUtf8(source.path);
+    if (p.is_absolute()) {
+        return Result<std::string>::Success(PathToUtf8(p.lexically_normal()));
+    }
+    if (!IsPackageRelativePath(source.path)) {
+        return Result<std::string>::Failure(
+            ErrorCode::InvalidArgument,
+            "媒体来源 " + source.id + " 的包内路径无效：" + source.path);
+    }
+    if (packageDirUtf8.empty()) {
+        return Result<std::string>::Failure(ErrorCode::InvalidArgument, "工程目录为空，无法解析媒体来源 " + source.id + "。");
+    }
+    return Result<std::string>::Success(PathToUtf8((PathFromUtf8(packageDirUtf8) / p).lexically_normal()));
+}
+
+std::vector<ErrorInfo> ValidateEditSourceFiles(
+    const EditTimeline& timeline,
+    const std::string& packageDirUtf8)
+{
+    std::vector<ErrorInfo> problems;
+    std::vector<std::string> reported;
+    for (const auto& c : timeline.clips) {
+        if (c.kind == EditClipKind::Black || c.sourceId.empty()) continue;
+        if (std::find(reported.begin(), reported.end(), c.sourceId) != reported.end()) continue;
+        const EditMediaSource* src = timeline.FindSource(c.sourceId);
+        if (!src) {
+            reported.push_back(c.sourceId);
+            problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, "片段 " + c.id + " 引用了不存在的媒体来源 " + c.sourceId + "。"));
+            continue;
+        }
+        reported.push_back(c.sourceId);
+        auto resolved = ResolveEditSourcePathUtf8(*src, packageDirUtf8);
+        if (!resolved.Ok()) {
+            problems.push_back(resolved.error);
+            continue;
+        }
+        std::error_code ec;
+        const std::filesystem::path p = PathFromUtf8(resolved.value);
+        if (!std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) {
+            problems.push_back(ErrorInfo::Make(
+                ErrorCode::IoError,
+                "媒体文件不存在：" + resolved.value + "（来源 " + src->id + (src->displayName.empty() ? std::string() : " " + src->displayName) +
+                    "）。请用 --timeline-relink 重新链接。"));
+        }
+    }
+    return problems;
+}
+
+// ---------------------------------------------------------------------------
+// Time mapping
+// ---------------------------------------------------------------------------
+
+EditSourceTimeRef MapOutputTimeToSource(const EditTimeline& timeline, int64_t timeline100ns) noexcept {
+    EditSourceTimeRef ref{};
+    ref.clipIndex = timeline.FindClipIndexAt(timeline100ns);
+    if (ref.clipIndex < 0) return ref;
+    const EditClip& c = timeline.clips[static_cast<size_t>(ref.clipIndex)];
+    ref.clip = &c;
+    if (c.kind == EditClipKind::Black) return ref;
+    ref.source = timeline.FindSource(c.sourceId);
+    if (c.kind == EditClipKind::Freeze) {
+        ref.source100ns = c.sourceIn100ns;
+        ref.frozen = true;
+    } else {
+        ref.source100ns = MapOutputTimeToClipSource(c, timeline100ns);
+    }
+    return ref;
+}
+
+int64_t MapOutputTimeToClipSource(const EditClip& clip, int64_t timeline100ns) noexcept {
+    if (clip.kind == EditClipKind::Freeze) return clip.sourceIn100ns;
+    if (clip.kind != EditClipKind::Media) return 0;
+    return MediaSourceTimeAt(clip, timeline100ns);
+}
+
+int64_t MapClipSourceToOutputTime(const EditClip& clip, int64_t source100ns) noexcept {
+    if (clip.kind == EditClipKind::Freeze) return clip.timelineStart100ns;
+    if (clip.kind != EditClipKind::Media) return clip.timelineStart100ns;
+    const int64_t rel = source100ns - clip.sourceIn100ns;
+    if (rel <= 0) return clip.timelineStart100ns;
+    if (!IsSpeedValid(clip.speed)) return clip.timelineStart100ns;
+    const int64_t local = RoundTo100ns(static_cast<double>(rel) / clip.speed);
+    return clip.timelineStart100ns + local;
+}
+
+std::vector<MouseEventRecord> RemapMouseEventsToOutputClock(
+    const EditTimeline& timeline,
+    const std::vector<MouseEventRecord>& sourceEvents)
+{
+    std::vector<MouseEventRecord> out;
+    out.reserve(sourceEvents.size());
+    const EditMediaSource* primary = timeline.PrimaryScreenSource();
+    if (!primary) return out;
+    for (const auto& c : timeline.clips) {
+        if (c.kind != EditClipKind::Media || c.sourceId != primary->id) continue;
+        const int64_t srcInMs = c.sourceIn100ns / 10'000LL;
+        const int64_t srcOutMs = (c.sourceOut100ns + 9'999LL) / 10'000LL;
+        auto lo = std::lower_bound(sourceEvents.begin(), sourceEvents.end(), srcInMs,
+            [](const MouseEventRecord& e, int64_t t) { return e.tMs < t; });
+        for (; lo != sourceEvents.end() && lo->tMs < srcOutMs; ++lo) {
+            const int64_t src100ns = lo->tMs * 10'000LL;
+            if (src100ns < c.sourceIn100ns || src100ns >= c.sourceOut100ns) continue;
+            MouseEventRecord e = *lo;
+            e.tMs = MapClipSourceToOutputTime(c, src100ns) / 10'000LL;
+            out.push_back(std::move(e));
+        }
+    }
+    std::stable_sort(out.begin(), out.end(), [](const MouseEventRecord& a, const MouseEventRecord& b) { return a.tMs < b.tMs; });
+    return out;
+}
+
+std::vector<KeyEventRecord> RemapKeyEventsToOutputClock(
+    const EditTimeline& timeline,
+    const std::vector<KeyEventRecord>& sourceEvents)
+{
+    std::vector<KeyEventRecord> out;
+    out.reserve(sourceEvents.size());
+    const EditMediaSource* primary = timeline.PrimaryScreenSource();
+    if (!primary) return out;
+    for (const auto& c : timeline.clips) {
+        if (c.kind != EditClipKind::Media || c.sourceId != primary->id) continue;
+        const int64_t srcInMs = c.sourceIn100ns / 10'000LL;
+        const int64_t srcOutMs = (c.sourceOut100ns + 9'999LL) / 10'000LL;
+        auto lo = std::lower_bound(sourceEvents.begin(), sourceEvents.end(), srcInMs,
+            [](const KeyEventRecord& e, int64_t t) { return e.tMs < t; });
+        for (; lo != sourceEvents.end() && lo->tMs < srcOutMs; ++lo) {
+            const int64_t src100ns = lo->tMs * 10'000LL;
+            if (src100ns < c.sourceIn100ns || src100ns >= c.sourceOut100ns) continue;
+            KeyEventRecord e = *lo;
+            e.tMs = MapClipSourceToOutputTime(c, src100ns) / 10'000LL;
+            out.push_back(std::move(e));
+        }
+    }
+    std::stable_sort(out.begin(), out.end(), [](const KeyEventRecord& a, const KeyEventRecord& b) { return a.tMs < b.tMs; });
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Edit operations
+// ---------------------------------------------------------------------------
+
+Result<EditTimeline> SplitClip(
+    const EditTimeline& timeline,
+    const std::string& clipId,
+    int64_t timeline100ns)
+{
+    const int idx = ClipIndexById(timeline, clipId);
+    if (idx < 0) return Result<EditTimeline>::Failure(ClipNotFoundError(timeline, clipId));
+    const EditClip& c = timeline.clips[static_cast<size_t>(idx)];
+    if (timeline100ns <= c.timelineStart100ns || timeline100ns >= c.TimelineEnd100ns()) {
+        return Result<EditTimeline>::Failure(
+            ErrorCode::InvalidArgument,
+            "分割位置必须严格位于片段内部（" + FormatDuration(static_cast<double>(c.timelineStart100ns) / 1e7) + " ~ " +
+                FormatDuration(static_cast<double>(c.TimelineEnd100ns()) / 1e7) + "）。");
+    }
+    EditTimeline next = timeline;
+    std::vector<EditClip> clips = next.clips;
+    const int rightIdx = SplitClipAtIndex(clips, idx, timeline100ns);
+    if (rightIdx < 0) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "分割位置过靠近片段边界，无法分割出 ≥ 1 ms 的两段。");
+    }
+    clips[static_cast<size_t>(rightIdx)].id = MakeUniqueId(next, "clip");
+    // Keep the right part's label only when it is empty; label duplicates are allowed (not an id).
+    next.clips = std::move(clips);
+    Relayout(next.clips);
+    return Finish(std::move(next));
+}
+
+Result<EditTimeline> RippleTrimClip(
+    const EditTimeline& timeline,
+    const std::string& clipId,
+    EditTrimSide side,
+    int64_t timeline100ns)
+{
+    const int idx = ClipIndexById(timeline, clipId);
+    if (idx < 0) return Result<EditTimeline>::Failure(ClipNotFoundError(timeline, clipId));
+    const EditClip c = timeline.clips[static_cast<size_t>(idx)];
+    const int64_t a = c.timelineStart100ns;
+    const int64_t b = c.TimelineEnd100ns();
+    if (timeline100ns <= a || timeline100ns >= b) {
+        return Result<EditTimeline>::Failure(
+            ErrorCode::InvalidArgument,
+            "修剪位置必须严格位于片段内部（" + FormatDuration(static_cast<double>(a) / 1e7) + " ~ " +
+                FormatDuration(static_cast<double>(b) / 1e7) + "）。");
+    }
+    EditTimeline next = timeline;
+    EditClip& clip = next.clips[static_cast<size_t>(idx)];
+    if (side == EditTrimSide::Before) {
+        if (clip.kind == EditClipKind::Media) {
+            const int64_t cut = MediaSourceTimeAt(clip, timeline100ns);
+            if (cut >= clip.sourceOut100ns) {
+                return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "修剪后片段源范围为空。");
+            }
+            clip.sourceIn100ns = cut;
+            clip.duration100ns = MediaDuration100ns(clip.sourceIn100ns, clip.sourceOut100ns, clip.speed);
+        } else {
+            clip.duration100ns = b - timeline100ns;
+        }
+        RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, a, timeline100ns); });
+    } else {
+        if (clip.kind == EditClipKind::Media) {
+            const int64_t cut = MediaSourceTimeAt(clip, timeline100ns);
+            if (cut <= clip.sourceIn100ns) {
+                return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "修剪后片段源范围为空。");
+            }
+            clip.sourceOut100ns = cut;
+            clip.duration100ns = MediaDuration100ns(clip.sourceIn100ns, clip.sourceOut100ns, clip.speed);
+        } else {
+            clip.duration100ns = timeline100ns - a;
+        }
+        RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, timeline100ns, b); });
+    }
+    if (clip.duration100ns < kEditMinClipDuration100ns) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "修剪后片段时长不足 1 ms。");
+    }
+    Relayout(next.clips);
+    return Finish(std::move(next));
+}
+
+Result<EditTimeline> RippleDeleteClip(const EditTimeline& timeline, const std::string& clipId) {
+    const int idx = ClipIndexById(timeline, clipId);
+    if (idx < 0) return Result<EditTimeline>::Failure(ClipNotFoundError(timeline, clipId));
+    const EditClip c = timeline.clips[static_cast<size_t>(idx)];
+    const int64_t a = c.timelineStart100ns;
+    const int64_t b = c.TimelineEnd100ns();
+    EditTimeline next = timeline;
+    next.clips.erase(next.clips.begin() + idx);
+    RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, a, b); });
+    Relayout(next.clips);
+    return Finish(std::move(next));
+}
+
+Result<EditTimeline> RippleDeleteRange(
+    const EditTimeline& timeline,
+    int64_t start100ns,
+    int64_t end100ns)
+{
+    const int64_t total = timeline.Duration100ns();
+    if (start100ns < 0 || end100ns <= start100ns) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "删除范围无效：终点必须大于起点且起点 ≥ 0。");
+    }
+    if (start100ns >= total) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "删除起点超出时间线末尾。");
+    }
+    if (end100ns > total) end100ns = total;
+
+    // Split the clips straddling the range boundaries, then drop everything inside.
+    EditTimeline prepared = timeline;
+    if (prepared.ClipAt(start100ns) && prepared.ClipAt(start100ns)->timelineStart100ns < start100ns) {
+        Result<EditTimeline> split = SplitClip(prepared, prepared.ClipAt(start100ns)->id, start100ns);
+        if (!split.Ok()) return split;
+        prepared = std::move(split.value);
+    }
+    if (prepared.ClipAt(end100ns - 1) && prepared.ClipAt(end100ns - 1)->TimelineEnd100ns() > end100ns) {
+        Result<EditTimeline> split = SplitClip(prepared, prepared.ClipAt(end100ns - 1)->id, end100ns);
+        if (!split.Ok()) return split;
+        prepared = std::move(split.value);
+    }
+    EditTimeline next = std::move(prepared);
+    std::vector<EditClip> kept;
+    kept.reserve(next.clips.size());
+    for (auto& c : next.clips) {
+        const int64_t a = c.timelineStart100ns;
+        const int64_t b = c.TimelineEnd100ns();
+        if (a >= start100ns && b <= end100ns) continue;
+        kept.push_back(std::move(c));
+    }
+    next.clips = std::move(kept);
+    RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, start100ns, end100ns); });
+    Relayout(next.clips);
+    return Finish(std::move(next));
+}
+
+Result<EditTimeline> MergeClips(
+    const EditTimeline& timeline,
+    const std::string& firstClipId,
+    const std::string& secondClipId)
+{
+    const int first = ClipIndexById(timeline, firstClipId);
+    if (first < 0) return Result<EditTimeline>::Failure(ClipNotFoundError(timeline, firstClipId));
+    const int second = ClipIndexById(timeline, secondClipId);
+    if (second < 0) return Result<EditTimeline>::Failure(ClipNotFoundError(timeline, secondClipId));
+    if (second != first + 1) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "只能合并时间线上相邻的两个片段。");
+    }
+    const EditClip& a = timeline.clips[static_cast<size_t>(first)];
+    const EditClip& b = timeline.clips[static_cast<size_t>(second)];
+    if (a.kind != EditClipKind::Media || b.kind != EditClipKind::Media) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "只能合并两个媒体片段（冻结帧/黑场不可合并）。");
+    }
+    if (a.sourceId != b.sourceId) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "只能合并来自同一媒体来源的片段。");
+    }
+    if (a.speed != b.speed) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "只能合并速度相同的片段。");
+    }
+    if (b.sourceIn100ns != a.sourceOut100ns) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "只能合并源范围连续的片段（中间有删除/修剪时不连续）。");
+    }
+    EditTimeline next = timeline;
+    EditClip& merged = next.clips[static_cast<size_t>(first)];
+    merged.sourceOut100ns = b.sourceOut100ns;
+    merged.duration100ns = MediaDuration100ns(merged.sourceIn100ns, merged.sourceOut100ns, merged.speed);
+    if (merged.label.empty()) merged.label = b.label;
+    next.clips.erase(next.clips.begin() + second);
+    Relayout(next.clips);
+    return Finish(std::move(next));
+}
+
+Result<EditTimeline> MergeAllAdjacentClips(const EditTimeline& timeline, size_t* mergedCount) {
+    EditTimeline next = timeline;
+    size_t merges = 0;
+    for (size_t i = 0; i + 1 < next.clips.size();) {
+        const EditClip& a = next.clips[i];
+        const EditClip& b = next.clips[i + 1];
+        const bool mergeable =
+            a.kind == EditClipKind::Media && b.kind == EditClipKind::Media &&
+            a.sourceId == b.sourceId && a.speed == b.speed &&
+            b.sourceIn100ns == a.sourceOut100ns;
+        if (!mergeable) {
+            ++i;
+            continue;
+        }
+        EditClip& merged = next.clips[i];
+        merged.sourceOut100ns = b.sourceOut100ns;
+        merged.duration100ns = MediaDuration100ns(merged.sourceIn100ns, merged.sourceOut100ns, merged.speed);
+        if (merged.label.empty()) merged.label = b.label;
+        next.clips.erase(next.clips.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+        ++merges;
+    }
+    if (mergedCount) *mergedCount = merges;
+    if (merges == 0) {
+        return Result<EditTimeline>::Success(std::move(next));
+    }
+    Relayout(next.clips);
+    return Finish(std::move(next));
+}
+
+// Splits the clip at `pos` (if interior) and inserts `newClip` there; markers
+// at/after pos shift right by the new clip's duration.
+Result<EditTimeline> InsertClipAt(EditTimeline next, int64_t pos100ns, EditClip newClip) {
+    const int64_t total = next.Duration100ns();
+    if (pos100ns < 0 || pos100ns > total) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "插入位置超出时间线范围（0 ~ " + FormatDuration(static_cast<double>(total) / 1e7) + "）。");
+    }
+    int insertIdx = -1;
+    if (next.clips.empty()) {
+        insertIdx = 0;
+    } else if (pos100ns >= total) {
+        insertIdx = static_cast<int>(next.clips.size());
+    } else {
+        const EditClip* covered = next.ClipAt(pos100ns);
+        if (!covered) return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "插入位置未落在任何片段内。");
+        const int idx = ClipIndexById(next, covered->id);
+        if (covered->timelineStart100ns == pos100ns) {
+            insertIdx = idx;
+        } else {
+            std::vector<EditClip> clips = next.clips;
+            const int rightIdx = SplitClipAtIndex(clips, idx, pos100ns);
+            if (rightIdx < 0) {
+                // Too close to the clip end: insert before the next clip instead.
+                insertIdx = idx + 1;
+            } else {
+                clips[static_cast<size_t>(rightIdx)].id = MakeUniqueId(next, "clip");
+                next.clips = std::move(clips);
+                insertIdx = rightIdx;
+            }
+        }
+    }
+    const int64_t dur = newClip.duration100ns;
+    newClip.timelineStart100ns = pos100ns;
+    next.clips.insert(next.clips.begin() + insertIdx, newClip);
+    RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> {
+        return p < pos100ns ? std::optional<int64_t>(p) : std::optional<int64_t>(p + dur);
+    });
+    Relayout(next.clips);
+    return Finish(std::move(next));
+}
+
+Result<EditTimeline> InsertFreezeFrame(
+    const EditTimeline& timeline,
+    const std::string& clipId,
+    int64_t timeline100ns,
+    int64_t duration100ns)
+{
+    const int idx = ClipIndexById(timeline, clipId);
+    if (idx < 0) return Result<EditTimeline>::Failure(ClipNotFoundError(timeline, clipId));
+    const EditClip& c = timeline.clips[static_cast<size_t>(idx)];
+    if (c.kind == EditClipKind::Black) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "黑场片段没有可冻结的画面。");
+    }
+    if (timeline100ns < c.timelineStart100ns || timeline100ns > c.TimelineEnd100ns()) {
+        return Result<EditTimeline>::Failure(
+            ErrorCode::InvalidArgument,
+            "冻结帧位置必须位于片段内（" + FormatDuration(static_cast<double>(c.timelineStart100ns) / 1e7) + " ~ " +
+                FormatDuration(static_cast<double>(c.TimelineEnd100ns()) / 1e7) + "）。");
+    }
+    if (duration100ns < kEditMinClipDuration100ns || duration100ns > kEditMaxClipDuration100ns) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "冻结帧时长无效（1 ms ~ 12 小时）。");
+    }
+    EditTimeline next = timeline;
+    EditClip freeze{};
+    freeze.id = MakeUniqueId(next, "clip");
+    freeze.kind = EditClipKind::Freeze;
+    freeze.sourceId = c.sourceId;
+    freeze.sourceIn100ns = (c.kind == EditClipKind::Freeze) ? c.sourceIn100ns : MediaSourceTimeAt(c, timeline100ns);
+    freeze.sourceOut100ns = freeze.sourceIn100ns;
+    freeze.speed = 1.0;
+    freeze.duration100ns = duration100ns;
+    freeze.label = "冻结帧";
+    return InsertClipAt(std::move(next), timeline100ns, freeze);
+}
+
+Result<EditTimeline> InsertBlack(
+    const EditTimeline& timeline,
+    int64_t timeline100ns,
+    int64_t duration100ns)
+{
+    if (duration100ns < kEditMinClipDuration100ns || duration100ns > kEditMaxClipDuration100ns) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "黑场时长无效（1 ms ~ 12 小时）。");
+    }
+    EditTimeline next = timeline;
+    EditClip black{};
+    black.id = MakeUniqueId(next, "clip");
+    black.kind = EditClipKind::Black;
+    black.duration100ns = duration100ns;
+    black.label = "黑场";
+    return InsertClipAt(std::move(next), timeline100ns, black);
+}
+
+Result<EditTimeline> SetClipSpeed(
+    const EditTimeline& timeline,
+    const std::string& clipId,
+    double speed)
+{
+    const int idx = ClipIndexById(timeline, clipId);
+    if (idx < 0) return Result<EditTimeline>::Failure(ClipNotFoundError(timeline, clipId));
+    const EditClip& c = timeline.clips[static_cast<size_t>(idx)];
+    if (c.kind != EditClipKind::Media) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "只有媒体片段可以调整速度。");
+    }
+    if (!IsSpeedValid(speed)) {
+        return Result<EditTimeline>::Failure(
+            ErrorCode::InvalidArgument,
+            "速度无效（允许 1x~100x）：" + std::to_string(speed));
+    }
+    EditTimeline next = timeline;
+    EditClip& clip = next.clips[static_cast<size_t>(idx)];
+    // Boundary clamp: never read past the probed source duration.
+    const EditMediaSource* src = next.FindSource(clip.sourceId);
+    if (src && src->duration100ns > 0 && clip.sourceOut100ns > src->duration100ns) {
+        clip.sourceOut100ns = src->duration100ns;
+    }
+    const int64_t oldDur = clip.duration100ns;
+    clip.speed = speed;
+    const int64_t newDur = MediaDuration100ns(clip.sourceIn100ns, clip.sourceOut100ns, clip.speed);
+    if (newDur < kEditMinClipDuration100ns) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "该速度下片段时长不足 1 ms。");
+    }
+    clip.duration100ns = newDur;
+    const int64_t a = clip.timelineStart100ns;
+    const int64_t b = a + oldDur;
+    // Markers inside the clip follow its content (rescaled); later markers shift.
+    RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> {
+        if (p < a) return p;
+        if (p < b) return a + RoundTo100ns(static_cast<double>(p - a) * static_cast<double>(newDur) / static_cast<double>(oldDur));
+        return p + (newDur - oldDur);
+    });
+    Relayout(next.clips);
+    return Finish(std::move(next));
+}
+
+Result<EditTimeline> SetClipLabel(
+    const EditTimeline& timeline,
+    const std::string& clipId,
+    const std::string& label)
+{
+    const int idx = ClipIndexById(timeline, clipId);
+    if (idx < 0) return Result<EditTimeline>::Failure(ClipNotFoundError(timeline, clipId));
+    EditTimeline next = timeline;
+    next.clips[static_cast<size_t>(idx)].label = label;
+    return Finish(std::move(next));
+}
+
+Result<EditTimeline> AddMarker(
+    const EditTimeline& timeline,
+    int64_t timeline100ns,
+    const std::string& label,
+    const std::string& color)
+{
+    const int64_t total = timeline.Duration100ns();
+    if (timeline100ns < 0 || timeline100ns > total) {
+        return Result<EditTimeline>::Failure(
+            ErrorCode::InvalidArgument,
+            "标记位置超出时间线范围（0 ~ " + FormatDuration(static_cast<double>(total) / 1e7) + "）。");
+    }
+    EditTimeline next = timeline;
+    EditMarker m{};
+    m.id = MakeUniqueId(next, "marker");
+    m.timeline100ns = timeline100ns;
+    m.label = label;
+    m.color = color;
+    next.markers.push_back(std::move(m));
+    SortMarkers(next.markers);
+    return Finish(std::move(next));
+}
+
+Result<EditTimeline> RemoveMarker(const EditTimeline& timeline, const std::string& markerId) {
+    EditTimeline next = timeline;
+    for (auto it = next.markers.begin(); it != next.markers.end(); ++it) {
+        if (it->id == markerId) {
+            next.markers.erase(it);
+            return Finish(std::move(next));
+        }
+    }
+    return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "时间线中不存在 ID 为 \"" + markerId + "\" 的标记。");
+}
+
+Result<EditTimeline> RemoveUnusedSources(const EditTimeline& timeline) {
+    EditTimeline next = timeline;
+    std::vector<EditMediaSource> kept;
+    kept.reserve(next.sources.size());
+    for (auto& s : next.sources) {
+        bool used = s.kind == EditSourceKind::Screen;
+        for (const auto& c : next.clips) {
+            if (c.sourceId == s.id) { used = true; break; }
+        }
+        if (used) kept.push_back(std::move(s));
+    }
+    next.sources = std::move(kept);
+    return Finish(std::move(next));
+}
+
+// ---------------------------------------------------------------------------
+// Import / relink
+// ---------------------------------------------------------------------------
+
+Result<std::string> CopyMediaIntoPackage(
+    const std::string& packageDirUtf8,
+    const std::string& mediaPathUtf8,
+    const std::atomic<bool>* cancelFlag)
+{
+    if (packageDirUtf8.empty()) {
+        return Result<std::string>::Failure(ErrorCode::InvalidArgument, "工程目录为空，无法复制媒体文件。");
+    }
+    if (mediaPathUtf8.empty()) {
+        return Result<std::string>::Failure(ErrorCode::InvalidArgument, "媒体文件路径为空。");
+    }
+    const std::filesystem::path src = PathFromUtf8(mediaPathUtf8);
+    std::error_code ec;
+    if (!std::filesystem::exists(src, ec) || !std::filesystem::is_regular_file(src, ec)) {
+        return Result<std::string>::Failure(ErrorCode::IoError, "媒体文件不存在：" + mediaPathUtf8);
+    }
+    const std::filesystem::path pkg = PathFromUtf8(packageDirUtf8);
+    const std::filesystem::path mediaDir = pkg / PathFromUtf8(kMediaSubdir);
+    ErrorInfo dirErr = EnsureDirectoryExists(PathToUtf8(mediaDir));
+    if (!dirErr.Ok()) return Result<std::string>::Failure(dirErr);
+
+    const std::string uniquePath = BuildUniqueExportFilePath(mediaPathUtf8, PathToUtf8(mediaDir));
+    const std::filesystem::path dst = PathFromUtf8(uniquePath);
+    if (AreSameFilePath(mediaPathUtf8, PathToUtf8(dst))) {
+        // Already stored inside the package: reference it as-is.
+        std::filesystem::path rel = dst.lexically_relative(pkg);
+        return Result<std::string>::Success(PathToUtf8(rel));
+    }
+
+    std::ifstream in(src, std::ios::binary);
+    std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+    if (!in.is_open() || !out.is_open()) {
+        std::filesystem::remove(dst, ec);
+        return Result<std::string>::Failure(ErrorCode::IoError, "无法打开文件进行复制：" + PathToUtf8(dst));
+    }
+    constexpr size_t kChunk = 4u * 1024u * 1024u;
+    std::vector<char> buf(kChunk);
+    while (in) {
+        if (cancelFlag && cancelFlag->load()) {
+            out.close();
+            in.close();
+            std::filesystem::remove(dst, ec);
+            return Result<std::string>::Failure(ErrorCode::Cancelled, "复制媒体文件已取消。");
+        }
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize got = in.gcount();
+        if (got <= 0) break;
+        out.write(buf.data(), got);
+        if (!out.good()) break;
+    }
+    out.flush();
+    const bool ok = out.good() && in.eof();
+    out.close();
+    in.close();
+    if (!ok) {
+        std::filesystem::remove(dst, ec);
+        return Result<std::string>::Failure(ErrorCode::IoError, "复制媒体文件失败：" + PathToUtf8(dst));
+    }
+    std::filesystem::path rel = dst.lexically_relative(pkg);
+    return Result<std::string>::Success(PathToUtf8(rel));
+}
+
+namespace {
+
+Result<EditMediaSource> BuildImportedSource(
+    const std::string& mediaFileUtf8,
+    const std::string& displayName,
+    const std::string& packageDirUtf8,
+    ImportMediaMode mode,
+    const std::atomic<bool>* cancelFlag)
+{
+    EditMediaSource src{};
+    src.kind = EditSourceKind::External;
+    src.displayName = displayName.empty() ? PathToUtf8(PathFromUtf8(mediaFileUtf8).stem()) : displayName;
+    src.originalPath = AbsolutePathUtf8(mediaFileUtf8);
+    if (mode == ImportMediaMode::Copy) {
+        auto copied = CopyMediaIntoPackage(packageDirUtf8, mediaFileUtf8, cancelFlag);
+        if (!copied.Ok()) return Result<EditMediaSource>::Failure(copied.error);
+        src.path = copied.value;
+        src.external = false;
+    } else {
+        src.path = AbsolutePathUtf8(mediaFileUtf8);
+        src.external = true;
+    }
+    return Result<EditMediaSource>::Success(std::move(src));
+}
+
+ErrorInfo ProbeIntoSource(EditMediaSource& src, const std::string& resolvedPathUtf8, const std::atomic<bool>* cancelFlag) {
+    MediaProbeInfo probe = ProbeMp4MediaInfo(resolvedPathUtf8, cancelFlag);
+    if (!probe.valid) {
+        return ErrorInfo::Make(
+            probe.error.code == ErrorCode::Cancelled ? ErrorCode::Cancelled : ErrorCode::InvalidArgument,
+            "无法解析媒体文件（" + resolvedPathUtf8 + "）：" +
+                (probe.error.message.empty() ? std::string("未检测到可解码的视频流") : probe.error.message),
+            probe.error.hresult);
+    }
+    FillSourceFromProbe(src, probe);
+    if (src.duration100ns <= 0) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "媒体文件时长无效（" + resolvedPathUtf8 + "）。");
+    }
+    return ErrorInfo::Success();
+}
+
+} // namespace
+
+Result<ImportMediaOutcome> ImportMedia(
+    const EditTimeline& timeline,
+    const ImportMediaRequest& request,
+    const std::atomic<bool>* cancelFlag)
+{
+    if (request.packageDirUtf8.empty()) {
+        return Result<ImportMediaOutcome>::Failure(ErrorCode::InvalidArgument, "工程目录为空，无法导入媒体。");
+    }
+    if (request.mediaPathUtf8.empty()) {
+        return Result<ImportMediaOutcome>::Failure(ErrorCode::InvalidArgument, "导入的媒体路径为空。");
+    }
+    const std::filesystem::path media = PathFromUtf8(request.mediaPathUtf8);
+    std::error_code ec;
+    if (!std::filesystem::exists(media, ec)) {
+        return Result<ImportMediaOutcome>::Failure(ErrorCode::IoError, "导入的媒体不存在：" + request.mediaPathUtf8);
+    }
+    std::string mediaFileUtf8;
+    std::string stem;
+    std::string ext = PathToUtf8(media.extension());
+    for (auto& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const bool isPackage = std::filesystem::is_directory(media, ec) || ext == ".mortalsc";
+    if (isPackage) {
+        auto manifestRes = ReadProjectManifest(request.mediaPathUtf8);
+        if (!manifestRes.Ok()) {
+            return Result<ImportMediaOutcome>::Failure(
+                ErrorCode::InvalidArgument,
+                "无法读取导入工程的 project.json：" + manifestRes.error.message);
+        }
+        const ProjectManifest& m = manifestRes.value;
+        const ProjectTrack* screen = FindProjectTrack(m, ProjectTrackType::Screen);
+        if (!screen || screen->path.empty()) {
+            return Result<ImportMediaOutcome>::Failure(ErrorCode::InvalidArgument, "导入的工程没有屏幕视频轨，无法导入。");
+        }
+        mediaFileUtf8 = PathToUtf8((media / PathFromUtf8(screen->path)).lexically_normal());
+        if (!std::filesystem::is_regular_file(PathFromUtf8(mediaFileUtf8), ec)) {
+            return Result<ImportMediaOutcome>::Failure(ErrorCode::IoError, "导入的工程缺少屏幕视频轨文件：" + mediaFileUtf8);
+        }
+        stem = m.name.empty() ? PathToUtf8(media.stem()) : m.name;
+    } else {
+        if (!std::filesystem::is_regular_file(media, ec)) {
+            return Result<ImportMediaOutcome>::Failure(ErrorCode::IoError, "导入的媒体不是文件：" + request.mediaPathUtf8);
+        }
+        mediaFileUtf8 = AbsolutePathUtf8(request.mediaPathUtf8);
+        stem = PathToUtf8(media.stem());
+    }
+
+    auto srcRes = BuildImportedSource(mediaFileUtf8, request.displayName.empty() ? stem : request.displayName, request.packageDirUtf8, request.mode, cancelFlag);
+    if (!srcRes.Ok()) return Result<ImportMediaOutcome>::Failure(srcRes.error);
+    EditMediaSource src = std::move(srcRes.value);
+    auto resolved = ResolveEditSourcePathUtf8(src, request.packageDirUtf8);
+    if (!resolved.Ok()) return Result<ImportMediaOutcome>::Failure(resolved.error);
+    ErrorInfo probeErr = ProbeIntoSource(src, resolved.value, cancelFlag);
+    if (!probeErr.Ok()) {
+        // Do not leave an orphaned copy behind on an invalid import.
+        if (!src.external) {
+            std::error_code rmEc;
+            std::filesystem::remove(PathFromUtf8(resolved.value), rmEc);
+        }
+        return Result<ImportMediaOutcome>::Failure(probeErr);
+    }
+
+    EditTimeline next = timeline;
+    src.id = MakeUniqueId(next, "src");
+    EditClip clip{};
+    clip.id = MakeUniqueId(next, "clip");
+    clip.kind = EditClipKind::Media;
+    clip.sourceId = src.id;
+    clip.sourceIn100ns = 0;
+    clip.sourceOut100ns = src.duration100ns;
+    clip.speed = 1.0;
+    clip.duration100ns = src.duration100ns;
+    clip.label = src.displayName;
+    next.sources.push_back(src);
+
+    const int64_t total = next.Duration100ns();
+    int64_t at = request.atTimeline100ns;
+    if (at < 0 || at > total) at = total;
+    auto inserted = InsertClipAt(std::move(next), at, clip);
+    if (!inserted.Ok()) {
+        if (!src.external) {
+            std::error_code rmEc;
+            std::filesystem::remove(PathFromUtf8(resolved.value), rmEc);
+        }
+        return Result<ImportMediaOutcome>::Failure(inserted.error);
+    }
+    ImportMediaOutcome outcome{};
+    outcome.timeline = std::move(inserted.value);
+    outcome.storedPathUtf8 = resolved.value;
+    outcome.copied = !src.external;
+    outcome.sourceId = src.id;
+    outcome.clipId = clip.id;
+    return Result<ImportMediaOutcome>::Success(std::move(outcome));
+}
+
+Result<EditTimeline> RelinkSource(
+    const EditTimeline& timeline,
+    const std::string& sourceId,
+    const std::string& newMediaPathUtf8,
+    const std::string& packageDirUtf8,
+    const std::atomic<bool>* cancelFlag)
+{
+    const int idx = SourceIndexById(timeline, sourceId);
+    if (idx < 0) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "时间线中不存在 ID 为 \"" + sourceId + "\" 的媒体来源。");
+    }
+    if (newMediaPathUtf8.empty()) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "重新链接的媒体路径为空。");
+    }
+    std::error_code ec;
+    const std::filesystem::path media = PathFromUtf8(newMediaPathUtf8);
+    if (!std::filesystem::exists(media, ec) || !std::filesystem::is_regular_file(media, ec)) {
+        return Result<EditTimeline>::Failure(ErrorCode::IoError, "重新链接的媒体文件不存在：" + newMediaPathUtf8);
+    }
+    EditTimeline next = timeline;
+    EditMediaSource& src = next.sources[static_cast<size_t>(idx)];
+    const std::string absPath = AbsolutePathUtf8(newMediaPathUtf8);
+    bool inside = false;
+    if (!packageDirUtf8.empty()) {
+        inside = IsPathInside(PathFromUtf8(absPath), PathFromUtf8(packageDirUtf8));
+    }
+    if (inside) {
+        src.path = PathToUtf8(PathFromUtf8(absPath).lexically_relative(PathFromUtf8(AbsolutePathUtf8(packageDirUtf8))));
+        src.external = false;
+    } else {
+        src.path = absPath;
+        src.external = true;
+        if (src.kind == EditSourceKind::Screen) src.kind = EditSourceKind::External;
+    }
+    src.originalPath = absPath;
+    auto resolved = ResolveEditSourcePathUtf8(src, packageDirUtf8);
+    if (!resolved.Ok()) return Result<EditTimeline>::Failure(resolved.error);
+    ErrorInfo probeErr = ProbeIntoSource(src, resolved.value, cancelFlag);
+    if (!probeErr.Ok()) return Result<EditTimeline>::Failure(probeErr);
+    // Clips that pointed past the new media end are clamped to it.
+    for (auto& c : next.clips) {
+        if (c.sourceId != src.id || c.kind != EditClipKind::Media) continue;
+        if (c.sourceIn100ns > src.duration100ns) c.sourceIn100ns = 0;
+        if (c.sourceOut100ns > src.duration100ns) c.sourceOut100ns = src.duration100ns;
+    }
+    return Finish(std::move(next));
+}
+
+Result<EditTimeline> ProbeEditSource(
+    const EditTimeline& timeline,
+    const std::string& sourceId,
+    const std::string& packageDirUtf8,
+    const std::atomic<bool>* cancelFlag)
+{
+    const int idx = SourceIndexById(timeline, sourceId);
+    if (idx < 0) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "时间线中不存在 ID 为 \"" + sourceId + "\" 的媒体来源。");
+    }
+    EditTimeline next = timeline;
+    EditMediaSource& src = next.sources[static_cast<size_t>(idx)];
+    auto resolved = ResolveEditSourcePathUtf8(src, packageDirUtf8);
+    if (!resolved.Ok()) return Result<EditTimeline>::Failure(resolved.error);
+    ErrorInfo probeErr = ProbeIntoSource(src, resolved.value, cancelFlag);
+    if (!probeErr.Ok()) return Result<EditTimeline>::Failure(probeErr);
+    return Finish(std::move(next));
+}
+
+// ---------------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------------
+
+Result<EditTimeline> ParseEditTimelineJson(const std::string& jsonText) {
+    if (jsonText.empty()) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "edit_timeline.json is empty or unreadable.");
+    }
+    JsonValue root;
+    std::string parseError;
+    if (!ParseJson(jsonText, root, &parseError) || !root.IsObject()) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "edit_timeline.json 解析失败：" + parseError);
+    }
+    int64_t schema = 0;
+    if (!root.TryGetInt("schemaVersion", schema)) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "edit_timeline.json 缺少或含有无效的 schemaVersion。");
+    }
+    if (schema > kCurrentEditTimelineSchemaVersion) {
+        return Result<EditTimeline>::Failure(
+            ErrorCode::SchemaUnsupported,
+            "edit_timeline.json schemaVersion " + std::to_string(schema) + " 高于本客户端支持的版本 " +
+                std::to_string(kCurrentEditTimelineSchemaVersion) + "，请升级 MortalSC。");
+    }
+    if (schema < 1) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "edit_timeline.json schemaVersion 无效。");
+    }
+
+    EditTimeline t;
+    t.schemaVersion = static_cast<int>(schema);
+
+    auto fail = [](std::string msg) { return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, std::move(msg)); };
+
+    if (const JsonValue* sources = root.Find("sources")) {
+        if (!sources->IsArray()) return fail("edit_timeline.json 的 sources 必须是数组。");
+        for (const auto& sv : sources->arrayVal) {
+            if (!sv.IsObject()) return fail("edit_timeline.json 的 sources 元素必须是对象。");
+            EditMediaSource s;
+            s.id = sv.GetString("id");
+            if (!ParseEditSourceKind(sv.GetString("kind", "external"), s.kind)) {
+                return fail("edit_timeline.json 的来源类型无效：" + sv.GetString("kind"));
+            }
+            s.path = sv.GetString("path");
+            s.external = sv.GetBool("external", s.kind == EditSourceKind::External);
+            s.displayName = sv.GetString("name");
+            s.originalPath = sv.GetString("originalPath");
+            s.width = static_cast<uint32_t>(std::clamp<int64_t>(sv.GetInt("width"), 0, 65535));
+            s.height = static_cast<uint32_t>(std::clamp<int64_t>(sv.GetInt("height"), 0, 65535));
+            const double fps = sv.GetNumber("fps", 0.0);
+            s.fps = (std::isfinite(fps) && fps > 0.0 && fps <= 1000.0) ? fps : 0.0;
+            s.duration100ns = std::max<int64_t>(0, sv.GetInt("duration100ns"));
+            s.hasAudio = sv.GetBool("hasAudio", false);
+            s.videoCodec = sv.GetString("videoCodec");
+            s.audioCodec = sv.GetString("audioCodec");
+            t.sources.push_back(std::move(s));
+        }
+    }
+
+    if (const JsonValue* clips = root.Find("clips")) {
+        if (!clips->IsArray()) return fail("edit_timeline.json 的 clips 必须是数组。");
+        int64_t cursor = 0;
+        for (const auto& cv : clips->arrayVal) {
+            if (!cv.IsObject()) return fail("edit_timeline.json 的 clips 元素必须是对象。");
+            EditClip c;
+            c.id = cv.GetString("id");
+            if (!ParseEditClipKind(cv.GetString("kind", "media"), c.kind)) {
+                return fail("edit_timeline.json 的片段类型无效：" + cv.GetString("kind"));
+            }
+            c.sourceId = cv.GetString("source");
+            c.sourceIn100ns = std::max<int64_t>(0, cv.GetInt("sourceIn100ns"));
+            c.sourceOut100ns = std::max<int64_t>(0, cv.GetInt("sourceOut100ns"));
+            const double speed = cv.GetNumber("speed", 1.0);
+            c.speed = IsSpeedValid(speed) ? speed : 1.0;
+            c.label = cv.GetString("label");
+            if (c.kind == EditClipKind::Media) {
+                c.duration100ns = MediaDuration100ns(c.sourceIn100ns, c.sourceOut100ns, c.speed);
+            } else {
+                const int64_t dur = cv.GetInt("duration100ns", 0);
+                if (dur < kEditMinClipDuration100ns) {
+                    return fail("edit_timeline.json 的片段 " + c.id + " 时长无效。");
+                }
+                c.duration100ns = dur;
+                if (c.kind == EditClipKind::Freeze) c.sourceOut100ns = c.sourceIn100ns;
+                c.speed = 1.0;
+            }
+            c.timelineStart100ns = cursor;
+            cursor += c.duration100ns;
+            t.clips.push_back(std::move(c));
+        }
+    }
+
+    if (const JsonValue* markers = root.Find("markers")) {
+        if (!markers->IsArray()) return fail("edit_timeline.json 的 markers 必须是数组。");
+        for (const auto& mv : markers->arrayVal) {
+            if (!mv.IsObject()) return fail("edit_timeline.json 的 markers 元素必须是对象。");
+            EditMarker m;
+            m.id = mv.GetString("id");
+            m.timeline100ns = std::max<int64_t>(0, mv.GetInt("time100ns"));
+            m.label = mv.GetString("label");
+            m.color = mv.GetString("color");
+            t.markers.push_back(std::move(m));
+        }
+    }
+
+    auto normalized = NormalizeEditTimeline(std::move(t));
+    if (!normalized.Ok()) {
+        return Result<EditTimeline>::Failure(
+            ErrorCode::InvalidArgument,
+            "edit_timeline.json 内容无效：" + normalized.error.message);
+    }
+    return normalized;
+}
+
+std::string SerializeEditTimelineJson(const EditTimeline& timeline, int indent) {
+    JsonValue root = JsonValue::MakeObject();
+    root["schemaVersion"] = JsonValue::MakeNumber(static_cast<double>(kCurrentEditTimelineSchemaVersion));
+    JsonValue sources = JsonValue::MakeArray();
+    for (const auto& s : timeline.sources) {
+        JsonValue sv = JsonValue::MakeObject();
+        sv["id"] = JsonValue::MakeString(s.id);
+        sv["kind"] = JsonValue::MakeString(ToString(s.kind));
+        sv["path"] = JsonValue::MakeString(s.path);
+        sv["external"] = JsonValue::MakeBool(s.external);
+        sv["name"] = JsonValue::MakeString(s.displayName);
+        if (!s.originalPath.empty()) sv["originalPath"] = JsonValue::MakeString(s.originalPath);
+        sv["width"] = JsonValue::MakeNumber(static_cast<double>(s.width));
+        sv["height"] = JsonValue::MakeNumber(static_cast<double>(s.height));
+        sv["fps"] = JsonValue::MakeNumber(s.fps);
+        sv["duration100ns"] = JsonValue::MakeNumber(static_cast<double>(s.duration100ns));
+        sv["hasAudio"] = JsonValue::MakeBool(s.hasAudio);
+        sv["videoCodec"] = JsonValue::MakeString(s.videoCodec);
+        sv["audioCodec"] = JsonValue::MakeString(s.audioCodec);
+        sources.Push(std::move(sv));
+    }
+    root["sources"] = std::move(sources);
+
+    JsonValue clips = JsonValue::MakeArray();
+    for (const auto& c : timeline.clips) {
+        JsonValue cv = JsonValue::MakeObject();
+        cv["id"] = JsonValue::MakeString(c.id);
+        cv["kind"] = JsonValue::MakeString(ToString(c.kind));
+        if (c.kind != EditClipKind::Black) cv["source"] = JsonValue::MakeString(c.sourceId);
+        if (c.kind != EditClipKind::Black) {
+            cv["sourceIn100ns"] = JsonValue::MakeNumber(static_cast<double>(c.sourceIn100ns));
+            if (c.kind == EditClipKind::Media) {
+                cv["sourceOut100ns"] = JsonValue::MakeNumber(static_cast<double>(c.sourceOut100ns));
+                cv["speed"] = JsonValue::MakeNumber(c.speed);
+            }
+        } else {
+            cv["duration100ns"] = JsonValue::MakeNumber(static_cast<double>(c.duration100ns));
+        }
+        if (!c.label.empty()) cv["label"] = JsonValue::MakeString(c.label);
+        clips.Push(std::move(cv));
+    }
+    root["clips"] = std::move(clips);
+
+    JsonValue markers = JsonValue::MakeArray();
+    for (const auto& m : timeline.markers) {
+        JsonValue mv = JsonValue::MakeObject();
+        mv["id"] = JsonValue::MakeString(m.id);
+        mv["time100ns"] = JsonValue::MakeNumber(static_cast<double>(m.timeline100ns));
+        if (!m.label.empty()) mv["label"] = JsonValue::MakeString(m.label);
+        if (!m.color.empty()) mv["color"] = JsonValue::MakeString(m.color);
+        markers.Push(std::move(mv));
+    }
+    root["markers"] = std::move(markers);
+    return SerializeJson(root, indent);
+}
+
+std::string EditTimelinePathUtf8(const std::string& packageDirUtf8) {
+    return PathToUtf8(PathFromUtf8(packageDirUtf8) / PathFromUtf8(kEditTimelineFileName));
+}
+
+bool HasEditTimelineFile(const std::string& packageDirUtf8) {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(PathFromUtf8(EditTimelinePathUtf8(packageDirUtf8)), ec);
+}
+
+Result<EditTimeline> LoadEditTimeline(const std::string& packageDirUtf8) {
+    if (packageDirUtf8.empty()) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "工程目录为空。");
+    }
+    std::error_code ec;
+    const std::filesystem::path dir = PathFromUtf8(packageDirUtf8);
+    if (!std::filesystem::is_directory(dir, ec)) {
+        return Result<EditTimeline>::Failure(ErrorCode::IoError, "工程目录不存在：" + packageDirUtf8);
+    }
+    if (HasEditTimelineFile(packageDirUtf8)) {
+        auto text = ReadLocalTextFileUtf8(EditTimelinePathUtf8(packageDirUtf8));
+        if (!text.Ok()) {
+            return Result<EditTimeline>::Failure(
+                ErrorCode::IoError,
+                "读取 edit_timeline.json 失败：" + text.error.message);
+        }
+        return ParseEditTimelineJson(text.value);
+    }
+    auto manifest = ReadProjectManifest(packageDirUtf8);
+    if (!manifest.Ok()) {
+        return Result<EditTimeline>::Failure(manifest.error);
+    }
+    EditTimeline legacy = BuildLegacyTimelineFromManifest(manifest.value, packageDirUtf8);
+    auto normalized = NormalizeEditTimeline(std::move(legacy));
+    if (!normalized.Ok()) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "工程缺少可用的屏幕视频轨：" + normalized.error.message);
+    }
+    normalized.value.derivedFromLegacyProject = true;
+    return normalized;
+}
+
+ErrorInfo SaveEditTimeline(
+    const std::string& packageDirUtf8,
+    const EditTimeline& timeline,
+    bool allowOverwrite)
+{
+    if (packageDirUtf8.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "工程目录为空。");
+    }
+    if (timeline.schemaVersion > kCurrentEditTimelineSchemaVersion) {
+        return ErrorInfo::Make(ErrorCode::SchemaUnsupported, "拒绝写入高于本客户端支持版本的 edit_timeline.json。");
+    }
+    if (timeline.schemaVersion != kCurrentEditTimelineSchemaVersion) {
+        return ErrorInfo::Make(
+            ErrorCode::InvalidArgument,
+            "edit_timeline.json schemaVersion 必须为 " + std::to_string(kCurrentEditTimelineSchemaVersion) + "。");
+    }
+    const std::vector<ErrorInfo> problems = ValidateEditTimeline(timeline);
+    if (!problems.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "时间线无效，拒绝保存：" + JoinProblems(problems).message);
+    }
+    const std::filesystem::path dir = PathFromUtf8(packageDirUtf8);
+    const std::string target = EditTimelinePathUtf8(packageDirUtf8);
+    std::error_code ec;
+    if (std::filesystem::exists(PathFromUtf8(target), ec)) {
+        if (!allowOverwrite) {
+            return ErrorInfo::Make(ErrorCode::InvalidArgument, "edit_timeline.json 已存在。");
+        }
+        auto existing = ReadLocalTextFileUtf8(target);
+        if (existing.Ok()) {
+            auto parsed = ParseEditTimelineJson(existing.value);
+            if (!parsed.Ok() && parsed.error.code == ErrorCode::SchemaUnsupported) {
+                return parsed.error;
+            }
+            if (!parsed.Ok()) {
+                return ErrorInfo::Make(ErrorCode::InvalidArgument, "现有 edit_timeline.json 无效，拒绝覆盖：" + parsed.error.message);
+            }
+        }
+    }
+    ErrorInfo dirErr = EnsureDirectoryExists(packageDirUtf8);
+    if (!dirErr.Ok()) return dirErr;
+    const std::filesystem::path tmpPath = dir / PathFromUtf8(std::string(kEditTimelineFileName) + ".tmp");
+    ErrorInfo writeErr = WriteLocalTextFileUtf8(PathToUtf8(tmpPath), SerializeEditTimelineJson(timeline));
+    if (!writeErr.Ok()) {
+        std::filesystem::remove(tmpPath, ec);
+        return writeErr;
+    }
+    ErrorInfo repErr = ReplaceFileAtomically(PathToUtf8(tmpPath), target);
+    if (!repErr.Ok()) {
+        std::filesystem::remove(tmpPath, ec);
+        return repErr;
+    }
+    return ErrorInfo::Success();
+}
+
+EditTimeline BuildLegacyTimelineFromManifest(
+    const ProjectManifest& manifest,
+    const std::string& packageDirUtf8)
+{
+    EditTimeline t;
+    t.derivedFromLegacyProject = true;
+    const ProjectTrack* screen = FindProjectTrack(manifest, ProjectTrackType::Screen);
+    EditMediaSource src{};
+    src.id = "src-1";
+    src.kind = EditSourceKind::Screen;
+    src.path = (screen && !screen->path.empty()) ? screen->path : std::string("tracks/screen.mp4");
+    src.external = false;
+    src.displayName = "屏幕录制";
+    src.width = (screen && screen->width > 0) ? screen->width : manifest.width;
+    src.height = (screen && screen->height > 0) ? screen->height : manifest.height;
+    src.fps = (screen && screen->fps > 0.0) ? screen->fps : static_cast<double>(manifest.fps);
+    src.videoCodec = (screen && !screen->codec.empty()) ? screen->codec : manifest.videoCodec;
+    src.duration100ns = RoundTo100ns(manifest.durationSec * 1e7);
+    if (src.duration100ns <= 0 && !packageDirUtf8.empty()) {
+        auto resolved = ResolveEditSourcePathUtf8(src, packageDirUtf8);
+        if (resolved.Ok()) {
+            MediaProbeInfo probe = ProbeMp4MediaInfo(resolved.value, nullptr);
+            if (probe.valid) FillSourceFromProbe(src, probe);
+        }
+    }
+    if (src.duration100ns <= 0) src.duration100ns = kEditTimeUnitsPerSecond; // placeholder; Normalize/Validate will surface it
+    t.sources.push_back(src);
+
+    EditClip clip{};
+    clip.id = "clip-1";
+    clip.kind = EditClipKind::Media;
+    clip.sourceId = src.id;
+    clip.sourceIn100ns = 0;
+    clip.sourceOut100ns = src.duration100ns;
+    clip.speed = 1.0;
+    clip.duration100ns = src.duration100ns;
+    clip.timelineStart100ns = 0;
+    clip.label = "屏幕录制";
+    t.clips.push_back(clip);
+
+    int64_t n = 1;
+    for (const auto& m : manifest.markers) {
+        EditMarker em{};
+        em.id = "marker-" + std::to_string(n++);
+        em.timeline100ns = std::max<int64_t>(0, m.timeMs) * 10'000LL;
+        em.label = m.label;
+        t.markers.push_back(std::move(em));
+    }
+    SortMarkers(t.markers);
+    return t;
+}
+
+std::string FormatEditTimelineSummary(const EditTimeline& timeline) {
+    std::ostringstream oss;
+    oss << "片段 " << timeline.clips.size() << " 个，来源 " << timeline.sources.size()
+        << " 个，标记 " << timeline.markers.size() << " 个，总时长 "
+        << FormatDuration(static_cast<double>(timeline.Duration100ns()) / 1e7)
+        << (timeline.derivedFromLegacyProject ? "（由 v0.6/v0.7 工程推导的单片段时间线）" : "");
+    return oss.str();
+}
+
+std::string FormatEditClipLine(const EditTimeline& timeline, const EditClip& clip, int index) {
+    std::ostringstream oss;
+    oss << "  #" << index << " [" << ToString(clip.kind) << "] " << clip.id;
+    if (!clip.label.empty()) oss << " '" << clip.label << "'";
+    oss << " " << FormatDuration(static_cast<double>(clip.timelineStart100ns) / 1e7)
+        << " ~ " << FormatDuration(static_cast<double>(clip.TimelineEnd100ns()) / 1e7)
+        << " (" << FormatDuration(static_cast<double>(clip.duration100ns) / 1e7) << ")";
+    if (clip.kind != EditClipKind::Black) {
+        oss << " 来源 " << clip.sourceId;
+        const EditMediaSource* src = timeline.FindSource(clip.sourceId);
+        if (src) oss << " (" << (src->displayName.empty() ? src->path : src->displayName) << ")";
+        oss << " 源 " << FormatDuration(static_cast<double>(clip.sourceIn100ns) / 1e7);
+        if (clip.kind == EditClipKind::Media) {
+            oss << " ~ " << FormatDuration(static_cast<double>(clip.sourceOut100ns) / 1e7)
+                << " 速度 " << clip.speed << "x";
+        } else {
+            oss << "（定格）";
+        }
+    }
+    return oss.str();
+}
+
+} // namespace mortalsc
