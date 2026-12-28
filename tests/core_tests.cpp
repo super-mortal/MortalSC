@@ -10390,16 +10390,30 @@ void TestV08MediaCache() {
     auto w7 = cache.GetWaveform(wbad);
     EXPECT_FALSE(w7.Ok());
     EXPECT_TRUE(w7.error.code == ErrorCode::InvalidArgument);
-    // Long media with a small maxBins: bins are merged, the time base stays valid
+    // Long media with a small maxBins: base bins are merged in exact groups,
+    // the time base stays exact (2000 base bins @ 1000/s -> groups of 20 = 20 ms)
     WaveformRequest wcap = wr;
     wcap.maxBins = 100;
     wcap.binsPerSecond = 1000;
     auto w8 = cache.GetWaveform(wcap);
     EXPECT_TRUE(w8.Ok());
     if (w8.Ok()) {
-        EXPECT_TRUE(w8.value.BinCount() <= 100u);
-        EXPECT_TRUE(w8.value.binsPerSecond >= 1u);
-        EXPECT_TRUE(w8.value.binsPerSecond * w8.value.BinCount() >= 1900u);
+        EXPECT_EQ(w8.value.binsPerSecond, 1000u);
+        EXPECT_EQ(w8.value.binGroup, 20u);
+        EXPECT_EQ(w8.value.BinCount(), 100u);
+        EXPECT_EQ(w8.value.BinDuration100ns(), 200'000LL);
+        EXPECT_EQ(w8.value.BinStart100ns(50), kSec);
+        EXPECT_EQ(w8.value.BinIndexAt(kSec), 50);
+        EXPECT_EQ(w8.value.BinIndexAt(kSec - 1), 49);
+        EXPECT_EQ(w8.value.BinIndexAt(3 * kSec), 150); // beyond the media: pure math
+        // The merged envelope survives the disk cache with its exact time base.
+        cache.ClearMemoryCache();
+        auto w8d = cache.GetWaveform(wcap);
+        EXPECT_TRUE(w8d.Ok());
+        EXPECT_TRUE(w8d.value.fromDiskCache);
+        EXPECT_EQ(w8d.value.binGroup, 20u);
+        EXPECT_EQ(w8d.value.BinDuration100ns(), 200'000LL);
+        EXPECT_TRUE(w8d.value.maxValues == w8.value.maxValues);
     }
     // Errors
     WaveformRequest wempty;

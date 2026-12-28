@@ -956,8 +956,12 @@ int RunWaveformCommand(
     std::cout << "Media:      " << e.pathUtf8 << "\n";
     std::cout << "Audio:      " << e.sampleRate << " Hz " << e.channels << " ch | frames=" << e.decodedFrames
               << " | duration=" << FormatSec3(static_cast<double>(e.duration100ns) / 1e7) << " s\n";
-    std::cout << "Envelope:   bins=" << e.BinCount() << " | binsPerSecond=" << e.binsPerSecond
-              << " | cache=" << (e.fromMemoryCache ? "memory" : (e.fromDiskCache ? "disk" : "extracted")) << "\n";
+    std::cout << "Envelope:   bins=" << e.BinCount() << " | binsPerSecond=" << e.binsPerSecond;
+    if (e.binGroup > 1) {
+        std::cout << " (merged " << e.binGroup << " -> " << static_cast<double>(e.binsPerSecond) / e.binGroup << "/s)";
+    }
+    std::cout << " | binDuration=" << FormatSec3(static_cast<double>(e.BinDuration100ns()) / 1e7)
+              << " s | cache=" << (e.fromMemoryCache ? "memory" : (e.fromDiskCache ? "disk" : "extracted")) << "\n";
     if (!csvPath.empty()) {
         std::ofstream csv(PathFromUtf8(csvPath), std::ios::binary | std::ios::trunc);
         if (!csv) {
@@ -966,9 +970,8 @@ int RunWaveformCommand(
         }
         csv << "index,timeSec,min,max,rms\n";
         csv << std::fixed << std::setprecision(6);
-        const int64_t binDur = e.BinDuration100ns();
         for (uint32_t i = 0; i < e.BinCount(); ++i) {
-            csv << i << ',' << (static_cast<double>(i) * static_cast<double>(binDur) / 1e7) << ','
+            csv << i << ',' << (static_cast<double>(e.BinStart100ns(i)) / 1e7) << ','
                 << e.minValues[i] << ',' << e.maxValues[i] << ',' << e.rmsValues[i] << '\n';
         }
         csv.close();

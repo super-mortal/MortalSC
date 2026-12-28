@@ -613,7 +613,10 @@ Result<WaveformEnvelope> ExtractWaveform(
         }
     }
     if (binCount > req.maxBins) {
-        // Merge groups of bins so the envelope fits the cap (keeps the same time base).
+        // Merge groups of base bins so the envelope fits the cap. The time
+        // base stays exact: one envelope bin spans `group` base bins
+        // (binGroup), i.e. group / binsPerSecond seconds -- no integer
+        // "effective bins per second" approximation.
         const size_t group = (binCount + req.maxBins - 1) / req.maxBins;
         std::vector<float> m2, M2, r2;
         m2.reserve(binCount / group + 1);
@@ -637,8 +640,7 @@ Result<WaveformEnvelope> ExtractWaveform(
         mins = std::move(m2);
         maxs = std::move(M2);
         rmss = std::move(r2);
-        const uint32_t effectiveBps = static_cast<uint32_t>(std::max<size_t>(1, req.binsPerSecond / group));
-        env.binsPerSecond = effectiveBps;
+        env.binGroup = static_cast<uint32_t>(std::max<size_t>(1, group));
     }
     env.minValues = std::move(mins);
     env.maxValues = std::move(maxs);
@@ -771,8 +773,6 @@ Result<ThumbnailStrip> ExtractThumbnails(
     std::vector<uint8_t> nv12(nv12Bytes);
     std::vector<uint8_t> bgra;
     std::vector<uint8_t> png;
-    ComPtr<IMFSample> lastSample;
-    int64_t lastTs = 0;
 
     for (uint32_t i = 0; i < req.count; ++i) {
         if (IsCancelled(cancelFlag)) return Result<ThumbnailStrip>::Failure(CancelledError("缩略图提取"));
@@ -786,6 +786,11 @@ Result<ThumbnailStrip> ExtractThumbnails(
         if (FAILED(hr)) {
             return Result<ThumbnailStrip>::Failure(ErrorCode::MediaFoundationError, "视频定位失败：" + FormatHResult(hr), hr);
         }
+        // Per target: only frames read for this target may serve as the
+        // fallback, so a target that decodes nothing new never repeats the
+        // previous thumbnail (and its timestamp).
+        ComPtr<IMFSample> lastSample;
+        int64_t lastTs = 0;
         ComPtr<IMFSample> chosen;
         int64_t chosenTs = -1;
         for (int guard = 0; guard < 100000; ++guard) {
@@ -877,6 +882,7 @@ std::string WaveformMetaJson(const WaveformEnvelope& env) {
     m["channels"] = JsonValue::MakeNumber(env.channels);
     m["duration100ns"] = JsonValue::MakeNumber(static_cast<double>(env.duration100ns));
     m["binsPerSecond"] = JsonValue::MakeNumber(env.binsPerSecond);
+    m["binGroup"] = JsonValue::MakeNumber(env.binGroup);
     m["decodedFrames"] = JsonValue::MakeNumber(static_cast<double>(env.decodedFrames));
     m["binCount"] = JsonValue::MakeNumber(static_cast<double>(env.minValues.size()));
     m["size"] = JsonValue::MakeNumber(static_cast<double>(env.sourceSizeBytes));
@@ -891,6 +897,9 @@ bool DecodeWaveformMeta(const std::string& metaJson, WaveformEnvelope& env) {
     env.channels = static_cast<uint32_t>(m.GetInt("channels"));
     env.duration100ns = m.GetInt("duration100ns");
     env.binsPerSecond = static_cast<uint32_t>(m.GetInt("binsPerSecond"));
+    // Entries written before binGroup was recorded carry the old integer
+    // "effective" rate and no group (1).
+    env.binGroup = std::max<uint32_t>(1, static_cast<uint32_t>(std::max<int64_t>(0, m.GetInt("binGroup"))));
     env.decodedFrames = static_cast<uint64_t>(m.GetInt("decodedFrames"));
     const int64_t binCount = m.GetInt("binCount");
     if (binCount <= 0 || env.sampleRate == 0) return false;
@@ -1368,24 +1377,28 @@ Result<WaveformView> MediaCache::QueryWaveform(
     WaveformView view;
     view.start100ns = start100ns;
     view.end100ns = end100ns;
-    const double binSec = e.binsPerSecond > 0 ? 1.0 / e.binsPerSecond : 0.0;
-    if (binSec <= 0.0) {
+    const int64_t binDur = e.BinDuration100ns();
+    if (binDur <= 0) {
         return Result<WaveformView>::Failure(ErrorCode::RuntimeError, "波形数据无效（binsPerSecond=0）。");
     }
-    const size_t firstBin = static_cast<size_t>(std::floor(static_cast<double>(start100ns) * e.binsPerSecond / 1e7));
-    const size_t lastBin = static_cast<size_t>(std::ceil(static_cast<double>(end100ns) * e.binsPerSecond / 1e7));
-    const size_t span = lastBin > firstBin ? (lastBin - firstBin) : 1;
-    const size_t group = (span + maxBins - 1) / maxBins;
-    view.binDuration100ns = static_cast<int64_t>(std::llround(binSec * 1e7 * static_cast<double>(group)));
-    for (size_t i = firstBin; i < lastBin; i += group) {
-        const size_t end = std::min(lastBin, i + group);
+    // Exact time base of the envelope (merged envelopes: binGroup base bins
+    // per bin) selects the bin range [firstBin, lastBin) covering the view.
+    const int64_t firstBin = std::max<int64_t>(0, e.BinIndexAt(start100ns));
+    int64_t lastBin = std::max<int64_t>(firstBin, e.BinIndexAt(end100ns));
+    if (e.BinStart100ns(lastBin) < end100ns) ++lastBin;
+    const int64_t span = lastBin - firstBin;
+    const int64_t group = std::max<int64_t>(1, (span + static_cast<int64_t>(maxBins) - 1) / static_cast<int64_t>(maxBins));
+    view.binDuration100ns = binDur * group;
+    for (int64_t i = firstBin; i < lastBin; i += group) {
+        const int64_t end = std::min(lastBin, i + group);
         float mn = 1.0f, mx = -1.0f;
         double sr = 0.0;
         size_t ct = 0;
-        for (size_t j = i; j < end && j < e.minValues.size(); ++j) {
-            mn = std::min(mn, e.minValues[j]);
-            mx = std::max(mx, e.maxValues[j]);
-            sr += e.rmsValues[j];
+        for (int64_t j = i; j < end && j < static_cast<int64_t>(e.minValues.size()); ++j) {
+            const size_t k = static_cast<size_t>(j);
+            mn = std::min(mn, e.minValues[k]);
+            mx = std::max(mx, e.maxValues[k]);
+            sr += e.rmsValues[k];
             ++ct;
         }
         if (ct == 0) { mn = 0.0f; mx = 0.0f; }

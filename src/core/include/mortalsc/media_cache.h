@@ -25,7 +25,7 @@ struct WaveformRequest {
     std::string pathUtf8;
     uint32_t binsPerSecond = 50;   // envelope resolution per second of media
     uint32_t channel = 0;          // 0 = mono mix of all channels; 1..N = specific channel
-    uint32_t maxBins = 200000;     // cap for very long media (bins are merged to fit)
+    uint32_t maxBins = 200000;     // cap for very long media (bins are merged to fit, see binGroup)
 };
 
 struct WaveformEnvelope {
@@ -36,7 +36,11 @@ struct WaveformEnvelope {
     uint32_t sampleRate = 0;
     uint32_t channels = 0;
     int64_t duration100ns = 0;
-    uint32_t binsPerSecond = 0;
+    uint32_t binsPerSecond = 0;    // base resolution the envelope was built with
+    // Envelope bins merged per base bin when the base bin count exceeded the
+    // request's maxBins (1 = not merged): one envelope bin spans binGroup
+    // base bins, i.e. exactly binGroup / binsPerSecond seconds.
+    uint32_t binGroup = 1;
     uint64_t decodedFrames = 0;
     std::vector<float> minValues;  // per bin, normalized [-1, 1]
     std::vector<float> maxValues;
@@ -45,8 +49,24 @@ struct WaveformEnvelope {
     bool fromMemoryCache = false;
 
     uint32_t BinCount() const noexcept { return static_cast<uint32_t>(minValues.size()); }
+    // Duration of one envelope bin: binGroup / binsPerSecond seconds rounded
+    // to the nearest 100 ns (0 without a time base).
     int64_t BinDuration100ns() const noexcept {
-        return binsPerSecond > 0 ? 10'000'000LL / static_cast<int64_t>(binsPerSecond) : 0;
+        if (binsPerSecond == 0) return 0;
+        return (static_cast<int64_t>(binGroup) * 10'000'000LL + binsPerSecond / 2) / static_cast<int64_t>(binsPerSecond);
+    }
+    // Exact time base of bin `index` (no accumulated rounding): its start
+    // time, and conversely the index of the bin containing time100ns (>= 0;
+    // may reach past BinCount() for times beyond the media).
+    int64_t BinStart100ns(int64_t index) const noexcept {
+        if (binsPerSecond == 0 || index < 0) return 0;
+        return static_cast<int64_t>(static_cast<uint64_t>(index) * binGroup * 10'000'000ULL / binsPerSecond);
+    }
+    int64_t BinIndexAt(int64_t time100ns) const noexcept {
+        if (binsPerSecond == 0) return 0;
+        const int64_t t = time100ns > 0 ? time100ns : 0;
+        return static_cast<int64_t>(static_cast<uint64_t>(t) * binsPerSecond /
+            (static_cast<uint64_t>(binGroup) * 10'000'000ULL));
     }
 };
 
