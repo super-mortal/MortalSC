@@ -750,6 +750,14 @@ Dimensions ResolveTimelineExportDimensions(
     return AlignEvenDimensions(w, h);
 }
 
+FittedRect TimelineExportLetterboxRect(
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    uint32_t outputWidth,
+    uint32_t outputHeight) noexcept {
+    return export_detail::LetterboxDstRect(sourceWidth, sourceHeight, outputWidth, outputHeight);
+}
+
 TimelineExportRange ResolveTimelineExportRange(const EditTimeline& timeline, const TimelineExportOptions& options) noexcept {
     TimelineExportRange range{};
     const int64_t total = timeline.Duration100ns();

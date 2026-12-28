@@ -141,6 +141,17 @@ Result<TimelineExportEstimate> EstimateTimelineExport(
 // Resolution preset box (1920x1080, 2560x1440, 3840x2160); Original returns {0, 0}.
 Dimensions TimelineExportResolutionBox(TimelineExportResolution resolution) noexcept;
 
+// Destination rect (canvas pixels) of the letterboxed picture of a source of
+// the given size inside an output frame: aspect-fit, even-aligned, centred,
+// never below 2x2. This is the exact rule the exporter and the preview apply
+// per frame; exposed so the Auto-Zoom focus anchors (source-normalized) are
+// derived from the same geometry the rendered frames use.
+FittedRect TimelineExportLetterboxRect(
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    uint32_t outputWidth,
+    uint32_t outputHeight) noexcept;
+
 // Exports the timeline of the .mortalsc package at packageDirUtf8.
 TimelineExportResult ExportEditTimelineToMp4(
     const std::string& packageDirUtf8,
