@@ -13886,17 +13886,41 @@ int CountBrightPixels(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, 
     return n;
 }
 
-int CountCyanPixels(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+// Pixels with a cyan cast: blue above 70 and at least `minBlueOverRed` above
+// red (default 25: any clearly cyan-ish pixel). Chroma quantization noise of
+// the software H.264 encoder can push the blue-red gap of a neutral grey
+// pixel past 25 (observed on CI), so checks that must stay at zero for a
+// picture without any cyan use a margin the noise cannot reach (the cyan
+// ripple #00D4FF at 85% over grey has a gap of about 200).
+int CountCyanPixels(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0,
+                    uint32_t x1, uint32_t y1, int minBlueOverRed = 25) {
     int n = 0;
     x1 = std::min(x1, w);
     y1 = std::min(y1, h);
     for (uint32_t y = y0; y < y1; ++y) {
         for (uint32_t x = x0; x < x1; ++x) {
             const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
-            if (bgra[off] > 70 && bgra[off] > bgra[off + 2] + 25) ++n;
+            if (bgra[off] > 70 && bgra[off] > bgra[off + 2] + minBlueOverRed) ++n;
         }
     }
     return n;
+}
+
+// Largest blue-over-red gap among the pixels with blue above 70 in a region:
+// how far the region leans to cyan (margin diagnostic for CountCyanPixels).
+int MaxBlueOverRedGap(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0,
+                      uint32_t x1, uint32_t y1) {
+    int best = 0;
+    x1 = std::min(x1, w);
+    y1 = std::min(y1, h);
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+            const int gap = static_cast<int>(bgra[off]) - static_cast<int>(bgra[off + 2]);
+            if (bgra[off] > 70 && gap > best) best = gap;
+        }
+    }
+    return best;
 }
 
 } // namespace
@@ -14320,11 +14344,21 @@ void TestV08TimelinePreviewSession() {
         auto rc = s.RenderFrame(53 * kSec / 100);
         EXPECT_TRUE(rc.success);
         EXPECT_TRUE(CountCyanPixels(rc.bgraPixels, rc.width, rc.height, 0, 0, rc.width, rc.height) > 20);
-        // Overlays off via override.
+        // Overlays off via override: the ripple is gone. Strong cyan only, so
+        // that chroma quantization noise of the software encoder on the grey
+        // picture (seen once on CI) cannot fail this; the ripple's gap is ~200.
         auto rn = s.RenderFrame(53 * kSec / 100, &off);
         EXPECT_TRUE(rn.success);
         EXPECT_FALSE(rn.compositorApplied);
-        EXPECT_TRUE(CountCyanPixels(rn.bgraPixels, rn.width, rn.height, 0, 0, rn.width, rn.height) <= 1);
+        const int offCyan25 = CountCyanPixels(rn.bgraPixels, rn.width, rn.height, 0, 0, rn.width, rn.height);
+        const int offCyan80 = CountCyanPixels(rn.bgraPixels, rn.width, rn.height, 0, 0, rn.width, rn.height, 80);
+        EXPECT_TRUE(offCyan80 <= 1);
+        // Margin report for both encoder paths: noise (software encoder, CI)
+        // against the ripple at the strict threshold. The top band excludes
+        // the camera PiP in the bottom-right corner.
+        std::cout << "PREVIEW_OVERLAYS_OFF_V08 cyan25=" << offCyan25 << " cyan80=" << offCyan80
+                  << " maxGapTopBand=" << MaxBlueOverRedGap(rn.bgraPixels, rn.width, rn.height, 0, 0, rn.width, 110)
+                  << " rippleCyan80=" << CountCyanPixels(rc.bgraPixels, rc.width, rc.height, 0, 0, rc.width, rc.height, 80) << "\n";
 
         // Backward jump re-seeks the (forward-only) camera reader without failing.
         auto back = s.RenderFrame(5 * kSec / 10);
