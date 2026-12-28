@@ -1323,13 +1323,17 @@ Result<EditTimeline> RelinkSource(
     if (!packageDirUtf8.empty()) {
         inside = IsPathInside(PathFromUtf8(absPath), PathFromUtf8(packageDirUtf8));
     }
+    // `kind` is the source's identity (primary screen vs. imported media) and
+    // never changes on relink: only the storage location does. The package
+    // WAV audio, overlays and camera PiP follow the primary screen identity,
+    // so a screen source that temporarily lives outside the package keeps
+    // them and relinking it back restores the in-package state completely.
     if (inside) {
         src.path = PackageRelativeUtf8(PathFromUtf8(absPath), PathFromUtf8(AbsolutePathUtf8(packageDirUtf8)));
         src.external = false;
     } else {
         src.path = absPath;
         src.external = true;
-        if (src.kind == EditSourceKind::Screen) src.kind = EditSourceKind::External;
     }
     src.originalPath = absPath;
     auto resolved = ResolveEditSourcePathUtf8(src, packageDirUtf8);

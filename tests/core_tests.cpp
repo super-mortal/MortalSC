@@ -9892,16 +9892,50 @@ void TestV08ImportRelink() {
             EXPECT_TRUE(ValidateEditSourceFiles(relinked.value, pkgUtf8).empty());
         }
         EXPECT_EQ(refTl.clips[1].sourceOut100ns, refTl.sources[1].duration100ns); // input untouched
-        // The primary screen source relinked outside the package is demoted to External
+        // The primary screen source relinked outside the package keeps its identity
+        // (kind stays Screen: overlays / PiP / package audio keep following it)
         auto scr = RelinkSource(base, "src-1", extUtf8, pkgUtf8);
         EXPECT_TRUE(scr.Ok());
         if (scr.Ok()) {
-            EXPECT_TRUE(scr.value.sources[0].kind == EditSourceKind::External);
+            EXPECT_TRUE(scr.value.sources[0].kind == EditSourceKind::Screen);
             EXPECT_TRUE(scr.value.sources[0].external);
+            EXPECT_TRUE(PathFromUtf8(scr.value.sources[0].path).is_absolute());
             EXPECT_EQ(scr.value.sources[0].id, std::string("src-1"));
             EXPECT_TRUE(scr.value.clips[0].sourceOut100ns >= 1400 * kMs && scr.value.clips[0].sourceOut100ns <= 1600 * kMs);
-            EXPECT_TRUE(scr.value.PrimaryScreenSource() == nullptr);
+            EXPECT_TRUE(scr.value.PrimaryScreenSource() == &scr.value.sources[0]);
             EXPECT_TRUE(ValidateEditTimeline(scr.value).empty());
+            EXPECT_TRUE(ValidateEditSourceFiles(scr.value, pkgUtf8).empty());
+            // Persisted as kind=screen + external=true and reloaded identically
+            const fs::path etl = fx.pkg / L"edit_timeline.json";
+            std::vector<uint8_t> etlBackup;
+            const bool hadEtl = ReadFileBytes(etl, etlBackup);
+            EXPECT_TRUE(SaveEditTimeline(pkgUtf8, scr.value).Ok());
+            auto reloadedScr = LoadEditTimeline(pkgUtf8);
+            EXPECT_TRUE(reloadedScr.Ok());
+            if (reloadedScr.Ok()) {
+                EXPECT_TRUE(reloadedScr.value.sources[0].kind == EditSourceKind::Screen);
+                EXPECT_TRUE(reloadedScr.value.sources[0].external);
+                EXPECT_TRUE(AreSameFilePath(reloadedScr.value.sources[0].path, extUtf8));
+                EXPECT_TRUE(reloadedScr.value.PrimaryScreenSource() == &reloadedScr.value.sources[0]);
+            }
+            // Back inside the package: package-relative again, still the primary screen
+            auto back = RelinkSource(scr.value, "src-1", PathToUtf8(fx.pkg / L"tracks" / L"screen.mp4"), pkgUtf8);
+            EXPECT_TRUE(back.Ok());
+            if (back.Ok()) {
+                EXPECT_TRUE(back.value.sources[0].kind == EditSourceKind::Screen);
+                EXPECT_FALSE(back.value.sources[0].external);
+                EXPECT_EQ(back.value.sources[0].path, std::string("tracks/screen.mp4"));
+                EXPECT_TRUE(back.value.PrimaryScreenSource() == &back.value.sources[0]);
+                EXPECT_TRUE(ValidateEditTimeline(back.value).empty());
+                EXPECT_TRUE(ValidateEditSourceFiles(back.value, pkgUtf8).empty());
+            }
+            std::error_code rmEc;
+            if (hadEtl) {
+                std::ofstream o(etl, std::ios::binary | std::ios::trunc);
+                o.write(reinterpret_cast<const char*>(etlBackup.data()), static_cast<std::streamsize>(etlBackup.size()));
+            } else {
+                fs::remove(etl, rmEc);
+            }
         }
         // Back inside the package -> package-relative, not external, metadata re-probed
         auto in = RelinkSource(refTl, refSrc, PathToUtf8(mediaDir / L"ext.mp4"), pkgUtf8);
@@ -12502,6 +12536,236 @@ void TestV08ExportAvSync() {
 }
 
 // ---------------------------------------------------------------------------
+// Primary screen identity across relinks: a screen source that temporarily
+// lives outside the package keeps overlays, camera PiP and the package WAV
+// audio; relinking it back restores the in-package state (fast path included).
+// ---------------------------------------------------------------------------
+
+void TestV08RelinkPrimaryIdentity() {
+    Fixture fx(L"mortalsc_v08_relink_identity");
+    SynthMp4Spec spec;
+    spec.fps = 30;
+    spec.frameCount = 60;
+    spec.lumaCoded = false;
+    spec.flatLuma = 128; // neutral grey: overlay / PiP pixels are unambiguous
+    EXPECT_TRUE(fx.MakeScreenWithSpec(spec, 2.0));
+    if (!fx.ready) return;
+    // Package audio: system 440 Hz during the first second, mic 880 Hz during the second.
+    EXPECT_TRUE(WriteToneWavSchedule(fx.systemWav, 2.0, {{0.0, 1.0, 440.0}}, 0.25));
+    EXPECT_TRUE(WriteToneWavSchedule(fx.micWav, 2.0, {{1.0, 2.0, 880.0}}, 0.25));
+    CompositorSettings cs;
+    cs.cursorEnabled = true;
+    cs.cursorScale = 2.0f;
+    cs.smoothPreset = CursorSmoothPreset::Raw;
+    cs.clickEffect = ClickEffectStyle::Ripple;
+    cs.clickColorRgba = 0x00D4FFFFu; // cyan
+    cs.clickOpacity = 0.95f;
+    cs.clickRadiusPx = 40.0f;
+    cs.idleHideEnabled = false;
+    EXPECT_TRUE(fx.SaveManifest(30, 320, 180, 2.0, &cs, true));
+    EXPECT_TRUE(fx.WriteMouseEvents(
+        "{\"t\":0,\"type\":\"move\",\"x\":80,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":400,\"type\":\"move\",\"x\":80,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":450,\"type\":\"move\",\"x\":160,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":500,\"type\":\"down\",\"x\":160,\"y\":90,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":560,\"type\":\"up\",\"x\":160,\"y\":90,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"));
+    // Bright camera track (flat 235) bottom-right: a 48 px circle at (260,120) on 320x180.
+    {
+        SynthMp4Spec cspec;
+        cspec.width = 160;
+        cspec.height = 90;
+        cspec.fps = 30;
+        cspec.frameCount = 60;
+        cspec.lumaCoded = false;
+        cspec.flatLuma = 235;
+        std::string err;
+        EXPECT_TRUE(CreateSynthMp4(fx.pkg / L"tracks" / L"camera.mp4", cspec, &err));
+        auto pmRes = ReadProjectManifest(PathToUtf8(fx.pkg));
+        EXPECT_TRUE(pmRes.Ok());
+        if (!pmRes.Ok()) return;
+        ProjectTrack ct{};
+        ct.id = "camera";
+        ct.type = ProjectTrackType::Camera;
+        ct.path = "tracks/camera.mp4";
+        ct.codec = "h264";
+        ct.width = 160;
+        ct.height = 90;
+        ct.fps = 30;
+        ct.pipPosition = "bottom_right";
+        ct.pipSize = "medium";
+        pmRes.value.tracks.push_back(ct);
+        EXPECT_TRUE(SaveProjectManifest(PathToUtf8(fx.pkg), pmRes.value, true).Ok());
+    }
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    const std::string pkgUtf8 = PathToUtf8(fx.pkg);
+
+    auto countWhite = [](const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        int n = 0;
+        for (uint32_t y = y0; y < std::min(y1, h); ++y) {
+            for (uint32_t x = x0; x < std::min(x1, w); ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+                if (bgra[off] > 200 && bgra[off + 1] > 200 && bgra[off + 2] > 200) ++n;
+            }
+        }
+        return n;
+    };
+    auto countCyan = [](const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
+        int n = 0;
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+                if (bgra[off] > 70 && bgra[off] > bgra[off + 2] + 25) ++n;
+            }
+        }
+        return n;
+    };
+    struct Grab {
+        std::vector<uint8_t> bgra;
+        uint32_t w = 0;
+        uint32_t h = 0;
+    };
+    auto grab = [&](const fs::path& mp4, double tSec, Grab& g) -> bool {
+        fs::path png = mp4;
+        png += L"." + std::to_wstring(static_cast<long long>(std::llround(tSec * 1000.0))) + L".png";
+        if (!ExtractMp4FrameToPng(PathToUtf8(mp4), PathToUtf8(png), tSec).Ok()) return false;
+        return LoadPngToBgraBuffer(PathToUtf8(png), g.w, g.h, g.bgra).Ok() && g.bgra.size() == static_cast<size_t>(g.w) * g.h * 4u;
+    };
+    // Everything that follows the primary screen identity must be present in the export.
+    auto expectIdentityIntact = [&](const char* what, const fs::path& out) {
+        Grab g;
+        EXPECT_TRUE(grab(out, 0.6, g)); // source 0.6 s: cursor at (160,90) + cyan ripple
+        if (!g.bgra.empty()) {
+            const int cyan = countCyan(g.bgra, g.w, g.h);
+            const int cursor = countWhite(g.bgra, g.w, g.h, 110, 40, 210, 140);
+            const int pip = countWhite(g.bgra, g.w, g.h, 272, 132, 296, 156); // inscribed square of the PiP circle
+            const int corner = countWhite(g.bgra, g.w, g.h, 24, 24, 48, 48);    // plain background
+            std::cout << "[v0.8] " << what << " @0.6s: cyan=" << cyan << " cursor=" << cursor << " pip=" << pip
+                      << " corner=" << corner << std::endl;
+            EXPECT_TRUE(cyan > 20);
+            EXPECT_TRUE(cursor > 20);
+            EXPECT_TRUE(pip > 400);
+            EXPECT_EQ(corner, 0);
+        }
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(std::abs(static_cast<double>(da.Frames()) - 96000.0) < 3000.0);
+        EXPECT_TRUE(RmsAt(da, 0.5) > 0.05);
+        EXPECT_TRUE(RmsAt(da, 1.5) > 0.05);
+        EXPECT_TRUE(std::abs(DominantAt(da, 0.5) - 440.0) < 10.0); // system_audio.wav
+        EXPECT_TRUE(std::abs(DominantAt(da, 1.5) - 880.0) < 15.0); // microphone wav
+    };
+
+    // Baseline: in-package primary screen source (full pipeline)
+    {
+        TimelineExportOptions o;
+        o.quality = TimelineExportQuality::Compact;
+        const fs::path out = fx.root / L"identity_base.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_TRUE(r.success);
+        EXPECT_FALSE(r.usedFastPath);
+        EXPECT_TRUE(r.compositorApplied);
+        if (!r.success) {
+            std::cerr << "[v0.8] identity baseline export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 60u);
+        VerifyExport(out, 320, 180);
+        expectIdentityIntact("baseline", out);
+    }
+
+    // Relink the primary screen source to a copy outside the package: identity kept,
+    // persisted as kind=screen + external=true, and nothing is lost in the export.
+    const fs::path outside = fx.root / L"screen_moved.mp4";
+    {
+        std::error_code ec;
+        EXPECT_TRUE(fs::copy_file(fx.screenMp4, outside, fs::copy_options::overwrite_existing, ec));
+        auto moved = RelinkSource(tl, "src-1", PathToUtf8(outside), pkgUtf8);
+        EXPECT_TRUE(moved.Ok());
+        if (!moved.Ok()) return;
+        const EditMediaSource& s = moved.value.sources[0];
+        EXPECT_TRUE(s.kind == EditSourceKind::Screen);
+        EXPECT_TRUE(s.external);
+        EXPECT_TRUE(PathFromUtf8(s.path).is_absolute());
+        EXPECT_TRUE(AreSameFilePath(s.path, PathToUtf8(outside)));
+        EXPECT_TRUE(moved.value.PrimaryScreenSource() == &moved.value.sources[0]);
+        EXPECT_TRUE(ValidateEditTimeline(moved.value).empty());
+        EXPECT_TRUE(ValidateEditSourceFiles(moved.value, pkgUtf8).empty());
+        EXPECT_EQ(moved.value.clips[0].sourceOut100ns, moved.value.sources[0].duration100ns);
+        EXPECT_TRUE(SaveEditTimeline(pkgUtf8, moved.value).Ok());
+        auto reloaded = LoadEditTimeline(pkgUtf8);
+        EXPECT_TRUE(reloaded.Ok());
+        if (reloaded.Ok()) {
+            EXPECT_TRUE(reloaded.value.sources[0].kind == EditSourceKind::Screen);
+            EXPECT_TRUE(reloaded.value.sources[0].external);
+            EXPECT_TRUE(reloaded.value.PrimaryScreenSource() == &reloaded.value.sources[0]);
+            EXPECT_FALSE(reloaded.value.derivedFromLegacyProject);
+        }
+        TimelineExportOptions o;
+        o.quality = TimelineExportQuality::Compact;
+        const fs::path out = fx.root / L"identity_outside.mp4";
+        TimelineExportResult r = ExportTimeline(fx, moved.value, out, o);
+        EXPECT_TRUE(r.success);
+        EXPECT_FALSE(r.usedFastPath); // external primary: never the lossless in-package fast path
+        EXPECT_TRUE(r.compositorApplied);
+        if (!r.success) {
+            std::cerr << "[v0.8] identity outside export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 60u);
+        for (const auto& w : r.warnings) std::cout << "[v0.8] identity outside warning: " << w << std::endl;
+        EXPECT_TRUE(r.warnings.empty()); // no "external media has no audio" downgrade
+        VerifyExport(out, 320, 180);
+        expectIdentityIntact("outside", out);
+        // Default options stay on the full pipeline as well (no silent fast-path remux of a foreign file)
+        const fs::path outDefault = fx.root / L"identity_outside_default.mp4";
+        TimelineExportResult rd = ExportTimeline(fx, moved.value, outDefault, TimelineExportOptions{});
+        EXPECT_TRUE(rd.success);
+        EXPECT_FALSE(rd.usedFastPath);
+        if (rd.success) expectIdentityIntact("outside_default", outDefault);
+
+        // Back inside the package: package-relative, not external, still the primary
+        // screen, and the lossless fast path is available again.
+        auto back = RelinkSource(moved.value, "src-1", PathToUtf8(fx.screenMp4), pkgUtf8);
+        EXPECT_TRUE(back.Ok());
+        if (!back.Ok()) return;
+        EXPECT_TRUE(back.value.sources[0].kind == EditSourceKind::Screen);
+        EXPECT_FALSE(back.value.sources[0].external);
+        EXPECT_EQ(back.value.sources[0].path, std::string("tracks/screen.mp4"));
+        EXPECT_TRUE(back.value.PrimaryScreenSource() == &back.value.sources[0]);
+        EXPECT_TRUE(ValidateEditSourceFiles(back.value, pkgUtf8).empty());
+        EXPECT_TRUE(SaveEditTimeline(pkgUtf8, back.value).Ok());
+        auto reloadedBack = LoadEditTimeline(pkgUtf8);
+        EXPECT_TRUE(reloadedBack.Ok());
+        if (reloadedBack.Ok()) {
+            EXPECT_TRUE(reloadedBack.value.sources[0].kind == EditSourceKind::Screen);
+            EXPECT_FALSE(reloadedBack.value.sources[0].external);
+            EXPECT_EQ(reloadedBack.value.sources[0].path, std::string("tracks/screen.mp4"));
+        }
+        TimelineExportOptions o2;
+        o2.quality = TimelineExportQuality::Compact;
+        const fs::path outBack = fx.root / L"identity_back.mp4";
+        TimelineExportResult rb = ExportTimeline(fx, back.value, outBack, o2);
+        EXPECT_TRUE(rb.success);
+        EXPECT_FALSE(rb.usedFastPath);
+        if (!rb.success) {
+            std::cerr << "[v0.8] identity back export failed: " << rb.error.message << "\n";
+            return;
+        }
+        VerifyExport(outBack, 320, 180);
+        expectIdentityIntact("back", outBack);
+        const fs::path outFast = fx.root / L"identity_back_fast.mp4";
+        TimelineExportResult rf = ExportTimeline(fx, back.value, outFast, TimelineExportOptions{});
+        EXPECT_TRUE(rf.success);
+        EXPECT_TRUE(rf.usedFastPath);
+        if (rf.success) {
+            VerifyExport(outFast, 320, 180);
+            expectIdentityIntact("back_fast", outFast);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Cancellation, progress contract, missing sources, fast-path parity,
 // HEVC, output path rules
 // ---------------------------------------------------------------------------
@@ -13971,6 +14235,7 @@ const V08TestEntry kV08Tests[] = {
     {"export_avsync", TestV08ExportAvSync},
     {"export_cancel", TestV08ExportCancelMissingHevc},
     {"export_compositor", TestV08ExportCompositor},
+    {"relink_identity", TestV08RelinkPrimaryIdentity},
     {"chroma", TestV08ChromaLayoutRegression},
     {"pip_chroma", TestV08PipChromaSampling},
     {"preview", TestV08TimelinePreviewSession},

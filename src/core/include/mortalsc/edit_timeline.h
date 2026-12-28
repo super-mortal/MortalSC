@@ -46,7 +46,12 @@ const char* ToString(EditClipKind kind) noexcept;
 bool ParseEditClipKind(const std::string& text, EditClipKind& out) noexcept;
 
 enum class EditSourceKind {
-    Screen = 0,   // the package's primary screen track (carries mouse/key event tracks)
+    // The package's primary screen track. This is the source's identity: it
+    // carries the mouse/key event overlays, the camera picture-in-picture and
+    // the package WAV audio (system / microphone), and it keeps all of that
+    // when it is relinked to a file outside the package (only `external` and
+    // `path` change; RelinkSource never turns it into External).
+    Screen = 0,
     External = 1  // imported media (plain MP4 or another project's screen track)
 };
 
@@ -110,6 +115,8 @@ struct EditTimeline {
     // exclusive), or -1 when the position is outside every clip.
     int FindClipIndexAt(int64_t timeline100ns) const noexcept;
     const EditClip* ClipAt(int64_t timeline100ns) const noexcept;
+    // The first source with kind == Screen (the primary screen identity, also
+    // when it currently references a file outside the package), or nullptr.
     const EditMediaSource* PrimaryScreenSource() const noexcept;
 };
 
@@ -308,6 +315,10 @@ Result<ImportMediaOutcome> ImportMedia(
 
 // Points `sourceId` at a new media file (re-probes metadata). Paths inside
 // the package become package-relative; others are stored as absolute references.
+// The source's kind (primary screen vs. imported) is an identity and never
+// changes, so overlays, camera PiP and package audio of a relinked screen
+// source stay intact and relinking it back into the package restores the
+// original in-package state.
 // Media clips reaching past the new media end are clamped to it; a Freeze
 // clip whose frozen frame time lies past the new media end is moved to it.
 Result<EditTimeline> RelinkSource(

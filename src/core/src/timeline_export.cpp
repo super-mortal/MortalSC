@@ -1243,7 +1243,9 @@ TimelineExportResult ExportEditTimelineToMp4(
     const bool camMirror = cameraTrack ? cameraTrack->pipMirror : false;
     uint64_t cameraPipFrames = 0;
 
-    // Audio mixer: package WAV tracks for the screen source, MP4 audio for externals.
+    // Audio mixer: package WAV tracks for the primary screen source, MP4 audio
+    // for every other source. The binding follows the primary screen identity
+    // (not `kind` alone), exactly like overlays and the camera PiP.
     TimelineAudioMixer mixer;
     mixer.segments = segments;
     mixer.rangeStart100ns = range.start100ns;
@@ -1253,8 +1255,9 @@ TimelineExportResult ExportEditTimelineToMp4(
     if (includeAudio) {
         for (size_t i = 0; i < planSources.size(); ++i) {
             const EditMediaSource* src = planSources[i];
-            TimelineAudioMixer::SourceAudio* sa = mixer.FindOrAdd(src->id, src->kind == EditSourceKind::Screen);
-            if (src->kind == EditSourceKind::Screen) {
+            const bool isPrimaryScreen = (src == primarySource) || (primarySource && src->id == primarySource->id);
+            TimelineAudioMixer::SourceAudio* sa = mixer.FindOrAdd(src->id, isPrimaryScreen);
+            if (isPrimaryScreen) {
                 sa->screenClock = screenClock;
             }
         }
