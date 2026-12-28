@@ -91,6 +91,22 @@ struct ProjectPreviewFrameResult {
     std::vector<std::string> warnings;
 };
 
+// Diagnostics of the persistent preview scrub decoder (v0.7.1 latency fix):
+// one MF Source Reader per session, sequential forward steps, a bounded ring of
+// recently decoded frames for short rewinds, seeks only for large jumps.
+struct ProjectPreviewDecodeStats {
+    uint64_t readerCreates = 0;   // MF Source Reader creations (expected: 1 per Open)
+    uint64_t seeks = 0;           // SetCurrentPosition calls
+    uint64_t framesDecoded = 0;   // samples pulled from the decoder
+    uint64_t ringHits = 0;        // requests served from the recent-frame ring
+    uint64_t endBackOffs = 0;     // near-end retries (seek returned no sample)
+    uint64_t seekUs = 0;          // cumulative SetCurrentPosition + first-sample latency (microseconds)
+    uint64_t readUs = 0;          // cumulative ReadSample time (microseconds)
+    uint64_t normalizeUs = 0;     // cumulative NV12 de-stride/crop time (microseconds)
+    int64_t frameIntervalHns = 0; // estimated frame cadence (100 ns units)
+    uint32_t ringCapacity = 0;    // frames kept for short rewinds
+};
+
 // Renders a single composited preview frame of a .mortalsc project at timeSec
 // using SharedFrameCompositor. Optional settingsOverride replaces manifest
 // compositor settings when non-null.
@@ -101,7 +117,8 @@ ProjectPreviewFrameResult RenderProjectPreviewFrame(
     const std::atomic<bool>* cancelFlag = nullptr);
 
 // Reusable preview session for interactive UI scrubbing & live parameter tuning:
-// caches decoded base frame at the current timestamp, raw mouse/key events,
+// keeps a persistent NV12 scrub decoder (sequential steps + recent-frame ring),
+// caches the converted base frame at the current frame, raw mouse/key events,
 // bounded ZeroPhaseSpringTrack cache, and GPU SharedFrameCompositor resources.
 class ProjectPreviewSession {
 public:
@@ -126,6 +143,9 @@ public:
         double timeSec,
         const CompositorSettings& settings,
         const std::atomic<bool>* cancelFlag = nullptr);
+
+    // Scrub decoder counters (diagnostics / regression tests).
+    ProjectPreviewDecodeStats DecodeStats() const;
 
 private:
     struct Impl;

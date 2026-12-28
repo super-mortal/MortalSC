@@ -8,6 +8,7 @@
 #include "mortalsc/project_export_hooks.h"
 #include "mortalsc/timeline.h"
 #include "mortalsc/wav_writer.h"
+#include "nv12_normalize.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -212,6 +213,11 @@ ErrorInfo TryCreateExportSink(
     return ErrorInfo::Success();
 }
 
+} // namespace
+
+// NV12 layout helpers live outside the anonymous namespace so the interactive
+// preview scrub decoder (frame_compositor.cpp) can share the exact same
+// stride/crop semantics as the export path (see nv12_normalize.h).
 bool NormalizeNv12Buffer(
     const uint8_t* srcData,
     size_t srcLen,
@@ -334,6 +340,8 @@ void InspectMfVideoType(
         }
     }
 }
+
+namespace {
 
 HRESULT BuildCleanNv12Sample(
     IMFSample* srcSample,

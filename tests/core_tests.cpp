@@ -10,6 +10,7 @@
 #include "mortalsc/feature_support.h"
 #include "mortalsc/file_uri.h"
 #include "mortalsc/frame_compositor.h"
+#include "mortalsc/frame_compositor_test_hooks.h"
 #include "mortalsc/prompter.h"
 #include "mortalsc/hotkeys.h"
 #include "mortalsc/logger.h"
@@ -42,6 +43,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -6415,6 +6417,71 @@ void TestV07ZeroPhaseSpringAndClickAnchors() {
         EXPECT_TRUE(std::abs(st.x - 500.0f) < 0.01f);
         EXPECT_TRUE(std::abs(st.y - 300.0f) < 0.01f);
     }
+
+    // 5. Follow lag & stop-settle per preset (quantified): constant-velocity
+    //    tracking has no positional lag (zero-phase), a hard stop settles within
+    //    a preset-dependent window without overshoot, ordering Fast < Moderate
+    //    < Smooth. Numbers are printed for the README / release notes.
+    {
+        std::vector<MouseEventRecord> evs;
+        // 1000 px/s from t=0.2 s to t=1.0 s (x: 200 -> 1000), then an abrupt stop; idle until 2.0 s.
+        for (int ms = 200; ms <= 1000; ms += 8) {
+            MouseEventRecord ev{};
+            ev.tMs = ms;
+            ev.type = "move";
+            ev.x = 200 + (ms - 200);
+            ev.y = 500;
+            ev.cursorShapeId = 1;
+            ev.visible = true;
+            evs.push_back(ev);
+        }
+        struct PresetCase { CursorSmoothPreset preset; const char* name; double maxSettleMs; };
+        const PresetCase cases[] = {
+            {CursorSmoothPreset::Fast,     "Fast",     90.0},
+            {CursorSmoothPreset::Moderate, "Moderate", 160.0},
+            {CursorSmoothPreset::Smooth,   "Smooth",   320.0},
+        };
+        double prevSettleMs = 0.0;
+        for (const PresetCase& c : cases) {
+            ZeroPhaseSpringTrack tr;
+            EXPECT_TRUE(tr.Build(evs, mapper, c.preset, 2.0).Ok());
+            EXPECT_FALSE(tr.IsEmpty());
+
+            // Constant-velocity lag at t=0.6 s (raw x = 600): a causal filter trails here.
+            float x = 0, y = 0;
+            EXPECT_TRUE(tr.SamplePosition(0.6, x, y));
+            const double lagPx = 600.0 - static_cast<double>(x);
+
+            // Stop: overshoot past x=1000 after the stop and the settle time
+            // (first instant from which |x-1000| stays below 0.5 px).
+            bool sampled = true;
+            double overshootPx = 0.0;
+            double settleMs = -1.0;
+            for (double t = 1.0; t <= 1.6; t += 0.002) {
+                sampled = tr.SamplePosition(t, x, y) && sampled;
+                overshootPx = std::max(overshootPx, static_cast<double>(x) - 1000.0);
+            }
+            EXPECT_TRUE(sampled);
+            for (double t = 1.0; t <= 1.6 && settleMs < 0.0; t += 0.002) {
+                bool settled = true;
+                for (double u = t; u <= 1.6; u += 0.01) {
+                    float sx = 0, sy = 0;
+                    tr.SamplePosition(u, sx, sy);
+                    if (std::abs(sx - 1000.0f) >= 0.5f) { settled = false; break; }
+                }
+                if (settled) settleMs = (t - 1.0) * 1000.0;
+            }
+            std::cout << "SPRING_SETTLE preset=" << c.name
+                      << " followLagPx=" << lagPx
+                      << " stopSettleMs=" << settleMs
+                      << " overshootPx=" << overshootPx << "\n";
+            EXPECT_TRUE(std::abs(lagPx) < 2.0);      // zero-phase: no visible follow lag while moving
+            EXPECT_TRUE(overshootPx < 2.0);          // hard stop never visibly overshoots
+            EXPECT_TRUE(settleMs >= 0.0 && settleMs < c.maxSettleMs);
+            EXPECT_TRUE(settleMs > prevSettleMs);    // Fast < Moderate < Smooth
+            prevSettleMs = settleMs;
+        }
+    }
 }
 
 void TestV07IdleFadeTiltBounceAndShapeMapping() {
@@ -7165,7 +7232,8 @@ bool CreateSyntheticSolidMp4(
     uint32_t frameCount,
     uint8_t yVal,
     uint8_t uVal,
-    uint8_t vVal)
+    uint8_t vVal,
+    bool varyLumaPerFrame = false)   // Y = 16 + (frame % 40) * 5: the frame index can be read back from the gray level
 {
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comInit = SUCCEEDED(comHr);
@@ -7221,7 +7289,7 @@ bool CreateSyntheticSolidMp4(
             if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(totalBytes), &buf))) return false;
             BYTE* dst = nullptr;
             if (FAILED(buf->Lock(&dst, nullptr, nullptr)) || !dst) return false;
-            std::memset(dst, yVal, yBytes);
+            std::memset(dst, varyLumaPerFrame ? static_cast<uint8_t>(16 + (f % 40u) * 5u) : yVal, yBytes);
             for (size_t i = 0; i < uvBytes; i += 2) {
                 dst[yBytes + i] = uVal;
                 dst[yBytes + i + 1] = vVal;
@@ -7833,6 +7901,286 @@ void TestV07SharedGpuCompositorPixelAndExportParity() {
     }
 }
 
+// v0.7.1 scrub latency fix: the preview session keeps ONE MF Source Reader for
+// its lifetime, serves forward steps by sequential reads, short rewinds and
+// parameter drags from a bounded recent-frame ring, and seeks only for jumps.
+// The synthetic 1080p clip encodes the frame index in the luma so a wrong frame
+// selection (ring / sequential / seek path) is detectable from the pixel value.
+void TestV07ScrubSessionDecoderReuseAndRing() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / L"mortalsc_v07_scrub_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path projDir = root / L"synth_scrub.mortalsc";
+    EXPECT_TRUE(CreateProjectLayout(PathToUtf8(projDir)).Ok());
+
+    const uint32_t W = 1920, H = 1080, FPS = 30, FRAMES = 60; // 2.0 s clip
+    const bool created = CreateSyntheticSolidMp4(
+        projDir / L"tracks" / L"screen.mp4", W, H, FPS, FRAMES, 32, 128, 128, true);
+    EXPECT_TRUE(created);
+    if (!created) {
+        std::filesystem::remove_all(root, ec);
+        return;
+    }
+
+    ProjectManifest pm{};
+    pm.schemaVersion = 1;
+    pm.projectId = "v07-scrub";
+    pm.name = "V07Scrub";
+    pm.durationSec = static_cast<double>(FRAMES) / FPS;
+    pm.width = W;
+    pm.height = H;
+    pm.fps = FPS;
+    pm.videoCodec = "h264";
+    pm.mouseTrackEnabled = false;
+    pm.keyHintsEnabled = false;
+    ProjectTrack screenTrack{};
+    screenTrack.id = "screen"; screenTrack.type = ProjectTrackType::Screen; screenTrack.path = "tracks/screen.mp4";
+    screenTrack.codec = "h264"; screenTrack.width = W; screenTrack.height = H; screenTrack.fps = FPS; screenTrack.cursorMode = "none";
+    screenTrack.hasCaptureMetadata = true; screenTrack.captureOriginX = 0; screenTrack.captureOriginY = 0;
+    screenTrack.captureWidth = W; screenTrack.captureHeight = H;
+    pm.tracks.push_back(screenTrack);
+    EXPECT_TRUE(SaveProjectManifest(PathToUtf8(projDir), pm, true).Ok());
+
+    CompositorSettings clean{};   // base frame only: no cursor / click / key overlays
+    clean.cursorEnabled = false;
+    clean.clickEffect = ClickEffectStyle::None;
+    clean.keyHintsVisible = false;
+
+    auto meanGray = [&](const ProjectPreviewFrameResult& r) -> double {
+        const size_t px = static_cast<size_t>(r.width) * r.height;
+        if (!r.success || px == 0 || r.bgraPixels.size() < px * 4u) return -1.0;
+        double sum = 0.0;
+        for (size_t i = 0; i < px * 4u; i += 4u) sum += r.bgraPixels[i]; // B == G == R for neutral chroma
+        return sum / static_cast<double>(px);
+    };
+    // Frame selection rule (unchanged from v0.7.0): first frame with ts >= t - 10 ms, clamped to the last frame.
+    auto expectedFrame = [&](double t) -> uint32_t {
+        const double fpos = (t * 1e7 - 100'000.0) * static_cast<double>(FPS) / 1e7;
+        long long f = static_cast<long long>(std::ceil(fpos - 1e-9));
+        if (f < 0) f = 0;
+        if (f > static_cast<long long>(FRAMES - 1)) f = FRAMES - 1;
+        return static_cast<uint32_t>(f);
+    };
+    auto expectedGray = [&](double t) -> double {
+        const int y = 16 + static_cast<int>(expectedFrame(t) % 40u) * 5;
+        return std::clamp(((y - 16) * 298 + 128) >> 8, 0, 255);
+    };
+    auto checkFrameAt = [&](const ProjectPreviewFrameResult& r, double t) -> bool {
+        const bool okDims = r.success && r.width == W && r.height == H;
+        const double g = meanGray(r);
+        const bool okFrame = std::abs(g - expectedGray(t)) < 3.0; // adjacent frames differ by ~5.8 gray levels
+        return okDims && okFrame;
+    };
+    auto nowMs = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+
+    ProjectPreviewSession session;
+    EXPECT_FALSE(session.IsOpen());
+    EXPECT_FALSE(session.RenderFrame(0.5, clean).success);   // closed session: clean InvalidState, no crash
+    EXPECT_TRUE(session.Open(PathToUtf8(projDir)).Ok());
+    EXPECT_TRUE(session.IsOpen());
+    EXPECT_EQ(session.Width(), W);
+    EXPECT_EQ(session.Height(), H);
+    EXPECT_TRUE(std::abs(session.DurationSec() - 2.0) < 0.05);
+
+    // A. Cold first frame: exactly one reader + one seek.
+    double t0 = nowMs();
+    const ProjectPreviewFrameResult rA = session.RenderFrame(0.50, clean);
+    const double coldMs = nowMs() - t0;
+    EXPECT_TRUE(checkFrameAt(rA, 0.50));
+    ProjectPreviewDecodeStats st = session.DecodeStats();
+    EXPECT_EQ(st.readerCreates, 1u);
+    EXPECT_EQ(st.seeks, 1u);
+    EXPECT_TRUE(st.ringCapacity >= 4u && st.ringCapacity <= 64u);
+    EXPECT_TRUE(st.frameIntervalHns > 0);
+
+    // B. Forward drag 0.6 -> 1.4 s in 0.1 s steps: sequential reads only, no seek, no new reader.
+    double fwdSum = 0.0;
+    int fwdN = 0;
+    for (int k = 6; k <= 14; ++k) {
+        const double t = k / 10.0;
+        t0 = nowMs();
+        const ProjectPreviewFrameResult r = session.RenderFrame(t, clean);
+        if (fwdN > 0) fwdSum += nowMs() - t0;
+        ++fwdN;
+        EXPECT_TRUE(checkFrameAt(r, t));
+    }
+    const double fwdAvgMs = fwdSum / static_cast<double>(std::max(1, fwdN - 1));
+    st = session.DecodeStats();
+    EXPECT_EQ(st.readerCreates, 1u);
+    EXPECT_EQ(st.seeks, 1u);              // forward steps never seek
+    EXPECT_TRUE(st.framesDecoded > FRAMES / 4u);
+
+    // C. Parameter drag at the same t: served from the ring / cached base frame, identical pixels.
+    {
+        const ProjectPreviewDecodeStats before = session.DecodeStats();
+        t0 = nowMs();
+        const ProjectPreviewFrameResult r1 = session.RenderFrame(1.4, clean);
+        CompositorSettings tuned = clean;
+        tuned.cursorScale = 1.75f;
+        const ProjectPreviewFrameResult r2 = session.RenderFrame(1.4, tuned);
+        const double ringAvgMs = (nowMs() - t0) / 2.0;
+        EXPECT_TRUE(checkFrameAt(r1, 1.4));
+        EXPECT_TRUE(checkFrameAt(r2, 1.4));
+        EXPECT_TRUE(r1.bgraPixels == r2.bgraPixels);
+        st = session.DecodeStats();
+        EXPECT_TRUE(st.ringHits >= before.ringHits + 2u);
+        EXPECT_EQ(st.framesDecoded, before.framesDecoded);
+        EXPECT_EQ(st.seeks, before.seeks);
+        EXPECT_TRUE(ringAvgMs < coldMs);
+
+        // D. Short rewind inside the ring window: ring hits, no decoder work, no seek.
+        const ProjectPreviewDecodeStats beforeD = st;
+        for (int k = 13; k >= 10; --k) {
+            EXPECT_TRUE(checkFrameAt(session.RenderFrame(k / 10.0, clean), k / 10.0));
+        }
+        st = session.DecodeStats();
+        EXPECT_TRUE(st.ringHits >= beforeD.ringHits + 4u);
+        EXPECT_EQ(st.framesDecoded, beforeD.framesDecoded);
+        EXPECT_EQ(st.seeks, beforeD.seeks);
+
+        // E. Rewind beyond the ring window (0.1 s from ~1.0 s): exactly one seek, same reader.
+        const ProjectPreviewDecodeStats beforeE = st;
+        EXPECT_TRUE(checkFrameAt(session.RenderFrame(0.1, clean), 0.1));
+        st = session.DecodeStats();
+        EXPECT_EQ(st.seeks, beforeE.seeks + 1u);
+        EXPECT_EQ(st.readerCreates, 1u);
+
+        // F. Large forward jump (1.8 s ahead > 1 s cap): one seek instead of decoding every frame.
+        const ProjectPreviewDecodeStats beforeF = st;
+        EXPECT_TRUE(checkFrameAt(session.RenderFrame(1.9, clean), 1.9));
+        st = session.DecodeStats();
+        EXPECT_EQ(st.seeks, beforeF.seeks + 1u);
+        EXPECT_EQ(st.readerCreates, 1u);
+        EXPECT_TRUE(st.framesDecoded < beforeF.framesDecoded + FRAMES);   // not a full sequential walk
+
+        // G. Near the clip end and past it: always a frame (the old path could fail here).
+        for (double t : {1.99, 2.0, 2.5, 10.0}) {
+            const ProjectPreviewFrameResult r = session.RenderFrame(t, clean);
+            EXPECT_TRUE(r.success);
+            EXPECT_TRUE(std::abs(meanGray(r) - expectedGray(1.99)) < 3.0);   // clamps to the last frame
+        }
+
+        // H. Parity with the one-shot renderer (fresh session, direct seek) at several times.
+        for (double t : {0.3, 1.2, 1.95}) {
+            const ProjectPreviewFrameResult s = session.RenderFrame(t, clean);
+            const ProjectPreviewFrameResult o = RenderProjectPreviewFrame(PathToUtf8(projDir), t, &clean);
+            EXPECT_TRUE(s.success && o.success);
+            EXPECT_TRUE(std::abs(meanGray(s) - meanGray(o)) < 2.0);   // same source frame
+        }
+
+        // I. Pre-set cancel flag: cancelled result, Cancelled error code.
+        std::atomic<bool> cancel{true};
+        const ProjectPreviewFrameResult rI = session.RenderFrame(0.5, clean, &cancel);
+        EXPECT_FALSE(rI.success);
+        EXPECT_TRUE(rI.cancelled);
+        EXPECT_EQ(rI.error.code, ErrorCode::Cancelled);
+
+        // J. Close -> invalid state; reopen -> fresh stats, one new reader, correct frame.
+        const ProjectPreviewDecodeStats stTotal = session.DecodeStats();
+        EXPECT_EQ(stTotal.readerCreates, 1u);   // one reader for the whole scrub sequence above
+        session.Close();
+        EXPECT_FALSE(session.IsOpen());
+        EXPECT_FALSE(session.RenderFrame(0.5, clean).success);
+        EXPECT_TRUE(session.Open(PathToUtf8(projDir)).Ok());
+        EXPECT_TRUE(checkFrameAt(session.RenderFrame(0.5, clean), 0.5));
+        st = session.DecodeStats();
+        EXPECT_EQ(st.readerCreates, 1u);   // per-Open statistics
+        session.Close();
+
+        std::cout << "PERF_SCRUB_1080P coldMs=" << coldMs
+                  << " fwdStepAvgMs=" << fwdAvgMs
+                  << " ringHitAvgMs=" << ringAvgMs
+                  << " seeksTotal=" << stTotal.seeks
+                  << " ringHitsTotal=" << stTotal.ringHits
+                  << " ringCapacity=" << stTotal.ringCapacity
+                  << " hwGpu=" << (rA.usedHardwareGpu ? 1 : 0) << "\n";
+        // Forward drag steps must stay far below the old one-reader-per-frame path (~1000 ms at 1080p).
+        EXPECT_TRUE(fwdAvgMs < 150.0);
+    }
+
+    // K. Cancel from another thread mid-render: returns promptly (cancelled or a
+    //    complete frame), the thread joins, and the session stays reusable.
+    {
+        ProjectPreviewSession s2;
+        EXPECT_TRUE(s2.Open(PathToUtf8(projDir)).Ok());
+        std::atomic<bool> midCancel{false};
+        ProjectPreviewFrameResult rMid{};
+        std::thread worker([&]() { rMid = s2.RenderFrame(1.5, clean, &midCancel); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        midCancel.store(true);
+        const double j0 = nowMs();
+        worker.join();
+        EXPECT_TRUE(nowMs() - j0 < 2000.0);
+        EXPECT_TRUE(rMid.success || rMid.cancelled);
+        EXPECT_TRUE(checkFrameAt(s2.RenderFrame(0.5, clean), 0.5));
+        s2.Close();
+    }
+
+    std::filesystem::remove_all(root, ec);
+}
+
+// The preview-only 2x2-paired NV12 -> BGRA conversion must be bit-identical to
+// the export conversion (preview/export parity is guaranteed by construction).
+void TestV07Nv12ToBgraPairedConversionBitIdentity() {
+    uint32_t lcg = 0x12345678u;
+    auto nextByte = [&]() -> uint8_t {
+        lcg = lcg * 1664525u + 1013904223u;
+        return static_cast<uint8_t>(lcg >> 24);
+    };
+    struct Size { uint32_t w; uint32_t h; };
+    const Size sizes[] = {
+        {2, 2}, {4, 2}, {2, 4}, {16, 5}, {64, 64}, {320, 180}, {640, 360}, {1920, 1080},
+    };
+    for (const Size& s : sizes) {
+        std::vector<uint8_t> nv12(static_cast<size_t>(s.w) * s.h * 3u / 2u);
+        for (auto& b : nv12) b = nextByte();
+        std::vector<uint8_t> reference;
+        const bool match = frame_compositor_test::Nv12ToBgraConversionsMatchForTest(nv12.data(), s.w, s.h, reference);
+        EXPECT_TRUE(match);
+        EXPECT_EQ(reference.size(), static_cast<size_t>(s.w) * s.h * 4u);
+        // Non-vacuous: output carries varied colours and an opaque alpha plane.
+        bool varied = false;
+        for (size_t i = 4; i < reference.size() && !varied; i += 4) varied = (reference[i] != reference[0]);
+        EXPECT_TRUE(varied);
+        bool opaque = true;
+        for (size_t i = 3; i < reference.size(); i += 4) opaque = opaque && (reference[i] == 255u);
+        EXPECT_TRUE(opaque);
+    }
+    // Independent value check for one pixel (BT.709 limited range, same integer math as the export path).
+    {
+        const uint8_t px[6] = {126, 180, 200, 90, 170, 240};   // 2x2: Y0 Y1 Y2 Y3 | U V
+        std::vector<uint8_t> reference;
+        EXPECT_TRUE(frame_compositor_test::Nv12ToBgraConversionsMatchForTest(px, 2, 2, reference));
+        auto expected = [&](uint8_t yv) -> std::array<int, 3> {
+            const int Y = static_cast<int>(yv) - 16;
+            const int U = 170 - 128;
+            const int V = 240 - 128;
+            const int c = Y * 298;
+            return {std::clamp((c + 541 * U + 128) >> 8, 0, 255),
+                    std::clamp((c - 55 * U - 136 * V + 128) >> 8, 0, 255),
+                    std::clamp((c + 459 * V + 128) >> 8, 0, 255)};
+        };
+        const uint8_t ys[4] = {126, 180, 200, 90};
+        for (int k = 0; k < 4; ++k) {
+            const auto e = expected(ys[k]);
+            EXPECT_EQ(reference[k * 4u + 0u], static_cast<uint8_t>(e[0]));
+            EXPECT_EQ(reference[k * 4u + 1u], static_cast<uint8_t>(e[1]));
+            EXPECT_EQ(reference[k * 4u + 2u], static_cast<uint8_t>(e[2]));
+            EXPECT_EQ(reference[k * 4u + 3u], 255u);
+        }
+    }
+    // Invalid inputs are rejected instead of producing garbage.
+    {
+        std::vector<uint8_t> reference{1, 2, 3};
+        EXPECT_FALSE(frame_compositor_test::Nv12ToBgraConversionsMatchForTest(nullptr, 4, 4, reference));
+        EXPECT_TRUE(reference.empty());
+        EXPECT_FALSE(frame_compositor_test::Nv12ToBgraConversionsMatchForTest(
+            std::vector<uint8_t>(64, 0x80).data(), 1, 4, reference));
+        EXPECT_FALSE(frame_compositor_test::Nv12ToBgraConversionsMatchForTest(
+            std::vector<uint8_t>(64, 0x80).data(), 4, 0, reference));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -7902,6 +8250,10 @@ int main() {
     std::cout << "[v0.7] 40min Perf/Cache OK" << std::endl;
     TestV07SharedGpuCompositorPixelAndExportParity();
     std::cout << "[v0.7] GPU Parity OK" << std::endl;
+    TestV07ScrubSessionDecoderReuseAndRing();
+    std::cout << "[v0.7] Scrub Session Decoder/Ring OK" << std::endl;
+    TestV07Nv12ToBgraPairedConversionBitIdentity();
+    std::cout << "[v0.7] NV12->BGRA Paired Bit-Identity OK" << std::endl;
 
     std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
     return (g_failed == 0) ? 0 : 1;

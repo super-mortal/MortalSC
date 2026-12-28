@@ -22,12 +22,16 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#include "nv12_normalize.h"
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <sstream>
+#include <thread>
 
 using Microsoft::WRL::ComPtr;
 
@@ -81,6 +85,64 @@ void ConvertNv12ToBgraBt709(
             dstRow[x * 4u + 1u] = ClampByte(g);
             dstRow[x * 4u + 2u] = ClampByte(r);
             dstRow[x * 4u + 3u] = 255;
+        }
+    }
+}
+
+// Preview-only variant of ConvertNv12ToBgraBt709 processing 2x2 pixel blocks so
+// each chroma pair is loaded and expanded once instead of four times. The
+// per-pixel integer math is identical, so the output is bit-identical to the
+// export conversion (asserted by the unit tests); only memory traffic differs.
+void ConvertNv12ToBgraBt709Paired(
+    const uint8_t* nv12,
+    uint32_t width,
+    uint32_t height,
+    std::vector<uint8_t>& outBgra)
+{
+    const size_t yBytes = static_cast<size_t>(width) * height;
+    const uint8_t* yPlane = nv12;
+    const uint8_t* uvPlane = nv12 + yBytes;
+    outBgra.resize(yBytes * 4u);
+    uint8_t* dst = outBgra.data();
+
+    for (uint32_t y = 0; y < height; y += 2) {
+        const bool lastRow = (y + 1u >= height);
+        const uint8_t* yRow0 = yPlane + static_cast<size_t>(y) * width;
+        const uint8_t* yRow1 = lastRow ? yRow0 : yRow0 + width;
+        const uint8_t* uvRow = uvPlane + static_cast<size_t>(y / 2) * width;
+        uint8_t* dstRow0 = dst + static_cast<size_t>(y) * width * 4u;
+        uint8_t* dstRow1 = lastRow ? dstRow0 : dstRow0 + static_cast<size_t>(width) * 4u;
+        uint32_t x = 0;
+        for (; x + 1u < width; x += 2) {
+            const int U = static_cast<int>(uvRow[x]) - 128;
+            const int V = static_cast<int>(uvRow[x + 1u]) - 128;
+            const int rv = 459 * V;
+            const int gu = -55 * U - 136 * V;
+            const int bu = 541 * U;
+            for (uint32_t k = 0; k < 4u; ++k) {
+                const uint8_t* ySrc = (k < 2u) ? yRow0 : yRow1;
+                uint8_t* d = ((k < 2u) ? dstRow0 : dstRow1) + (x + (k & 1u)) * 4u;
+                const int c = (static_cast<int>(ySrc[x + (k & 1u)]) - 16) * 298;
+                d[0] = ClampByte((c + bu + 128) >> 8);
+                d[1] = ClampByte((c + gu + 128) >> 8);
+                d[2] = ClampByte((c + rv + 128) >> 8);
+                d[3] = 255;
+            }
+        }
+        if (x < width) {
+            // Odd trailing column: scalar path for the last pixel of both rows.
+            for (uint32_t k = 0; k < 2u; ++k) {
+                const uint8_t* ySrc = (k == 0u) ? yRow0 : yRow1;
+                uint8_t* d = ((k == 0u) ? dstRow0 : dstRow1) + x * 4u;
+                const int Y = static_cast<int>(ySrc[x]) - 16;
+                const int U = static_cast<int>(uvRow[x & ~1u]) - 128;
+                const int V = static_cast<int>(uvRow[(x & ~1u) + 1u]) - 128;
+                const int c = Y * 298;
+                d[0] = ClampByte((c + 541 * U + 128) >> 8);
+                d[1] = ClampByte((c - 55 * U - 136 * V + 128) >> 8);
+                d[2] = ClampByte((c + 459 * V + 128) >> 8);
+                d[3] = 255;
+            }
         }
     }
 }
@@ -669,183 +731,501 @@ struct ScopedComInit {
     }
 };
 
-struct ScopedMfInit {
-    bool initialized = false;
-    ErrorInfo Init() {
-        HRESULT hr = MFStartup(MF_VERSION);
-        if (FAILED(hr)) {
-            return ErrorInfo::Make(ErrorCode::MediaFoundationError, "MFStartup failed: " + FormatHResult(hr), hr);
-        }
-        initialized = true;
-        return ErrorInfo::Success();
+// ---------------------------------------------------------------------------
+// Persistent NV12 scrub decoder (interactive timeline scrubbing)
+//
+// Before v0.7.1 every preview frame opened a *new* MF Source Reader and asked
+// for RGB32, which routes the frame through the MF Video Processor: that
+// converter runs on *every* frame between the preceding keyframe and the target
+// (~15 ms/frame at 2560x1600, so a 1 s scrub cost ~1 s while the GPU composite
+// itself needs ~12 ms). This decoder keeps one software NV12 reader open for
+// the whole preview session - the very same decoder + NV12 layout path the
+// exporter uses - and colour-converts only the selected frame:
+//   * forward steps : sequential ReadSample, no seek (1-2.5 ms/frame)
+//   * short rewinds : served from a bounded ring of recently decoded frames
+//   * large jumps   : one seek + sequential decode; intermediate frames are
+//                     never converted, only the tail is kept for the ring
+//   * near clip end : MF may return no sample after a seek (the dead zone is
+//                     encoder dependent: ~2 frames up to ~200 ms observed);
+//                     retries with an exponential back-off (1,2,4,... frames)
+// Frame selection semantics are unchanged: first sample with timestamp >=
+// target - 10 ms, otherwise the last sample before end-of-stream.
+// ---------------------------------------------------------------------------
+class Nv12ScrubDecoder {
+public:
+    struct Statistics {
+        uint64_t readerCreates = 0;  // MF Source Reader creations (expected: 1 per Open)
+        uint64_t seeks = 0;          // SetCurrentPosition calls
+        uint64_t framesDecoded = 0;  // samples pulled from the decoder
+        uint64_t ringHits = 0;       // requests served from the recent-frame ring
+        uint64_t endBackOffs = 0;    // near-end retries (seek returned no sample)
+        uint64_t seekUs = 0;         // cumulative SetCurrentPosition + first-sample latency (microseconds)
+        uint64_t readUs = 0;          // cumulative ReadSample time (steady_clock, microseconds)
+        uint64_t normalizeUs = 0;    // cumulative NV12 de-stride/crop time (microseconds)
+    };
+
+    struct Frame {
+        const uint8_t* nv12 = nullptr;  // tightly packed; valid until the next Decode/Close
+        uint32_t width = 0;
+        uint32_t height = 0;
+        int64_t timestampHns = 0;
+    };
+
+    Nv12ScrubDecoder() = default;
+    ~Nv12ScrubDecoder() { Close(); }
+    Nv12ScrubDecoder(const Nv12ScrubDecoder&) = delete;
+    Nv12ScrubDecoder& operator=(const Nv12ScrubDecoder&) = delete;
+
+    ErrorInfo Open(const std::filesystem::path& videoPath, const std::atomic<bool>* cancelFlag);
+    void Close();
+    bool IsOpen() const noexcept { return static_cast<bool>(reader); }
+    uint32_t Width() const noexcept { return width; }
+    uint32_t Height() const noexcept { return height; }
+    LONGLONG FrameIntervalHns() const noexcept { return frameIntervalHns; }
+    size_t RingCapacity() const noexcept { return ring.size(); }
+    size_t RingCount() const noexcept { return ringCount; }
+    const Statistics& Stats() const noexcept { return stats; }
+
+    // Returns the frame selected for timeSec (first sample with ts >= timeSec - 10 ms,
+    // else the last sample of the stream). The returned pointer stays valid until
+    // the next Decode()/Close() call.
+    ErrorInfo Decode(double timeSec, Frame& out, const std::atomic<bool>* cancelFlag);
+
+private:
+    struct RingEntry {
+        std::vector<uint8_t> nv12;
+        int64_t tsHns = -1;
+    };
+    enum class ReadResult { Found, Eos, Failed };
+
+    static constexpr LONGLONG kHnsPerSecond = 10'000'000LL;
+    static constexpr LONGLONG kSelectToleranceHns = 100'000LL;  // 10 ms (unchanged frame rule)
+    // Bounded ring of recently decoded NV12 frames (lazily allocated): serves
+    // short rewinds and parameter drags without touching the decoder.
+    static constexpr size_t kRingBudgetBytes = 64u * 1024u * 1024u;
+    static constexpr size_t kRingMinFrames = 4;
+    static constexpr size_t kRingMaxFrames = 64;
+    static constexpr int kMaxEndBackOffSteps = 12;      // exponential: 1,2,4,...,2048 frames
+    static constexpr int kMaxSequentialFrames = 8192;
+    // Forward steps up to this distance are served by sequential reads (cheaper
+    // than a seek + keyframe re-decode); larger forward jumps seek instead.
+    static constexpr LONGLONG kMaxSequentialForwardHns = kHnsPerSecond;
+
+    ComPtr<IMFSourceReader> reader;
+    uint32_t width = 0;   // normalized output size (even-aligned visible size)
+    uint32_t height = 0;
+    uint32_t codedW = 0;
+    uint32_t codedH = 0;
+    LONG stride = 0;
+    uint32_t cropX = 0;
+    uint32_t cropY = 0;
+    uint32_t visW = 0;
+    uint32_t visH = 0;
+    LONGLONG frameIntervalHns = kHnsPerSecond / 30;  // nominal cadence (near-end back-off step only)
+    bool readerAtEos = false;
+    bool readerNeedsSeek = true;
+    bool firstSampleAfterSeek = false;
+    bool mfStarted = false;
+    bool comInited = false;
+    std::thread::id comThread{};
+
+    std::vector<RingEntry> ring;  // circular buffer of contiguous recent frames
+    size_t ringHead = 0;          // index of the oldest entry
+    size_t ringCount = 0;
+    Statistics stats{};
+
+    using Clock = std::chrono::steady_clock;
+    static uint64_t ElapsedUs(Clock::time_point from, Clock::time_point to) {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(to - from).count());
     }
-    ~ScopedMfInit() {
-        if (initialized) MFShutdown();
+
+    RingEntry& RingAt(size_t i) { return ring[(ringHead + i) % ring.size()]; }
+    const RingEntry& RingAt(size_t i) const { return ring[(ringHead + i) % ring.size()]; }
+    RingEntry& RingNewest() { return RingAt(ringCount - 1); }
+    const RingEntry& RingNewest() const { return RingAt(ringCount - 1); }
+    void ClearRing() {
+        ringHead = 0;
+        ringCount = 0;
+    }
+
+    bool InspectCurrentType();
+    bool PushSample(IMFSample* sample, int64_t tsHns);
+    ErrorInfo SeekTo(double sec);
+    ReadResult ReadForward(LONGLONG selectFromHns, const std::atomic<bool>* cancelFlag, ErrorInfo& err);
+    static Frame ToFrame(const RingEntry& e, uint32_t w, uint32_t h) {
+        Frame f{};
+        f.nv12 = e.nv12.data();
+        f.width = w;
+        f.height = h;
+        f.timestampHns = e.tsHns;
+        return f;
     }
 };
 
-// Decodes a single BGRA32 frame at timeSec from an MP4 file via Media Foundation.
-ErrorInfo DecodeVideoFrameBgraAt(
-    const std::filesystem::path& videoPath,
-    double timeSec,
-    uint32_t& outW,
-    uint32_t& outH,
-    std::vector<uint8_t>& outBgra,
-    const std::atomic<bool>* cancelFlag)
-{
-    if (cancelFlag && cancelFlag->load()) {
-        return ErrorInfo::Make(ErrorCode::Cancelled, "预览解码已取消。");
+// Returns true when the normalized frame size changed (callers must drop any
+// frames decoded with the previous layout).
+bool Nv12ScrubDecoder::InspectCurrentType() {
+    ComPtr<IMFMediaType> cur;
+    if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) || !cur) return false;
+    UINT32 cw = codedW, ch = codedH, cx = cropX, cy = cropY, vw = visW, vh = visH;
+    LONG st = stride;
+    InspectMfVideoType(cur.Get(), cw, ch, st, cx, cy, vw, vh);
+    if (cw < 2 || ch < 2 || vw < 2 || vh < 2) return false;
+    UINT32 fpsNum = 0, fpsDen = 1;
+    if (SUCCEEDED(MFGetAttributeRatio(cur.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen)) &&
+        fpsNum > 0 && fpsDen > 0) {
+        frameIntervalHns = static_cast<LONGLONG>(static_cast<double>(kHnsPerSecond) * fpsDen / fpsNum);
     }
+    codedW = cw;
+    codedH = ch;
+    stride = st;
+    cropX = cx;
+    cropY = cy;
+    visW = vw;
+    visH = vh;
+    const uint32_t nw = vw & ~1u;
+    const uint32_t nh = vh & ~1u;
+    if (nw == width && nh == height) return false;
+    width = nw;
+    height = nh;
+    for (auto& e : ring) e.nv12.clear();
+    ClearRing();
+    return true;
+}
 
-    ComPtr<IMFAttributes> attrs;
-    MFCreateAttributes(&attrs, 2);
-    attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-    ComPtr<IMFSourceReader> reader;
-    HRESULT hr = MFCreateSourceReaderFromURL(videoPath.wstring().c_str(), attrs.Get(), &reader);
-    if (FAILED(hr) || !reader) {
-        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "无法打开视频流：" + FormatHResult(hr), hr);
+// De-strides / crops one decoded sample into the newest ring slot (same layout
+// rules as the export path). On failure the ring state is left untouched.
+bool Nv12ScrubDecoder::PushSample(IMFSample* sample, int64_t tsHns) {
+    if (!sample || ring.empty() || width < 2 || height < 2) return false;
+    ComPtr<IMFMediaBuffer> buf;
+    if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) return false;
+    BYTE* data = nullptr;
+    DWORD len = 0;
+    if (FAILED(buf->Lock(&data, nullptr, &len)) || !data) return false;
+    const size_t total = static_cast<size_t>(width) * height * 3u / 2u;
+    RingEntry& slot = (ringCount < ring.size()) ? RingAt(ringCount) : RingAt(0);
+    if (slot.nv12.size() != total) slot.nv12.resize(total);
+    const Clock::time_point tNorm = Clock::now();
+    const bool ok = NormalizeNv12Buffer(
+        data, static_cast<size_t>(len), width, height, codedW, codedH, stride, cropX, cropY,
+        slot.nv12.data(), total);
+    stats.normalizeUs += ElapsedUs(tNorm, Clock::now());
+    buf->Unlock();
+    if (!ok) return false;
+    slot.tsHns = tsHns;
+    if (ringCount < ring.size()) {
+        ++ringCount;
+    } else {
+        ringHead = (ringHead + 1) % ring.size();
     }
+    return true;
+}
 
-    reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
-    reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
-
-    ComPtr<IMFMediaType> reqType;
-    MFCreateMediaType(&reqType);
-    reqType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    reqType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-    hr = reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, reqType.Get());
+ErrorInfo Nv12ScrubDecoder::SeekTo(double sec) {
+    PROPVARIANT pos;
+    PropVariantInit(&pos);
+    pos.vt = VT_I8;
+    pos.hVal.QuadPart = static_cast<LONGLONG>(std::max(0.0, sec) * 1e7);
+    const Clock::time_point tSeek = Clock::now();
+    const HRESULT hr = reader->SetCurrentPosition(GUID_NULL, pos);
+    stats.seekUs += ElapsedUs(tSeek, Clock::now());
+    PropVariantClear(&pos);
     if (FAILED(hr)) {
-        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "无法解码为 BGRA32：" + FormatHResult(hr), hr);
+        readerNeedsSeek = true;
+        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "视频定位失败：" + FormatHResult(hr), hr);
     }
+    ++stats.seeks;
+    readerAtEos = false;
+    readerNeedsSeek = false;
+    firstSampleAfterSeek = true;
+    return ErrorInfo::Success();
+}
 
-    ComPtr<IMFMediaType> nativeType;
-    UINT32 visW = 0, visH = 0;
-    UINT32 cropX = 0, cropY = 0;
-    if (SUCCEEDED(reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &nativeType)) && nativeType) {
-        MFGetAttributeSize(nativeType.Get(), MF_MT_FRAME_SIZE, &visW, &visH);
-        MFVideoArea natArea{};
-        UINT32 natAreaSize = 0;
-        if (SUCCEEDED(nativeType->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&natArea), sizeof(natArea), &natAreaSize)) &&
-            natAreaSize == sizeof(natArea) && natArea.Area.cx >= 2 && natArea.Area.cy >= 2) {
-            cropX = static_cast<UINT32>(std::max<INT32>(0, natArea.OffsetX.value));
-            cropY = static_cast<UINT32>(std::max<INT32>(0, natArea.OffsetY.value));
-            visW = static_cast<UINT32>(natArea.Area.cx);
-            visH = static_cast<UINT32>(natArea.Area.cy);
-        }
-    }
-
-    ComPtr<IMFMediaType> curType;
-    UINT32 codedW = 0, codedH = 0;
-    LONG stride = 0;
-    auto inspectCurType = [&](IMFMediaType* mt) {
-        if (!mt) return;
-        MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &codedW, &codedH);
-        UINT32 rawStride = 0;
-        if (SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride))) {
-            stride = static_cast<LONG>(rawStride);
-        }
-        MFVideoArea area{};
-        UINT32 areaSize = 0;
-        if (SUCCEEDED(mt->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), &areaSize)) &&
-            areaSize == sizeof(area) && area.Area.cx >= 2 && area.Area.cy >= 2) {
-            cropX = static_cast<UINT32>(std::max<INT32>(0, area.OffsetX.value));
-            cropY = static_cast<UINT32>(std::max<INT32>(0, area.OffsetY.value));
-            visW = static_cast<UINT32>(area.Area.cx);
-            visH = static_cast<UINT32>(area.Area.cy);
-        }
-    };
-    if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &curType)) && curType) {
-        inspectCurType(curType.Get());
-    }
-    if (codedW < 2 || codedH < 2) {
-        return ErrorInfo::Make(ErrorCode::RuntimeError, "视频分辨率无效。");
-    }
-    if (visW < 2 || visH < 2) {
-        visW = codedW;
-        visH = codedH;
-    }
-    if (stride == 0) stride = static_cast<LONG>(codedW * 4u);
-
-    const LONGLONG targetHns = static_cast<LONGLONG>(std::max(0.0, timeSec) * 1e7);
-    if (targetHns > 0) {
-        PROPVARIANT pos;
-        PropVariantInit(&pos);
-        pos.vt = VT_I8;
-        pos.hVal.QuadPart = targetHns;
-        reader->SetCurrentPosition(GUID_NULL, pos);
-        PropVariantClear(&pos);
-    }
-
-    ComPtr<IMFSample> chosenSample;
-    for (int i = 0; i < 600; ++i) {
+// Sequentially pulls samples from the reader until the selection rule is met.
+// The trailing `ring capacity` decoded samples are remembered (by reference,
+// no copies) and normalized into the ring once the target is reached, so a
+// long seek never copies frames the ring would evict and no timing heuristic
+// is needed to decide what to keep. When this returns Found or Eos the newest
+// ring entry is always the frame to hand out.
+Nv12ScrubDecoder::ReadResult Nv12ScrubDecoder::ReadForward(
+    LONGLONG selectFromHns,
+    const std::atomic<bool>* cancelFlag,
+    ErrorInfo& err)
+{
+    std::vector<ComPtr<IMFSample>> recent;
+    std::vector<int64_t> recentTs;
+    const size_t cap = ring.size();
+    recent.reserve(cap);
+    recentTs.reserve(cap);
+    bool reached = false;
+    bool eos = false;
+    for (int guard = 0; guard < kMaxSequentialFrames && !reached && !eos; ++guard) {
         if (cancelFlag && cancelFlag->load()) {
-            return ErrorInfo::Make(ErrorCode::Cancelled, "预览解码已取消。");
+            err = ErrorInfo::Make(ErrorCode::Cancelled, "预览解码已取消。");
+            return ReadResult::Failed;
         }
         DWORD streamIdx = 0;
         DWORD flags = 0;
         LONGLONG ts = 0;
         ComPtr<IMFSample> sample;
-        hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample);
-        if (FAILED(hr)) break;
-        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-            ComPtr<IMFMediaType> nt;
-            if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &nt)) && nt) {
-                inspectCurType(nt.Get());
+        const Clock::time_point tRead = Clock::now();
+        const HRESULT hr = reader->ReadSample(
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, sample.GetAddressOf());
+        {
+            const uint64_t spent = ElapsedUs(tRead, Clock::now());
+            if (firstSampleAfterSeek) {
+                stats.seekUs += spent;
+                firstSampleAfterSeek = false;
+            } else {
+                stats.readUs += spent;
             }
+        }
+        if (FAILED(hr)) {
+            readerNeedsSeek = true;
+            err = ErrorInfo::Make(ErrorCode::MediaFoundationError, "读取视频帧失败：" + FormatHResult(hr), hr);
+            return ReadResult::Failed;
+        }
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+            if (InspectCurrentType()) {
+                // Layout changed: frames read before the change must not be normalized
+                // with the new stride/crop.
+                recent.clear();
+                recentTs.clear();
+            }
+        }
+        if (flags & MF_SOURCE_READERF_ERROR) {
+            readerNeedsSeek = true;
+            err = ErrorInfo::Make(ErrorCode::MediaFoundationError, "视频轨解码器报告错误。");
+            return ReadResult::Failed;
         }
         if (sample) {
-            chosenSample = sample;
-            if (ts >= targetHns - 100'000LL) {
-                break;
+            ++stats.framesDecoded;
+            if (recent.size() >= cap) {
+                recent.erase(recent.begin());
+                recentTs.erase(recentTs.begin());
+            }
+            recent.push_back(sample);
+            recentTs.push_back(ts);
+            if (ts >= selectFromHns) {
+                reached = true;
             }
         }
-        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
-    }
-
-    if (!chosenSample) {
-        return ErrorInfo::Make(ErrorCode::RuntimeError, "未能从视频轨解码出预览帧。");
-    }
-
-    ComPtr<IMFMediaBuffer> buf;
-    hr = chosenSample->ConvertToContiguousBuffer(&buf);
-    if (FAILED(hr) || !buf) {
-        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "读取视频帧缓冲失败：" + FormatHResult(hr), hr);
-    }
-    BYTE* src = nullptr;
-    DWORD len = 0;
-    hr = buf->Lock(&src, nullptr, &len);
-    if (FAILED(hr) || !src) {
-        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "锁定视频帧缓冲失败：" + FormatHResult(hr), hr);
-    }
-
-    const UINT32 offX = (cropX + 2u <= codedW) ? cropX : 0u;
-    const UINT32 offY = (cropY + 2u <= codedH) ? cropY : 0u;
-    const UINT32 w = std::min(visW, codedW - offX);
-    const UINT32 h = std::min(visH, codedH - offY);
-    const size_t absStride = static_cast<size_t>(stride < 0 ? -stride : stride);
-    const size_t dstRowBytes = static_cast<size_t>(w) * 4u;
-    const size_t srcOffsetBytes = static_cast<size_t>(offX) * 4u;
-    const bool bottomUp = stride < 0;
-    if (absStride < srcOffsetBytes + dstRowBytes || static_cast<uint64_t>(absStride) * codedH > static_cast<uint64_t>(len)) {
-        buf->Unlock();
-        return ErrorInfo::Make(ErrorCode::RuntimeError, "解码帧缓冲大小与分辨率不匹配。");
-    }
-
-    outW = w;
-    outH = h;
-    outBgra.resize(dstRowBytes * h);
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint32_t srcRow = bottomUp ? (codedH - 1u - (offY + y)) : (offY + y);
-        uint8_t* dstRow = outBgra.data() + static_cast<size_t>(y) * dstRowBytes;
-        const uint8_t* sRow = src + static_cast<size_t>(srcRow) * absStride + srcOffsetBytes;
-        std::memcpy(dstRow, sRow, dstRowBytes);
-        // Ensure opaque alpha for RGB32 frames where alpha byte may be 0.
-        for (uint32_t x = 0; x < w; ++x) {
-            dstRow[x * 4u + 3u] = 255;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+            readerAtEos = true;
+            eos = true;
         }
     }
-    buf->Unlock();
+    if (!reached && !eos) {
+        readerNeedsSeek = true;
+        err = ErrorInfo::Make(ErrorCode::RuntimeError, "预览解码步数超出上限。");
+        return ReadResult::Failed;
+    }
+    // Materialize the trailing frames into the ring (forward steps only add the
+    // frames newer than what the ring already holds).
+    for (size_t i = 0; i < recent.size(); ++i) {
+        if (ringCount > 0 && recentTs[i] <= RingNewest().tsHns) continue;
+        if (!PushSample(recent[i].Get(), recentTs[i])) {
+            readerNeedsSeek = true;
+            err = ErrorInfo::Make(ErrorCode::RuntimeError, "解码帧缓冲大小与分辨率不匹配。");
+            return ReadResult::Failed;
+        }
+    }
+    return reached ? ReadResult::Found : ReadResult::Eos;
+}
+
+ErrorInfo Nv12ScrubDecoder::Open(const std::filesystem::path& videoPath, const std::atomic<bool>* cancelFlag) {
+    Close();
+    stats = Statistics{};
+    if (cancelFlag && cancelFlag->load()) {
+        return ErrorInfo::Make(ErrorCode::Cancelled, "预览打开已取消。");
+    }
+    // COM + MF are initialized on the calling thread for the lifetime of the
+    // reader (Open/Decode/Close all run on the preview worker thread).
+    {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        comInited = SUCCEEDED(hr);
+        comThread = std::this_thread::get_id();
+        if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+            // RPC_E_CHANGED_MODE: the thread already runs COM in another apartment
+            // (STA UI thread in smoke mode); MF objects still work there.
+            return ErrorInfo::Make(ErrorCode::RuntimeError, "COM 初始化失败：" + FormatHResult(hr), hr);
+        }
+    }
+    HRESULT hr = MFStartup(MF_VERSION);
+    if (FAILED(hr)) {
+        if (comInited) CoUninitialize();
+        comInited = false;
+        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "MFStartup failed: " + FormatHResult(hr), hr);
+    }
+    mfStarted = true;
+
+    ComPtr<IMFAttributes> attrs;
+    MFCreateAttributes(&attrs, 2);
+    // Identical reader attributes to the export decode path (software NV12).
+    attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    ComPtr<IMFSourceReader> newReader;
+    hr = MFCreateSourceReaderFromURL(videoPath.wstring().c_str(), attrs.Get(), &newReader);
+    if (FAILED(hr) || !newReader) {
+        Close();
+        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "无法打开视频流：" + FormatHResult(hr), hr);
+    }
+    ++stats.readerCreates;
+
+    newReader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    newReader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+
+    // Visible size / crop from the native type (same fallbacks as export).
+    ComPtr<IMFMediaType> nativeType;
+    if (SUCCEEDED(newReader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &nativeType)) && nativeType) {
+        MFGetAttributeSize(nativeType.Get(), MF_MT_FRAME_SIZE, &visW, &visH);
+        MFVideoArea natArea{};
+        UINT32 natAreaSize = 0;
+        if (SUCCEEDED(nativeType->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&natArea), sizeof(natArea), &natAreaSize)) &&
+            natAreaSize == sizeof(natArea) && natArea.Area.cx >= 2 && natArea.Area.cy >= 2) {
+            cropX = static_cast<UINT32>(std::max<INT32>(0, natArea.OffsetX.value)) & ~1u;
+            cropY = static_cast<UINT32>(std::max<INT32>(0, natArea.OffsetY.value)) & ~1u;
+            visW = static_cast<UINT32>(natArea.Area.cx);
+            visH = static_cast<UINT32>(natArea.Area.cy);
+        }
+        UINT32 fpsNum = 0, fpsDen = 1;
+        if (SUCCEEDED(MFGetAttributeRatio(nativeType.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen)) &&
+            fpsNum > 0 && fpsDen > 0) {
+            frameIntervalHns = static_cast<LONGLONG>(static_cast<double>(kHnsPerSecond) * fpsDen / fpsNum);
+        }
+    }
+    codedW = (visW >= 2) ? visW : 0;
+    codedH = (visH >= 2) ? visH : 0;
+    nativeType.Reset();
+
+    ComPtr<IMFMediaType> reqType;
+    MFCreateMediaType(&reqType);
+    reqType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    reqType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+    hr = newReader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, reqType.Get());
+    if (FAILED(hr)) {
+        Close();
+        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "无法解码为 NV12：" + FormatHResult(hr), hr);
+    }
+
+    reader = newReader;
+    InspectCurrentType();
+    if (width < 2 || height < 2) {
+        Close();
+        return ErrorInfo::Make(ErrorCode::RuntimeError, "视频分辨率无效。");
+    }
+
+    const size_t frameBytes = static_cast<size_t>(width) * height * 3u / 2u;
+    size_t cap = kRingBudgetBytes / std::max<size_t>(1u, frameBytes);
+    cap = std::clamp(cap, kRingMinFrames, kRingMaxFrames);
+    ring.assign(cap, RingEntry{});
+    ClearRing();
+    readerNeedsSeek = true;
+    readerAtEos = false;
+    firstSampleAfterSeek = false;
     return ErrorInfo::Success();
+}
+
+void Nv12ScrubDecoder::Close() {
+    reader.Reset();
+    ring.clear();
+    ringHead = 0;
+    ringCount = 0;
+    width = 0;
+    height = 0;
+    codedW = 0;
+    codedH = 0;
+    visW = 0;
+    visH = 0;
+    cropX = 0;
+    cropY = 0;
+    stride = 0;
+    readerAtEos = false;
+    readerNeedsSeek = true;
+    firstSampleAfterSeek = false;
+    if (mfStarted) {
+        MFShutdown();
+        mfStarted = false;
+    }
+    if (comInited) {
+        // CoUninitialize must run on the thread that initialized COM.
+        if (std::this_thread::get_id() == comThread) {
+            CoUninitialize();
+        }
+        comInited = false;
+    }
+}
+
+ErrorInfo Nv12ScrubDecoder::Decode(double timeSec, Frame& out, const std::atomic<bool>* cancelFlag) {
+    out = Frame{};
+    if (!reader || ring.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidState, "预览解码器尚未打开。");
+    }
+    if (cancelFlag && cancelFlag->load()) {
+        return ErrorInfo::Make(ErrorCode::Cancelled, "预览解码已取消。");
+    }
+    const LONGLONG targetHns = static_cast<LONGLONG>(std::max(0.0, timeSec) * 1e7);
+    const LONGLONG selectFromHns = targetHns - kSelectToleranceHns;
+
+    // 1. Ring lookup: the ring holds a contiguous window of the newest frames.
+    //    Within (or at/after) that window the selection rule can be evaluated
+    //    without touching the decoder at all (parameter drags, short rewinds).
+    if (ringCount > 0) {
+        const int64_t oldestTs = RingAt(0).tsHns;
+        const int64_t newestTs = RingNewest().tsHns;
+        if (selectFromHns >= oldestTs && (selectFromHns <= newestTs || readerAtEos)) {
+            ++stats.ringHits;
+            for (size_t i = 0; i < ringCount; ++i) {
+                if (RingAt(i).tsHns >= selectFromHns) {
+                    out = ToFrame(RingAt(i), width, height);
+                    return ErrorInfo::Success();
+                }
+            }
+            // Past the end of the stream: the last frame (unchanged rule).
+            out = ToFrame(RingNewest(), width, height);
+            return ErrorInfo::Success();
+        }
+        // 2. Sequential forward read: the reader sits right behind the newest
+        //    ring frame, so a forward step needs no seek at all. Only worth it
+        //    for short hops: beyond kMaxSequentialForwardHns the seek path
+        //    (one keyframe re-decode) is cheaper than decoding every frame.
+        if (selectFromHns > newestTs && selectFromHns - newestTs <= kMaxSequentialForwardHns &&
+            !readerAtEos && !readerNeedsSeek) {
+            ErrorInfo fwdErr{};
+            const ReadResult rr = ReadForward(selectFromHns, cancelFlag, fwdErr);
+            if (rr == ReadResult::Failed) return fwdErr;
+            out = ToFrame(RingNewest(), width, height);
+            return ErrorInfo::Success();
+        }
+    }
+
+    // 3. Seek path: first decode, rewind beyond the ring, large forward jump,
+    //    or after a decoder error. Near the clip end MF may hand back no sample
+    //    at all for the requested position (the "dead zone" is encoder
+    //    dependent and can reach ~200 ms); retry exponentially further back
+    //    (1,2,4,... frames). ReadForward still selects the frame at/after the
+    //    target, so back-off costs time but never frame accuracy.
+    ErrorInfo err{};
+    const LONGLONG intervalHns = std::max<LONGLONG>(1, frameIntervalHns);
+    for (int backOff = 0; backOff <= kMaxEndBackOffSteps; ++backOff) {
+        if (cancelFlag && cancelFlag->load()) {
+            return ErrorInfo::Make(ErrorCode::Cancelled, "预览解码已取消。");
+        }
+        const double backOffSec =
+            (backOff == 0) ? 0.0 : static_cast<double>(static_cast<LONGLONG>(1) << (backOff - 1)) * intervalHns / 1e7;
+        const double seekSec = std::max(0.0, timeSec - backOffSec);
+        ClearRing();
+        ErrorInfo seekErr = SeekTo(seekSec);
+        if (!seekErr.Ok()) return seekErr;
+        const ReadResult rr = ReadForward(selectFromHns, cancelFlag, err);
+        if (rr == ReadResult::Failed) return err;
+        if (rr == ReadResult::Found || ringCount > 0) {
+            if (backOff > 0) ++stats.endBackOffs;
+            out = ToFrame(RingNewest(), width, height);
+            return ErrorInfo::Success();
+        }
+        if (seekSec <= 0.0) break;
+    }
+    return ErrorInfo::Make(ErrorCode::RuntimeError, "未能从视频轨解码出预览帧。");
 }
 
 } // namespace
@@ -1310,8 +1690,12 @@ struct ProjectPreviewSession::Impl {
     CursorTrackCache trackCache{32u * 1024u * 1024u};
     SharedFrameCompositor compositor;
 
-    // Base frame cache so parameter slider drags don't re-decode the MP4.
-    double cachedBaseTimeSec = -1.0;
+    // Persistent NV12 scrub decoder (one MF Source Reader per session; sequential
+    // forward steps + recent-frame ring instead of a full re-decode per frame).
+    Nv12ScrubDecoder decoder;
+
+    // Base frame cache so parameter slider drags don't re-convert the NV12 frame.
+    int64_t cachedBaseTsHns = -1;
     uint32_t baseWidth = 0;
     uint32_t baseHeight = 0;
     std::vector<uint8_t> cachedBaseBgra;
@@ -1328,6 +1712,7 @@ ErrorInfo ProjectPreviewSession::Open(const std::string& projectDirUtf8, const s
     impl_->hasKeyEvents.store(false);
     impl_->hasBakedCursor.store(false);
     impl_->durationSec.store(0.0);
+    impl_->decoder.Close();
     impl_->baseWidth = 0;
     impl_->baseHeight = 0;
     impl_->baseWidthAtomic.store(0);
@@ -1338,7 +1723,7 @@ ErrorInfo ProjectPreviewSession::Open(const std::string& projectDirUtf8, const s
     impl_->keyEvents.clear();
     impl_->keyHintTrack = KeyHintTrack{};
     impl_->trackCache.Clear();
-    impl_->cachedBaseTimeSec = -1.0;
+    impl_->cachedBaseTsHns = -1;
     impl_->cachedBaseBgra.clear();
 
     if (cancelFlag && cancelFlag->load()) {
@@ -1356,6 +1741,11 @@ ErrorInfo ProjectPreviewSession::Open(const std::string& projectDirUtf8, const s
     if (!std::filesystem::exists(screenPath, ec) || !std::filesystem::is_regular_file(screenPath, ec)) {
         return ErrorInfo::Make(ErrorCode::IoError, "工程缺少屏幕视频轨：" + PathToUtf8(screenPath));
     }
+
+    // The persistent reader is opened once per session so the first scrub does
+    // not pay the MF Source Reader start-up (~1.5-20 ms) inside the render.
+    ErrorInfo decErr = impl_->decoder.Open(screenPath, cancelFlag);
+    if (!decErr.Ok()) return decErr;
 
     impl_->projectDirUtf8 = projectDirUtf8;
     impl_->manifest = std::move(mRes.value);
@@ -1407,6 +1797,7 @@ void ProjectPreviewSession::Close() {
     impl_->hasKeyEvents.store(false);
     impl_->hasBakedCursor.store(false);
     impl_->durationSec.store(0.0);
+    impl_->decoder.Close();
     impl_->baseWidth = 0;
     impl_->baseHeight = 0;
     impl_->baseWidthAtomic.store(0);
@@ -1417,7 +1808,7 @@ void ProjectPreviewSession::Close() {
     impl_->keyEvents.clear();
     impl_->trackCache.Clear();
     impl_->cachedBaseBgra.clear();
-    impl_->cachedBaseTimeSec = -1.0;
+    impl_->cachedBaseTsHns = -1;
 }
 
 bool ProjectPreviewSession::IsOpen() const noexcept { return impl_->open.load(); }
@@ -1425,6 +1816,22 @@ bool ProjectPreviewSession::HasMouseEvents() const noexcept { return impl_->hasM
 bool ProjectPreviewSession::HasKeyEvents() const noexcept { return impl_->hasKeyEvents.load(); }
 bool ProjectPreviewSession::HasBakedCursorTrack() const noexcept { return impl_->hasBakedCursor.load(); }
 double ProjectPreviewSession::DurationSec() const noexcept { return impl_->durationSec.load(); }
+ProjectPreviewDecodeStats ProjectPreviewSession::DecodeStats() const {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    const Nv12ScrubDecoder::Statistics& s = impl_->decoder.Stats();
+    ProjectPreviewDecodeStats out{};
+    out.readerCreates = s.readerCreates;
+    out.seeks = s.seeks;
+    out.framesDecoded = s.framesDecoded;
+    out.ringHits = s.ringHits;
+    out.endBackOffs = s.endBackOffs;
+    out.frameIntervalHns = impl_->decoder.FrameIntervalHns();
+    out.ringCapacity = static_cast<uint32_t>(impl_->decoder.RingCapacity());
+    out.seekUs = s.seekUs;
+    out.readUs = s.readUs;
+    out.normalizeUs = s.normalizeUs;
+    return out;
+}
 uint32_t ProjectPreviewSession::Width() const noexcept {
     const uint32_t bw = impl_->baseWidthAtomic.load();
     return bw > 0 ? bw : impl_->manifestWidthAtomic.load();
@@ -1454,25 +1861,27 @@ ProjectPreviewFrameResult ProjectPreviewSession::RenderFrame(
     const double clampedTime = std::max(0.0, timeSec);
     res.timestampSec = clampedTime;
 
-    // Re-decode base frame only when timestamp changes significantly.
-    if (impl_->cachedBaseBgra.empty() || std::abs(impl_->cachedBaseTimeSec - clampedTime) > 0.012) {
-        ScopedComInit com;
-        ScopedMfInit mf;
-        ErrorInfo mfErr = mf.Init();
-        if (!mfErr.Ok()) {
-            res.error = mfErr;
-            return res;
-        }
-        ErrorInfo decErr = DecodeVideoFrameBgraAt(
-            impl_->screenPath, clampedTime, impl_->baseWidth, impl_->baseHeight, impl_->cachedBaseBgra, cancelFlag);
+    // Fetch the base frame from the persistent scrub decoder (sequential step /
+    // ring hit / seek) and convert NV12 -> BGRA only when the selected frame
+    // actually changed (parameter drags reuse the cached BGRA base frame).
+    {
+        Nv12ScrubDecoder::Frame base{};
+        ErrorInfo decErr = impl_->decoder.Decode(clampedTime, base, cancelFlag);
         if (!decErr.Ok()) {
             res.cancelled = (decErr.code == ErrorCode::Cancelled);
             res.error = decErr;
             return res;
         }
-        impl_->baseWidthAtomic.store(impl_->baseWidth);
-        impl_->baseHeightAtomic.store(impl_->baseHeight);
-        impl_->cachedBaseTimeSec = clampedTime;
+        if (impl_->cachedBaseTsHns != base.timestampHns ||
+            impl_->baseWidth != base.width || impl_->baseHeight != base.height ||
+            impl_->cachedBaseBgra.empty()) {
+            ConvertNv12ToBgraBt709Paired(base.nv12, base.width, base.height, impl_->cachedBaseBgra);
+            impl_->baseWidth = base.width;
+            impl_->baseHeight = base.height;
+            impl_->baseWidthAtomic.store(impl_->baseWidth);
+            impl_->baseHeightAtomic.store(impl_->baseHeight);
+            impl_->cachedBaseTsHns = base.timestampHns;
+        }
     }
 
     const bool hasCaptureMeta = ScreenTrackHasCaptureMetadata(impl_->manifest);
@@ -1611,5 +2020,23 @@ ProjectPreviewFrameResult RenderProjectPreviewFrame(
     }
     return res;
 }
+
+namespace frame_compositor_test {
+
+bool Nv12ToBgraConversionsMatchForTest(
+    const uint8_t* nv12,
+    uint32_t width,
+    uint32_t height,
+    std::vector<uint8_t>& outReference)
+{
+    outReference.clear();
+    if (!nv12 || width < 2 || height < 2) return false;
+    std::vector<uint8_t> paired;
+    ConvertNv12ToBgraBt709(nv12, width, height, outReference);
+    ConvertNv12ToBgraBt709Paired(nv12, width, height, paired);
+    return outReference.size() == paired.size() && outReference == paired;
+}
+
+} // namespace frame_compositor_test
 
 } // namespace mortalsc

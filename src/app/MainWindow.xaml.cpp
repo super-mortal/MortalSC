@@ -114,6 +114,11 @@ namespace winrt::MortalSC::implementation
         constexpr int kHotkeyBaseId = 0x4D50;
         constexpr int kHotkeyProbeId = 0x4D5F;
 
+        // Composited preview request throttle: at most one scrub/parameter request
+        // per interval (the first event of a burst is issued immediately). Matches
+        // ~30 Hz UI updates, well above the frame budget of the preview renderer.
+        constexpr std::chrono::milliseconds kPreviewThrottleInterval{ 33 };
+
         struct ProcessIdentityInfo
         {
             bool alive = false;
@@ -572,7 +577,7 @@ namespace winrt::MortalSC::implementation
                 LogSmokeHotkeyExitCleanup();
                 if (m_previewPosTimer) m_previewPosTimer.Stop();
                 if (m_cameraPreviewTimer) m_cameraPreviewTimer.Stop();
-                if (m_previewDebounceTimer) m_previewDebounceTimer.Stop();
+                if (m_previewThrottleTimer) m_previewThrottleTimer.Stop();
                 if (m_compositorPersistTimer) m_compositorPersistTimer.Stop();
                 StopPreviewCameraCapture();
                 m_cameraPreview.Hide();
@@ -653,7 +658,7 @@ namespace winrt::MortalSC::implementation
         CancelHotkeyCapture();
         if (m_previewPosTimer) m_previewPosTimer.Stop();
         if (m_cameraPreviewTimer) m_cameraPreviewTimer.Stop();
-        if (m_previewDebounceTimer) m_previewDebounceTimer.Stop();
+        if (m_previewThrottleTimer) m_previewThrottleTimer.Stop();
         if (m_compositorPersistTimer) m_compositorPersistTimer.Stop();
         FlushPendingCompositorPersist();
         UnregisterGlobalHotkeys();
@@ -8138,28 +8143,47 @@ namespace winrt::MortalSC::implementation
         }
         if (immediate)
         {
-            if (m_previewDebounceTimer) m_previewDebounceTimer.Stop();
-            RequestCompositedPreviewRender();
+            if (m_previewThrottleTimer) m_previewThrottleTimer.Stop();
+            m_previewThrottlePending = false;
+            RequestCompositedPreviewRender(true);
             return;
         }
-        if (!m_previewDebounceTimer)
+        if (!m_previewThrottleTimer)
         {
-            m_previewDebounceTimer = DispatcherQueue().CreateTimer();
-            m_previewDebounceTimer.Interval(std::chrono::milliseconds(35));
-            m_previewDebounceTimer.IsRepeating(false);
-            m_previewDebounceTimer.Tick([this](auto&&, auto&&)
+            m_previewThrottleTimer = DispatcherQueue().CreateTimer();
+            m_previewThrottleTimer.Interval(kPreviewThrottleInterval);
+            m_previewThrottleTimer.IsRepeating(true);
+            m_previewThrottleTimer.Tick([this](auto&&, auto&&)
             {
-                RequestCompositedPreviewRender();
+                if (!m_previewThrottlePending || m_windowClosing.load())
+                {
+                    // Nothing coalesced since the last request: go idle so the next
+                    // event renders immediately (leading edge) again.
+                    m_previewThrottleTimer.Stop();
+                    return;
+                }
+                m_previewThrottlePending = false;
+                RequestCompositedPreviewRender(false);
             });
         }
-        m_previewDebounceTimer.Stop();
-        m_previewDebounceTimer.Start();
+        // Leading + throttled trailing: the first event of a burst renders at once,
+        // later ones are coalesced into at most one request per interval that
+        // always carries the latest m_previewScrubTimeSec (no trailing debounce
+        // that a continuous drag could starve).
+        m_previewThrottlePending = true;
+        if (!m_previewThrottleTimer.IsRunning())
+        {
+            m_previewThrottlePending = false;
+            RequestCompositedPreviewRender(false);
+            m_previewThrottleTimer.Start();
+        }
     }
 
     void MainWindow::CancelCompositedPreview()
     {
-        if (m_previewDebounceTimer) m_previewDebounceTimer.Stop();
-        ++m_previewRenderGeneration;
+        if (m_previewThrottleTimer) m_previewThrottleTimer.Stop();
+        m_previewThrottlePending = false;
+        ++m_previewRenderEpoch;
         if (m_activePreviewCancel)
         {
             m_activePreviewCancel->store(true);
@@ -8181,8 +8205,9 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::StopPreviewWorker()
     {
-        if (m_previewDebounceTimer) m_previewDebounceTimer.Stop();
-        ++m_previewRenderGeneration;
+        if (m_previewThrottleTimer) m_previewThrottleTimer.Stop();
+        m_previewThrottlePending = false;
+        ++m_previewRenderEpoch;
         if (m_activePreviewCancel)
         {
             m_activePreviewCancel->store(true);
@@ -8208,6 +8233,7 @@ namespace winrt::MortalSC::implementation
         mortalsc::ProjectPreviewSession session;
         std::string openedProjectPath;
         bool loggedMissingQueue = false;
+        std::string loggedFailurePath;
 
         try
         {
@@ -8247,6 +8273,13 @@ namespace winrt::MortalSC::implementation
                     auto err = session.Open(req.projectPath, req.cancelFlag.get());
                     if (!err.Ok() || req.cancelFlag->load())
                     {
+                        // One warning per project path (a failing clip would otherwise
+                        // log on every drag event).
+                        if (!err.Ok() && !req.cancelFlag->load() && loggedFailurePath != req.projectPath)
+                        {
+                            loggedFailurePath = req.projectPath;
+                            mortalsc::LogWarn("Composited preview: cannot open project video (" + err.message + "): " + req.projectPath);
+                        }
                         continue;
                     }
                     openedProjectPath = req.projectPath;
@@ -8256,6 +8289,12 @@ namespace winrt::MortalSC::implementation
                 if (!frame.success || frame.cancelled || req.cancelFlag->load() ||
                     frame.width < 2 || frame.height < 2)
                 {
+                    if (!frame.success && !frame.cancelled && !req.cancelFlag->load() &&
+                        loggedFailurePath != req.projectPath)
+                    {
+                        loggedFailurePath = req.projectPath;
+                        mortalsc::LogWarn("Composited preview: render failed (" + frame.error.message + "): " + req.projectPath);
+                    }
                     continue;
                 }
 
@@ -8270,13 +8309,13 @@ namespace winrt::MortalSC::implementation
                     }
                     continue;
                 }
-                const uint64_t gen = req.generation;
+                const uint64_t epoch = req.epoch;
                 try
                 {
-                    const bool enqueued = uiDq.TryEnqueue([this, uiTok, gen, frame = std::move(frame)]() mutable
+                    const bool enqueued = uiDq.TryEnqueue([this, uiTok, epoch, frame = std::move(frame)]() mutable
                     {
                         if (!uiTok->alive.load() || m_windowClosing.load() ||
-                            m_previewRenderGeneration.load() != gen || !m_completeIsProject)
+                            m_previewRenderEpoch.load() != epoch || !m_completeIsProject)
                         {
                             return;
                         }
@@ -8335,23 +8374,32 @@ namespace winrt::MortalSC::implementation
         session.Close();
     }
 
-    void MainWindow::RequestCompositedPreviewRender()
+    void MainWindow::RequestCompositedPreviewRender(bool cancelInFlight)
     {
         if (!m_completeIsProject || m_lastCompletedProjectPath.empty() || m_windowClosing.load() || IsAutomationSmokeMode())
         {
             return;
         }
 
-        const uint64_t gen = ++m_previewRenderGeneration;
-        if (m_activePreviewCancel)
+        // Throttled scrub requests reuse the live cancel flag so they never abort
+        // the frame the worker is rendering (it is still shown when it completes);
+        // immediate requests abort it and start a fresh flag. CancelCompositedPreview
+        // sets whichever flag is live, so both the in-flight and the pending request
+        // of this epoch are dropped on a project switch.
+        std::shared_ptr<std::atomic<bool>> cancelFlag = m_activePreviewCancel;
+        if (cancelInFlight && cancelFlag)
         {
-            m_activePreviewCancel->store(true);
+            cancelFlag->store(true);
+            cancelFlag.reset();
         }
-        auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+        if (!cancelFlag || cancelFlag->load())
+        {
+            cancelFlag = std::make_shared<std::atomic<bool>>(false);
+        }
         m_activePreviewCancel = cancelFlag;
 
         PendingPreviewRequest req{};
-        req.generation = gen;
+        req.epoch = m_previewRenderEpoch.load();
         req.projectPath = m_lastCompletedProjectPath;
         req.timeSec = m_previewScrubTimeSec;
         req.settings = m_projectCompositor;
@@ -8366,6 +8414,7 @@ namespace winrt::MortalSC::implementation
                 // calls Window::DispatcherQueue() on its own thread (B2).
                 m_previewWorkerThread = std::thread([this, uiDq = m_uiDispatcherQueue]() { PreviewWorkerLoop(uiDq); });
             }
+            // Latest-wins: a request still waiting in the slot is replaced wholesale.
             m_pendingPreviewReq = std::move(req);
             m_hasPendingPreviewReq = true;
         }

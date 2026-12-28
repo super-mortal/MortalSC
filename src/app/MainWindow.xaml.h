@@ -325,7 +325,10 @@ namespace winrt::MortalSC::implementation
         void ScheduleCompositorPersist(bool immediate);
         void FlushPendingCompositorPersist();
         void ScheduleCompositedPreviewRender(bool immediate);
-        void RequestCompositedPreviewRender();
+        // `cancelInFlight` = true: abort the render currently executing on the
+        // worker (immediate parameter/project changes); false: only replace the
+        // pending slot so a slow in-flight frame still completes (throttled drags).
+        void RequestCompositedPreviewRender(bool cancelInFlight);
         void CancelCompositedPreview();
         void StopPreviewWorker();
         // Runs on the dedicated preview worker thread. `uiDq` is the UI thread's
@@ -497,7 +500,7 @@ namespace winrt::MortalSC::implementation
 
         // v0.7 Shared GPU Frame Compositor preview state (bounded & cancellable, single worker)
         struct PendingPreviewRequest {
-            uint64_t generation{ 0 };
+            uint64_t epoch{ 0 };
             std::string projectPath;
             double timeSec{ 0.0 };
             mortalsc::CompositorSettings settings{};
@@ -510,7 +513,16 @@ namespace winrt::MortalSC::implementation
         double m_previewScrubTimeSec{ 0.0 };
         bool m_compositorPersistDirty{ false };
         bool m_compositorConfigDirty{ false };
-        std::atomic<uint64_t> m_previewRenderGeneration{ 0 };
+        // Epoch (not per-request sequence): bumped only when the preview target is
+        // cancelled/replaced wholesale (project switch, plain-MP4 result, shutdown).
+        // Frames produced inside the same epoch are delivered in request order by
+        // the single FIFO worker, so every completed frame is at least as new as
+        // what is on screen and is displayed; only frames from a stale epoch drop.
+        std::atomic<uint64_t> m_previewRenderEpoch{ 0 };
+        // One cancel flag shared by the in-flight render and the newest pending
+        // request. Throttled scrub/parameter requests keep it (they never abort an
+        // in-flight frame); immediate requests and CancelCompositedPreview set it
+        // and hand out a fresh one.
         std::shared_ptr<std::atomic<bool>> m_activePreviewCancel;
         std::mutex m_previewReqMutex;
         std::condition_variable m_previewReqCv;
@@ -518,10 +530,15 @@ namespace winrt::MortalSC::implementation
         bool m_hasPendingPreviewReq{ false };
         PendingPreviewRequest m_pendingPreviewReq{};
         std::thread m_previewWorkerThread;
+        // Throttle state (UI thread only): `pending` marks a coalesced event that
+        // still has to be rendered; the repeating timer issues at most one request
+        // per interval and stops itself once nothing is pending, so the next event
+        // is a leading edge again (first event of a drag renders immediately).
+        bool m_previewThrottlePending{ false };
         // Cached on the UI thread in the constructor; handed to the preview worker
         // by value so the worker never calls Window::DispatcherQueue() itself (B2).
         winrt::Microsoft::UI::Dispatching::DispatcherQueue m_uiDispatcherQueue{ nullptr };
-        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_previewDebounceTimer{ nullptr };
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_previewThrottleTimer{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_compositorPersistTimer{ nullptr };
         winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap m_previewBitmap{ nullptr };
         uint32_t m_previewBitmapW{ 0 };
