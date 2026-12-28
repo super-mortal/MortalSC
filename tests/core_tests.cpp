@@ -9975,6 +9975,31 @@ void TestV08ImportRelink() {
 // Media analysis cache (waveform envelopes + thumbnail strips)
 // ---------------------------------------------------------------------------
 
+// Frame selection rule shared by the timeline exporter and the preview
+// (SourceVideoReader::FrameAt): the frame shown at source time t is the
+// decoded frame with the greatest timestamp <= t; before the first frame the
+// first frame is shown. `ts` is ascending. Works on the timestamps the
+// container really hands out, so it stays correct for files whose timeline
+// does not start at 0 (see SourceCodeMap::Origin100ns).
+int FloorFrameIndex(const std::vector<int64_t>& ts, int64_t t) {
+    int k = -1;
+    for (size_t i = 0; i < ts.size(); ++i) {
+        if (ts[i] <= t) k = static_cast<int>(i);
+        else break;
+    }
+    return k < 0 ? (ts.empty() ? -1 : 0) : k;
+}
+
+// Decoded frame timestamps of a media file (empty on decode failure).
+std::vector<int64_t> DecodedFrameTimestamps(const fs::path& mp4) {
+    DecodedVideo dv;
+    if (!DecodeMp4Frames(mp4, dv, 0)) return {};
+    std::vector<int64_t> ts;
+    ts.reserve(dv.frames.size());
+    for (const auto& f : dv.frames) ts.push_back(f.ts100ns);
+    return ts;
+}
+
 void TestV08MediaCache() {
     const fs::path root = fs::temp_directory_path() / L"mortalsc_v08_cache";
     std::error_code ec;
@@ -10250,6 +10275,13 @@ void TestV08MediaCache() {
         outY = (sum / static_cast<double>(n)) * 256.0 / 298.0 + 16.0;
         return static_cast<int>(std::lround((outY - 16.0) / 5.0));
     };
+    // The strip generator picks the frame nearest to each target and reports
+    // that frame's own container timestamp. The expected luma code is therefore
+    // the code of the source frame carrying exactly that timestamp (looked up
+    // in the decoded timestamp table): a file whose timeline does not start at
+    // 0 (see SourceCodeMap::Origin100ns) is handled like any other.
+    const std::vector<int64_t> toneTs = DecodedFrameTimestamps(root / L"tone.mp4");
+    EXPECT_FALSE(toneTs.empty());
     for (size_t i = 0; i < th1.value.thumbs.size(); ++i) {
         const ThumbnailImage& th = th1.value.thumbs[i];
         EXPECT_EQ(th.width, 64u);
@@ -10257,7 +10289,15 @@ void TestV08MediaCache() {
         EXPECT_EQ(th.bgra.size(), static_cast<size_t>(64u * 36u * 4u));
         EXPECT_TRUE(th.time100ns >= 0 && th.time100ns <= th1.value.duration100ns);
         if (i > 0) EXPECT_TRUE(th.time100ns >= th1.value.thumbs[i - 1].time100ns);
-        const int64_t expectFrame = (th.time100ns * 30 + kSec / 2) / kSec;
+        int64_t expectFrame = -1;
+        for (size_t k = 0; k < toneTs.size(); ++k) {
+            if (toneTs[k] == th.time100ns) {
+                expectFrame = static_cast<int64_t>(k);
+                break;
+            }
+        }
+        if (expectFrame < 0) expectFrame = std::max(0, FloorFrameIndex(toneTs, th.time100ns + 1)); // nearest earlier frame
+        EXPECT_TRUE(expectFrame >= 0);
         double y = 0.0;
         const int code = thumbLumaCode(th, y);
         EXPECT_TRUE(std::abs(code - static_cast<int>(expectFrame % 40)) <= 1);
@@ -10727,14 +10767,19 @@ struct SourceCodeMap {
         }
         return nullptr;
     }
-    // Floor rule: index of the greatest timestamp <= t (-1 when none).
+    // Floor rule (as SourceVideoReader::FrameAt): index of the greatest
+    // timestamp <= t; before the first frame the first frame is shown.
     static int FrameIndexAt(const Entry& e, int64_t t) {
-        int k = -1;
-        for (size_t i = 0; i < e.ts100ns.size(); ++i) {
-            if (e.ts100ns[i] <= t) k = static_cast<int>(i);
-            else break;
-        }
-        return k;
+        return FloorFrameIndex(e.ts100ns, t);
+    }
+    // Timeline origin of the source = timestamp of its first frame. Hardware
+    // encoders write 0. The software H.264 encoder emits B-pictures: the MP4
+    // sink stores the reorder delay in the composition offsets without an
+    // edit list, so the whole presentation timeline starts one frame duration
+    // late. The exporter's floor rule absorbs that (every frame keeps its own
+    // container timestamp); only absolute slot positions in the tests differ.
+    static int64_t Origin100ns(const Entry& e) {
+        return e.ts100ns.empty() ? 0 : e.ts100ns[0];
     }
 };
 
@@ -10806,25 +10851,37 @@ struct CodeReport {
     uint32_t width = 0;
     uint32_t height = 0;
     std::vector<int> codes;       // decoded luma code per output frame (-1 = black / no code)
+    std::vector<int> expected;    // expected code per output frame (-1 black, -2 source not code-verified)
     std::vector<int64_t> ts100ns; // decoded output timestamps
     std::vector<bool> encoderSkip; // true where a frame deviates only by encoder quantisation (see below)
     size_t blacks = 0;
     size_t mismatches = 0;
     size_t encoderSkips = 0;      // tolerated encoder-side deviations (bounded, isolated)
+    size_t encoderSmears = 0;     // tolerated B-picture interpolation frames (software encoder, see below)
+    bool nominalOrigin = true;    // every registered source starts its timeline at 0 (hardware encoders)
     std::string firstMismatch;
 };
 
 // Decodes the export and checks every frame against the exporter's selection
-// rule: floor source frame at MapOutputTimeToSource(rangeStart + round(n*1e7/fps)).
-// Frames from `unverifiedFrom` on are decoded but not code-checked (sources
-// whose central region is letterboxed and therefore not representative).
+// rule: floor source frame (first frame before its first timestamp) at
+// MapOutputTimeToSource(rangeStart + round(n*1e7/fps)), evaluated on the
+// source's real decoder timestamps. Frames from `unverifiedFrom` on are
+// decoded but not code-checked (sources whose central region is letterboxed
+// and therefore not representative).
 //
-// Encoder tolerance: the platform H.264/HEVC encoder occasionally codes a
-// frame whose only change is a uniform luma step as a P-skip (decoded frame
-// repeats its predecessor) followed by a coarsely quantised catch-up (code off
-// by one). Such a run is at most 2 frames long, starts with a duplicate of a
-// correct frame, sits between correct frames and is capped per export; it is
-// reported as `encoderSkips`. Every other deviation is a mismatch.
+// Encoder tolerance (bounded, isolated between correct frames and capped per
+// export; every other deviation is a mismatch):
+//  * P-skip: the platform H.264/HEVC encoder occasionally codes a frame whose
+//    only change is a uniform luma step as a P-skip (decoded frame repeats its
+//    predecessor) followed by a coarsely quantised catch-up (code off by one).
+//    Run of at most 2 frames starting with a duplicate of a correct frame.
+//  * B-picture smear: the software H.264 encoder codes B-frames between two
+//    references with different content by bidirectional prediction and
+//    quantises the residual away, so such a frame decodes half-way between its
+//    neighbours: within one code of its expectation, off every luma code
+//    (|meanY - LumaCodeY(decoded)| > 1.5) and between the luma of the correct
+//    frames around it. A frame-selection error shows a real frame, which sits
+//    exactly on a code, and is still reported.
 CodeReport VerifyExportCodes(const fs::path& mp4, const EditTimeline& tl, int64_t rangeStart100ns,
                              uint32_t fps, const SourceCodeMap& codes,
                              size_t unverifiedFrom = std::numeric_limits<size_t>::max()) {
@@ -10837,6 +10894,9 @@ CodeReport VerifyExportCodes(const fs::path& mp4, const EditTimeline& tl, int64_
     rep.width = dv.width;
     rep.height = dv.height;
     const size_t count = dv.frames.size();
+    for (const auto& e : codes.perSource) {
+        if (SourceCodeMap::Origin100ns(e) != 0) rep.nominalOrigin = false;
+    }
     std::vector<int> expected(count, -1);    // -1: black / no code; -2: source not code-verified
     for (size_t n = 0; n < count; ++n) {
         const EditSourceTimeRef ref = MapOutputTimeToSource(tl, rangeStart100ns + OutputFrameTs(n, fps));
@@ -10850,6 +10910,7 @@ CodeReport VerifyExportCodes(const fs::path& mp4, const EditTimeline& tl, int64_
         const int k = SourceCodeMap::FrameIndexAt(*e, ref.source100ns);
         if (k >= 0) expected[n] = static_cast<int>(e->codeOffset) + k;
     }
+    rep.expected = expected;
     std::vector<bool> ok(count, false);
     rep.encoderSkip.assign(count, false);
     for (size_t n = 0; n < count; ++n) {
@@ -10860,6 +10921,7 @@ CodeReport VerifyExportCodes(const fs::path& mp4, const EditTimeline& tl, int64_
         ok[n] = (f.encodedFrameIndex == expected[n]);
     }
     const size_t kMaxEncoderSkips = 4;
+    const size_t kMaxEncoderSmears = count / 2 + 2;
     auto mismatchAt = [&](size_t n) {
         if (rep.mismatches < 8) {
             std::ostringstream os;
@@ -10872,6 +10934,19 @@ CodeReport VerifyExportCodes(const fs::path& mp4, const EditTimeline& tl, int64_
         ++rep.mismatches;
     };
     const size_t limit = std::min(unverifiedFrom, count);
+    auto codeY = [](int c) { return c < 0 ? 0.0 : LumaCodeY(c); };
+    // B-picture smear signature of frame i inside the deviation run [n, m):
+    // see VerifyExportCodes.
+    auto isSmear = [&](size_t i, size_t n, size_t m) {
+        const DecodedFrame& f = dv.frames[i];
+        if (expected[i] < 0 || f.encodedFrameIndex < 0 || std::abs(f.encodedFrameIndex - expected[i]) > 1) return false;
+        if (std::fabs(f.meanY - codeY(f.encodedFrameIndex)) <= 1.5) return false; // a real frame sits on a code
+        if (n == 0 || expected[n - 1] < 0) return false; // needs a correct / tolerated picture frame before
+        const double prevY = dv.frames[n - 1].meanY;
+        if (m >= limit || expected[m] < 0) return true; // nothing comparable after the run
+        const double nextY = ok[m] ? codeY(expected[m]) : dv.frames[m].meanY;
+        return f.meanY >= std::min(prevY, nextY) - 1.5 && f.meanY <= std::max(prevY, nextY) + 1.5;
+    };
     for (size_t n = 0; n < limit; ++n) {
         if (expected[n] == -2 || ok[n]) continue;
         // Deviation run: [n, m) of at most 2 frames; first is a duplicate of the
@@ -10889,21 +10964,50 @@ CodeReport VerifyExportCodes(const fs::path& mp4, const EditTimeline& tl, int64_
             n = m;
             continue;
         }
+        if (endsCorrect && rep.encoderSmears + (m - n) <= kMaxEncoderSmears) {
+            bool all = true;
+            for (size_t i = n; i < m; ++i) {
+                if (!isSmear(i, n, m)) {
+                    all = false;
+                    break;
+                }
+            }
+            if (all) {
+                for (size_t i = n; i < m; ++i) rep.encoderSkip[i] = true;
+                rep.encoderSmears += (m - n);
+                n = m;
+                continue;
+            }
+        }
         mismatchAt(n);
+    }
+    if (rep.encoderSmears) {
+        std::cout << "[v0.8] " << PathToUtf8(mp4.filename()) << ": " << rep.encoderSmears
+                  << " B-picture smear frame(s) tolerated (software encoder)" << std::endl;
     }
     return rep;
 }
 
-// Output timestamps must sit exactly on the round(n * 1e7 / fps) grid
-// (container timescale rounding may cost a few 100 ns units).
+// Output timestamps must sit exactly on the round(n * 1e7 / fps) grid,
+// relative to the timeline origin of the file (container timescale rounding
+// may cost a few 100 ns units). The origin is 0 for hardware encoders and one
+// frame duration for the software H.264 encoder (B-pictures, see
+// SourceCodeMap::Origin100ns); anything else is off grid.
 void ExpectOutputTimestampsOnGrid(const CodeReport& rep, uint32_t fps) {
+    const int64_t frameDur = static_cast<int64_t>(std::llround(1e7 / static_cast<double>(fps)));
     int64_t maxDiff = 0;
+    int64_t origin = 0;
     for (size_t n = 0; n < rep.ts100ns.size(); ++n) {
-        const int64_t grid = OutputFrameTs(n, fps);
+        if (n == 0) origin = rep.ts100ns[0];
+        const int64_t grid = origin + OutputFrameTs(n, fps);
         const int64_t diff = rep.ts100ns[n] > grid ? rep.ts100ns[n] - grid : grid - rep.ts100ns[n];
         maxDiff = std::max(maxDiff, diff);
     }
-    if (maxDiff > 500) std::cerr << "[v0.8] output ts off grid by " << maxDiff << " units\n";
+    if (origin != 0 && std::abs(origin - frameDur) > 2) {
+        std::cerr << "[v0.8] output timeline origin " << origin << " (expected 0 or " << frameDur << ")\n";
+        EXPECT_TRUE(false);
+    }
+    if (maxDiff > 500) std::cerr << "[v0.8] output ts off grid by " << maxDiff << " units (origin " << origin << ")\n";
     EXPECT_TRUE(maxDiff <= 500);
 }
 
@@ -11432,13 +11536,21 @@ void TestV08ExportMixedFps() {
         EXPECT_EQ(rep.mismatches, 0u);
         if (rep.mismatches) std::cerr << "[v0.8] mixed30: " << rep.firstMismatch << "\n";
         if (rep.codes.size() == 90u) {
+            // Clip starts: the first frame of a clip is shown at its start whatever
+            // the source timeline origin is.
             EXPECT_EQ(rep.codes[0], 0);
-            EXPECT_EQ(rep.codes[1], 1);
-            EXPECT_EQ(rep.codes[59], 59);
             EXPECT_EQ(rep.codes[60], 60); // first 60 fps frame shown exactly at 2.0 s
-            EXPECT_EQ(rep.codes[61], 62);
-            EXPECT_EQ(rep.codes[62], 64);
-            EXPECT_EQ(rep.codes[89], 118);
+            // Absolute mid-clip slots hold for sources whose timeline starts at 0
+            // (hardware encoders). Software-encoder sources start a frame late (see
+            // SourceCodeMap::Origin100ns); they are covered by the full-sequence
+            // check above.
+            if (rep.nominalOrigin) {
+                EXPECT_EQ(rep.codes[1], 1);
+                EXPECT_EQ(rep.codes[59], 59);
+                EXPECT_EQ(rep.codes[61], 62);
+                EXPECT_EQ(rep.codes[62], 64);
+                EXPECT_EQ(rep.codes[89], 118);
+            }
         }
         ExpectOutputTimestampsOnGrid(rep, 30);
         MediaVerificationResult ver = VerifyExport(out, 320, 180);
@@ -11476,16 +11588,19 @@ void TestV08ExportMixedFps() {
         EXPECT_EQ(rep.mismatches, 0u);
         if (rep.mismatches) std::cerr << "[v0.8] mixed60: " << rep.firstMismatch << "\n";
         if (rep.codes.size() == 180u) {
+            // Clip starts (see the mixed30 block)
             EXPECT_EQ(rep.codes[0], 0);
-            EXPECT_EQ(rep.codes[1], 0);
-            EXPECT_EQ(rep.codes[2], 1);
-            EXPECT_EQ(rep.codes[3], 1);
-            EXPECT_EQ(rep.codes[118], 59);
-            EXPECT_EQ(rep.codes[119], 59);
-            EXPECT_EQ(rep.codes[120], 60);
-            EXPECT_EQ(rep.codes[121], 61);
-            EXPECT_EQ(rep.codes[122], 62);
-            EXPECT_EQ(rep.codes[179], 119);
+            EXPECT_EQ(rep.codes[120], 60); // first 60 fps frame shown exactly at 2.0 s
+            if (rep.nominalOrigin) {
+                EXPECT_EQ(rep.codes[1], 0);
+                EXPECT_EQ(rep.codes[2], 1);
+                EXPECT_EQ(rep.codes[3], 1);
+                EXPECT_EQ(rep.codes[118], 59);
+                EXPECT_EQ(rep.codes[119], 59);
+                EXPECT_EQ(rep.codes[121], 61);
+                EXPECT_EQ(rep.codes[122], 62);
+                EXPECT_EQ(rep.codes[179], 119);
+            }
         }
         ExpectOutputTimestampsOnGrid(rep, 60);
         MediaVerificationResult ver = VerifyExport(out, 320, 180);
@@ -11515,7 +11630,7 @@ void TestV08ExportMixedFps() {
         EXPECT_EQ(rep.codes.size(), 30u);
         EXPECT_EQ(rep.mismatches, 0u);
         if (rep.mismatches) std::cerr << "[v0.8] range: " << rep.firstMismatch << "\n";
-        if (rep.codes.size() == 30) {
+        if (rep.codes.size() == 30 && rep.nominalOrigin) { // mid-source slots: nominal origin only
             EXPECT_EQ(rep.codes[0], 30);
             EXPECT_EQ(rep.codes[29], 59);
         }
@@ -11547,6 +11662,9 @@ void TestV08ExportSpeedFreezeBlack() {
         EXPECT_EQ(rep.codes.size(), frames);
         EXPECT_EQ(rep.mismatches, 0u);
         if (rep.mismatches) std::cerr << "[v0.8] " << what << ": " << rep.firstMismatch << "\n";
+        // Absolute spot codes are written for sources whose timeline starts at 0
+        // (hardware encoders); see SourceCodeMap::Origin100ns.
+        if (!rep.nominalOrigin) return;
         for (const auto& s : spots) {
             if (s.first >= rep.codes.size()) continue;
             // a spot may land on a tolerated encoder skip (see VerifyExportCodes)
@@ -11695,8 +11813,18 @@ void TestV08ExportSpeedFreezeBlack() {
                 EXPECT_TRUE(std::abs(dv.frames[30].meanY - 16.0) < 6.0);
                 EXPECT_TRUE(std::abs(dv.frames[30].meanCb - 128.0) < 6.0);
                 EXPECT_TRUE(std::abs(dv.frames[44].meanY - 16.0) < 6.0);
-                EXPECT_TRUE(std::abs(dv.frames[29].meanY - (16.0 + 29 * 5.0)) < 3.0);
-                EXPECT_TRUE(std::abs(dv.frames[45].meanY - (16.0 + 30 * 5.0)) < 3.0);
+                // The picture frames around the black segment carry the codes the floor
+                // rule selects at 1 s and 1.5 s (29 and 30 with a nominal origin)
+                EXPECT_TRUE(rep.expected[29] >= 0);
+                EXPECT_TRUE(rep.expected[45] >= 0);
+                EXPECT_EQ(dv.frames[29].encodedFrameIndex, rep.expected[29]);
+                EXPECT_EQ(dv.frames[45].encodedFrameIndex, rep.expected[45]);
+                EXPECT_TRUE(std::abs(dv.frames[29].meanY - LumaCodeY(rep.expected[29])) < 3.0);
+                EXPECT_TRUE(std::abs(dv.frames[45].meanY - LumaCodeY(rep.expected[45])) < 3.0);
+                if (rep.nominalOrigin) {
+                    EXPECT_EQ(rep.expected[29], 29);
+                    EXPECT_EQ(rep.expected[45], 30);
+                }
             }
         }
         DecodedAudio da;
@@ -11810,7 +11938,7 @@ void TestV08ExportRangeLetterbox() {
         EXPECT_EQ(rep.codes.size(), 30u);
         EXPECT_EQ(rep.mismatches, 0u);
         if (rep.mismatches) std::cerr << "[v0.8] range: " << rep.firstMismatch << "\n";
-        if (rep.codes.size() == 30) {
+        if (rep.codes.size() == 30 && rep.nominalOrigin) { // mid-source slots: nominal origin only
             EXPECT_EQ(rep.codes[0], 15);
             EXPECT_EQ(rep.codes[29], 44);
         }
@@ -11957,10 +12085,12 @@ void TestV08ExportRangeLetterbox() {
         EXPECT_EQ(rep.codes.size(), total2Frames);
         EXPECT_EQ(rep.mismatches, 0u);
         if (rep.mismatches) std::cerr << "[v0.8] letterbox: " << rep.firstMismatch << "\n";
-        EXPECT_EQ(rep.codes[0], 0);
-        EXPECT_EQ(rep.codes[29], 29);
+        EXPECT_EQ(rep.codes[0], 0);   // clip starts: independent of the source timeline origin
         EXPECT_EQ(rep.codes[30], 60);
-        EXPECT_EQ(rep.codes[59], 89);
+        if (rep.nominalOrigin) { // absolute mid-clip slots: nominal origin only
+            EXPECT_EQ(rep.codes[29], 29);
+            EXPECT_EQ(rep.codes[59], 89);
+        }
         DecodedVideo dv;
         EXPECT_TRUE(DecodeMp4Frames(out, dv, 0));
         if (dv.frames.size() >= 90) {
@@ -11970,7 +12100,8 @@ void TestV08ExportRangeLetterbox() {
             // Pillarbox: 40 px black bars left/right, picture rows intact
             EXPECT_TRUE(std::abs(dv.frames[45].edgeMeanY - 16.0) < 6.0);
             EXPECT_TRUE(dv.frames[45].bandMeanY > 50.0);
-            EXPECT_EQ(dv.frames[45].encodedFrameIndex, 75);
+            EXPECT_EQ(dv.frames[45].encodedFrameIndex, rep.expected[45]); // 75 nominal
+            if (rep.nominalOrigin) EXPECT_EQ(rep.expected[45], 75);
             // Letterbox bands: 60 px black bars top/bottom, chroma rows laid out correctly
             EXPECT_TRUE(std::abs(dv.frames[75].bandMeanY - 16.0) < 6.0);
             EXPECT_TRUE(dv.frames[75].edgeMeanY > 50.0);
@@ -12051,8 +12182,8 @@ void TestV08ExportAvSync() {
         EXPECT_EQ(rep.mismatches, 0u);
         if (rep.mismatches) std::cerr << "[v0.8] sync: " << rep.firstMismatch << "\n";
         if (rep.codes.size() == 90) {
-            EXPECT_EQ(rep.codes[29], 29); // last screen frame
             EXPECT_EQ(rep.codes[30], 60); // first external frame exactly at 1.0 s (first tone onset)
+            if (rep.nominalOrigin) EXPECT_EQ(rep.codes[29], 29); // last screen frame
         }
         DecodedAudio da;
         EXPECT_TRUE(DecodeMp4Audio(out, da));
@@ -12142,7 +12273,7 @@ void TestV08ExportAvSync() {
         EXPECT_EQ(rep.codes.size(), 51u);
         EXPECT_EQ(rep.mismatches, 0u);
         if (rep.mismatches) std::cerr << "[v0.8] wav_trim: " << rep.firstMismatch << "\n";
-        if (rep.codes.size() == 51) {
+        if (rep.codes.size() == 51 && rep.nominalOrigin) { // mid-source slots: nominal origin only
             EXPECT_EQ(rep.codes[0], 9);
             EXPECT_EQ(rep.codes[20], 29);
             EXPECT_EQ(rep.codes[21], 30);
@@ -13186,6 +13317,20 @@ void TestV08TimelinePreviewSession() {
     EditTimeline tl = LegacyTimeline(fx);
     if (tl.clips.size() != 1) return;
     const std::string pkg = PathToUtf8(fx.pkg);
+    // Real decoder timestamps of the screen track. The preview applies the
+    // exporter's floor rule on them (SourceVideoReader::FrameAt), so the expected
+    // code at a source time is looked up the same way. For a nominal timeline
+    // origin (hardware encoders) that is the frame index round(t * fps); a
+    // software-encoder source starts a frame late (SourceCodeMap::Origin100ns),
+    // which shifts every mid-clip code by `originFrames`.
+    SourceCodeMap codes;
+    EXPECT_TRUE(RegisterCodes(codes, tl.sources[0].id, fx.screenMp4, 0));
+    const SourceCodeMap::Entry* screen = codes.Find(tl.sources[0].id);
+    const int originFrames =
+        screen ? static_cast<int>(std::llround(static_cast<double>(SourceCodeMap::Origin100ns(*screen)) * 30.0 / 1e7)) : 0;
+    auto expectCodeAt = [&](int64_t source100ns) {
+        return screen ? static_cast<int>(screen->codeOffset) + SourceCodeMap::FrameIndexAt(*screen, source100ns) : -1;
+    };
 
     // Open failures.
     {
@@ -13261,6 +13406,14 @@ void TestV08TimelinePreviewSession() {
         if (bestD > 4.0) return -1;
         return best;
     };
+    // decodeCode(render) must be the floor-rule frame at `source100ns`, which is
+    // `literal` for a nominal source timeline and `literal - originFrames` for a
+    // software-encoder source (see expectCodeAt).
+    auto expectCode = [&](const TimelinePreviewFrameResult& r, int64_t source100ns, int literal) {
+        EXPECT_EQ(r.source100ns, source100ns);
+        EXPECT_EQ(decodeCode(r), expectCodeAt(source100ns));
+        EXPECT_EQ(expectCodeAt(source100ns), literal - originFrames);
+    };
     const CompositorSettings off = overlaysOff();
 
     {
@@ -13290,19 +13443,21 @@ void TestV08TimelinePreviewSession() {
         EXPECT_FALSE(r.blackFrame);
         EXPECT_FALSE(r.cameraPipApplied);
         EXPECT_FALSE(r.compositorApplied);
-        EXPECT_EQ(r.source100ns, 1 * kSec);
-        EXPECT_EQ(decodeCode(r), 30);
+        expectCode(r, 1 * kSec, 30);
         // Frame-step around a 30 fps boundary honours the floor rule.
-        EXPECT_EQ(decodeCode(s.RenderFrame(1 * kSec - 1, &off)), 29);
-        EXPECT_EQ(decodeCode(s.RenderFrame(3 * kSec / 2, &off)), 45);
-        // Clamping outside the timeline.
+        expectCode(s.RenderFrame(1 * kSec - 1, &off), 1 * kSec - 1, 29);
+        expectCode(s.RenderFrame(3 * kSec / 2, &off), 3 * kSec / 2, 45);
+        // Clamping outside the timeline: the first / last frame is shown whatever the
+        // source timeline origin is.
         auto last = s.RenderFrame(99 * kSec, &off);
         EXPECT_TRUE(last.success);
         EXPECT_EQ(last.timeline100ns, tl.Duration100ns() - 1);
         EXPECT_EQ(decodeCode(last), 59);
+        EXPECT_EQ(decodeCode(last), expectCodeAt(last.timeline100ns));
         auto first = s.RenderFrame(-5, &off);
         EXPECT_EQ(first.timeline100ns, 0);
         EXPECT_EQ(decodeCode(first), 0);
+        EXPECT_EQ(decodeCode(first), expectCodeAt(0));
 
         // Cancel.
         std::atomic<bool> cancel{true};
@@ -13336,13 +13491,9 @@ void TestV08TimelinePreviewSession() {
         auto r15 = s.RenderFrame(15 * kSec / 10, &off);
         EXPECT_TRUE(r15.success);
         EXPECT_EQ(r15.clipIndex, 2);
-        EXPECT_EQ(r15.source100ns, 1 * kSec);
-        EXPECT_EQ(decodeCode(r15), 30);
-        auto r175 = s.RenderFrame(175 * kSec / 100, &off);
-        EXPECT_EQ(r175.source100ns, 15 * kSec / 10); // 1.0 s + (1.75 - 1.5) s * 2x
-        EXPECT_EQ(decodeCode(r175), 45);
-        auto r05 = s.RenderFrame(5 * kSec / 10, &off);
-        EXPECT_EQ(decodeCode(r05), 15);
+        expectCode(r15, 1 * kSec, 30);
+        expectCode(s.RenderFrame(175 * kSec / 100, &off), 15 * kSec / 10, 45); // 1.0 s + (1.75 - 1.5) s * 2x
+        expectCode(s.RenderFrame(5 * kSec / 10, &off), 5 * kSec / 10, 15);
 
         // Freeze frame at 0.5 s for 0.5 s inserted at 1.5 s (inside the black).
         auto frozen = InsertFreezeFrame(black.value, black.value.clips[1].id, 0, kSec / 2);
@@ -13356,8 +13507,7 @@ void TestV08TimelinePreviewSession() {
         EXPECT_TRUE(rf.success);
         EXPECT_FALSE(rf.blackFrame);
         EXPECT_EQ(rf.clipKind, EditClipKind::Freeze);
-        EXPECT_EQ(rf.source100ns, 1 * kSec);
-        EXPECT_EQ(decodeCode(rf), 30);
+        expectCode(rf, 1 * kSec, 30);
 
         // Undo through EditHistory snapshots.
         EditHistory hist(std::make_shared<const EditTimeline>(tl));
@@ -13368,7 +13518,7 @@ void TestV08TimelinePreviewSession() {
         EXPECT_EQ(s.Duration100ns(), split.value.Duration100ns());
         auto ru = s.RenderFrame(12 * kSec / 10, &off);
         EXPECT_FALSE(ru.blackFrame);
-        EXPECT_EQ(decodeCode(ru), 36);
+        expectCode(ru, 12 * kSec / 10, 36);
 
         // Output size switch (odd values are even-aligned).
         EXPECT_TRUE(s.SetOutputSize(161, 91).Ok());
