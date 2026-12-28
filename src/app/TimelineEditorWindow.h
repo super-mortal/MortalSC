@@ -3127,7 +3127,7 @@ namespace mortalsc::ui
                 dq.TryEnqueue([alive, weak, j]()
                 {
                     auto self = weak.lock();
-                    if (!self || !alive->alive.load()) return;
+                    if (!self || !alive->alive.load() || self->m_closed) return;
                     self->OnBgEditFinished(j->generation);
                 });
             }
@@ -3895,7 +3895,7 @@ namespace mortalsc::ui
                     dq.TryEnqueue([weak, alive]()
                     {
                         auto self = weak.lock();
-                        if (!self || !alive->alive.load()) return;
+                        if (!self || !alive->alive.load() || self->m_closed) return;
                         self->m_timelineCtl.SetDragPayload(nullptr);
                         self->m_timelineCtl.SetInsertGhost(-1, 0);
                     });
@@ -4432,7 +4432,7 @@ namespace mortalsc::ui
                 dq.TryEnqueue([weak, alive, visualRef, state, error, payload]() mutable
                 {
                     auto self = weak.lock();
-                    if (!self || !alive->alive.load()) return;
+                    if (!self || !alive->alive.load() || self->m_closed) return;
                     auto it = self->m_visualById.find(visualRef->sourceId);
                     if (it == self->m_visualById.end() || it->second != visualRef) return;
                     self->OnVisualResult(visualRef->sourceId, true, state, std::move(payload), error);
@@ -4460,7 +4460,7 @@ namespace mortalsc::ui
                 dq.TryEnqueue([weak, alive, visualRef, state, error, payload]() mutable
                 {
                     auto self = weak.lock();
-                    if (!self || !alive->alive.load()) return;
+                    if (!self || !alive->alive.load() || self->m_closed) return;
                     auto it = self->m_visualById.find(visualRef->sourceId);
                     if (it == self->m_visualById.end() || it->second != visualRef) return;
                     self->OnVisualResult(visualRef->sourceId, false, state, std::move(payload), error);
