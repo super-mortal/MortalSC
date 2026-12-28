@@ -779,6 +779,28 @@ LetterboxMap BuildLetterboxMap(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t d
     return m;
 }
 
+// Bilinear sample of one component of an interleaved NV12 chroma plane
+// (component 0 = Cb at even byte offsets, 1 = Cr at odd). (x, y) are chroma
+// pixel coordinates; `stride` is the byte stride of the interleaved rows.
+inline double SampleNv12ChromaBilinear(
+    const uint8_t* uv, uint32_t cw, uint32_t ch, uint32_t stride, int component, double x, double y) {
+    const double cx = std::clamp(x, 0.0, static_cast<double>(cw) - 1.0);
+    const double cy = std::clamp(y, 0.0, static_cast<double>(ch) - 1.0);
+    const uint32_t x0 = static_cast<uint32_t>(cx);
+    const uint32_t y0 = static_cast<uint32_t>(cy);
+    const uint32_t x1 = std::min<uint32_t>(x0 + 1, cw - 1);
+    const uint32_t y1 = std::min<uint32_t>(y0 + 1, ch - 1);
+    const double fx = cx - static_cast<double>(x0);
+    const double fy = cy - static_cast<double>(y0);
+    const uint8_t* row0 = uv + static_cast<size_t>(y0) * stride + component;
+    const uint8_t* row1 = uv + static_cast<size_t>(y1) * stride + component;
+    const double p00 = row0[2 * x0];
+    const double p10 = row0[2 * x1];
+    const double p01 = row1[2 * x0];
+    const double p11 = row1[2 * x1];
+    return (p00 * (1.0 - fx) + p10 * fx) * (1.0 - fy) + (p01 * (1.0 - fx) + p11 * fx) * fy;
+}
+
 } // namespace
 
 void FillNv12Black(uint8_t* dst, size_t dstBytes, uint32_t width, uint32_t height) {
@@ -828,7 +850,8 @@ bool ScaleNv12Letterbox(
                 SampleBilinear(src, sw, sh, m.sx[x], sy)), 0, 255));
         }
     }
-    // Chroma: bilinear on the half-resolution interleaved plane (stride = sw).
+    // Chroma: bilinear on the half-resolution interleaved plane (row stride = sw
+    // bytes; Cb at even byte offsets, Cr at odd).
     const uint32_t duvW = m.dstW / 2;
     const uint32_t duvH = m.dstH / 2;
     for (uint32_t y = 0; y < duvH; ++y) {
@@ -839,9 +862,9 @@ bool ScaleNv12Letterbox(
             const double sx = (static_cast<double>(x) + 0.5) * static_cast<double>(suvW) /
                 static_cast<double>(duvW) - 0.5;
             row[2 * x] = static_cast<uint8_t>(std::clamp<long>(std::lround(
-                SamplePlaneBilinear(srcUv, suvW, suvH, sw, sx, sy)), 0, 255));
+                SampleNv12ChromaBilinear(srcUv, suvW, suvH, sw, 0, sx, sy)), 0, 255));
             row[2 * x + 1] = static_cast<uint8_t>(std::clamp<long>(std::lround(
-                SamplePlaneBilinear(srcUv + 1, suvW, suvH, sw, sx, sy)), 0, 255));
+                SampleNv12ChromaBilinear(srcUv, suvW, suvH, sw, 1, sx, sy)), 0, 255));
         }
     }
     return true;

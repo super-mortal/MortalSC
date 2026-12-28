@@ -946,18 +946,16 @@ Dimensions ResolveTimelineExportDimensions(
     uint32_t primaryWidth,
     uint32_t primaryHeight,
     TimelineExportResolution resolution) noexcept {
-    uint32_t w = (primaryWidth >= 2) ? primaryWidth : 1920u;
-    uint32_t h = (primaryHeight >= 2) ? primaryHeight : 1080u;
+    // A preset is the output frame size (same convention as the v0.7
+    // ResolveOutputDimensions + ComputeVideoDestRect pair): the primary source
+    // is fitted inside the box (letterbox / pillarbox) by the renderer, so a
+    // "1080p" export is always 1920x1080 regardless of the recording's aspect.
     if (resolution != TimelineExportResolution::Original) {
         const Dimensions box = TimelineExportResolutionBox(resolution);
-        const double scale = std::min(
-            static_cast<double>(box.width) / static_cast<double>(w),
-            static_cast<double>(box.height) / static_cast<double>(h));
-        w = static_cast<uint32_t>(std::clamp<long long>(
-            std::llround(static_cast<double>(w) * scale), 2, static_cast<long long>(box.width)));
-        h = static_cast<uint32_t>(std::clamp<long long>(
-            std::llround(static_cast<double>(h) * scale), 2, static_cast<long long>(box.height)));
+        return AlignEvenDimensions(box.width, box.height);
     }
+    uint32_t w = (primaryWidth >= 2) ? primaryWidth : 1920u;
+    uint32_t h = (primaryHeight >= 2) ? primaryHeight : 1080u;
     return AlignEvenDimensions(w, h);
 }
 

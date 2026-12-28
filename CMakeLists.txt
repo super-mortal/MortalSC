@@ -128,6 +128,7 @@ target_link_libraries(mortalsc-cli PRIVATE mortal_core)
 # ---------------------------------------------------------------------------
 add_executable(mortal_core_tests
     tests/core_tests.cpp
+    tests/media_synth.cpp
 )
 
 target_compile_definitions(mortal_core_tests PRIVATE

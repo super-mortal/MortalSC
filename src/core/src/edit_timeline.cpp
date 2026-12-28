@@ -242,6 +242,16 @@ bool IsPathInside(const std::filesystem::path& path, const std::filesystem::path
     return true;
 }
 
+// Package-relative paths are always stored with '/' separators (stable in
+// edit_timeline.json and CLI output regardless of the platform).
+std::string PackageRelativeUtf8(const std::filesystem::path& absPath, const std::filesystem::path& packageDir) {
+    std::string rel = PathToUtf8(absPath.lexically_relative(packageDir));
+    for (auto& ch : rel) {
+        if (ch == '\\') ch = '/';
+    }
+    return rel;
+}
+
 void FillSourceFromProbe(EditMediaSource& src, const MediaProbeInfo& probe) {
     src.width = probe.videoWidth;
     src.height = probe.videoHeight;
@@ -838,6 +848,14 @@ Result<EditTimeline> InsertClipAt(EditTimeline next, int64_t pos100ns, EditClip 
                 insertIdx = idx + 1;
             } else {
                 clips[static_cast<size_t>(rightIdx)].id = MakeUniqueId(next, "clip");
+                if (clips[static_cast<size_t>(rightIdx)].id == newClip.id) {
+                    // The inserted clip already took that id: pick the next free one.
+                    EditTimeline reserved = next;
+                    EditClip placeholder{};
+                    placeholder.id = newClip.id;
+                    reserved.clips.push_back(placeholder);
+                    clips[static_cast<size_t>(rightIdx)].id = MakeUniqueId(reserved, "clip");
+                }
                 next.clips = std::move(clips);
                 insertIdx = rightIdx;
             }
@@ -1029,15 +1047,17 @@ Result<std::string> CopyMediaIntoPackage(
     }
     const std::filesystem::path pkg = PathFromUtf8(packageDirUtf8);
     const std::filesystem::path mediaDir = pkg / PathFromUtf8(kMediaSubdir);
+    if (IsPathInside(src, pkg)) {
+        // Already stored inside the package: reference it as-is (no duplicate copy).
+        return Result<std::string>::Success(PackageRelativeUtf8(src, pkg));
+    }
     ErrorInfo dirErr = EnsureDirectoryExists(PathToUtf8(mediaDir));
     if (!dirErr.Ok()) return Result<std::string>::Failure(dirErr);
 
     const std::string uniquePath = BuildUniqueExportFilePath(mediaPathUtf8, PathToUtf8(mediaDir));
     const std::filesystem::path dst = PathFromUtf8(uniquePath);
     if (AreSameFilePath(mediaPathUtf8, PathToUtf8(dst))) {
-        // Already stored inside the package: reference it as-is.
-        std::filesystem::path rel = dst.lexically_relative(pkg);
-        return Result<std::string>::Success(PathToUtf8(rel));
+        return Result<std::string>::Success(PackageRelativeUtf8(dst, pkg));
     }
 
     std::ifstream in(src, std::ios::binary);
@@ -1069,8 +1089,7 @@ Result<std::string> CopyMediaIntoPackage(
         std::filesystem::remove(dst, ec);
         return Result<std::string>::Failure(ErrorCode::IoError, "复制媒体文件失败：" + PathToUtf8(dst));
     }
-    std::filesystem::path rel = dst.lexically_relative(pkg);
-    return Result<std::string>::Success(PathToUtf8(rel));
+    return Result<std::string>::Success(PackageRelativeUtf8(dst, pkg));
 }
 
 namespace {
@@ -1203,7 +1222,8 @@ Result<ImportMediaOutcome> ImportMedia(
     }
     ImportMediaOutcome outcome{};
     outcome.timeline = std::move(inserted.value);
-    outcome.storedPathUtf8 = resolved.value;
+    // Package-relative ("media/<name>") for copies, absolute for references.
+    outcome.storedPathUtf8 = src.path;
     outcome.copied = !src.external;
     outcome.sourceId = src.id;
     outcome.clipId = clip.id;
@@ -1237,7 +1257,7 @@ Result<EditTimeline> RelinkSource(
         inside = IsPathInside(PathFromUtf8(absPath), PathFromUtf8(packageDirUtf8));
     }
     if (inside) {
-        src.path = PathToUtf8(PathFromUtf8(absPath).lexically_relative(PathFromUtf8(AbsolutePathUtf8(packageDirUtf8))));
+        src.path = PackageRelativeUtf8(PathFromUtf8(absPath), PathFromUtf8(AbsolutePathUtf8(packageDirUtf8)));
         src.external = false;
     } else {
         src.path = absPath;
@@ -1418,12 +1438,14 @@ std::string SerializeEditTimelineJson(const EditTimeline& timeline, int indent) 
         cv["id"] = JsonValue::MakeString(c.id);
         cv["kind"] = JsonValue::MakeString(ToString(c.kind));
         if (c.kind != EditClipKind::Black) cv["source"] = JsonValue::MakeString(c.sourceId);
-        if (c.kind != EditClipKind::Black) {
+        if (c.kind == EditClipKind::Media) {
             cv["sourceIn100ns"] = JsonValue::MakeNumber(static_cast<double>(c.sourceIn100ns));
-            if (c.kind == EditClipKind::Media) {
-                cv["sourceOut100ns"] = JsonValue::MakeNumber(static_cast<double>(c.sourceOut100ns));
-                cv["speed"] = JsonValue::MakeNumber(c.speed);
-            }
+            cv["sourceOut100ns"] = JsonValue::MakeNumber(static_cast<double>(c.sourceOut100ns));
+            cv["speed"] = JsonValue::MakeNumber(c.speed);
+        } else if (c.kind == EditClipKind::Freeze) {
+            // Held frame position + hold length (sourceOut == sourceIn is implied)
+            cv["sourceIn100ns"] = JsonValue::MakeNumber(static_cast<double>(c.sourceIn100ns));
+            cv["duration100ns"] = JsonValue::MakeNumber(static_cast<double>(c.duration100ns));
         } else {
             cv["duration100ns"] = JsonValue::MakeNumber(static_cast<double>(c.duration100ns));
         }

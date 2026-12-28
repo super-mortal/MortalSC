@@ -109,9 +109,11 @@ ErrorInfo ValidateTimelineExportOptions(const TimelineExportOptions& options, co
 // Returns an empty range for invalid options.
 TimelineExportRange ResolveTimelineExportRange(const EditTimeline& timeline, const TimelineExportOptions& options) noexcept;
 
-// Output frame size for the given primary source size and resolution preset:
-// the source aspect is fitted inside the preset box (1920x1080 / 2560x1440 /
-// 3840x2160), even-aligned. Other-aspect clips are letterboxed by the renderer.
+// Output frame size for the given primary source size and resolution preset.
+// Original -> the primary source size (even-aligned; 1920x1080 when unknown).
+// A preset -> the preset box itself (1920x1080 / 2560x1440 / 3840x2160), the
+// same convention as the v0.7 ResolveOutputDimensions: every clip is fitted
+// inside the box (letterbox / pillarbox) by the renderer.
 Dimensions ResolveTimelineExportDimensions(
     uint32_t primaryWidth,
     uint32_t primaryHeight,

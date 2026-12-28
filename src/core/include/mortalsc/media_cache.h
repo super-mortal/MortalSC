@@ -105,6 +105,8 @@ struct MediaCacheStats {
 
 // Handle for an asynchronous request. Cancel() is cooperative: the worker
 // observes it at the next decode step and returns ErrorCode::Cancelled.
+// IsDone() turns true once the job finished its work, right before its callback
+// is invoked (a waiter signalled from inside the callback already sees it).
 class MediaCacheRequest {
 public:
     void Cancel() noexcept { cancel_->store(true); }

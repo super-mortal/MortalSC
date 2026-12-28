@@ -337,6 +337,17 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
             nativeVid->GetGUID(MF_MT_SUBTYPE, &sub);
             res.videoCodec = GuidToCodecName(sub);
             MFGetAttributeSize(nativeVid.Get(), MF_MT_FRAME_SIZE, &res.videoWidth, &res.videoHeight);
+            // Encoded streams with a coded (padded) height — e.g. HEVC 320x184 —
+            // carry the visible size as the minimum display aperture; report
+            // the visible size so callers see the same dimensions they requested.
+            MFVideoArea displayArea{};
+            if (SUCCEEDED(nativeVid->GetBlob(
+                    MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&displayArea), sizeof(displayArea), nullptr))) {
+                if (displayArea.Area.cx >= 2 && displayArea.Area.cy >= 2) {
+                    res.videoWidth = std::min<uint32_t>(res.videoWidth, displayArea.Area.cx);
+                    res.videoHeight = std::min<uint32_t>(res.videoHeight, displayArea.Area.cy);
+                }
+            }
             UINT32 fpsNum = 0, fpsDen = 1;
             MFGetAttributeRatio(nativeVid.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen);
             res.nominalFps = (fpsDen > 0) ? (static_cast<double>(fpsNum) / fpsDen) : 0.0;

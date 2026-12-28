@@ -695,13 +695,20 @@ Result<ThumbnailStrip> ExtractThumbnails(
     UINT32 fpsNum = 0, fpsDen = 1;
     MFGetAttributeRatio(cur.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen);
     int64_t frameDur = (fpsNum > 0) ? (kHnsPerSecond * fpsDen / fpsNum) : (kHnsPerSecond / 30);
+    cur.Reset();
 
     int64_t duration = 0;
     {
+        // The MP4 presentation descriptor reports MF_PD_DURATION as VT_UI8
+        // (same handling as the v0.7 clip exporter); accept VT_I8 too.
         PROPVARIANT pv;
         PropVariantInit(&pv);
-        if (SUCCEEDED(reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &pv)) && pv.vt == VT_I8) {
-            duration = pv.hVal.QuadPart;
+        if (SUCCEEDED(reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &pv))) {
+            if (pv.vt == VT_UI8 && pv.uhVal.QuadPart <= static_cast<ULONGLONG>(INT64_MAX)) {
+                duration = static_cast<int64_t>(pv.uhVal.QuadPart);
+            } else if (pv.vt == VT_I8) {
+                duration = pv.hVal.QuadPart;
+            }
         }
         PropVariantClear(&pv);
     }
@@ -711,6 +718,33 @@ Result<ThumbnailStrip> ExtractThumbnails(
 
     const uint32_t srcW = visW & ~1u;
     const uint32_t srcH = visH & ~1u;
+    // Storage layout (coded size / stride / crop origin) of the decoder output.
+    // Until the first sample is decoded the decoder reports the container size
+    // without an aperture; it then switches to the SPS coded size plus the
+    // display aperture (e.g. 1920x1088 + 1920x1080@0,0), signalled through
+    // MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED. Normalizing with the stale
+    // layout would read the UV plane from the wrong offset (chroma shifted
+    // down, neutral/zero chroma band at the top), so re-inspect on that flag.
+    // The visible size stays fixed: the strip geometry derives from it.
+    auto inspectLayout = [&]() {
+        ComPtr<IMFMediaType> mt;
+        if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &mt)) || !mt) return;
+        UINT32 cw = codedW, ch = codedH, cx = cropX, cy = cropY, vw = srcW, vh = srcH;
+        LONG st = stride;
+        InspectMfVideoType(mt.Get(), cw, ch, st, cx, cy, vw, vh);
+        if (cw >= 2 && ch >= 2) {
+            codedW = cw;
+            codedH = ch;
+            stride = st;
+            cropX = (static_cast<size_t>(cx) + srcW <= cw) ? cx : 0u;
+            cropY = (static_cast<size_t>(cy) + srcH <= ch) ? cy : 0u;
+        }
+        UINT32 fn = 0, fd = 1;
+        if (SUCCEEDED(MFGetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE, &fn, &fd)) && fn > 0 && fd > 0) {
+            frameDur = kHnsPerSecond * fd / fn;
+        }
+    };
+    inspectLayout();
     uint32_t dw = req.width & ~1u;
     uint32_t dh = 0;
     if (dw >= srcW) {
@@ -765,6 +799,9 @@ Result<ThumbnailStrip> ExtractThumbnails(
             hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, sample.GetAddressOf());
             if (FAILED(hr)) {
                 return Result<ThumbnailStrip>::Failure(ErrorCode::MediaFoundationError, "读取视频帧失败：" + FormatHResult(hr), hr);
+            }
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                inspectLayout();
             }
             if (flags & MF_SOURCE_READERF_ERROR) {
                 return Result<ThumbnailStrip>::Failure(ErrorCode::MediaFoundationError, "视频解码器报告错误。");
@@ -919,10 +956,18 @@ struct MediaCache::Impl {
     std::mutex inflightMutex;
     std::unordered_map<std::string, std::pair<std::shared_ptr<std::mutex>, uint32_t>> inflight;
 
-    // Background worker
+    // Background worker. Every job carries its cooperative cancel flag so
+    // CancelAllAsync() can complete queued jobs with a Cancelled result (their
+    // callback always runs exactly once and IsDone() becomes true) instead of
+    // dropping them silently.
+    struct Job {
+        std::function<void()> run;               // honours `flag` before extracting
+        std::shared_ptr<std::atomic<bool>> flag; // request cancel flag
+    };
     std::mutex qMutex;
     std::condition_variable qCv;
-    std::deque<std::function<void()>> queue;
+    std::deque<Job> queue;
+    std::shared_ptr<std::atomic<bool>> currentFlag; // flag of the running job
     std::thread worker;
     bool stopping = false;
 
@@ -946,19 +991,24 @@ struct MediaCache::Impl {
 
     void WorkerLoop() {
         for (;;) {
-            std::function<void()> job;
+            Job job;
             {
                 std::unique_lock<std::mutex> lock(qMutex);
                 qCv.wait(lock, [this]() { return stopping || !queue.empty(); });
                 if (stopping && queue.empty()) return;
                 job = std::move(queue.front());
                 queue.pop_front();
+                currentFlag = job.flag;
             }
-            if (job) job();
+            if (job.run) job.run();
+            {
+                std::lock_guard<std::mutex> lock(qMutex);
+                currentFlag.reset();
+            }
         }
     }
 
-    void Post(std::function<void()> job) {
+    void Post(Job job) {
         {
             std::lock_guard<std::mutex> lock(qMutex);
             queue.push_back(std::move(job));
@@ -1361,16 +1411,22 @@ std::shared_ptr<MediaCacheRequest> MediaCache::RequestWaveformAsync(const Wavefo
     auto cancel = handle->cancel_;
     auto done = handle->done_;
     impl_->Bump(&MediaCacheStats::asyncJobs);
-    impl_->Post([this, request, callback, cancel, done]() {
+    Impl::Job job;
+    job.flag = cancel;
+    job.run = [this, request, callback, cancel, done]() {
         if (!cancel->load()) {
             auto result = GetWaveform(request, cancel.get());
+            // IsDone() turns true before the callback runs, so a waiter signalled
+            // from inside the callback already observes the finished state.
+            done->store(true);
             if (callback) callback(std::move(result));
         } else {
             impl_->Bump(&MediaCacheStats::cancelled);
+            done->store(true);
             if (callback) callback(Result<WaveformEnvelope>::Failure(CancelledError("波形分析")));
         }
-        done->store(true);
-    });
+    };
+    impl_->Post(std::move(job));
     return handle;
 }
 
@@ -1379,16 +1435,20 @@ std::shared_ptr<MediaCacheRequest> MediaCache::RequestThumbnailsAsync(const Thum
     auto cancel = handle->cancel_;
     auto done = handle->done_;
     impl_->Bump(&MediaCacheStats::asyncJobs);
-    impl_->Post([this, request, callback, cancel, done]() {
+    Impl::Job job;
+    job.flag = cancel;
+    job.run = [this, request, callback, cancel, done]() {
         if (!cancel->load()) {
             auto result = GetThumbnails(request, cancel.get());
+            done->store(true); // before the callback (see RequestWaveformAsync)
             if (callback) callback(std::move(result));
         } else {
             impl_->Bump(&MediaCacheStats::cancelled);
+            done->store(true);
             if (callback) callback(Result<ThumbnailStrip>::Failure(CancelledError("缩略图提取")));
         }
-        done->store(true);
-    });
+    };
+    impl_->Post(std::move(job));
     return handle;
 }
 
@@ -1419,9 +1479,22 @@ void MediaCache::ClearMemoryCache() {
 }
 
 void MediaCache::CancelAllAsync() {
-    // Queued jobs hold their own cancel flags; the queue itself is drained by the worker.
-    std::lock_guard<std::mutex> lock(impl_->qMutex);
-    impl_->queue.clear();
+    // Queued jobs are completed right here with a Cancelled result (their
+    // callback runs exactly once and IsDone() becomes true); the running job
+    // only gets its flag set and exits at its next decode step.
+    std::deque<Impl::Job> dropped;
+    std::shared_ptr<std::atomic<bool>> current;
+    {
+        std::lock_guard<std::mutex> lock(impl_->qMutex);
+        dropped = std::move(impl_->queue);
+        impl_->queue.clear();
+        current = impl_->currentFlag;
+    }
+    if (current) current->store(true);
+    for (auto& job : dropped) {
+        if (job.flag) job.flag->store(true);
+        if (job.run) job.run();
+    }
 }
 
 MediaCacheStats MediaCache::Stats() const {
@@ -1485,16 +1558,16 @@ std::vector<uint8_t> MediaCache::RenderWaveformBgra(const WaveformEnvelope& enve
     width = std::clamp(width, 16u, 8192u);
     height = std::clamp(height, 16u, 4096u);
     std::vector<uint8_t> img(static_cast<size_t>(width) * height * 4u, 0);
-    // Background: dark slate (B,G,R,A)
+    // Background: dark slate, B=36 G=32 R=30 (B,G,R,A byte order)
     for (size_t i = 0; i < img.size(); i += 4) {
         img[i] = 36; img[i + 1] = 32; img[i + 2] = 30; img[i + 3] = 255;
     }
     const size_t n = envelope.minValues.size();
     const int mid = static_cast<int>(height / 2);
-    // center line
+    // center line: warm grey R=70 G=64 B=60
     for (uint32_t x = 0; x < width; ++x) {
         uint8_t* p = img.data() + (static_cast<size_t>(mid) * width + x) * 4u;
-        p[0] = 70; p[1] = 64; p[2] = 60;
+        p[0] = 60; p[1] = 64; p[2] = 70;
     }
     for (uint32_t x = 0; x < width; ++x) {
         const size_t b0 = static_cast<size_t>(static_cast<double>(x) * n / width);
@@ -1512,7 +1585,7 @@ std::vector<uint8_t> MediaCache::RenderWaveformBgra(const WaveformEnvelope& enve
         if (y0 == y1) y1 = y0 + 1;
         for (int y = std::max(0, y0); y < std::min<int>(height, y1); ++y) {
             uint8_t* p = img.data() + (static_cast<size_t>(y) * width + x) * 4u;
-            p[0] = 255; p[1] = 170; p[2] = 60;  // warm orange waveform (#FF6B35 -> B,G,R)
+            p[0] = 0x35; p[1] = 0x6B; p[2] = 0xFF;  // warm orange #FF6B35 -> B,G,R
         }
     }
     return img;

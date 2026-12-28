@@ -29,6 +29,12 @@
 #include "mortalsc/state_machine.h"
 #include "mortalsc/timeline.h"
 #include "mortalsc/types.h"
+#include "mortalsc/edit_history.h"
+#include "mortalsc/edit_timeline.h"
+#include "mortalsc/media_cache.h"
+#include "mortalsc/timeline_export.h"
+
+#include "media_synth.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -47,6 +53,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -55,9 +62,15 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <map>
+#include <memory>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <regex>
+#include <set>
+#include <sstream>
 #include <vector>
 
 using namespace mortalsc;
@@ -8181,10 +8194,4713 @@ void TestV07Nv12ToBgraPairedConversionBitIdentity() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v0.8 NLE core tests
+// ---------------------------------------------------------------------------
+
+namespace v08 {
+
+namespace fs = std::filesystem;
+using namespace mortalsc_test;
+
+// Shared fixture: a package "proj.mortalsc" with a luma-coded 30 fps screen
+// track (+ 48 kHz stereo WAV audio tracks), plus external luma-coded clips.
+struct Fixture {
+    fs::path root;
+    fs::path pkg;
+    fs::path screenMp4;
+    fs::path systemWav;
+    fs::path micWav;
+    bool ready = false;
+
+    explicit Fixture(const wchar_t* name) : root(fs::temp_directory_path() / fs::path(name)) {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        fs::create_directories(root, ec);
+        pkg = root / L"proj.mortalsc";
+        ready = CreateProjectLayout(PathToUtf8(pkg)).Ok();
+        screenMp4 = pkg / L"tracks" / L"screen.mp4";
+        systemWav = pkg / L"tracks" / L"system_audio.wav";
+        micWav = pkg / L"tracks" / L"mic_audio.wav";
+    }
+
+    ~Fixture() {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+
+    // Writes the screen track (luma-coded, `frames` @ `fps`) and a matching
+    // silent-ish system WAV (220 Hz tone) + mic WAV (silence), then a manifest.
+    bool MakeScreen(uint32_t fps, uint32_t frames, uint32_t w = 320, uint32_t h = 180, double systemHz = 220.0) {
+        if (!ready) return false;
+        SynthMp4Spec spec;
+        spec.width = w;
+        spec.height = h;
+        spec.fps = fps;
+        spec.frameCount = frames;
+        std::string err;
+        if (!CreateSynthMp4(screenMp4, spec, &err)) {
+            std::cerr << "[v0.8] CreateSynthMp4(screen) failed: " << err << "\n";
+            return false;
+        }
+        const double seconds = static_cast<double>(frames) / static_cast<double>(fps);
+        if (!WriteToneWav(systemWav, seconds, systemHz, 0.25)) return false;
+        if (!WriteToneWav(micWav, seconds, 0.0, 0.0)) return false;
+        return SaveManifest(fps, w, h, seconds);
+    }
+
+    bool SaveManifest(uint32_t fps, uint32_t w, uint32_t h, double seconds,
+                      const CompositorSettings* compositor = nullptr, bool withEventTracks = false) {
+        ProjectManifest pm{};
+        pm.schemaVersion = 1;
+        pm.projectId = "v08";
+        pm.name = "V08";
+        pm.durationSec = seconds;
+        pm.width = w;
+        pm.height = h;
+        pm.fps = fps;
+        pm.videoCodec = "h264";
+        pm.sourceClientVersion = "0.7.0";
+        pm.markers = manifestMarkers;
+        if (compositor) {
+            pm.hasCompositorSettings = true;
+            pm.compositor = *compositor;
+            pm.keyHintsEnabled = true;
+            pm.recordKeysAndHints = true;
+            pm.mouseTrackEnabled = true;
+        }
+        ProjectTrack st{};
+        st.id = "screen";
+        st.type = ProjectTrackType::Screen;
+        st.path = "tracks/screen.mp4";
+        st.codec = "h264";
+        st.width = w;
+        st.height = h;
+        st.fps = fps;
+        st.cursorMode = "none";
+        st.hasCaptureMetadata = true;
+        st.captureWidth = w;
+        st.captureHeight = h;
+        pm.tracks.push_back(st);
+        ProjectTrack sa{};
+        sa.id = "system_audio";
+        sa.type = ProjectTrackType::SystemAudio;
+        sa.path = "tracks/system_audio.wav";
+        sa.codec = "pcm";
+        sa.sampleRate = 48000;
+        sa.channels = 2;
+        pm.tracks.push_back(sa);
+        ProjectTrack ma{};
+        ma.id = "mic_audio";
+        ma.type = ProjectTrackType::Microphone;
+        ma.path = "tracks/mic_audio.wav";
+        ma.codec = "pcm";
+        ma.sampleRate = 48000;
+        ma.channels = 2;
+        pm.tracks.push_back(ma);
+        if (withEventTracks) {
+            ProjectTrack mt{};
+            mt.id = "mouse_events";
+            mt.type = ProjectTrackType::MouseEvents;
+            mt.path = "events/mouse.jsonl";
+            mt.codec = "jsonl";
+            pm.tracks.push_back(mt);
+            ProjectTrack kt{};
+            kt.id = "key_events";
+            kt.type = ProjectTrackType::KeyEvents;
+            kt.path = "events/keys.jsonl";
+            kt.codec = "jsonl";
+            pm.tracks.push_back(kt);
+        }
+        return SaveProjectManifest(PathToUtf8(pkg), pm, true).Ok();
+    }
+
+    bool WriteMouseEvents(const std::string& jsonl) {
+        std::ofstream mf(pkg / L"events" / L"mouse.jsonl", std::ios::binary | std::ios::trunc);
+        mf << jsonl;
+        return mf.good();
+    }
+
+    // Adds a luma-coded external MP4 (optionally with a tone) under root/.
+    bool MakeExternal(const wchar_t* fileName, uint32_t fps, uint32_t frames, uint32_t w, uint32_t h, double toneHz, SynthMp4Spec* outSpec = nullptr) {
+        SynthMp4Spec spec;
+        spec.width = w;
+        spec.height = h;
+        spec.fps = fps;
+        spec.frameCount = frames;
+        spec.toneHz = toneHz;
+        if (outSpec) *outSpec = spec;
+        std::string err;
+        if (!CreateSynthMp4(root / fileName, spec, &err)) {
+            std::cerr << "[v0.8] CreateSynthMp4(" << PathToUtf8(fs::path(fileName)) << ") failed: " << err << "\n";
+            return false;
+        }
+        return true;
+    }
+
+    // Adds an external MP4 from a full spec (chroma-split / tone schedule fixtures).
+    bool MakeExternalWithSpec(const wchar_t* fileName, const SynthMp4Spec& spec) {
+        std::string err;
+        if (!CreateSynthMp4(root / fileName, spec, &err)) {
+            std::cerr << "[v0.8] CreateSynthMp4(" << PathToUtf8(fs::path(fileName)) << ") failed: " << err << "\n";
+            return false;
+        }
+        return true;
+    }
+
+    // Writes the screen track from a full spec, silent WAVs and the manifest.
+    bool MakeScreenWithSpec(const SynthMp4Spec& spec, double seconds) {
+        if (!ready) return false;
+        std::string err;
+        if (!CreateSynthMp4(screenMp4, spec, &err)) {
+            std::cerr << "[v0.8] CreateSynthMp4(screen, spec) failed: " << err << "\n";
+            return false;
+        }
+        if (!WriteToneWav(systemWav, seconds, 0.0, 0.0)) return false;
+        if (!WriteToneWav(micWav, seconds, 0.0, 0.0)) return false;
+        return SaveManifest(spec.fps, spec.width, spec.height, seconds);
+    }
+
+    // Replaces the system WAV by a tone schedule (A/V sync fixtures).
+    bool WriteSystemSchedule(const std::vector<SynthToneWindow>& windows, double seconds) {
+        return WriteToneWavSchedule(systemWav, seconds, windows, 0.25) && WriteToneWav(micWav, seconds, 0.0, 0.0);
+    }
+
+    // Recorded markers folded into the next SaveManifest (legacy builder).
+    std::vector<ProjectMarker> manifestMarkers;
+};
+
+} // namespace v08
+
+namespace v08 {
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+constexpr int64_t kSec = 10'000'000LL;
+constexpr int64_t kMs = 10'000LL;
+constexpr size_t npos = std::string::npos;
+
+// Loads the legacy single-clip timeline of the fixture's package.
+EditTimeline LegacyTimeline(const Fixture& fx) {
+    auto tl = LoadEditTimeline(PathToUtf8(fx.pkg));
+    EXPECT_TRUE(tl.Ok());
+    if (!tl.Ok()) return EditTimeline{};
+    EXPECT_TRUE(tl.value.derivedFromLegacyProject);
+    EXPECT_EQ(tl.value.clips.size(), static_cast<size_t>(1));
+    EXPECT_EQ(tl.value.sources.size(), static_cast<size_t>(1));
+    return tl.value;
+}
+
+SynthMp4Spec ExtSpec(uint32_t fps, uint32_t frames, uint32_t codeOffset, uint32_t w = 320, uint32_t h = 180, double toneHz = 0.0) {
+    SynthMp4Spec s;
+    s.fps = fps;
+    s.frameCount = frames;
+    s.codeOffset = codeOffset;
+    s.width = w;
+    s.height = h;
+    s.toneHz = toneHz;
+    return s;
+}
+
+size_t CountFiles(const fs::path& dir) {
+    std::error_code ec;
+    size_t n = 0;
+    if (!fs::is_directory(dir, ec)) return 0;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        if (e.is_regular_file(ec)) ++n;
+    }
+    return n;
+}
+
+std::string LowerAscii(const std::string& s) {
+    std::string o = s;
+    for (auto& ch : o) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return o;
+}
+
+// ---------------------------------------------------------------------------
+// Timeline model / validation / normalization / time mapping (pure)
+// ---------------------------------------------------------------------------
+
+void TestV08TimelineModel() {
+    // Enum <-> string round trips
+    {
+        EditClipKind k{};
+        EXPECT_TRUE(ParseEditClipKind("media", k)); EXPECT_TRUE(k == EditClipKind::Media);
+        EXPECT_TRUE(ParseEditClipKind("freeze", k)); EXPECT_TRUE(k == EditClipKind::Freeze);
+        EXPECT_TRUE(ParseEditClipKind("black", k)); EXPECT_TRUE(k == EditClipKind::Black);
+        EXPECT_FALSE(ParseEditClipKind("Media", k)); EXPECT_FALSE(ParseEditClipKind("", k));
+        EXPECT_EQ(std::string(ToString(EditClipKind::Freeze)), std::string("freeze"));
+        EXPECT_EQ(std::string(ToString(EditClipKind::Black)), std::string("black"));
+        EditSourceKind sk{};
+        EXPECT_TRUE(ParseEditSourceKind("screen", sk)); EXPECT_TRUE(sk == EditSourceKind::Screen);
+        EXPECT_TRUE(ParseEditSourceKind("external", sk)); EXPECT_TRUE(sk == EditSourceKind::External);
+        EXPECT_FALSE(ParseEditSourceKind("External", sk));
+        EXPECT_EQ(std::string(ToString(EditSourceKind::External)), std::string("external"));
+        EditTrimSide side{};
+        EXPECT_TRUE(ParseEditTrimSide("before", side)); EXPECT_TRUE(side == EditTrimSide::Before);
+        EXPECT_TRUE(ParseEditTrimSide("after", side)); EXPECT_TRUE(side == EditTrimSide::After);
+        EXPECT_FALSE(ParseEditTrimSide("After", side));
+        EXPECT_EQ(std::string(ToString(EditTrimSide::Before)), std::string("before"));
+        ImportMediaMode mode{};
+        EXPECT_TRUE(ParseImportMediaMode("copy", mode)); EXPECT_TRUE(mode == ImportMediaMode::Copy);
+        EXPECT_TRUE(ParseImportMediaMode("reference", mode)); EXPECT_TRUE(mode == ImportMediaMode::Reference);
+        EXPECT_FALSE(ParseImportMediaMode("link", mode));
+        EXPECT_EQ(std::string(ToString(ImportMediaMode::Reference)), std::string("reference"));
+        EXPECT_TRUE(std::string(kEditTimelineFileName) == "edit_timeline.json");
+        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 1);
+        EXPECT_EQ(kEditTimeUnitsPerSecond, 10'000'000LL);
+    }
+
+    EditMediaSource screen;
+    screen.id = "src-1"; screen.kind = EditSourceKind::Screen; screen.path = "tracks/screen.mp4";
+    screen.displayName = "屏幕录制"; screen.duration100ns = 3 * kSec; screen.width = 320; screen.height = 180; screen.fps = 30.0;
+    EditMediaSource ext;
+    ext.id = "src-2"; ext.kind = EditSourceKind::External; ext.path = "media/ext.mp4"; ext.duration100ns = kSec;
+    EditClip a;
+    a.id = "clip-1"; a.kind = EditClipKind::Media; a.sourceId = "src-1"; a.sourceIn100ns = 0; a.sourceOut100ns = 2 * kSec; a.speed = 1.0; a.duration100ns = 2 * kSec; a.timelineStart100ns = 0;
+    EditClip b;
+    b.id = "clip-2"; b.kind = EditClipKind::Freeze; b.sourceId = "src-1"; b.sourceIn100ns = kSec; b.sourceOut100ns = kSec; b.duration100ns = 500 * kMs; b.timelineStart100ns = 2 * kSec;
+    EditClip c;
+    c.id = "clip-3"; c.kind = EditClipKind::Black; c.duration100ns = kSec; c.timelineStart100ns = 2500 * kMs;
+    EditMarker m1;
+    m1.id = "marker-1"; m1.timeline100ns = 400 * kMs; m1.label = "intro"; m1.color = "#FF0000";
+    EditMarker m2;
+    m2.id = "marker-2"; m2.timeline100ns = 2600 * kMs;
+    EditTimeline tl;
+    tl.sources = {screen, ext};
+    tl.clips = {a, b, c};
+    tl.markers = {m1, m2};
+
+    EXPECT_TRUE(ValidateEditTimeline(tl).empty());
+    {
+        EditTimeline unsorted = tl;
+        unsorted.markers = {m2, m1};
+        const std::vector<ErrorInfo> probs = ValidateEditTimeline(unsorted);
+        EXPECT_TRUE(probs.size() == 1);
+        EXPECT_TRUE(probs[0].message.find("排序") != npos);
+        // validation is read-only
+        EXPECT_TRUE(unsorted.markers[0].id == "marker-2");
+    }
+    EXPECT_EQ(tl.Duration100ns(), 3500 * kMs);
+    EXPECT_EQ(tl.FindClipIndexAt(0), 0);
+    EXPECT_EQ(tl.FindClipIndexAt(2 * kSec), 1);
+    EXPECT_EQ(tl.FindClipIndexAt(2499 * kMs), 1);
+    EXPECT_EQ(tl.FindClipIndexAt(2500 * kMs), 2);
+    EXPECT_EQ(tl.FindClipIndexAt(3499 * kMs), 2);
+    EXPECT_EQ(tl.FindClipIndexAt(3500 * kMs), -1);
+    EXPECT_EQ(tl.FindClipIndexAt(-1), -1);
+    EXPECT_TRUE(tl.ClipAt(kSec) == &tl.clips[0]);
+    EXPECT_TRUE(tl.ClipAt(3500 * kMs) == nullptr);
+    EXPECT_TRUE(tl.FindClip("clip-2") == &tl.clips[1]);
+    EXPECT_TRUE(tl.FindClip("nope") == nullptr);
+    EXPECT_TRUE(tl.FindSource("src-2") == &tl.sources[1]);
+    EXPECT_TRUE(tl.PrimaryScreenSource() == &tl.sources[0]);
+    EXPECT_EQ(tl.clips[1].TimelineEnd100ns(), 2500 * kMs);
+
+    EditTimeline empty;
+    EXPECT_EQ(empty.Duration100ns(), 0);
+    EXPECT_EQ(empty.FindClipIndexAt(0), -1);
+    EXPECT_TRUE(empty.ClipAt(0) == nullptr);
+    EXPECT_TRUE(empty.PrimaryScreenSource() == nullptr);
+
+    // Validation problems
+    {
+        EditTimeline bad = tl;
+        bad.clips[0].id.clear();
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[0].sourceId = "missing";
+        auto probs = ValidateEditTimeline(bad);
+        EXPECT_FALSE(probs.empty());
+        EXPECT_TRUE(probs[0].code == ErrorCode::InvalidArgument);
+        bad = tl; bad.clips[0].speed = 0.5; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[0].speed = 100.5; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[0].speed = std::numeric_limits<double>::quiet_NaN(); EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[0].sourceOut100ns = bad.clips[0].sourceIn100ns; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[0].sourceIn100ns = -1; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[0].sourceOut100ns = screen.duration100ns + 2 * kSec; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[0].sourceOut100ns = screen.duration100ns + kSec / 40; EXPECT_TRUE(ValidateEditTimeline(bad).empty()); // 1/30 s probe slack
+        bad = tl; bad.clips[1].timelineStart100ns += 1; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[0].timelineStart100ns = 1; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[0].duration100ns = 5 * kMs; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[0].duration100ns = kEditMaxClipDuration100ns + 1; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.markers[0].timeline100ns = 3500 * kMs + 1; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.markers[0].id.clear(); EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.markers[0].id = "marker-2"; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.sources[1].path = "../x.mp4"; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.sources[1].path.clear(); EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.sources[1].id = "src-1"; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.sources[1].duration100ns = -1; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[2].id = "clip-1"; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[2].sourceId = "ghost"; EXPECT_TRUE(ValidateEditTimeline(bad).empty()); // Black ignores its source id
+        bad = tl; bad.schemaVersion = 2; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.schemaVersion = 0; EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad = tl; bad.clips[1].sourceIn100ns = -1; EXPECT_FALSE(ValidateEditTimeline(bad).empty()); // Freeze negative
+    }
+
+    // Normalization
+    {
+        EditTimeline n = tl;
+        n.clips[0].duration100ns = 12345;        // stale -> recomputed
+        n.clips[2].speed = 3.0;                  // Black -> forced 1x
+        n.clips[2].timelineStart100ns = 9999;    // relayout: order follows timelineStart
+        n.markers = {m2, m1};                    // deliberately unsorted
+        n.schemaVersion = 0;
+        auto norm = NormalizeEditTimeline(n);
+        EXPECT_TRUE(norm.Ok());
+        EXPECT_EQ(norm.value.clips[0].duration100ns, 2 * kSec);
+        EXPECT_EQ(norm.value.clips[1].id, std::string("clip-3"));
+        EXPECT_EQ(norm.value.clips[1].speed, 1.0);
+        EXPECT_EQ(norm.value.clips[1].timelineStart100ns, 2000 * kMs);
+        EXPECT_EQ(norm.value.clips[2].id, std::string("clip-2"));
+        EXPECT_EQ(norm.value.clips[2].timelineStart100ns, 3 * kSec); // after the 1 s black clip
+        EXPECT_EQ(norm.value.markers[0].id, std::string("marker-1"));
+        EXPECT_EQ(norm.value.markers[1].timeline100ns, 2600 * kMs);
+        EXPECT_EQ(norm.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
+        // Input untouched
+        EXPECT_EQ(n.clips[2].timelineStart100ns, 9999);
+        EXPECT_EQ(n.markers[0].id, std::string("marker-2"));
+        // Clip order follows timelineStart
+        n = tl;
+        std::swap(n.clips[0], n.clips[2]);
+        norm = NormalizeEditTimeline(n);
+        EXPECT_TRUE(norm.Ok());
+        EXPECT_EQ(norm.value.clips[0].id, std::string("clip-1"));
+        EXPECT_EQ(norm.value.clips[2].id, std::string("clip-3"));
+        // speed drives the Media duration: 2 s source at 2x -> 1 s output
+        n = tl;
+        n.markers.clear();
+        n.clips[0].speed = 2.0;
+        norm = NormalizeEditTimeline(n);
+        EXPECT_TRUE(norm.Ok());
+        EXPECT_EQ(norm.value.clips[0].duration100ns, kSec);
+        EXPECT_EQ(norm.value.clips[1].timelineStart100ns, kSec);
+        EXPECT_EQ(norm.value.clips[2].timelineStart100ns, 1500 * kMs);
+        // Invalid input -> failure
+        n = tl;
+        n.clips[0].sourceId = "missing";
+        norm = NormalizeEditTimeline(n);
+        EXPECT_FALSE(norm.Ok());
+        EXPECT_TRUE(norm.error.code == ErrorCode::InvalidArgument);
+    }
+
+    // Source path resolution
+    {
+        auto p = ResolveEditSourcePathUtf8(screen, "C:/pkg/proj.mortalsc");
+        EXPECT_TRUE(p.Ok());
+        EXPECT_TRUE(p.value.find("tracks") != npos && p.value.find("screen.mp4") != npos);
+        EditMediaSource abs = ext; abs.path = "D:/media/ext.mp4"; abs.external = true;
+        p = ResolveEditSourcePathUtf8(abs, "C:/pkg");
+        EXPECT_TRUE(p.Ok());
+        EXPECT_TRUE(PathFromUtf8(p.value).is_absolute());
+        EditMediaSource up = ext; up.path = "../ext.mp4";
+        EXPECT_FALSE(ResolveEditSourcePathUtf8(up, "C:/pkg").Ok());
+        EditMediaSource noPkg = screen;
+        EXPECT_FALSE(ResolveEditSourcePathUtf8(noPkg, "").Ok());
+        EditMediaSource noPath = screen; noPath.path.clear();
+        EXPECT_FALSE(ResolveEditSourcePathUtf8(noPath, "C:/pkg").Ok());
+        // Missing files: one error per referenced source (Black clips need no file)
+        std::vector<ErrorInfo> missing = ValidateEditSourceFiles(tl, "C:/nope");
+        EXPECT_EQ(missing.size(), static_cast<size_t>(1));
+        EXPECT_TRUE(missing[0].code == ErrorCode::IoError);
+        EditTimeline noClips = tl; noClips.clips.clear();
+        EXPECT_TRUE(ValidateEditSourceFiles(noClips, "C:/nope").empty());
+    }
+
+    // Output <-> source time mapping
+    {
+        EditSourceTimeRef r = MapOutputTimeToSource(tl, 1500 * kMs);
+        EXPECT_EQ(r.clipIndex, 0);
+        EXPECT_TRUE(r.source == &tl.sources[0]);
+        EXPECT_FALSE(r.frozen);
+        EXPECT_EQ(r.source100ns, 1500 * kMs);
+        r = MapOutputTimeToSource(tl, 2300 * kMs);
+        EXPECT_EQ(r.clipIndex, 1);
+        EXPECT_TRUE(r.frozen);
+        EXPECT_EQ(r.source100ns, kSec);
+        r = MapOutputTimeToSource(tl, 3000 * kMs);
+        EXPECT_EQ(r.clipIndex, 2);
+        EXPECT_TRUE(r.source == nullptr);
+        EXPECT_FALSE(r.frozen);
+        r = MapOutputTimeToSource(tl, 3500 * kMs);
+        EXPECT_EQ(r.clipIndex, -1);
+        EXPECT_TRUE(r.clip == nullptr);
+        EXPECT_TRUE(r.source == nullptr);
+
+        EditClip fast;
+        fast.kind = EditClipKind::Media; fast.sourceIn100ns = 500 * kMs; fast.sourceOut100ns = 2500 * kMs; fast.speed = 2.0;
+        fast.timelineStart100ns = 7 * kSec; fast.duration100ns = kSec;
+        EXPECT_EQ(MapOutputTimeToClipSource(fast, 7 * kSec), 500 * kMs);
+        EXPECT_EQ(MapOutputTimeToClipSource(fast, 7 * kSec + 250 * kMs), 1000 * kMs);
+        EXPECT_EQ(MapOutputTimeToClipSource(fast, 7 * kSec + 500 * kMs), 1500 * kMs);
+        EXPECT_EQ(MapClipSourceToOutputTime(fast, 1500 * kMs), 7 * kSec + 500 * kMs);
+        EXPECT_EQ(MapClipSourceToOutputTime(fast, 400 * kMs), 7 * kSec); // before the in-point -> clip start
+        EXPECT_EQ(MapOutputTimeToClipSource(b, 2300 * kMs), kSec);      // Freeze holds
+        EXPECT_EQ(MapClipSourceToOutputTime(b, kSec), b.timelineStart100ns);
+        EXPECT_EQ(MapOutputTimeToClipSource(c, 3000 * kMs), 0);        // Black
+        EXPECT_EQ(MapClipSourceToOutputTime(c, 0), c.timelineStart100ns);
+    }
+
+    // Human-readable helpers
+    {
+        const std::string s = FormatEditTimelineSummary(tl);
+        EXPECT_TRUE(s.find("片段 3 个") != npos);
+        EXPECT_TRUE(s.find("来源 2 个") != npos);
+        EXPECT_TRUE(s.find("标记 2 个") != npos);
+        EXPECT_TRUE(s.find("3.5") != npos);
+        const std::string line = FormatEditClipLine(tl, tl.clips[0], 0);
+        EXPECT_TRUE(line.find("clip-1") != npos);
+        EXPECT_TRUE(line.find("[media]") != npos);
+        EXPECT_TRUE(line.find("src-1") != npos);
+        EXPECT_TRUE(line.find("1x") != npos || line.find("1.0x") != npos);
+        EXPECT_TRUE(FormatEditClipLine(tl, tl.clips[1], 1).find("定格") != npos);
+        const std::string blackLine = FormatEditClipLine(tl, tl.clips[2], 2);
+        EXPECT_TRUE(blackLine.find("[black]") != npos);
+        EXPECT_TRUE(blackLine.find("来源") == npos);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edit operations
+// ---------------------------------------------------------------------------
+
+void TestV08EditOps() {
+    Fixture fx(L"mortalsc_v08_editops");
+    EXPECT_TRUE(fx.MakeScreen(30, 90)); // 3.0 s
+    if (!fx.ready) return;
+    EditTimeline base = LegacyTimeline(fx);
+    if (base.clips.size() != 1) return;
+    EXPECT_EQ(base.clips[0].duration100ns, 3 * kSec);
+    EXPECT_EQ(base.clips[0].sourceOut100ns, 3 * kSec);
+
+    // Split
+    auto s1 = SplitClip(base, "clip-1", kSec);
+    EXPECT_TRUE(s1.Ok());
+    EXPECT_EQ(base.clips.size(), static_cast<size_t>(1)); // input untouched
+    if (!s1.Ok()) return;
+    EXPECT_EQ(s1.value.clips.size(), static_cast<size_t>(2));
+    EXPECT_EQ(s1.value.clips[0].sourceIn100ns, 0);
+    EXPECT_EQ(s1.value.clips[0].sourceOut100ns, kSec);
+    EXPECT_EQ(s1.value.clips[1].sourceIn100ns, kSec);
+    EXPECT_EQ(s1.value.clips[1].sourceOut100ns, 3 * kSec);
+    EXPECT_EQ(s1.value.clips[1].timelineStart100ns, kSec);
+    EXPECT_EQ(s1.value.clips[1].duration100ns, 2 * kSec);
+    EXPECT_TRUE(s1.value.clips[1].id != s1.value.clips[0].id);
+    EXPECT_EQ(s1.value.clips[1].id, std::string("clip-2"));
+    EXPECT_EQ(s1.value.Duration100ns(), 3 * kSec);
+    EXPECT_FALSE(SplitClip(base, "clip-1", 0).Ok());
+    EXPECT_FALSE(SplitClip(base, "clip-1", 3 * kSec).Ok());
+    EXPECT_FALSE(SplitClip(base, "clip-1", 3 * kSec - 1).Ok()); // right part < 1 ms
+    EXPECT_FALSE(SplitClip(base, "clip-1", -1).Ok());
+    auto badSplit = SplitClip(base, "nope", kSec);
+    EXPECT_FALSE(badSplit.Ok());
+    EXPECT_TRUE(badSplit.error.code == ErrorCode::InvalidArgument);
+    EXPECT_FALSE(badSplit.error.message.empty());
+
+    // Ripple trim
+    auto t1 = RippleTrimClip(s1.value, "clip-2", EditTrimSide::Before, 1500 * kMs);
+    EXPECT_TRUE(t1.Ok());
+    EXPECT_EQ(t1.value.clips[1].sourceIn100ns, 1500 * kMs);
+    EXPECT_EQ(t1.value.clips[1].sourceOut100ns, 3 * kSec);
+    EXPECT_EQ(t1.value.clips[1].duration100ns, 1500 * kMs);
+    EXPECT_EQ(t1.value.Duration100ns(), 2500 * kMs);
+    EXPECT_EQ(s1.value.clips[1].sourceIn100ns, kSec); // input untouched
+    auto t2 = RippleTrimClip(s1.value, "clip-1", EditTrimSide::After, 400 * kMs);
+    EXPECT_TRUE(t2.Ok());
+    EXPECT_EQ(t2.value.clips[0].sourceOut100ns, 400 * kMs);
+    EXPECT_EQ(t2.value.clips[1].timelineStart100ns, 400 * kMs);
+    EXPECT_EQ(t2.value.Duration100ns(), 2400 * kMs);
+    EXPECT_FALSE(RippleTrimClip(s1.value, "clip-1", EditTrimSide::Before, 0).Ok());
+    EXPECT_FALSE(RippleTrimClip(s1.value, "clip-1", EditTrimSide::After, kSec).Ok());
+    EXPECT_FALSE(RippleTrimClip(s1.value, "clip-1", EditTrimSide::After, 500).Ok()); // < 1 ms remains
+    EXPECT_FALSE(RippleTrimClip(s1.value, "zzz", EditTrimSide::After, 500 * kMs).Ok());
+
+    // Markers + ripple delete clip
+    auto a1 = AddMarker(s1.value, 500 * kMs, "a");
+    auto a2 = AddMarker(a1.value, 1500 * kMs, "b");
+    auto a3 = AddMarker(a2.value, 2500 * kMs, "c");
+    const EditTimeline withMarkers = a3.value;
+    EXPECT_EQ(withMarkers.markers.size(), static_cast<size_t>(3));
+    EXPECT_EQ(withMarkers.markers[0].id, std::string("marker-1"));
+    EXPECT_EQ(withMarkers.markers[0].label, std::string("a"));
+    EXPECT_EQ(withMarkers.markers[2].timeline100ns, 2500 * kMs);
+    auto d1 = RippleDeleteClip(withMarkers, "clip-2");
+    EXPECT_TRUE(d1.Ok());
+    EXPECT_EQ(d1.value.clips.size(), static_cast<size_t>(1));
+    EXPECT_EQ(d1.value.Duration100ns(), kSec);
+    EXPECT_EQ(d1.value.markers.size(), static_cast<size_t>(1));
+    EXPECT_EQ(d1.value.markers[0].id, std::string("marker-1"));
+    EXPECT_EQ(withMarkers.markers.size(), static_cast<size_t>(3));
+    EXPECT_FALSE(RippleDeleteClip(s1.value, "zzz").Ok());
+
+    // Ripple delete range spanning two clips: [0.5 s, 2.5 s) of [0,1)[1,3)
+    auto d2 = RippleDeleteRange(withMarkers, 500 * kMs, 2500 * kMs);
+    EXPECT_TRUE(d2.Ok());
+    EXPECT_EQ(d2.value.clips.size(), static_cast<size_t>(2));
+    EXPECT_EQ(d2.value.clips[0].sourceIn100ns, 0);
+    EXPECT_EQ(d2.value.clips[0].sourceOut100ns, 500 * kMs);
+    EXPECT_EQ(d2.value.clips[1].sourceIn100ns, 2500 * kMs);
+    EXPECT_EQ(d2.value.clips[1].sourceOut100ns, 3 * kSec);
+    EXPECT_EQ(d2.value.clips[1].timelineStart100ns, 500 * kMs);
+    EXPECT_EQ(d2.value.Duration100ns(), kSec);
+    // "a" (0.5 s) and "b" (1.5 s) fall inside the removed range; "c" at the exclusive end survives and shifts to 0.5 s
+    EXPECT_EQ(d2.value.markers.size(), static_cast<size_t>(1));
+    EXPECT_EQ(d2.value.markers[0].id, std::string("marker-3"));
+    EXPECT_EQ(d2.value.markers[0].timeline100ns, 500 * kMs);
+    EXPECT_EQ(withMarkers.markers.size(), static_cast<size_t>(3));
+    EXPECT_FALSE(RippleDeleteRange(s1.value, 2500 * kMs, 500 * kMs).Ok());
+    EXPECT_FALSE(RippleDeleteRange(s1.value, -1, kSec).Ok());
+    EXPECT_FALSE(RippleDeleteRange(s1.value, 3 * kSec, 4 * kSec).Ok());
+    auto d3 = RippleDeleteRange(s1.value, 2500 * kMs, 10 * kSec); // end clamped to the total
+    EXPECT_TRUE(d3.Ok());
+    EXPECT_EQ(d3.value.Duration100ns(), 2500 * kMs);
+    auto d4 = RippleDeleteRange(withMarkers, 0, 3 * kSec); // everything
+    EXPECT_TRUE(d4.Ok());
+    EXPECT_EQ(d4.value.clips.size(), static_cast<size_t>(0));
+    EXPECT_EQ(d4.value.Duration100ns(), 0);
+    EXPECT_EQ(d4.value.markers.size(), static_cast<size_t>(0));
+    EXPECT_FALSE(RippleDeleteRange(d4.value, 0, kSec).Ok());
+
+    // Merge
+    auto m1 = MergeClips(s1.value, s1.value.clips[0].id, s1.value.clips[1].id);
+    EXPECT_TRUE(m1.Ok());
+    EXPECT_EQ(m1.value.clips.size(), static_cast<size_t>(1));
+    EXPECT_EQ(m1.value.clips[0].sourceOut100ns, 3 * kSec);
+    EXPECT_EQ(m1.value.clips[0].id, std::string("clip-1"));
+    EXPECT_FALSE(MergeClips(d2.value, d2.value.clips[0].id, d2.value.clips[1].id).Ok()); // source ranges not contiguous
+    auto s2 = SplitClip(s1.value, "clip-2", 2 * kSec);
+    EXPECT_TRUE(s2.Ok());
+    EXPECT_EQ(s2.value.clips.size(), static_cast<size_t>(3));
+    EXPECT_FALSE(MergeClips(s2.value, "clip-1", "clip-3").Ok());   // not adjacent
+    EXPECT_FALSE(MergeClips(s2.value, "clip-2", "clip-1").Ok());   // reversed order
+    EXPECT_TRUE(MergeClips(s2.value, "clip-2", "clip-3").Ok());
+    EXPECT_FALSE(MergeClips(s2.value, "clip-1", "nope").Ok());
+    // Different sources never merge
+    EditTimeline twoSrc = s1.value;
+    EditMediaSource other; other.id = "src-9"; other.kind = EditSourceKind::External; other.path = "D:/o.mp4"; other.external = true; other.duration100ns = 3 * kSec;
+    twoSrc.sources.push_back(other);
+    twoSrc.clips[1].sourceId = "src-9";
+    EXPECT_FALSE(MergeClips(twoSrc, "clip-1", "clip-2").Ok());
+    // Different speeds never merge
+    EditTimeline twoSpeeds = s1.value;
+    twoSpeeds.clips[1].speed = 2.0;
+    twoSpeeds.clips[1].duration100ns = kSec;
+    auto ns = NormalizeEditTimeline(twoSpeeds);
+    EXPECT_TRUE(ns.Ok());
+    EXPECT_FALSE(MergeClips(ns.value, ns.value.clips[0].id, ns.value.clips[1].id).Ok());
+    size_t merged = 0;
+    auto ma = MergeAllAdjacentClips(s2.value, &merged);
+    EXPECT_TRUE(ma.Ok());
+    EXPECT_EQ(merged, static_cast<size_t>(2));
+    EXPECT_EQ(ma.value.clips.size(), static_cast<size_t>(1));
+    merged = 0;
+    ma = MergeAllAdjacentClips(d2.value, &merged);
+    EXPECT_TRUE(ma.Ok());
+    EXPECT_EQ(merged, static_cast<size_t>(0));
+    EXPECT_EQ(ma.value.clips.size(), static_cast<size_t>(2));
+    // Merge keeps the first label, or adopts the second when empty
+    auto lab = SetClipLabel(s1.value, s1.value.clips[0].id, "First");
+    auto lab2 = SetClipLabel(lab.value, lab.value.clips[1].id, "Second");
+    EditTimeline cleared = lab2.value;
+    cleared.clips[0].label.clear();
+    EXPECT_EQ(MergeClips(cleared, cleared.clips[0].id, cleared.clips[1].id).value.clips[0].label, std::string("Second"));
+
+    // Freeze frame
+    auto f1 = InsertFreezeFrame(s1.value, "clip-1", 500 * kMs, 500 * kMs);
+    EXPECT_TRUE(f1.Ok());
+    if (!f1.Ok()) return;
+    EXPECT_EQ(f1.value.clips.size(), static_cast<size_t>(4));
+    EXPECT_TRUE(f1.value.clips[1].kind == EditClipKind::Freeze);
+    EXPECT_EQ(f1.value.clips[1].sourceId, std::string("src-1"));
+    EXPECT_EQ(f1.value.clips[1].sourceIn100ns, 500 * kMs);
+    EXPECT_EQ(f1.value.clips[1].sourceOut100ns, 500 * kMs);
+    EXPECT_EQ(f1.value.clips[1].duration100ns, 500 * kMs);
+    EXPECT_EQ(f1.value.clips[1].timelineStart100ns, 500 * kMs);
+    EXPECT_EQ(f1.value.clips[1].speed, 1.0);
+    EXPECT_TRUE(f1.value.clips[2].kind == EditClipKind::Media);
+    EXPECT_EQ(f1.value.clips[2].sourceIn100ns, 500 * kMs);
+    EXPECT_EQ(f1.value.clips[2].timelineStart100ns, kSec);
+    EXPECT_EQ(f1.value.clips[3].timelineStart100ns, 1500 * kMs); // clip-2 shifted by the 500 ms freeze
+    EXPECT_EQ(f1.value.Duration100ns(), 3500 * kMs);
+    EXPECT_EQ(s1.value.clips.size(), static_cast<size_t>(2)); // input untouched
+    // Markers at/after the insertion shift right
+    auto fm = InsertFreezeFrame(withMarkers, "clip-1", 500 * kMs, 500 * kMs);
+    EXPECT_TRUE(fm.Ok());
+    EXPECT_EQ(fm.value.markers.size(), static_cast<size_t>(3));
+    EXPECT_EQ(fm.value.markers[0].timeline100ns, kSec);
+    EXPECT_EQ(fm.value.markers[1].timeline100ns, 2 * kSec);
+    EXPECT_EQ(fm.value.markers[2].timeline100ns, 3 * kSec);
+    // At the clip end: freezes the frame at the boundary
+    auto f2 = InsertFreezeFrame(s1.value, "clip-1", kSec, 100 * kMs);
+    EXPECT_TRUE(f2.Ok());
+    EXPECT_TRUE(f2.value.clips[1].kind == EditClipKind::Freeze);
+    EXPECT_EQ(f2.value.clips[1].sourceIn100ns, kSec);
+    EXPECT_EQ(f2.value.clips[1].timelineStart100ns, kSec);
+    EXPECT_EQ(f2.value.clips[2].sourceIn100ns, kSec);
+    EXPECT_EQ(f2.value.Duration100ns(), 3100 * kMs);
+    // Freezing a freeze clip inherits the frozen source time
+    auto ff = InsertFreezeFrame(f1.value, f1.value.clips[1].id, 600 * kMs, 100 * kMs);
+    EXPECT_TRUE(ff.Ok());
+    EXPECT_EQ(ff.value.clips.size(), static_cast<size_t>(6));
+    EXPECT_TRUE(ff.value.clips[2].kind == EditClipKind::Freeze);
+    EXPECT_EQ(ff.value.clips[2].sourceIn100ns, 500 * kMs);
+    EXPECT_EQ(ff.value.clips[2].duration100ns, 100 * kMs);
+    // Errors
+    EXPECT_FALSE(InsertFreezeFrame(s1.value, "clip-1", 1500 * kMs, 100 * kMs).Ok()); // position in another clip
+    EXPECT_FALSE(InsertFreezeFrame(s1.value, "clip-1", 500 * kMs, 0).Ok());
+    EXPECT_FALSE(InsertFreezeFrame(s1.value, "clip-1", 500 * kMs, 13LL * 3600 * kSec).Ok());
+    EXPECT_FALSE(InsertFreezeFrame(s1.value, "zzz", 500 * kMs, 100 * kMs).Ok());
+
+    // Black
+    auto b1 = InsertBlack(s1.value, 1500 * kMs, 250 * kMs);
+    EXPECT_TRUE(b1.Ok());
+    EXPECT_EQ(b1.value.clips.size(), static_cast<size_t>(4));
+    EXPECT_TRUE(b1.value.clips[2].kind == EditClipKind::Black);
+    EXPECT_EQ(b1.value.clips[2].timelineStart100ns, 1500 * kMs);
+    EXPECT_EQ(b1.value.clips[2].duration100ns, 250 * kMs);
+    EXPECT_TRUE(b1.value.clips[2].sourceId.empty());
+    EXPECT_EQ(b1.value.clips[3].sourceIn100ns, 1500 * kMs); // right part starts at source 1.5 s
+    EXPECT_EQ(b1.value.Duration100ns(), 3250 * kMs);
+    auto b2 = InsertBlack(s1.value, 3 * kSec, kSec); // append
+    EXPECT_TRUE(b2.Ok());
+    EXPECT_EQ(b2.value.clips.size(), static_cast<size_t>(3));
+    EXPECT_TRUE(b2.value.clips[2].kind == EditClipKind::Black);
+    EXPECT_EQ(b2.value.Duration100ns(), 4 * kSec);
+    auto b3 = InsertBlack(s1.value, 0, kSec); // prepend
+    EXPECT_TRUE(b3.Ok());
+    EXPECT_TRUE(b3.value.clips[0].kind == EditClipKind::Black);
+    EXPECT_EQ(b3.value.clips[1].timelineStart100ns, kSec);
+    auto b4 = InsertBlack(EditTimeline{}, 0, kSec); // empty timeline
+    EXPECT_TRUE(b4.Ok());
+    EXPECT_EQ(b4.value.clips.size(), static_cast<size_t>(1));
+    EXPECT_FALSE(InsertBlack(s1.value, 3001 * kMs, kSec).Ok());
+    EXPECT_FALSE(InsertBlack(s1.value, 0, 0).Ok());
+    EXPECT_FALSE(InsertBlack(s1.value, 0, 13LL * 3600 * kSec).Ok());
+    auto bm = InsertBlack(withMarkers, 1000 * kMs, kSec);
+    EXPECT_EQ(bm.value.markers[0].timeline100ns, 500 * kMs);
+    EXPECT_EQ(bm.value.markers[1].timeline100ns, 2500 * kMs);
+    EXPECT_EQ(bm.value.markers[2].timeline100ns, 3500 * kMs);
+    // Black has nothing to freeze
+    auto fb = InsertFreezeFrame(b1.value, b1.value.clips[2].id, 1600 * kMs, 100 * kMs);
+    EXPECT_FALSE(fb.Ok());
+
+    // Speed
+    auto sp = SetClipSpeed(withMarkers, "clip-1", 2.0);
+    EXPECT_TRUE(sp.Ok());
+    EXPECT_EQ(sp.value.clips[0].duration100ns, 500 * kMs);
+    EXPECT_EQ(sp.value.clips[0].speed, 2.0);
+    EXPECT_EQ(sp.value.clips[1].timelineStart100ns, 500 * kMs);
+    EXPECT_EQ(sp.value.Duration100ns(), 2500 * kMs);
+    EXPECT_EQ(sp.value.markers.size(), static_cast<size_t>(3));
+    EXPECT_EQ(sp.value.markers[0].timeline100ns, 250 * kMs);  // inside: rescaled
+    EXPECT_EQ(sp.value.markers[1].timeline100ns, 1000 * kMs); // later: shifted
+    EXPECT_EQ(sp.value.markers[2].timeline100ns, 2000 * kMs);
+    EXPECT_EQ(withMarkers.clips[0].speed, 1.0); // input untouched
+    auto sp100 = SetClipSpeed(s1.value, "clip-1", 100.0);
+    EXPECT_TRUE(sp100.Ok());
+    EXPECT_EQ(sp100.value.clips[0].duration100ns, 10 * kMs);
+    auto spWhole = SetClipSpeed(base, "clip-1", 100.0);
+    EXPECT_TRUE(spWhole.Ok());
+    EXPECT_EQ(spWhole.value.Duration100ns(), 30 * kMs);
+    // Slowing down is not possible below 1x, only speeding up
+    EXPECT_FALSE(SetClipSpeed(s1.value, "clip-1", 0.5).Ok());
+    EXPECT_FALSE(SetClipSpeed(s1.value, "clip-1", 0.0).Ok());
+    EXPECT_FALSE(SetClipSpeed(s1.value, "clip-1", -1.0).Ok());
+    EXPECT_FALSE(SetClipSpeed(s1.value, "clip-1", 100.5).Ok());
+    EXPECT_FALSE(SetClipSpeed(s1.value, "clip-1", std::numeric_limits<double>::quiet_NaN()).Ok());
+    EXPECT_FALSE(SetClipSpeed(s1.value, "clip-1", std::numeric_limits<double>::infinity()).Ok());
+    EXPECT_FALSE(SetClipSpeed(f1.value, f1.value.clips[1].id, 2.0).Ok()); // Freeze
+    EXPECT_FALSE(SetClipSpeed(b1.value, b1.value.clips[2].id, 2.0).Ok()); // Black
+    EXPECT_FALSE(SetClipSpeed(s1.value, "zzz", 2.0).Ok());
+    // A 2x clip whose source range ends past the probed duration is clamped
+    EditTimeline over = base;
+    over.clips[0].sourceOut100ns = 3 * kSec + 900 * kMs; // within the 1/30 s probe slack? no -> 900 ms past
+    over.clips[0].duration100ns = over.clips[0].sourceOut100ns;
+    auto clamped = SetClipSpeed(over, "clip-1", 2.0);
+    EXPECT_TRUE(clamped.Ok());
+    EXPECT_EQ(clamped.value.clips[0].sourceOut100ns, 3 * kSec);
+
+    // Labels / markers / unused sources
+    auto lb = SetClipLabel(s1.value, "clip-2", "Intro");
+    EXPECT_TRUE(lb.Ok());
+    EXPECT_EQ(lb.value.clips[1].label, std::string("Intro"));
+    EXPECT_EQ(s1.value.clips[1].label, std::string("屏幕录制")); // input untouched
+    EXPECT_FALSE(SetClipLabel(s1.value, "zzz", "x").Ok());
+    auto am = AddMarker(s1.value, 2 * kSec, "note", "#FF0000");
+    EXPECT_TRUE(am.Ok());
+    EXPECT_EQ(am.value.markers.size(), static_cast<size_t>(1));
+    EXPECT_EQ(am.value.markers[0].id, std::string("marker-1"));
+    EXPECT_EQ(am.value.markers[0].timeline100ns, 2 * kSec);
+    EXPECT_EQ(am.value.markers[0].color, std::string("#FF0000"));
+    auto am2 = AddMarker(am.value, 500 * kMs, "early");
+    EXPECT_EQ(am2.value.markers.size(), static_cast<size_t>(2));
+    EXPECT_EQ(am2.value.markers[0].id, std::string("marker-2"));
+    EXPECT_EQ(am2.value.markers[0].timeline100ns, 500 * kMs);
+    EXPECT_FALSE(AddMarker(s1.value, 3 * kSec + 1, "x").Ok());
+    EXPECT_FALSE(AddMarker(s1.value, -1, "x").Ok());
+    EXPECT_TRUE(AddMarker(s1.value, 3 * kSec, "end").Ok()); // == total is allowed
+    auto rm = RemoveMarker(am2.value, "marker-1");
+    EXPECT_TRUE(rm.Ok());
+    EXPECT_EQ(rm.value.markers.size(), static_cast<size_t>(1));
+    EXPECT_EQ(rm.value.markers[0].id, std::string("marker-2"));
+    EXPECT_EQ(am2.value.markers.size(), static_cast<size_t>(2));
+    EXPECT_FALSE(RemoveMarker(am2.value, "marker-9").Ok());
+
+    EditTimeline multi = s1.value;
+    EditMediaSource extra;
+    extra.id = "src-2"; extra.kind = EditSourceKind::External; extra.path = "media/x.mp4"; extra.external = false; extra.duration100ns = kSec;
+    multi.sources.push_back(extra);
+    auto ru = RemoveUnusedSources(multi);
+    EXPECT_TRUE(ru.Ok());
+    EXPECT_EQ(ru.value.sources.size(), static_cast<size_t>(1));
+    EXPECT_EQ(ru.value.sources[0].kind, EditSourceKind::Screen);
+    EXPECT_EQ(multi.sources.size(), static_cast<size_t>(2));
+}
+
+// ---------------------------------------------------------------------------
+// Event / marker mapping onto the output clock
+// ---------------------------------------------------------------------------
+
+void TestV08EventMapping() {
+    Fixture fx(L"mortalsc_v08_events");
+    EXPECT_TRUE(fx.MakeScreen(30, 90)); // 3.0 s
+    EditTimeline base = LegacyTimeline(fx);
+    if (base.clips.size() != 1) return;
+    std::vector<MouseEventRecord> ev;
+    auto mk = [&](int64_t tMs, int32_t x) {
+        MouseEventRecord e;
+        e.tMs = tMs; e.type = "move"; e.x = x; e.y = 90; e.mods = "Ctrl"; e.visible = true;
+        ev.push_back(e);
+    };
+    mk(100, 10); mk(500, 20); mk(900, 30); mk(1500, 40); mk(2500, 50);
+
+    // Identity
+    auto id = RemapMouseEventsToOutputClock(base, ev);
+    EXPECT_EQ(id.size(), ev.size());
+    for (size_t i = 0; i < id.size(); ++i) {
+        EXPECT_EQ(id[i].tMs, ev[i].tMs);
+        EXPECT_EQ(id[i].x, ev[i].x);
+        EXPECT_EQ(id[i].mods, ev[i].mods);
+    }
+    EXPECT_EQ(RemapMouseEventsToOutputClock(base, {}).size(), static_cast<size_t>(0));
+
+    // Head trim drops the events before the cut
+    auto trim = RippleTrimClip(base, "clip-1", EditTrimSide::Before, 500 * kMs);
+    auto te = RemapMouseEventsToOutputClock(trim.value, ev);
+    EXPECT_EQ(te.size(), static_cast<size_t>(4));
+    EXPECT_EQ(te[0].tMs, 0); EXPECT_EQ(te[0].x, 20);
+    EXPECT_EQ(te[1].tMs, 400);
+    EXPECT_EQ(te[3].tMs, 2000);
+
+    // Range delete drops the events inside the removed range
+    auto del = RippleDeleteRange(base, kSec, 2 * kSec);
+    auto de = RemapMouseEventsToOutputClock(del.value, ev);
+    EXPECT_EQ(de.size(), static_cast<size_t>(4));
+    EXPECT_EQ(de[0].tMs, 100); EXPECT_EQ(de[1].tMs, 500); EXPECT_EQ(de[2].tMs, 900); EXPECT_EQ(de[3].tMs, 1500);
+
+    // Freeze: later events shift, nothing is emitted during the freeze
+    auto fz = InsertFreezeFrame(base, "clip-1", kSec, 500 * kMs);
+    auto fe = RemapMouseEventsToOutputClock(fz.value, ev);
+    EXPECT_EQ(fe.size(), static_cast<size_t>(5));
+    EXPECT_EQ(fe[3].tMs, 2000);
+    EXPECT_EQ(fe[4].tMs, 3000);
+    for (const auto& e : fe) EXPECT_TRUE(e.tMs < 1000 || e.tMs >= 1500);
+
+    // Black shifts as well
+    auto bl = InsertBlack(base, 1500 * kMs, kSec);
+    auto be = RemapMouseEventsToOutputClock(bl.value, ev);
+    EXPECT_EQ(be.size(), static_cast<size_t>(5));
+    EXPECT_EQ(be[3].tMs, 2500);
+    EXPECT_EQ(be[4].tMs, 3500);
+
+    // 2x compresses event times
+    auto sp = SetClipSpeed(base, "clip-1", 2.0);
+    auto se = RemapMouseEventsToOutputClock(sp.value, ev);
+    EXPECT_EQ(se.size(), static_cast<size_t>(5));
+    EXPECT_EQ(se[0].tMs, 50);
+    EXPECT_EQ(se[4].tMs, 1250);
+
+    // Key events use the same mapping; payloads untouched
+    std::vector<KeyEventRecord> keys;
+    KeyEventRecord k;
+    k.tMs = 2500; k.kind = "combo"; k.mods = "Ctrl"; k.combo = "Ctrl+S";
+    keys.push_back(k);
+    auto sk = RemapKeyEventsToOutputClock(sp.value, keys);
+    EXPECT_EQ(sk.size(), static_cast<size_t>(1));
+    EXPECT_EQ(sk[0].tMs, 1250);
+    EXPECT_EQ(sk[0].combo, std::string("Ctrl+S"));
+    // after the 1-2 s range delete the key lands at 1.5 s; one inside the removed range is dropped
+    auto sdel = RemapKeyEventsToOutputClock(del.value, keys);
+    EXPECT_EQ(sdel.size(), static_cast<size_t>(1));
+    EXPECT_EQ(sdel[0].tMs, 1500);
+    KeyEventRecord dropped = k;
+    dropped.tMs = 1500;
+    EXPECT_EQ(RemapKeyEventsToOutputClock(del.value, {dropped}).size(), static_cast<size_t>(0));
+    EXPECT_EQ(RemapKeyEventsToOutputClock(base, keys)[0].tMs, 2500);
+
+    // No primary screen source -> nothing to remap
+    EditTimeline noScreen = base;
+    noScreen.sources[0].kind = EditSourceKind::External;
+    EXPECT_EQ(RemapMouseEventsToOutputClock(noScreen, ev).size(), static_cast<size_t>(0));
+    EXPECT_EQ(RemapKeyEventsToOutputClock(noScreen, keys).size(), static_cast<size_t>(0));
+
+    // No drift: the inverse mapping returns the exact source time for any clip position
+    EditClip fast;
+    fast.kind = EditClipKind::Media;
+    fast.sourceIn100ns = 1234567;
+    fast.sourceOut100ns = 1234567 + 2 * kSec;
+    fast.timelineStart100ns = 7 * kSec + 3;
+    for (double speed : {1.0, 2.0, 3.0, 7.0, 100.0}) {
+        fast.speed = speed;
+        fast.duration100ns = static_cast<int64_t>(std::llround(2.0 * kSec / speed));
+        for (int64_t local = 0; local < fast.duration100ns; local += 7) {
+            const int64_t outTs = fast.timelineStart100ns + local;
+            const int64_t src = MapOutputTimeToClipSource(fast, outTs);
+            EXPECT_EQ(MapClipSourceToOutputTime(fast, src), outTs);
+        }
+    }
+    fast.speed = 1.5;
+    fast.duration100ns = static_cast<int64_t>(std::llround(2.0 * kSec / 1.5));
+    for (int64_t local = 0; local < fast.duration100ns; local += 7) {
+        const int64_t outTs = fast.timelineStart100ns + local;
+        const int64_t back = MapClipSourceToOutputTime(fast, MapOutputTimeToClipSource(fast, outTs));
+        EXPECT_TRUE(std::abs(back - outTs) <= 1);
+    }
+    // Across a chain of edits the output clock still maps back to the original source time
+    EditTimeline chain = SplitClip(SplitClip(base, "clip-1", kSec).value, "clip-2", 2 * kSec).value;
+    EXPECT_EQ(chain.clips.size(), static_cast<size_t>(3));
+    auto chainBlack = InsertBlack(chain, 500 * kMs, 300 * kMs);
+    EXPECT_TRUE(chainBlack.Ok());
+    if (!chainBlack.Ok()) return;
+    chain = chainBlack.value;
+    EXPECT_EQ(chain.clips.size(), static_cast<size_t>(5));
+    // ids stay unique when the inserted clip and the split-off right part are created together
+    {
+        std::set<std::string> ids;
+        for (const auto& c : chain.clips) EXPECT_TRUE(ids.insert(c.id).second);
+        EXPECT_EQ(ids.size(), chain.clips.size());
+    }
+    auto chainFreeze = InsertFreezeFrame(chain, chain.clips[2].id, 1000 * kMs, 100 * kMs); // 200 ms into clips[2]
+    EXPECT_TRUE(chainFreeze.Ok());
+    if (!chainFreeze.Ok()) return;
+    chain = chainFreeze.value;
+    EXPECT_EQ(chain.clips.size(), static_cast<size_t>(7));
+    EXPECT_TRUE(chain.clips[3].kind == EditClipKind::Freeze);
+    EXPECT_TRUE(ValidateEditTimeline(chain).empty());
+    int64_t mapped = 0;
+    for (int64_t t = 0; t < chain.Duration100ns(); t += 1 * kMs) {
+        EditSourceTimeRef ref = MapOutputTimeToSource(chain, t);
+        EXPECT_TRUE(ref.clip != nullptr);
+        if (!ref.clip || ref.clip->kind != EditClipKind::Media) continue;
+        const int64_t back = MapClipSourceToOutputTime(*ref.clip, ref.source100ns);
+        EXPECT_EQ(back, t);
+        ++mapped;
+    }
+    EXPECT_TRUE(mapped > 2000);
+}
+
+// ---------------------------------------------------------------------------
+// Persistence (edit_timeline.json)
+// ---------------------------------------------------------------------------
+
+void TestV08Persistence() {
+    Fixture fx(L"mortalsc_v08_persist");
+    EXPECT_TRUE(fx.MakeScreen(30, 60)); // 2.0 s
+    EditTimeline base = LegacyTimeline(fx);
+    if (base.clips.size() != 1) return;
+    const fs::path manifestPath = fx.pkg / L"project.json";
+    std::vector<uint8_t> manifestBefore;
+    EXPECT_TRUE(ReadFileBytes(manifestPath, manifestBefore));
+    EXPECT_FALSE(HasEditTimelineFile(PathToUtf8(fx.pkg)));
+
+    // Representative timeline: split + freeze + black + 2x + labels + markers + external source
+    EditTimeline tl = SplitClip(base, "clip-1", kSec).value;
+    tl = InsertFreezeFrame(tl, tl.clips[0].id, 500 * kMs, 250 * kMs).value;
+    tl = InsertBlack(tl, 2 * kSec, 300 * kMs).value;
+    tl = SetClipSpeed(tl, tl.clips.back().id, 2.0).value;
+    tl = SetClipLabel(tl, tl.clips[0].id, "开场").value;
+    tl = AddMarker(tl, 200 * kMs, "start", "#00FF00").value;
+    tl = AddMarker(tl, kSec, "middle").value;
+    EditMediaSource ext;
+    ext.id = "src-2"; ext.kind = EditSourceKind::External; ext.path = "D:/clips/b roll.mp4"; ext.external = true; ext.displayName = "B-Roll";
+    ext.originalPath = "D:/clips/b roll.mp4"; ext.width = 1920; ext.height = 1080; ext.fps = 60.0; ext.duration100ns = kSec; ext.hasAudio = true;
+    ext.videoCodec = "H.264 (AVC)"; ext.audioCodec = "AAC";
+    tl.sources.push_back(ext);
+    EditClip ec;
+    ec.id = "clip-ext"; ec.kind = EditClipKind::Media; ec.sourceId = "src-2"; ec.sourceIn100ns = 100 * kMs; ec.sourceOut100ns = 600 * kMs;
+    ec.speed = 1.0; ec.duration100ns = 500 * kMs; ec.timelineStart100ns = tl.Duration100ns(); ec.label = "B-Roll";
+    tl.clips.push_back(ec);
+    auto norm = NormalizeEditTimeline(tl);
+    EXPECT_TRUE(norm.Ok());
+    if (!norm.Ok()) return;
+    tl = norm.value;
+    EXPECT_EQ(tl.clips.size(), static_cast<size_t>(7));
+    EXPECT_EQ(tl.markers.size(), static_cast<size_t>(2));
+
+    // Deterministic serialization + round trip (object keys are emitted in sorted order)
+    const std::string json = SerializeEditTimelineJson(tl);
+    EXPECT_TRUE(json == SerializeEditTimelineJson(tl));
+    const size_t posClips = json.find("\"clips\"");
+    const size_t posMarkers = json.find("\"markers\"");
+    const size_t posSchema = json.find("\"schemaVersion\"");
+    const size_t posSources = json.find("\"sources\"");
+    EXPECT_TRUE(posClips != npos && posMarkers != npos && posSchema != npos && posSources != npos);
+    EXPECT_TRUE(posClips < posMarkers && posMarkers < posSchema && posSchema < posSources);
+    EXPECT_TRUE(json.find("\"label\": \"开场\"") != npos);
+    EXPECT_TRUE(SerializeEditTimelineJson(tl, 0).find('\n') == npos || SerializeEditTimelineJson(tl, 0).size() < json.size());
+    auto parsed = ParseEditTimelineJson(json);
+    if (!parsed.Ok()) std::cerr << "[v0.8] persistence parse failed: " << parsed.error.message << "\n";
+    EXPECT_TRUE(parsed.Ok());
+    if (parsed.Ok()) {
+        const EditTimeline& p = parsed.value;
+        EXPECT_FALSE(p.derivedFromLegacyProject);
+        EXPECT_EQ(p.schemaVersion, kCurrentEditTimelineSchemaVersion);
+        EXPECT_EQ(p.sources.size(), tl.sources.size());
+        EXPECT_EQ(p.clips.size(), tl.clips.size());
+        EXPECT_EQ(p.markers.size(), tl.markers.size());
+        bool clipsSame = true, sourcesSame = true, markersSame = true;
+        for (size_t i = 0; i < tl.clips.size(); ++i) {
+            const EditClip& x = tl.clips[i]; const EditClip& y = p.clips[i];
+            clipsSame = clipsSame && x.id == y.id && x.kind == y.kind && x.sourceId == y.sourceId && x.sourceIn100ns == y.sourceIn100ns &&
+                x.sourceOut100ns == y.sourceOut100ns && x.speed == y.speed && x.timelineStart100ns == y.timelineStart100ns &&
+                x.duration100ns == y.duration100ns && x.label == y.label;
+        }
+        for (size_t i = 0; i < tl.sources.size(); ++i) {
+            const EditMediaSource& x = tl.sources[i]; const EditMediaSource& y = p.sources[i];
+            sourcesSame = sourcesSame && x.id == y.id && x.kind == y.kind && x.path == y.path && x.external == y.external &&
+                x.displayName == y.displayName && x.originalPath == y.originalPath && x.width == y.width && x.height == y.height &&
+                x.fps == y.fps && x.duration100ns == y.duration100ns && x.hasAudio == y.hasAudio && x.videoCodec == y.videoCodec &&
+                x.audioCodec == y.audioCodec;
+        }
+        for (size_t i = 0; i < tl.markers.size(); ++i) {
+            markersSame = markersSame && tl.markers[i].id == p.markers[i].id && tl.markers[i].timeline100ns == p.markers[i].timeline100ns &&
+                tl.markers[i].label == p.markers[i].label && tl.markers[i].color == p.markers[i].color;
+        }
+        EXPECT_TRUE(clipsSame);
+        EXPECT_TRUE(sourcesSame);
+        EXPECT_TRUE(markersSame);
+        EXPECT_TRUE(SerializeEditTimelineJson(p) == json);
+    }
+
+    // Lenient on unknown keys, sanitizes field values
+    {
+        const std::string sanitized = R"({
+  "schemaVersion": 1, "futureKey": {"x": 1},
+  "sources": [{"id":"s1","kind":"external","path":"D:/a.mp4","external":true,"width":70000,"height":-5,"fps":5000,"duration100ns":-7,"hasAudio":true,"name":"A","extra":1}],
+  "clips": [{"id":"c1","kind":"media","source":"s1","sourceIn100ns":-50,"sourceOut100ns":2000000,"speed":0.5,"future":2}],
+  "markers": [{"id":"m1","time100ns":-9,"label":"x","color":""}]
+})";
+        auto s = ParseEditTimelineJson(sanitized);
+        EXPECT_TRUE(s.Ok());
+        if (s.Ok()) {
+            EXPECT_EQ(s.value.sources[0].width, 65535u);
+            EXPECT_EQ(s.value.sources[0].height, 0u);
+            EXPECT_EQ(s.value.sources[0].fps, 0.0);
+            EXPECT_EQ(s.value.sources[0].duration100ns, 0);
+            EXPECT_EQ(s.value.sources[0].displayName, std::string("A"));
+            EXPECT_EQ(s.value.clips[0].sourceIn100ns, 0);
+            EXPECT_EQ(s.value.clips[0].speed, 1.0); // invalid speed -> 1x
+            EXPECT_EQ(s.value.clips[0].duration100ns, 2000000);
+            EXPECT_EQ(s.value.markers[0].timeline100ns, 0);
+        }
+        // Clip order in the file is irrelevant: layout is rebuilt from timelineStart order given
+        auto reordered = ParseEditTimelineJson(R"({"schemaVersion":1,"sources":[{"id":"s","kind":"external","path":"a.mp4","external":true,"duration100ns":2000000}],
+            "clips":[{"id":"b","kind":"media","source":"s","sourceIn100ns":1000000,"sourceOut100ns":2000000},
+                     {"id":"a","kind":"media","source":"s","sourceIn100ns":0,"sourceOut100ns":1000000}],"markers":[]})");
+        EXPECT_TRUE(reordered.Ok());
+        if (reordered.Ok()) {
+            EXPECT_EQ(reordered.value.clips[0].timelineStart100ns, 0);
+            EXPECT_EQ(reordered.value.clips[1].timelineStart100ns, 1000000);
+        }
+        // Freeze clips persist an explicit duration and sourceOut == sourceIn
+        auto fz = ParseEditTimelineJson(R"({"schemaVersion":1,"sources":[{"id":"s","kind":"external","path":"a.mp4","external":true,"duration100ns":2000000}],
+            "clips":[{"id":"f","kind":"freeze","source":"s","sourceIn100ns":700000,"sourceOut100ns":5,"duration100ns":400000}],"markers":[]})");
+        EXPECT_TRUE(fz.Ok());
+        if (fz.Ok()) {
+            EXPECT_EQ(fz.value.clips[0].sourceOut100ns, 700000);
+            EXPECT_EQ(fz.value.clips[0].speed, 1.0);
+            EXPECT_EQ(fz.value.clips[0].duration100ns, 400000);
+        }
+    }
+
+    // Strict schema guard + structural errors
+    {
+        auto noSchema = ParseEditTimelineJson(R"({"sources":[],"clips":[],"markers":[]})");
+        EXPECT_FALSE(noSchema.Ok());
+        EXPECT_TRUE(noSchema.error.code == ErrorCode::InvalidArgument);
+        auto newer = ParseEditTimelineJson(R"({"schemaVersion": 2, "sources":[], "clips":[], "markers":[]})");
+        EXPECT_FALSE(newer.Ok());
+        EXPECT_TRUE(newer.error.code == ErrorCode::SchemaUnsupported);
+        EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion": 0, "sources":[], "clips":[],"markers":[]})").Ok());
+        EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion": -1, "sources":[], "clips":[],"markers":[]})").Ok());
+        EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion": "1", "sources":[], "clips":[],"markers":[]})").Ok());
+        EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion": 1.5, "sources":[], "clips":[],"markers":[]})").Ok());
+        auto garbage = ParseEditTimelineJson("not json");
+        EXPECT_FALSE(garbage.Ok());
+        EXPECT_TRUE(garbage.error.code == ErrorCode::InvalidArgument);
+        EXPECT_FALSE(ParseEditTimelineJson("[]").Ok());
+        EXPECT_FALSE(ParseEditTimelineJson("").Ok());
+        auto badRef = ParseEditTimelineJson(R"({"schemaVersion":1,"sources":[],"clips":[{"id":"c1","kind":"media","source":"nope","sourceIn100ns":0,"sourceOut100ns":1000000}],"markers":[]})");
+        EXPECT_FALSE(badRef.Ok());
+        EXPECT_TRUE(badRef.error.code == ErrorCode::InvalidArgument);
+        EXPECT_TRUE(badRef.error.message.find("不存在") != npos);
+        EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion":1,"sources":[],"clips":[{"id":"c1","kind":"clip"}],"markers":[]})").Ok());
+        EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion":1,"sources":[],"clips":[{"id":"c1"}],"markers":[]})").Ok()); // media clip without source
+        EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion":1,"sources":[{"id":"s","kind":"external","path":"a.mp4","external":true}],"clips":[{"id":"c1","kind":"freeze","source":"s","sourceIn100ns":0,"duration100ns":5}],"markers":[]})").Ok());
+        EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion":1,"sources":[{"id":"s","kind":"webcam","path":"a.mp4","external":true}],"clips":[],"markers":[]})").Ok());
+        EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion":1,"sources":{},"clips":[],"markers":[]})").Ok());
+        EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion":1,"sources":[],"clips":{},"markers":[]})").Ok());
+        EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion":1,"sources":[],"clips":[{"id":"c1","kind":"media","source":"s","sourceIn100ns":0,"sourceOut100ns":1000000},{"id":"c1","kind":"media","source":"s","sourceIn100ns":0,"sourceOut100ns":1000000}],"markers":[]})").Ok()); // duplicate ids (and unknown source)
+        // An empty timeline is a valid document
+        auto emptyTl = ParseEditTimelineJson(R"({"schemaVersion":1,"sources":[],"clips":[],"markers":[]})");
+        EXPECT_TRUE(emptyTl.Ok());
+        EXPECT_EQ(emptyTl.value.clips.size(), static_cast<size_t>(0));
+    }
+
+    // Save / load / overwrite rules
+    const std::string pkgUtf8 = PathToUtf8(fx.pkg);
+    const fs::path etl = fx.pkg / L"edit_timeline.json";
+    EXPECT_TRUE(SaveEditTimeline(pkgUtf8, tl).Ok());
+    EXPECT_TRUE(HasEditTimelineFile(pkgUtf8));
+    EXPECT_TRUE(fs::is_regular_file(etl));
+    EXPECT_FALSE(fs::exists(fx.pkg / L"edit_timeline.json.tmp")); // no temp file left behind
+    std::vector<uint8_t> manifestAfter;
+    EXPECT_TRUE(ReadFileBytes(manifestPath, manifestAfter));
+    EXPECT_TRUE(manifestBefore == manifestAfter); // project.json byte-identical
+    auto loaded = LoadEditTimeline(pkgUtf8);
+    EXPECT_TRUE(loaded.Ok());
+    EXPECT_FALSE(loaded.value.derivedFromLegacyProject);
+    EXPECT_TRUE(SerializeEditTimelineJson(loaded.value) == json);
+    std::vector<uint8_t> onDisk;
+    EXPECT_TRUE(ReadFileBytes(etl, onDisk));
+    EXPECT_TRUE(std::string(onDisk.begin(), onDisk.end()) == json);
+    EXPECT_FALSE(SaveEditTimeline(pkgUtf8, tl, false).Ok());
+    EXPECT_TRUE(SaveEditTimeline(pkgUtf8, tl, true).Ok());
+    EditTimeline bad = tl;
+    bad.clips[0].id.clear();
+    ErrorInfo badErr = SaveEditTimeline(pkgUtf8, bad);
+    EXPECT_FALSE(badErr.Ok());
+    EXPECT_TRUE(badErr.code == ErrorCode::InvalidArgument);
+    EXPECT_TRUE(LoadEditTimeline(pkgUtf8).Ok());
+    // Newer schema on disk is never overwritten
+    {
+        std::ofstream o(etl, std::ios::binary | std::ios::trunc);
+        o << R"({"schemaVersion": 99, "sources": [], "clips": [], "markers": []})";
+    }
+    std::vector<uint8_t> newerBytes;
+    EXPECT_TRUE(ReadFileBytes(etl, newerBytes));
+    ErrorInfo newerErr = SaveEditTimeline(pkgUtf8, tl, true);
+    EXPECT_FALSE(newerErr.Ok());
+    EXPECT_TRUE(newerErr.code == ErrorCode::SchemaUnsupported);
+    std::vector<uint8_t> afterBytes;
+    EXPECT_TRUE(ReadFileBytes(etl, afterBytes));
+    EXPECT_TRUE(newerBytes == afterBytes);
+    auto loadNewer = LoadEditTimeline(pkgUtf8);
+    EXPECT_FALSE(loadNewer.Ok());
+    EXPECT_TRUE(loadNewer.error.code == ErrorCode::SchemaUnsupported);
+    // Corrupt file: load fails (no silent legacy fallback), save refuses to overwrite
+    {
+        std::ofstream o(etl, std::ios::binary | std::ios::trunc);
+        o << "{ not json";
+    }
+    auto loadCorrupt = LoadEditTimeline(pkgUtf8);
+    EXPECT_FALSE(loadCorrupt.Ok());
+    EXPECT_TRUE(loadCorrupt.error.code == ErrorCode::InvalidArgument);
+    ErrorInfo corruptErr = SaveEditTimeline(pkgUtf8, tl, true);
+    EXPECT_FALSE(corruptErr.Ok());
+    EXPECT_TRUE(corruptErr.code == ErrorCode::InvalidArgument);
+    std::vector<uint8_t> corruptBytes;
+    EXPECT_TRUE(ReadFileBytes(etl, corruptBytes));
+    if (corruptBytes.size() != 10) std::cerr << "[v0.8] corrupt edit_timeline.json size " << corruptBytes.size() << " (expected 10)\n";
+    EXPECT_TRUE(corruptBytes.size() == 10); // "{ not json" left untouched
+    // Argument guards
+    EXPECT_FALSE(SaveEditTimeline("", tl).Ok());
+    EditTimeline newerMem = tl; newerMem.schemaVersion = 2;
+    EXPECT_TRUE(SaveEditTimeline(pkgUtf8, newerMem).code == ErrorCode::SchemaUnsupported);
+    EditTimeline olderMem = tl; olderMem.schemaVersion = 0;
+    EXPECT_TRUE(SaveEditTimeline(pkgUtf8, olderMem).code == ErrorCode::InvalidArgument);
+    EXPECT_FALSE(LoadEditTimeline("").Ok());
+    EXPECT_FALSE(LoadEditTimeline("C:/definitely/missing/dir").Ok());
+    EXPECT_FALSE(HasEditTimelineFile("C:/definitely/missing/dir"));
+    EXPECT_TRUE(EditTimelinePathUtf8("C:/p").find("edit_timeline.json") != npos);
+
+    // Legacy package -> "one whole clip" timeline
+    {
+        Fixture fx2(L"mortalsc_v08_legacy");
+        EXPECT_TRUE(fx2.MakeScreen(30, 45)); // 1.5 s
+        auto legacy = LoadEditTimeline(PathToUtf8(fx2.pkg));
+        EXPECT_TRUE(legacy.Ok());
+        if (legacy.Ok()) {
+            const EditTimeline& l = legacy.value;
+            EXPECT_TRUE(l.derivedFromLegacyProject);
+            EXPECT_EQ(l.sources.size(), static_cast<size_t>(1));
+            EXPECT_EQ(l.sources[0].id, std::string("src-1"));
+            EXPECT_TRUE(l.sources[0].kind == EditSourceKind::Screen);
+            EXPECT_EQ(l.sources[0].displayName, std::string("屏幕录制"));
+            EXPECT_FALSE(l.sources[0].external);
+            EXPECT_EQ(l.sources[0].path, std::string("tracks/screen.mp4"));
+            EXPECT_EQ(l.sources[0].width, 320u);
+            EXPECT_EQ(l.sources[0].height, 180u);
+            EXPECT_EQ(l.sources[0].fps, 30.0);
+            EXPECT_EQ(l.sources[0].duration100ns, 1500 * kMs);
+            EXPECT_EQ(l.clips.size(), static_cast<size_t>(1));
+            EXPECT_EQ(l.clips[0].id, std::string("clip-1"));
+            EXPECT_EQ(l.clips[0].label, std::string("屏幕录制"));
+            EXPECT_EQ(l.clips[0].sourceIn100ns, 0);
+            EXPECT_EQ(l.clips[0].sourceOut100ns, 1500 * kMs);
+            EXPECT_EQ(l.clips[0].speed, 1.0);
+            EXPECT_EQ(l.clips[0].timelineStart100ns, 0);
+            EXPECT_EQ(l.markers.size(), static_cast<size_t>(0));
+            EXPECT_EQ(l.Duration100ns(), 1500 * kMs);
+            EXPECT_TRUE(ValidateEditTimeline(l).empty());
+            EXPECT_TRUE(ValidateEditSourceFiles(l, PathToUtf8(fx2.pkg)).empty());
+            // Saving the derived timeline persists it as a regular v0.8 timeline
+            EXPECT_TRUE(SaveEditTimeline(PathToUtf8(fx2.pkg), l).Ok());
+            auto reloaded = LoadEditTimeline(PathToUtf8(fx2.pkg));
+            EXPECT_TRUE(reloaded.Ok());
+            EXPECT_FALSE(reloaded.value.derivedFromLegacyProject);
+            EXPECT_TRUE(reloaded.value.clips[0].id == "clip-1");
+            EXPECT_TRUE(FormatEditTimelineSummary(l).find("推导") != npos);
+        }
+    }
+    // Manifest markers become marker-N; a manifest without duration probes the file
+    {
+        Fixture fx3(L"mortalsc_v08_legacy2");
+        EXPECT_TRUE(fx3.MakeScreen(30, 45));
+        auto mr = ReadProjectManifest(PathToUtf8(fx3.pkg));
+        EXPECT_TRUE(mr.Ok());
+        ProjectManifest pm = mr.value;
+        pm.durationSec = 0.0;
+        pm.markers.push_back(ProjectMarker{300, "one"});
+        pm.markers.push_back(ProjectMarker{1200, "two"});
+        EXPECT_TRUE(SaveProjectManifest(PathToUtf8(fx3.pkg), pm, true).Ok());
+        auto legacy = LoadEditTimeline(PathToUtf8(fx3.pkg));
+        EXPECT_TRUE(legacy.Ok());
+        if (legacy.Ok()) {
+            EXPECT_EQ(legacy.value.markers.size(), static_cast<size_t>(2));
+            EXPECT_EQ(legacy.value.markers[0].id, std::string("marker-1"));
+            EXPECT_EQ(legacy.value.markers[0].timeline100ns, 300 * kMs);
+            EXPECT_EQ(legacy.value.markers[0].label, std::string("one"));
+            EXPECT_EQ(legacy.value.markers[1].id, std::string("marker-2"));
+            EXPECT_TRUE(legacy.value.sources[0].duration100ns >= 1400 * kMs && legacy.value.sources[0].duration100ns <= 1600 * kMs);
+            EXPECT_EQ(legacy.value.clips[0].sourceOut100ns, legacy.value.sources[0].duration100ns);
+            EXPECT_EQ(legacy.value.sources[0].width, 320u);
+        }
+        // Pure builder without a package dir and no duration -> 1 s placeholder
+        EditTimeline b = BuildLegacyTimelineFromManifest(pm, "");
+        EXPECT_TRUE(b.derivedFromLegacyProject);
+        EXPECT_EQ(b.sources[0].duration100ns, kSec);
+        EXPECT_EQ(b.markers.size(), static_cast<size_t>(2));
+        // Manifest with a negative marker time is clamped
+        ProjectManifest pm2 = pm;
+        pm2.markers.clear();
+        pm2.markers.push_back(ProjectMarker{-50, "neg"});
+        EditTimeline b2 = BuildLegacyTimelineFromManifest(pm2, "");
+        EXPECT_EQ(b2.markers[0].timeline100ns, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Undo / redo history
+// ---------------------------------------------------------------------------
+
+void TestV08History() {
+    Fixture fx(L"mortalsc_v08_history");
+    EXPECT_TRUE(fx.MakeScreen(30, 60));
+    EditTimeline base = LegacyTimeline(fx);
+    if (base.clips.size() != 1) return;
+    auto initial = std::make_shared<const EditTimeline>(base);
+    EditHistory hist(initial);
+    EXPECT_TRUE(hist.HasState());
+    EXPECT_FALSE(hist.CanUndo());
+    EXPECT_FALSE(hist.CanRedo());
+    EXPECT_EQ(hist.UndoDepth(), static_cast<size_t>(0));
+    EXPECT_EQ(hist.MaxDepth(), kDefaultEditHistoryDepth);
+    EXPECT_FALSE(hist.Undo());
+    EXPECT_FALSE(hist.Redo());
+    EXPECT_TRUE(hist.Current() == initial);
+
+    auto s = SplitClip(*hist.Current(), "clip-1", kSec);
+    EXPECT_TRUE(s.Ok());
+    auto state2 = std::make_shared<const EditTimeline>(s.value);
+    hist.Push(state2);
+    EXPECT_TRUE(hist.CanUndo());
+    EXPECT_EQ(hist.UndoDepth(), static_cast<size_t>(1));
+    auto sp = SetClipSpeed(*hist.Current(), hist.Current()->clips[0].id, 2.0);
+    EXPECT_TRUE(sp.Ok());
+    auto state3 = std::make_shared<const EditTimeline>(sp.value);
+    hist.Push(state3);
+    EXPECT_EQ(hist.UndoDepth(), static_cast<size_t>(2));
+    hist.Push(state3); // same snapshot: no-op
+    EXPECT_EQ(hist.UndoDepth(), static_cast<size_t>(2));
+    hist.Push(nullptr);
+    EXPECT_EQ(hist.UndoDepth(), static_cast<size_t>(2));
+    EXPECT_TRUE(hist.Current() == state3);
+
+    EXPECT_TRUE(hist.Undo());
+    EXPECT_TRUE(hist.Current() == state2);
+    EXPECT_EQ(hist.Current()->clips.size(), static_cast<size_t>(2));
+    EXPECT_EQ(hist.RedoDepth(), static_cast<size_t>(1));
+    EXPECT_TRUE(hist.Undo());
+    EXPECT_TRUE(hist.Current() == initial);
+    EXPECT_FALSE(hist.CanUndo());
+    EXPECT_EQ(hist.RedoDepth(), static_cast<size_t>(2));
+    EXPECT_FALSE(hist.Undo());
+    EXPECT_TRUE(hist.Redo());
+    EXPECT_TRUE(hist.Current() == state2);
+    EXPECT_TRUE(hist.Redo());
+    EXPECT_TRUE(hist.Current() == state3);
+    EXPECT_FALSE(hist.CanRedo());
+    EXPECT_FALSE(hist.Redo());
+    // Snapshots are immutable values: the initial state never saw the edits
+    EXPECT_EQ(initial->clips.size(), static_cast<size_t>(1));
+    EXPECT_EQ(initial->clips[0].speed, 1.0);
+    EXPECT_EQ(state3->clips[0].speed, 2.0);
+    EXPECT_EQ(state2->clips[0].speed, 1.0);
+
+    // Branching after undo discards the redo branch
+    EXPECT_TRUE(hist.Undo());
+    EXPECT_TRUE(hist.CanRedo());
+    auto lb = SetClipLabel(*hist.Current(), hist.Current()->clips[0].id, "x");
+    EXPECT_TRUE(lb.Ok());
+    hist.Push(std::make_shared<const EditTimeline>(lb.value));
+    EXPECT_FALSE(hist.CanRedo());
+    EXPECT_EQ(hist.UndoDepth(), static_cast<size_t>(2));
+    EXPECT_EQ(hist.Current()->clips[0].label, std::string("x"));
+
+    // Depth cap drops the oldest states first
+    EditHistory capped(initial, 3);
+    EXPECT_EQ(capped.MaxDepth(), static_cast<size_t>(3));
+    std::vector<std::shared_ptr<const EditTimeline>> st;
+    for (int i = 0; i < 5; ++i) {
+        auto m = AddMarker(*capped.Current(), static_cast<int64_t>(i) * kMs, "m");
+        EXPECT_TRUE(m.Ok());
+        auto p = std::make_shared<const EditTimeline>(m.value);
+        st.push_back(p);
+        capped.Push(p);
+    }
+    EXPECT_EQ(capped.UndoDepth(), static_cast<size_t>(3));
+    EXPECT_TRUE(capped.Undo());
+    EXPECT_TRUE(capped.Undo());
+    EXPECT_TRUE(capped.Undo());
+    EXPECT_TRUE(capped.Current() == st[1]);
+    EXPECT_FALSE(capped.CanUndo());
+    EXPECT_FALSE(capped.Undo());
+    EXPECT_EQ(capped.RedoDepth(), static_cast<size_t>(3));
+    EXPECT_TRUE(capped.Redo());
+    EXPECT_TRUE(capped.Current() == st[2]);
+    capped.Reset(initial);
+    EXPECT_TRUE(capped.Current() == initial);
+    EXPECT_FALSE(capped.CanUndo());
+    EXPECT_FALSE(capped.CanRedo());
+    EXPECT_EQ(capped.UndoDepth(), static_cast<size_t>(0));
+
+    EditHistory empty;
+    EXPECT_FALSE(empty.HasState());
+    EXPECT_TRUE(empty.Current() == nullptr);
+    EXPECT_FALSE(empty.Undo());
+    EXPECT_FALSE(empty.Redo());
+    empty.Push(state3);
+    EXPECT_TRUE(empty.HasState());
+    EXPECT_FALSE(empty.CanUndo());
+    EditHistory zero(initial, 0);
+    EXPECT_EQ(zero.MaxDepth(), kDefaultEditHistoryDepth);
+    // Undo/redo across a realistic edit script restores the exact earlier durations
+    {
+        EditHistory h(std::make_shared<const EditTimeline>(base), 100);
+        const int64_t d0 = h.Current()->Duration100ns();
+        auto a = InsertBlack(*h.Current(), kSec, 500 * kMs);
+        h.Push(std::make_shared<const EditTimeline>(a.value));
+        const int64_t d1 = h.Current()->Duration100ns();
+        auto b = SetClipSpeed(*h.Current(), h.Current()->clips.back().id, 2.0);
+        h.Push(std::make_shared<const EditTimeline>(b.value));
+        const int64_t d2 = h.Current()->Duration100ns();
+        EXPECT_TRUE(d0 < d1);
+        EXPECT_TRUE(d2 < d1);
+        EXPECT_TRUE(h.Undo());
+        EXPECT_EQ(h.Current()->Duration100ns(), d1);
+        EXPECT_TRUE(h.Undo());
+        EXPECT_EQ(h.Current()->Duration100ns(), d0);
+        EXPECT_TRUE(h.Redo());
+        EXPECT_TRUE(h.Redo());
+        EXPECT_EQ(h.Current()->Duration100ns(), d2);
+    }
+}
+
+} // namespace v08
+
+namespace v08 {
+
+// ---------------------------------------------------------------------------
+// Multi-source import & relink
+// ---------------------------------------------------------------------------
+
+void TestV08ImportRelink() {
+    Fixture fx(L"mortalsc_v08_import");
+    EXPECT_TRUE(fx.MakeScreen(30, 60)); // 2.0 s
+    if (!fx.ready) return;
+    EditTimeline base = LegacyTimeline(fx);
+    if (base.clips.size() != 1) return;
+    const std::string pkgUtf8 = PathToUtf8(fx.pkg);
+    const fs::path mediaDir = fx.pkg / L"media";
+    EXPECT_TRUE(fx.MakeExternal(L"ext.mp4", 30, 45, 320, 180, 440.0));  // 1.5 s with a tone
+    EXPECT_TRUE(fx.MakeExternal(L"long.mp4", 30, 60, 320, 180, 0.0));   // 2.0 s silent
+    EXPECT_TRUE(fx.MakeExternal(L"short.mp4", 30, 30, 320, 180, 0.0));  // 1.0 s silent
+    const std::string extUtf8 = PathToUtf8(fx.root / L"ext.mp4");
+    const std::string longUtf8 = PathToUtf8(fx.root / L"long.mp4");
+    const std::string shortUtf8 = PathToUtf8(fx.root / L"short.mp4");
+    const fs::path junk = fx.root / L"junk.mp4";
+    {
+        std::ofstream o(junk, std::ios::binary | std::ios::trunc);
+        o << "definitely not an mp4";
+    }
+    std::error_code ec;
+    EXPECT_FALSE(fs::exists(mediaDir, ec)); // nothing is created before the first import
+
+    // Argument guards
+    {
+        ImportMediaRequest bad;
+        auto e1 = ImportMedia(base, bad);
+        EXPECT_FALSE(e1.Ok());
+        EXPECT_TRUE(e1.error.code == ErrorCode::InvalidArgument);
+        bad.packageDirUtf8 = pkgUtf8;
+        auto e2 = ImportMedia(base, bad);
+        EXPECT_FALSE(e2.Ok());
+        EXPECT_TRUE(e2.error.code == ErrorCode::InvalidArgument);
+        bad.mediaPathUtf8 = PathToUtf8(fx.root / L"missing.mp4");
+        auto e3 = ImportMedia(base, bad);
+        EXPECT_FALSE(e3.Ok());
+        EXPECT_TRUE(e3.error.code == ErrorCode::IoError);
+        EXPECT_TRUE(e3.error.message.find("不存在") != npos);
+        EXPECT_EQ(CountFiles(mediaDir), static_cast<size_t>(0));
+    }
+
+    // Copy import (append): the file lands in <package>/media/, the source is package-relative
+    ImportMediaRequest req;
+    req.packageDirUtf8 = pkgUtf8;
+    req.mediaPathUtf8 = extUtf8;
+    req.mode = ImportMediaMode::Copy;
+    auto imp = ImportMedia(base, req);
+    EXPECT_TRUE(imp.Ok());
+    if (!imp.Ok()) return;
+    EXPECT_TRUE(imp.value.copied);
+    EXPECT_EQ(imp.value.storedPathUtf8, std::string("media/ext.mp4"));
+    EXPECT_TRUE(fs::is_regular_file(mediaDir / L"ext.mp4"));
+    EXPECT_EQ(CountFiles(mediaDir), static_cast<size_t>(1));
+    const EditTimeline tl = imp.value.timeline;
+    EXPECT_EQ(tl.sources.size(), static_cast<size_t>(2));
+    EXPECT_EQ(tl.clips.size(), static_cast<size_t>(2));
+    EXPECT_EQ(tl.sources[1].id, std::string("src-2"));
+    EXPECT_EQ(imp.value.sourceId, std::string("src-2"));
+    EXPECT_EQ(imp.value.clipId, std::string("clip-2"));
+    EXPECT_EQ(tl.sources[1].path, std::string("media/ext.mp4"));
+    EXPECT_FALSE(tl.sources[1].external);
+    EXPECT_TRUE(tl.sources[1].kind == EditSourceKind::External);
+    EXPECT_EQ(tl.sources[1].displayName, std::string("ext"));
+    EXPECT_TRUE(AreSameFilePath(tl.sources[1].originalPath, extUtf8));
+    EXPECT_EQ(tl.sources[1].width, 320u);
+    EXPECT_EQ(tl.sources[1].height, 180u);
+    EXPECT_TRUE(tl.sources[1].hasAudio);
+    EXPECT_TRUE(tl.sources[1].videoCodec.find("H.264") != npos);
+    EXPECT_TRUE(tl.sources[1].fps > 29.5 && tl.sources[1].fps < 30.5);
+    EXPECT_TRUE(tl.sources[1].duration100ns >= 1400 * kMs && tl.sources[1].duration100ns <= 1600 * kMs);
+    EXPECT_EQ(tl.clips[1].kind, EditClipKind::Media);
+    EXPECT_EQ(tl.clips[1].sourceId, std::string("src-2"));
+    EXPECT_EQ(tl.clips[1].sourceIn100ns, 0);
+    EXPECT_EQ(tl.clips[1].sourceOut100ns, tl.sources[1].duration100ns);
+    EXPECT_EQ(tl.clips[1].timelineStart100ns, 2 * kSec);
+    EXPECT_EQ(tl.clips[1].label, std::string("ext"));
+    EXPECT_EQ(tl.Duration100ns(), 2 * kSec + tl.sources[1].duration100ns);
+    EXPECT_TRUE(ValidateEditTimeline(tl).empty());
+    EXPECT_TRUE(ValidateEditSourceFiles(tl, pkgUtf8).empty());
+    EXPECT_EQ(base.clips.size(), static_cast<size_t>(1)); // input untouched
+    EXPECT_EQ(base.sources.size(), static_cast<size_t>(1));
+    // The copy is byte-identical and survives persistence as a package-relative path
+    {
+        std::vector<uint8_t> a, b;
+        EXPECT_TRUE(ReadFileBytes(fx.root / L"ext.mp4", a));
+        EXPECT_TRUE(ReadFileBytes(mediaDir / L"ext.mp4", b));
+        EXPECT_TRUE(a == b);
+    }
+    EXPECT_TRUE(SaveEditTimeline(pkgUtf8, tl).Ok());
+    {
+        auto reloaded = LoadEditTimeline(pkgUtf8);
+        EXPECT_TRUE(reloaded.Ok());
+        EXPECT_EQ(reloaded.value.sources[1].path, std::string("media/ext.mp4"));
+        EXPECT_FALSE(reloaded.value.sources[1].external);
+        EXPECT_TRUE(reloaded.value.sources[1].hasAudio);
+        EXPECT_TRUE(ValidateEditSourceFiles(reloaded.value, pkgUtf8).empty());
+    }
+
+    // Second copy of the same file -> collision-free name, nothing overwritten
+    auto imp2 = ImportMedia(base, req);
+    EXPECT_TRUE(imp2.Ok());
+    EXPECT_EQ(imp2.value.storedPathUtf8, std::string("media/ext_2.mp4"));
+    EXPECT_TRUE(fs::is_regular_file(mediaDir / L"ext.mp4"));
+    EXPECT_TRUE(fs::is_regular_file(mediaDir / L"ext_2.mp4"));
+    EXPECT_EQ(CountFiles(mediaDir), static_cast<size_t>(2));
+
+    // CopyMediaIntoPackage: same naming, '/' separators, cancel + errors
+    {
+        auto c = CopyMediaIntoPackage(pkgUtf8, extUtf8);
+        EXPECT_TRUE(c.Ok());
+        EXPECT_EQ(c.value, std::string("media/ext_3.mp4"));
+        EXPECT_EQ(CountFiles(mediaDir), static_cast<size_t>(3));
+        auto again = CopyMediaIntoPackage(pkgUtf8, PathToUtf8(mediaDir / L"ext_3.mp4"));
+        EXPECT_TRUE(again.Ok());
+        EXPECT_EQ(again.value, std::string("media/ext_3.mp4")); // already inside: referenced as-is
+        EXPECT_EQ(CountFiles(mediaDir), static_cast<size_t>(3));
+        std::atomic<bool> cancelled{true};
+        auto ce = CopyMediaIntoPackage(pkgUtf8, extUtf8, &cancelled);
+        EXPECT_FALSE(ce.Ok());
+        EXPECT_TRUE(ce.error.code == ErrorCode::Cancelled);
+        EXPECT_EQ(CountFiles(mediaDir), static_cast<size_t>(3)); // no partial file left behind
+        EXPECT_FALSE(CopyMediaIntoPackage("", extUtf8).Ok());
+        EXPECT_FALSE(CopyMediaIntoPackage(pkgUtf8, "").Ok());
+        auto nf = CopyMediaIntoPackage(pkgUtf8, PathToUtf8(fx.root / L"missing.mp4"));
+        EXPECT_FALSE(nf.Ok());
+        EXPECT_TRUE(nf.error.code == ErrorCode::IoError);
+    }
+
+    // Reference import: nothing copied, absolute path stored and persisted
+    ImportMediaRequest ref;
+    ref.packageDirUtf8 = pkgUtf8;
+    ref.mediaPathUtf8 = longUtf8;
+    ref.mode = ImportMediaMode::Reference;
+    ref.displayName = "Long take";
+    auto r = ImportMedia(base, ref);
+    EXPECT_TRUE(r.Ok());
+    if (!r.Ok()) return;
+    EXPECT_FALSE(r.value.copied);
+    EXPECT_TRUE(PathFromUtf8(r.value.storedPathUtf8).is_absolute());
+    EXPECT_TRUE(AreSameFilePath(r.value.storedPathUtf8, longUtf8));
+    EXPECT_EQ(CountFiles(mediaDir), static_cast<size_t>(3));
+    EditTimeline refTl = r.value.timeline;
+    const std::string refSrc = r.value.sourceId;
+    EXPECT_EQ(refSrc, std::string("src-2"));
+    EXPECT_TRUE(refTl.sources[1].external);
+    EXPECT_TRUE(PathFromUtf8(refTl.sources[1].path).is_absolute());
+    EXPECT_TRUE(AreSameFilePath(refTl.sources[1].path, longUtf8));
+    EXPECT_EQ(refTl.sources[1].displayName, std::string("Long take"));
+    EXPECT_FALSE(refTl.sources[1].hasAudio);
+    EXPECT_TRUE(refTl.sources[1].duration100ns >= 1900 * kMs);
+    EXPECT_EQ(refTl.clips[1].label, std::string("Long take"));
+    EXPECT_EQ(refTl.clips[1].sourceOut100ns, refTl.sources[1].duration100ns);
+    EXPECT_TRUE(SaveEditTimeline(pkgUtf8, refTl).Ok());
+    {
+        auto rl = LoadEditTimeline(pkgUtf8);
+        EXPECT_TRUE(rl.Ok());
+        EXPECT_TRUE(rl.value.sources[1].external);
+        EXPECT_TRUE(AreSameFilePath(rl.value.sources[1].path, longUtf8));
+    }
+
+    // Import at a position inside a clip splits it; markers at/after the position shift
+    {
+        auto withMarker = AddMarker(base, 1500 * kMs, "m");
+        EXPECT_TRUE(withMarker.Ok());
+        ImportMediaRequest at = req;
+        at.atTimeline100ns = kSec;
+        auto i = ImportMedia(withMarker.value, at);
+        EXPECT_TRUE(i.Ok());
+        if (i.Ok()) {
+            const EditTimeline& t = i.value.timeline;
+            const int64_t dur = t.sources[1].duration100ns;
+            EXPECT_EQ(t.clips.size(), static_cast<size_t>(3));
+            EXPECT_EQ(t.clips[0].sourceOut100ns, kSec);
+            EXPECT_TRUE(t.clips[1].sourceId == i.value.sourceId);
+            EXPECT_EQ(t.clips[1].timelineStart100ns, kSec);
+            EXPECT_TRUE(t.clips[2].sourceId == t.clips[0].sourceId);
+            EXPECT_EQ(t.clips[2].sourceIn100ns, kSec);
+            EXPECT_EQ(t.clips[2].sourceOut100ns, 2 * kSec);
+            EXPECT_EQ(t.clips[2].timelineStart100ns, kSec + dur);
+            EXPECT_EQ(t.markers.size(), static_cast<size_t>(1));
+            EXPECT_EQ(t.markers[0].timeline100ns, 1500 * kMs + dur);
+            EXPECT_TRUE(ValidateEditTimeline(t).empty());
+        }
+        // Exactly at a clip boundary: no split
+        auto split = SplitClip(base, "clip-1", kSec);
+        EXPECT_TRUE(split.Ok());
+        auto i2 = ImportMedia(split.value, at);
+        EXPECT_TRUE(i2.Ok());
+        if (i2.Ok()) {
+            EXPECT_EQ(i2.value.timeline.clips.size(), static_cast<size_t>(3));
+            EXPECT_EQ(i2.value.timeline.clips[0].sourceOut100ns, kSec);
+            EXPECT_EQ(i2.value.timeline.clips[1].timelineStart100ns, kSec);
+            EXPECT_TRUE(i2.value.timeline.clips[1].sourceId == i2.value.sourceId);
+            EXPECT_EQ(i2.value.timeline.clips[2].sourceIn100ns, kSec);
+        }
+        // Position beyond the end appends; an empty timeline starts at 0 with fresh ids
+        ImportMediaRequest farReq = req;
+        farReq.atTimeline100ns = 100 * kSec;
+        auto i3 = ImportMedia(base, farReq);
+        EXPECT_TRUE(i3.Ok());
+        EXPECT_EQ(i3.value.timeline.clips[1].timelineStart100ns, 2 * kSec);
+        auto i4 = ImportMedia(EditTimeline{}, req);
+        EXPECT_TRUE(i4.Ok());
+        EXPECT_EQ(i4.value.timeline.clips.size(), static_cast<size_t>(1));
+        EXPECT_EQ(i4.value.timeline.clips[0].timelineStart100ns, 0);
+        EXPECT_EQ(i4.value.timeline.sources[0].id, std::string("src-1"));
+        EXPECT_EQ(i4.value.sourceId, std::string("src-1"));
+        EXPECT_EQ(i4.value.clipId, std::string("clip-1"));
+    }
+
+    // Importing another .mortalsc package uses its screen track and manifest name
+    {
+        Fixture other(L"mortalsc_v08_import_src");
+        EXPECT_TRUE(other.MakeScreen(30, 30)); // 1.0 s, manifest name "V08"
+        ImportMediaRequest pk;
+        pk.packageDirUtf8 = pkgUtf8;
+        pk.mediaPathUtf8 = PathToUtf8(other.pkg);
+        pk.mode = ImportMediaMode::Copy;
+        auto i = ImportMedia(base, pk);
+        EXPECT_TRUE(i.Ok());
+        if (i.Ok()) {
+            EXPECT_TRUE(i.value.copied);
+            EXPECT_EQ(i.value.storedPathUtf8, std::string("media/screen.mp4"));
+            EXPECT_TRUE(fs::is_regular_file(mediaDir / L"screen.mp4"));
+            EXPECT_TRUE(AreSameFilePath(i.value.timeline.sources[1].originalPath, PathToUtf8(other.screenMp4)));
+            EXPECT_EQ(i.value.timeline.sources[1].displayName, std::string("V08"));
+            EXPECT_TRUE(std::abs(i.value.timeline.sources[1].duration100ns - 1000 * kMs) <= 10 * kMs); // probed
+            EXPECT_EQ(i.value.timeline.clips[1].label, std::string("V08"));
+        }
+        pk.mode = ImportMediaMode::Reference;
+        const size_t beforeRef = CountFiles(mediaDir);
+        auto ir = ImportMedia(base, pk);
+        EXPECT_TRUE(ir.Ok());
+        EXPECT_EQ(CountFiles(mediaDir), beforeRef);
+        if (ir.Ok()) EXPECT_TRUE(AreSameFilePath(ir.value.timeline.sources[1].path, PathToUtf8(other.screenMp4)));
+        // Package whose screen track file is missing
+        {
+            std::error_code rmEc;
+            fs::remove(other.screenMp4, rmEc);
+            pk.mode = ImportMediaMode::Copy;
+            auto e = ImportMedia(base, pk);
+            EXPECT_FALSE(e.Ok());
+            EXPECT_TRUE(e.error.code == ErrorCode::IoError);
+            EXPECT_TRUE(e.error.message.find("缺少屏幕视频轨文件") != npos);
+            EXPECT_EQ(CountFiles(mediaDir), beforeRef);
+        }
+        // A directory without project.json / a package path that does not exist
+        {
+            const fs::path notPkg = fx.root / L"notpkg.mortalsc";
+            fs::create_directories(notPkg, ec);
+            ImportMediaRequest np;
+            np.packageDirUtf8 = pkgUtf8;
+            np.mediaPathUtf8 = PathToUtf8(notPkg);
+            auto e = ImportMedia(base, np);
+            EXPECT_FALSE(e.Ok());
+            EXPECT_TRUE(e.error.code == ErrorCode::InvalidArgument);
+            EXPECT_TRUE(e.error.message.find("project.json") != npos);
+            np.mediaPathUtf8 = PathToUtf8(fx.root / L"gone.mortalsc");
+            auto e2 = ImportMedia(base, np);
+            EXPECT_FALSE(e2.Ok());
+            EXPECT_TRUE(e2.error.code == ErrorCode::IoError);
+        }
+    }
+
+    // Invalid media: actionable error, no orphaned copy left behind
+    {
+        const size_t before = CountFiles(mediaDir);
+        ImportMediaRequest j;
+        j.packageDirUtf8 = pkgUtf8;
+        j.mediaPathUtf8 = PathToUtf8(junk);
+        j.mode = ImportMediaMode::Copy;
+        auto e = ImportMedia(base, j);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_TRUE(e.error.code == ErrorCode::InvalidArgument);
+        EXPECT_TRUE(e.error.message.find("无法解析媒体文件") != npos);
+        EXPECT_EQ(CountFiles(mediaDir), before);
+        EXPECT_FALSE(fs::exists(mediaDir / L"junk.mp4"));
+        j.mode = ImportMediaMode::Reference;
+        EXPECT_FALSE(ImportMedia(base, j).Ok());
+        EXPECT_EQ(CountFiles(mediaDir), before);
+        const fs::path emptyFile = fx.root / L"empty.mp4";
+        {
+            std::ofstream o(emptyFile, std::ios::binary | std::ios::trunc);
+        }
+        j.mediaPathUtf8 = PathToUtf8(emptyFile);
+        j.mode = ImportMediaMode::Copy;
+        auto e2 = ImportMedia(base, j);
+        EXPECT_FALSE(e2.Ok());
+        EXPECT_EQ(CountFiles(mediaDir), before);
+        EXPECT_FALSE(fs::exists(mediaDir / L"empty.mp4"));
+    }
+
+    // Cooperative cancellation (copy + reference): Cancelled, nothing written
+    {
+        std::atomic<bool> cancelled{true};
+        ImportMediaRequest c;
+        c.packageDirUtf8 = pkgUtf8;
+        c.mediaPathUtf8 = extUtf8;
+        c.mode = ImportMediaMode::Copy;
+        const size_t before = CountFiles(mediaDir);
+        auto e = ImportMedia(base, c, &cancelled);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_TRUE(e.error.code == ErrorCode::Cancelled);
+        EXPECT_EQ(CountFiles(mediaDir), before);
+        c.mode = ImportMediaMode::Reference;
+        auto e2 = ImportMedia(base, c, &cancelled);
+        EXPECT_FALSE(e2.Ok());
+        EXPECT_TRUE(e2.error.code == ErrorCode::Cancelled);
+        auto ce = CopyMediaIntoPackage(pkgUtf8, longUtf8, &cancelled);
+        EXPECT_FALSE(ce.Ok());
+        EXPECT_TRUE(ce.error.code == ErrorCode::Cancelled);
+    }
+
+    // Relink to a file outside the package -> absolute reference, clips clamped to the new media
+    {
+        auto relinked = RelinkSource(refTl, refSrc, shortUtf8, pkgUtf8);
+        EXPECT_TRUE(relinked.Ok());
+        if (relinked.Ok()) {
+            const EditMediaSource& s = relinked.value.sources[1];
+            EXPECT_TRUE(s.external);
+            EXPECT_TRUE(PathFromUtf8(s.path).is_absolute());
+            EXPECT_TRUE(AreSameFilePath(s.path, shortUtf8));
+            EXPECT_TRUE(AreSameFilePath(s.originalPath, shortUtf8));
+            EXPECT_TRUE(s.duration100ns >= 900 * kMs && s.duration100ns <= 1100 * kMs);
+            EXPECT_EQ(relinked.value.clips[1].sourceIn100ns, 0);
+            EXPECT_EQ(relinked.value.clips[1].sourceOut100ns, s.duration100ns);
+            EXPECT_EQ(relinked.value.clips[1].duration100ns, s.duration100ns);
+            EXPECT_EQ(relinked.value.Duration100ns(), 2 * kSec + s.duration100ns);
+            EXPECT_TRUE(ValidateEditTimeline(relinked.value).empty());
+            EXPECT_TRUE(ValidateEditSourceFiles(relinked.value, pkgUtf8).empty());
+        }
+        EXPECT_EQ(refTl.clips[1].sourceOut100ns, refTl.sources[1].duration100ns); // input untouched
+        // The primary screen source relinked outside the package is demoted to External
+        auto scr = RelinkSource(base, "src-1", extUtf8, pkgUtf8);
+        EXPECT_TRUE(scr.Ok());
+        if (scr.Ok()) {
+            EXPECT_TRUE(scr.value.sources[0].kind == EditSourceKind::External);
+            EXPECT_TRUE(scr.value.sources[0].external);
+            EXPECT_EQ(scr.value.sources[0].id, std::string("src-1"));
+            EXPECT_TRUE(scr.value.clips[0].sourceOut100ns >= 1400 * kMs && scr.value.clips[0].sourceOut100ns <= 1600 * kMs);
+            EXPECT_TRUE(scr.value.PrimaryScreenSource() == nullptr);
+            EXPECT_TRUE(ValidateEditTimeline(scr.value).empty());
+        }
+        // Back inside the package -> package-relative, not external, metadata re-probed
+        auto in = RelinkSource(refTl, refSrc, PathToUtf8(mediaDir / L"ext.mp4"), pkgUtf8);
+        EXPECT_TRUE(in.Ok());
+        if (in.Ok()) {
+            EXPECT_FALSE(in.value.sources[1].external);
+            EXPECT_EQ(in.value.sources[1].path, std::string("media/ext.mp4"));
+            EXPECT_TRUE(in.value.sources[1].hasAudio);
+            EXPECT_EQ(in.value.clips[1].sourceOut100ns, in.value.sources[1].duration100ns);
+            EXPECT_TRUE(ValidateEditSourceFiles(in.value, pkgUtf8).empty());
+        }
+        // A freeze frame keeps its frozen source time (only Media clips are clamped)
+        auto fz = InsertFreezeFrame(refTl, refTl.clips[1].id, 3000 * kMs, 200 * kMs); // 1 s into clips[1]
+        EXPECT_TRUE(fz.Ok());
+        if (!fz.Ok()) return;
+        auto fzr = RelinkSource(fz.value, refSrc, shortUtf8, pkgUtf8);
+        EXPECT_TRUE(fzr.Ok());
+        if (fzr.Ok()) {
+            EXPECT_TRUE(fzr.value.clips[2].kind == EditClipKind::Freeze);
+            EXPECT_EQ(fzr.value.clips[2].sourceIn100ns, kSec);
+            EXPECT_EQ(fzr.value.clips[1].sourceOut100ns, fzr.value.sources[1].duration100ns);
+        }
+        // ProbeEditSource refreshes metadata in place
+        EditTimeline stale = refTl;
+        stale.sources[1].width = 0;
+        stale.sources[1].duration100ns = 0;
+        stale.sources[1].hasAudio = false;
+        auto pr = ProbeEditSource(stale, refSrc, pkgUtf8);
+        EXPECT_TRUE(pr.Ok());
+        if (pr.Ok()) {
+            EXPECT_EQ(pr.value.sources[1].width, 320u);
+            EXPECT_EQ(pr.value.sources[1].height, 180u);
+            EXPECT_TRUE(pr.value.sources[1].duration100ns >= 1900 * kMs);
+            EXPECT_FALSE(pr.value.sources[1].hasAudio);
+        }
+        // Errors
+        auto e1 = RelinkSource(refTl, "nope", shortUtf8, pkgUtf8);
+        EXPECT_FALSE(e1.Ok());
+        EXPECT_TRUE(e1.error.code == ErrorCode::InvalidArgument);
+        auto e2 = RelinkSource(refTl, refSrc, "", pkgUtf8);
+        EXPECT_FALSE(e2.Ok());
+        EXPECT_TRUE(e2.error.code == ErrorCode::InvalidArgument);
+        auto e3 = RelinkSource(refTl, refSrc, PathToUtf8(fx.root / L"missing.mp4"), pkgUtf8);
+        EXPECT_FALSE(e3.Ok());
+        EXPECT_TRUE(e3.error.code == ErrorCode::IoError);
+        auto e4 = RelinkSource(refTl, refSrc, PathToUtf8(junk), pkgUtf8);
+        EXPECT_FALSE(e4.Ok());
+        EXPECT_TRUE(e4.error.code == ErrorCode::InvalidArgument);
+        std::atomic<bool> cancelled{true};
+        auto e5 = RelinkSource(refTl, refSrc, shortUtf8, pkgUtf8, &cancelled);
+        EXPECT_FALSE(e5.Ok());
+        EXPECT_TRUE(e5.error.code == ErrorCode::Cancelled);
+        EXPECT_FALSE(ProbeEditSource(refTl, "nope", pkgUtf8).Ok());
+    }
+
+    // Missing media -> one actionable error per referenced source, mentioning --timeline-relink
+    {
+        const std::string gone = PathToUtf8(fx.root / L"gone.mp4");
+        EditTimeline ghost = refTl;
+        ghost.sources[1].path = gone;
+        ghost.sources[1].external = true;
+        auto problems = ValidateEditSourceFiles(ghost, pkgUtf8);
+        if (problems.size() != 1) for (const auto& p : problems) std::cerr << "[v0.8] ghost problem: " << p.message << "\n";
+        EXPECT_EQ(problems.size(), static_cast<size_t>(1));
+        if (problems.size() == 1) {
+        EXPECT_TRUE(problems[0].code == ErrorCode::IoError);
+        EXPECT_TRUE(problems[0].message.find("--timeline-relink") != npos);
+        EXPECT_TRUE(problems[0].message.find("gone.mp4") != npos);
+        }
+        // Two clips on the same missing source -> still one error
+        ghost = SplitClip(ghost, ghost.clips[1].id, 5 * kSec / 2).value; // inside clips[1] ([2 s, 3 s))
+        EXPECT_EQ(ghost.clips.size(), static_cast<size_t>(3));
+        EXPECT_EQ(ValidateEditSourceFiles(ghost, pkgUtf8).size(), static_cast<size_t>(1));
+        // Package-relative path that escaped the package
+        EditTimeline esc = refTl;
+        esc.sources[1].path = "../ext.mp4";
+        esc.sources[1].external = false;
+        auto escProblems = ValidateEditSourceFiles(esc, pkgUtf8);
+        EXPECT_EQ(escProblems.size(), static_cast<size_t>(1));
+        EXPECT_TRUE(escProblems[0].code == ErrorCode::InvalidArgument);
+        // An unknown source id is reported as InvalidArgument
+        EditTimeline unk = refTl;
+        unk.clips[1].sourceId = "ghost";
+        auto unkProblems = ValidateEditSourceFiles(unk, pkgUtf8);
+        EXPECT_EQ(unkProblems.size(), static_cast<size_t>(1));
+        EXPECT_TRUE(unkProblems[0].code == ErrorCode::InvalidArgument);
+        // Black clips need no file
+        EditTimeline black = InsertBlack(base, kSec, 300 * kMs).value;
+        EXPECT_TRUE(ValidateEditSourceFiles(black, pkgUtf8).empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Media analysis cache (waveform envelopes + thumbnail strips)
+// ---------------------------------------------------------------------------
+
+void TestV08MediaCache() {
+    const fs::path root = fs::temp_directory_path() / L"mortalsc_v08_cache";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{root};
+    const fs::path cacheDir = root / L"cache";
+    const std::string cacheUtf8 = PathToUtf8(cacheDir);
+
+    // The process-wide instance is rooted under the (isolated) profile dir
+    EXPECT_TRUE(GetMediaCacheDirUtf8().find(GetUserProfileDirUtf8()) != npos);
+    EXPECT_TRUE(GetMediaCacheDirUtf8().find("cache") != npos);
+    EXPECT_TRUE(MediaCache::Shared().CacheDirUtf8() == GetMediaCacheDirUtf8());
+
+    SynthMp4Spec spec;
+    spec.fps = 30;
+    spec.frameCount = 60;
+    spec.toneHz = 440.0;
+    std::string err;
+    EXPECT_TRUE(CreateSynthMp4(root / L"tone.mp4", spec, &err));
+    EXPECT_TRUE(WriteToneWav(root / L"sys.wav", 2.0, 220.0, 0.25));
+    EXPECT_TRUE(WriteToneWav(root / L"mic.wav", 2.0, 0.0, 0.0));
+    const std::string toneMp4 = PathToUtf8(root / L"tone.mp4");
+    const std::string sysWav = PathToUtf8(root / L"sys.wav");
+    const std::string micWav = PathToUtf8(root / L"mic.wav");
+    const fs::path junk = root / L"junk.wav";
+    {
+        std::ofstream o(junk, std::ios::binary | std::ios::trunc);
+        o << "not audio at all";
+    }
+
+    MediaCache cache(cacheUtf8);
+    EXPECT_TRUE(cache.CacheDirUtf8() == cacheUtf8);
+    EXPECT_FALSE(fs::exists(cacheDir, ec)); // nothing is created until the first write
+
+    // Key helpers: stable, parameter-sensitive, 16-hex file names
+    WaveformRequest wr;
+    wr.pathUtf8 = sysWav;
+    wr.binsPerSecond = 50;
+    const std::string k1 = MediaCache::ComputeWaveformCacheKey(wr, 100, 200);
+    EXPECT_TRUE(k1.find("wf|v") == 0);
+    EXPECT_TRUE(k1.find("|100|200|bps=50|ch=0|max=200000") != npos);
+    EXPECT_TRUE(MediaCache::ComputeWaveformCacheKey(wr, 101, 200) != k1);
+    EXPECT_TRUE(MediaCache::ComputeWaveformCacheKey(wr, 100, 201) != k1);
+    WaveformRequest wrBps = wr;
+    wrBps.binsPerSecond = 25;
+    EXPECT_TRUE(MediaCache::ComputeWaveformCacheKey(wrBps, 100, 200) != k1);
+    WaveformRequest wrCh = wr;
+    wrCh.channel = 1;
+    EXPECT_TRUE(MediaCache::ComputeWaveformCacheKey(wrCh, 100, 200) != k1);
+    WaveformRequest wrMax = wr;
+    wrMax.maxBins = 500;
+    EXPECT_TRUE(MediaCache::ComputeWaveformCacheKey(wrMax, 100, 200) != k1);
+    WaveformRequest wrOther = wr;
+    wrOther.pathUtf8 = micWav;
+    EXPECT_TRUE(MediaCache::ComputeWaveformCacheKey(wrOther, 100, 200) != k1);
+    EXPECT_EQ(MediaCache::HashKeyToFileName(k1).size(), static_cast<size_t>(16));
+    EXPECT_TRUE(MediaCache::HashKeyToFileName(k1) == MediaCache::HashKeyToFileName(k1));
+    EXPECT_TRUE(MediaCache::HashKeyToFileName("a") != MediaCache::HashKeyToFileName("b"));
+    EXPECT_EQ(MediaCache::HashKeyToFileName("").size(), static_cast<size_t>(16));
+    ThumbnailRequest tr;
+    tr.pathUtf8 = toneMp4;
+    tr.width = 64;
+    tr.count = 6;
+    const std::string t1 = MediaCache::ComputeThumbnailCacheKey(tr, 7, 8);
+    EXPECT_TRUE(t1.find("th|v") == 0);
+    EXPECT_TRUE(t1.find("|7|8|w=64|n=6") != npos);
+    ThumbnailRequest tr2 = tr;
+    tr2.width = 65;
+    EXPECT_TRUE(MediaCache::ComputeThumbnailCacheKey(tr2, 7, 8) != t1);
+    ThumbnailRequest tr3 = tr;
+    tr3.count = 7;
+    EXPECT_TRUE(MediaCache::ComputeThumbnailCacheKey(tr3, 7, 8) != t1);
+
+    // Waveform: miss -> memory hit -> disk hit -> corrupt disk entry rebuilt
+    auto w1 = cache.GetWaveform(wr);
+    EXPECT_TRUE(w1.Ok());
+    if (!w1.Ok()) return;
+    EXPECT_FALSE(w1.value.fromMemoryCache);
+    EXPECT_FALSE(w1.value.fromDiskCache);
+    // The stored key is derived from the real file size/mtime (k1 above used placeholders)
+    const std::string realKey = MediaCache::ComputeWaveformCacheKey(wr, w1.value.sourceSizeBytes, w1.value.sourceMtime100ns);
+    EXPECT_TRUE(w1.value.cacheKey == realKey);
+    EXPECT_TRUE(realKey.find("|bps=50|ch=0|max=200000") != npos);
+    EXPECT_EQ(w1.value.sampleRate, 48000u);
+    EXPECT_EQ(w1.value.channels, 2u);
+    EXPECT_EQ(w1.value.binsPerSecond, 50u);
+    EXPECT_TRUE(w1.value.BinCount() >= 98u && w1.value.BinCount() <= 102u);
+    EXPECT_EQ(w1.value.BinDuration100ns(), 200'000LL);
+    EXPECT_EQ(w1.value.minValues.size(), w1.value.maxValues.size());
+    EXPECT_EQ(w1.value.rmsValues.size(), w1.value.maxValues.size());
+    MediaCacheStats st = cache.Stats();
+    EXPECT_EQ(st.misses, 1ull);
+    EXPECT_EQ(st.extractions, 1ull);
+    EXPECT_EQ(st.diskWrites, 1ull);
+    EXPECT_EQ(st.memoryHits, 0ull);
+    EXPECT_EQ(st.diskHits, 0ull);
+    EXPECT_EQ(st.diskReadFailures, 0ull);
+    // 220 Hz @ 0.25 -> peaks near +-0.25, RMS ~0.177 (20 ms bins)
+    EXPECT_TRUE(w1.value.maxValues[20] > 0.22f && w1.value.maxValues[20] < 0.27f);
+    EXPECT_TRUE(w1.value.minValues[20] < -0.22f && w1.value.minValues[20] > -0.27f);
+    EXPECT_TRUE(w1.value.rmsValues[20] > 0.16f && w1.value.rmsValues[20] < 0.19f);
+    EXPECT_TRUE(w1.value.duration100ns >= 1990 * kMs && w1.value.duration100ns <= 2010 * kMs);
+    EXPECT_TRUE(w1.value.sourceSizeBytes > 0);
+    EXPECT_TRUE(w1.value.sourceMtime100ns > 0);
+    const fs::path wfFile = cacheDir / L"waveform" / PathFromUtf8(MediaCache::HashKeyToFileName(realKey) + ".bin");
+    EXPECT_TRUE(fs::is_regular_file(wfFile));
+    EXPECT_EQ(CountFiles(cacheDir / L"waveform"), static_cast<size_t>(1));
+
+    auto w2 = cache.GetWaveform(wr);
+    EXPECT_TRUE(w2.Ok());
+    EXPECT_TRUE(w2.value.fromMemoryCache);
+    EXPECT_FALSE(w2.value.fromDiskCache);
+    EXPECT_TRUE(w2.value.minValues == w1.value.minValues);
+    st = cache.Stats();
+    EXPECT_EQ(st.memoryHits, 1ull);
+    EXPECT_EQ(st.extractions, 1ull);
+    EXPECT_EQ(st.misses, 1ull);
+
+    cache.ClearMemoryCache();
+    auto w3 = cache.GetWaveform(wr);
+    EXPECT_TRUE(w3.Ok());
+    EXPECT_TRUE(w3.value.fromDiskCache);
+    EXPECT_FALSE(w3.value.fromMemoryCache);
+    EXPECT_TRUE(w3.value.maxValues == w1.value.maxValues);
+    EXPECT_TRUE(w3.value.rmsValues == w1.value.rmsValues);
+    EXPECT_EQ(w3.value.binsPerSecond, 50u);
+    EXPECT_EQ(w3.value.sampleRate, 48000u);
+    EXPECT_EQ(w3.value.channels, 2u);
+    EXPECT_EQ(w3.value.decodedFrames, w1.value.decodedFrames);
+    st = cache.Stats();
+    EXPECT_EQ(st.diskHits, 1ull);
+    EXPECT_EQ(st.extractions, 1ull);
+
+    {
+        std::ofstream o(wfFile, std::ios::binary | std::ios::trunc);
+        o << "garbage";
+    }
+    cache.ClearMemoryCache();
+    auto w4 = cache.GetWaveform(wr);
+    EXPECT_TRUE(w4.Ok());
+    EXPECT_FALSE(w4.value.fromDiskCache);
+    EXPECT_FALSE(w4.value.fromMemoryCache);
+    EXPECT_TRUE(w4.value.minValues == w1.value.minValues);
+    st = cache.Stats();
+    EXPECT_TRUE(st.diskReadFailures >= 1ull);
+    EXPECT_EQ(st.extractions, 2ull);
+    EXPECT_EQ(st.misses, 2ull);
+    EXPECT_EQ(st.diskWrites, 2ull);
+    EXPECT_EQ(CountFiles(cacheDir / L"waveform"), static_cast<size_t>(1)); // replaced atomically
+
+    // Silent vs tone envelopes; every parameter selects a different entry
+    WaveformRequest wm;
+    wm.pathUtf8 = micWav;
+    auto mic = cache.GetWaveform(wm);
+    EXPECT_TRUE(mic.Ok());
+    if (mic.Ok()) {
+        EXPECT_TRUE(mic.value.cacheKey != k1);
+        bool silent = true;
+        for (float v : mic.value.maxValues) if (std::fabs(v) > 0.01f) silent = false;
+        for (float v : mic.value.minValues) if (std::fabs(v) > 0.01f) silent = false;
+        for (float v : mic.value.rmsValues) if (std::fabs(v) > 0.01f) silent = false;
+        EXPECT_TRUE(silent);
+    }
+    WaveformRequest wt;
+    wt.pathUtf8 = toneMp4;
+    wt.binsPerSecond = 50;
+    auto tone = cache.GetWaveform(wt);
+    EXPECT_TRUE(tone.Ok());
+    if (tone.Ok()) {
+        EXPECT_EQ(tone.value.channels, 2u);
+        EXPECT_EQ(tone.value.sampleRate, 48000u);
+        EXPECT_TRUE(tone.value.duration100ns >= 1900 * kMs && tone.value.duration100ns <= 2100 * kMs);
+        EXPECT_TRUE(tone.value.maxValues[25] > 0.18f && tone.value.maxValues[25] < 0.30f);
+        EXPECT_TRUE(tone.value.minValues[25] < -0.18f && tone.value.minValues[25] > -0.30f);
+    }
+    WaveformRequest wr2 = wr;
+    wr2.binsPerSecond = 100;
+    auto w5 = cache.GetWaveform(wr2);
+    EXPECT_TRUE(w5.Ok());
+    EXPECT_TRUE(w5.value.cacheKey != k1);
+    EXPECT_EQ(w5.value.binsPerSecond, 100u);
+    EXPECT_TRUE(w5.value.BinCount() >= 195u);
+    WaveformRequest wch = wr;
+    wch.channel = 2;
+    auto w6 = cache.GetWaveform(wch);
+    EXPECT_TRUE(w6.Ok());
+    EXPECT_TRUE(w6.value.cacheKey.find("|ch=2|") != npos);
+    EXPECT_TRUE(w6.value.cacheKey != k1);
+    WaveformRequest wbad = wr;
+    wbad.channel = 3;
+    auto w7 = cache.GetWaveform(wbad);
+    EXPECT_FALSE(w7.Ok());
+    EXPECT_TRUE(w7.error.code == ErrorCode::InvalidArgument);
+    // Long media with a small maxBins: bins are merged, the time base stays valid
+    WaveformRequest wcap = wr;
+    wcap.maxBins = 100;
+    wcap.binsPerSecond = 1000;
+    auto w8 = cache.GetWaveform(wcap);
+    EXPECT_TRUE(w8.Ok());
+    if (w8.Ok()) {
+        EXPECT_TRUE(w8.value.BinCount() <= 100u);
+        EXPECT_TRUE(w8.value.binsPerSecond >= 1u);
+        EXPECT_TRUE(w8.value.binsPerSecond * w8.value.BinCount() >= 1900u);
+    }
+    // Errors
+    WaveformRequest wempty;
+    auto we = cache.GetWaveform(wempty);
+    EXPECT_FALSE(we.Ok());
+    EXPECT_TRUE(we.error.code == ErrorCode::InvalidArgument);
+    WaveformRequest wmiss = wr;
+    wmiss.pathUtf8 = PathToUtf8(root / L"missing.wav");
+    auto wnf = cache.GetWaveform(wmiss);
+    EXPECT_FALSE(wnf.Ok());
+    EXPECT_TRUE(wnf.error.code == ErrorCode::IoError);
+    WaveformRequest wjunk = wr;
+    wjunk.pathUtf8 = PathToUtf8(junk);
+    EXPECT_FALSE(cache.GetWaveform(wjunk).Ok());
+    std::atomic<bool> cancelled{true};
+    auto wc = cache.GetWaveform(wr, &cancelled);
+    EXPECT_FALSE(wc.Ok());
+    EXPECT_TRUE(wc.error.code == ErrorCode::Cancelled);
+    ThumbnailRequest tc = tr;
+    auto tcR = cache.GetThumbnails(tc, &cancelled);
+    EXPECT_FALSE(tcR.Ok());
+    EXPECT_TRUE(tcR.error.code == ErrorCode::Cancelled);
+
+    // Bounded memory cache: the least recently used entry is evicted first
+    cache.SetMemoryCacheLimit(1);
+    auto a = cache.GetWaveform(wr);
+    auto b = cache.GetWaveform(wm);
+    auto c = cache.GetWaveform(wr);
+    EXPECT_TRUE(a.Ok() && b.Ok() && c.Ok());
+    EXPECT_FALSE(c.value.fromMemoryCache);
+    EXPECT_TRUE(c.value.fromDiskCache);
+    auto d = cache.GetWaveform(wm);
+    EXPECT_TRUE(d.Ok());
+    EXPECT_FALSE(d.value.fromMemoryCache);
+    cache.SetMemoryCacheLimit(64);
+    cache.ClearMemoryCache();
+    auto e = cache.GetWaveform(wr);
+    EXPECT_TRUE(e.Ok());
+    EXPECT_FALSE(e.value.fromMemoryCache);
+
+    // Thumbnails: evenly spaced, 64x36 from 320x180, luma codes readable through BGRA
+    auto th1 = cache.GetThumbnails(tr);
+    if (!th1.Ok()) std::cerr << "[v0.8] thumbnails failed: " << th1.error.message << "\n";
+    EXPECT_TRUE(th1.Ok());
+    if (!th1.Ok()) return;
+    EXPECT_FALSE(th1.value.fromMemoryCache);
+    EXPECT_FALSE(th1.value.fromDiskCache);
+    EXPECT_EQ(th1.value.thumbs.size(), static_cast<size_t>(6));
+    EXPECT_EQ(th1.value.width, 64u);
+    EXPECT_EQ(th1.value.height, 36u);
+    EXPECT_EQ(th1.value.sourceWidth, 320u);
+    EXPECT_EQ(th1.value.sourceHeight, 180u);
+    EXPECT_TRUE(th1.value.duration100ns >= 1900 * kMs && th1.value.duration100ns <= 2100 * kMs);
+    EXPECT_TRUE(th1.value.cacheKey == MediaCache::ComputeThumbnailCacheKey(tr, th1.value.sourceSizeBytes, th1.value.sourceMtime100ns));
+    EXPECT_TRUE(th1.value.cacheKey.find("|w=64|n=6") != npos);
+    auto thumbLumaCode = [&](const ThumbnailImage& th, double& outY) -> int {
+        double sum = 0.0;
+        size_t n = 0;
+        for (uint32_t y = th.height / 4; y < th.height * 3 / 4; ++y) {
+            for (uint32_t x = th.width / 4; x < th.width * 3 / 4; ++x) {
+                // R == luma expanded from limited range (Cr = 128), G/B follow Cb
+                sum += th.bgra[(static_cast<size_t>(y) * th.width + x) * 4u + 2u];
+                ++n;
+            }
+        }
+        outY = (sum / static_cast<double>(n)) * 256.0 / 298.0 + 16.0;
+        return static_cast<int>(std::lround((outY - 16.0) / 5.0));
+    };
+    for (size_t i = 0; i < th1.value.thumbs.size(); ++i) {
+        const ThumbnailImage& th = th1.value.thumbs[i];
+        EXPECT_EQ(th.width, 64u);
+        EXPECT_EQ(th.height, 36u);
+        EXPECT_EQ(th.bgra.size(), static_cast<size_t>(64u * 36u * 4u));
+        EXPECT_TRUE(th.time100ns >= 0 && th.time100ns <= th1.value.duration100ns);
+        if (i > 0) EXPECT_TRUE(th.time100ns >= th1.value.thumbs[i - 1].time100ns);
+        const int64_t expectFrame = (th.time100ns * 30 + kSec / 2) / kSec;
+        double y = 0.0;
+        const int code = thumbLumaCode(th, y);
+        EXPECT_TRUE(std::abs(code - static_cast<int>(expectFrame % 40)) <= 1);
+        EXPECT_TRUE(std::fabs(y - (16.0 + static_cast<double>(expectFrame % 40) * 5.0)) <= 6.0);
+    }
+    EXPECT_TRUE(th1.value.thumbs[0].time100ns < 100 * kMs);
+    EXPECT_TRUE(th1.value.thumbs[5].time100ns >= 1500 * kMs);
+    // Disk entry + memory/disk hits (PNG round trip is lossless) + corrupt entry rebuilt
+    const fs::path thFile = cacheDir / L"thumbs" / PathFromUtf8(MediaCache::HashKeyToFileName(th1.value.cacheKey) + ".bin");
+    EXPECT_TRUE(fs::is_regular_file(thFile));
+    auto th2 = cache.GetThumbnails(tr);
+    EXPECT_TRUE(th2.Ok());
+    EXPECT_TRUE(th2.value.fromMemoryCache);
+    cache.ClearMemoryCache();
+    auto th3 = cache.GetThumbnails(tr);
+    EXPECT_TRUE(th3.Ok());
+    EXPECT_TRUE(th3.value.fromDiskCache);
+    EXPECT_EQ(th3.value.thumbs.size(), static_cast<size_t>(6));
+    EXPECT_EQ(th3.value.width, 64u);
+    EXPECT_EQ(th3.value.sourceWidth, 320u);
+    EXPECT_EQ(th3.value.duration100ns, th1.value.duration100ns);
+    for (size_t i = 0; i < 6; ++i) {
+        EXPECT_TRUE(th3.value.thumbs[i].bgra == th1.value.thumbs[i].bgra);
+        EXPECT_EQ(th3.value.thumbs[i].time100ns, th1.value.thumbs[i].time100ns);
+    }
+    {
+        std::ofstream o(thFile, std::ios::binary | std::ios::trunc);
+        o << std::string(40, 'x');
+    }
+    cache.ClearMemoryCache();
+    auto th4 = cache.GetThumbnails(tr);
+    EXPECT_TRUE(th4.Ok());
+    EXPECT_FALSE(th4.value.fromDiskCache);
+    EXPECT_TRUE(th4.value.thumbs.size() == static_cast<size_t>(6));
+    st = cache.Stats();
+    EXPECT_TRUE(st.diskReadFailures >= 2ull);
+    // NearestTo
+    const ThumbnailImage* nearest = th3.value.NearestTo(0);
+    EXPECT_TRUE(nearest == &th3.value.thumbs[0]);
+    nearest = th3.value.NearestTo(th3.value.thumbs[4].time100ns + 1);
+    EXPECT_TRUE(nearest == &th3.value.thumbs[4]);
+    nearest = th3.value.NearestTo(INT64_MAX);
+    EXPECT_TRUE(nearest == &th3.value.thumbs[5]);
+    ThumbnailStrip emptyStrip;
+    EXPECT_TRUE(emptyStrip.NearestTo(0) == nullptr);
+    // QueryThumbnail: the cached strip's frame nearest to a time, at a clamped width
+    auto q = cache.QueryThumbnail(toneMp4, 1000 * kMs, 64);
+    EXPECT_TRUE(q.Ok());
+    if (q.Ok()) {
+        EXPECT_EQ(q.value.width, 64u);
+        EXPECT_TRUE(q.value.time100ns >= 900 * kMs && q.value.time100ns <= 1100 * kMs);
+    }
+    auto q2 = cache.QueryThumbnail(toneMp4, 0, 4096u * 4u);
+    EXPECT_TRUE(q2.Ok());
+    if (q2.Ok()) {
+        EXPECT_EQ(q2.value.width, 320u); // never upscaled: falls back to the source size
+        EXPECT_EQ(q2.value.height, 180u);
+        EXPECT_TRUE(q2.value.time100ns < 100 * kMs);
+    }
+    // Thumbnail errors: empty path / missing file / audio-only media
+    ThumbnailRequest twav = tr;
+    twav.pathUtf8 = sysWav;
+    auto terr = cache.GetThumbnails(twav);
+    EXPECT_FALSE(terr.Ok());
+    ThumbnailRequest tempty;
+    EXPECT_FALSE(cache.GetThumbnails(tempty).Ok());
+    ThumbnailRequest tmiss = tr;
+    tmiss.pathUtf8 = PathToUtf8(root / L"missing.mp4");
+    auto tmf = cache.GetThumbnails(tmiss);
+    EXPECT_FALSE(tmf.Ok());
+    EXPECT_TRUE(tmf.error.code == ErrorCode::IoError);
+
+    // QueryWaveform: resampled view over a range
+    auto v = cache.QueryWaveform(sysWav, 500 * kMs, 1500 * kMs, 20, 0);
+    EXPECT_TRUE(v.Ok());
+    if (v.Ok()) {
+        EXPECT_EQ(v.value.start100ns, 500 * kMs);
+        EXPECT_EQ(v.value.end100ns, 1500 * kMs);
+        EXPECT_TRUE(v.value.binCount >= 19u && v.value.binCount <= 21u);
+        EXPECT_EQ(v.value.minValues.size(), v.value.binCount);
+        EXPECT_EQ(v.value.maxValues.size(), v.value.binCount);
+        EXPECT_EQ(v.value.rmsValues.size(), v.value.binCount);
+        EXPECT_TRUE(v.value.maxValues[3] > 0.2f);
+        EXPECT_TRUE(v.value.minValues[3] < -0.2f);
+        EXPECT_TRUE(v.value.binDuration100ns > 0);
+        EXPECT_TRUE(v.value.binDuration100ns * v.value.binCount >= 900 * kMs);
+    }
+    auto vs = cache.QueryWaveform(micWav, 0, kSec, 10, 0);
+    EXPECT_TRUE(vs.Ok());
+    if (vs.Ok()) {
+        EXPECT_TRUE(vs.value.binCount >= 9u && vs.value.binCount <= 10u);
+        for (float f : vs.value.maxValues) EXPECT_TRUE(std::fabs(f) < 0.01f);
+    }
+    EXPECT_FALSE(cache.QueryWaveform(sysWav, 1500 * kMs, 500 * kMs, 10).Ok());
+    EXPECT_FALSE(cache.QueryWaveform(sysWav, -1, kSec, 10).Ok());
+    EXPECT_FALSE(cache.QueryWaveform("", 0, kSec, 10).Ok());
+    EXPECT_FALSE(cache.QueryWaveform(PathToUtf8(junk), 0, kSec, 10).Ok());
+
+    // Identical concurrent requests share one extraction
+    {
+        MediaCache shared(PathToUtf8(root / L"cache2"));
+        std::vector<std::thread> threads;
+        std::atomic<int> okCount{0};
+        std::vector<WaveformEnvelope> results(4);
+        std::mutex m;
+        for (int i = 0; i < 4; ++i) {
+            threads.emplace_back([&, i]() {
+                auto r = shared.GetWaveform(wr);
+                std::lock_guard<std::mutex> lock(m);
+                if (r.Ok()) {
+                    results[i] = r.value;
+                    ++okCount;
+                }
+            });
+        }
+        for (auto& t : threads) t.join();
+        EXPECT_EQ(okCount.load(), 4);
+        MediaCacheStats cs = shared.Stats();
+        EXPECT_EQ(cs.extractions, 1ull);
+        EXPECT_EQ(cs.memoryHits, 3ull);
+        EXPECT_EQ(cs.misses, 1ull);
+        EXPECT_EQ(cs.asyncJobs, 0ull);
+        EXPECT_EQ(shared.PendingAsyncJobs(), static_cast<size_t>(0));
+        bool same = true;
+        for (int i = 1; i < 4; ++i) same = same && results[i].minValues == results[0].minValues;
+        EXPECT_TRUE(same);
+    }
+
+    // Re-warm the waveform memory cache (cleared above) for the async block
+    {
+        auto warm = cache.GetWaveform(wr);
+        EXPECT_TRUE(warm.Ok());
+        if (warm.Ok()) EXPECT_TRUE(warm.value.fromDiskCache);
+        auto warm2 = cache.GetWaveform(wr);
+        EXPECT_TRUE(warm2.Ok() && warm2.value.fromMemoryCache);
+    }
+
+    // Async API: callbacks run once, off the caller thread; Cancel() yields Cancelled
+    {
+        std::mutex m;
+        std::condition_variable cv;
+        struct AsyncResult {
+            bool ok = false;
+            bool cancelled = false;
+            bool fromMem = false;
+            std::string key;
+            std::thread::id tid;
+            int calls = 0;
+        } awf, ath, acw, act;
+        int done = 0;
+        auto onDone = [&]() { if (++done == 4) cv.notify_all(); };
+        // Job A keeps the single worker busy; B/C are cancelled while still queued.
+        ThumbnailRequest heavy = tr;
+        heavy.width = 80;
+        std::shared_ptr<MediaCacheRequest> jobA = cache.RequestThumbnailsAsync(heavy, [&](Result<ThumbnailStrip> r) {
+            std::lock_guard<std::mutex> lock(m);
+            ath.ok = r.Ok();
+            ath.tid = std::this_thread::get_id();
+            ++ath.calls;
+            onDone();
+        });
+        std::shared_ptr<MediaCacheRequest> jobB = cache.RequestWaveformAsync(wm, [&](Result<WaveformEnvelope> r) {
+            std::lock_guard<std::mutex> lock(m);
+            acw.ok = r.Ok();
+            acw.cancelled = (r.error.code == ErrorCode::Cancelled);
+            ++acw.calls;
+            onDone();
+        });
+        jobB->Cancel();
+        EXPECT_TRUE(jobB->IsCancelled());
+        std::shared_ptr<MediaCacheRequest> jobC = cache.RequestThumbnailsAsync(heavy, [&](Result<ThumbnailStrip> r) {
+            std::lock_guard<std::mutex> lock(m);
+            act.ok = r.Ok();
+            act.cancelled = (r.error.code == ErrorCode::Cancelled);
+            ++act.calls;
+            onDone();
+        });
+        jobC->Cancel();
+        std::shared_ptr<MediaCacheRequest> jobD = cache.RequestWaveformAsync(wr, [&](Result<WaveformEnvelope> r) {
+            std::lock_guard<std::mutex> lock(m);
+            awf.ok = r.Ok();
+            awf.tid = std::this_thread::get_id();
+            if (r.Ok()) {
+                awf.key = r.value.cacheKey;
+                awf.fromMem = r.value.fromMemoryCache;
+            }
+            ++awf.calls;
+            onDone();
+        });
+        {
+            std::unique_lock<std::mutex> lock(m);
+            EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds(60), [&]() { return done >= 4; }));
+        }
+        EXPECT_TRUE(jobA->IsDone());
+        EXPECT_TRUE(jobB->IsDone());
+        EXPECT_TRUE(jobC->IsDone());
+        EXPECT_TRUE(jobD->IsDone());
+        EXPECT_EQ(ath.calls, 1);
+        EXPECT_TRUE(ath.ok);
+        EXPECT_EQ(acw.calls, 1);
+        EXPECT_TRUE(acw.cancelled);
+        EXPECT_FALSE(acw.ok);
+        EXPECT_EQ(act.calls, 1);
+        EXPECT_TRUE(act.cancelled);
+        EXPECT_EQ(awf.calls, 1);
+        EXPECT_TRUE(awf.ok);
+        EXPECT_TRUE(awf.key == realKey);
+        EXPECT_TRUE(awf.fromMem);
+        EXPECT_TRUE(awf.tid != std::this_thread::get_id());
+        EXPECT_TRUE(ath.tid == awf.tid); // one worker thread
+        EXPECT_EQ(cache.PendingAsyncJobs(), static_cast<size_t>(0));
+        EXPECT_TRUE(cache.Stats().asyncJobs >= 4ull);
+    }
+
+    // CancelAllAsync completes every queued job with Cancelled (callback once, IsDone)
+    {
+        std::mutex m;
+        std::condition_variable cv;
+        int callbacks = 0;
+        int cancelledCount = 0;
+        std::vector<std::shared_ptr<MediaCacheRequest>> reqs;
+        const uint64_t cancelledBefore = cache.Stats().cancelled;
+        for (int i = 0; i < 8; ++i) {
+            ThumbnailRequest hreq = tr;
+            hreq.width = 96u + 2u * static_cast<uint32_t>(i); // fresh keys -> real extractions
+            reqs.push_back(cache.RequestThumbnailsAsync(hreq, [&](Result<ThumbnailStrip> r) {
+                std::lock_guard<std::mutex> lock(m);
+                ++callbacks;
+                if (!r.Ok() && r.error.code == ErrorCode::Cancelled) ++cancelledCount;
+                cv.notify_all();
+            }));
+        }
+        EXPECT_TRUE(cache.PendingAsyncJobs() >= 1u);
+        cache.CancelAllAsync();
+        EXPECT_EQ(cache.PendingAsyncJobs(), static_cast<size_t>(0));
+        {
+            std::unique_lock<std::mutex> lock(m);
+            EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds(60), [&]() { return callbacks >= 8; }));
+        }
+        for (auto& r : reqs) EXPECT_TRUE(r->IsDone());
+        EXPECT_EQ(callbacks, 8);
+        EXPECT_TRUE(cancelledCount >= 7); // the job already running may have completed
+        EXPECT_TRUE(cache.Stats().cancelled >= cancelledBefore + 7ull);
+    }
+
+    // PurgeDiskCache: flags select the kinds; counters report files/bytes; entries rebuild afterwards
+    {
+        const size_t wfCount = CountFiles(cacheDir / L"waveform");
+        const size_t thCount = CountFiles(cacheDir / L"thumbs");
+        EXPECT_TRUE(wfCount >= 3u);
+        EXPECT_TRUE(thCount >= 1u);
+        uint64_t files = 0;
+        uint64_t bytes = 0;
+        EXPECT_TRUE(MediaCache::PurgeDiskCache(cacheUtf8, true, false, &files, &bytes).Ok());
+        EXPECT_EQ(files, static_cast<uint64_t>(wfCount));
+        EXPECT_TRUE(bytes > 0ull);
+        EXPECT_EQ(CountFiles(cacheDir / L"waveform"), static_cast<size_t>(0));
+        EXPECT_EQ(CountFiles(cacheDir / L"thumbs"), thCount);
+        files = 0;
+        bytes = 0;
+        EXPECT_TRUE(MediaCache::PurgeDiskCache(cacheUtf8, false, true, &files, &bytes).Ok());
+        EXPECT_EQ(files, static_cast<uint64_t>(thCount));
+        EXPECT_TRUE(bytes > 0ull);
+        EXPECT_EQ(CountFiles(cacheDir / L"thumbs"), static_cast<size_t>(0));
+        files = 99;
+        EXPECT_TRUE(MediaCache::PurgeDiskCache(cacheUtf8, false, false, &files, nullptr).Ok());
+        EXPECT_EQ(files, static_cast<uint64_t>(0));
+        files = 7;
+        EXPECT_TRUE(MediaCache::PurgeDiskCache(PathToUtf8(root / L"nonexistent"), true, true, &files, &bytes).Ok());
+        EXPECT_EQ(files, static_cast<uint64_t>(0));
+        auto badPurge = MediaCache::PurgeDiskCache("", true, true, nullptr, nullptr);
+        EXPECT_FALSE(badPurge.Ok());
+        EXPECT_TRUE(badPurge.code == ErrorCode::InvalidArgument);
+        // Non-cache files are left alone
+        {
+            fs::create_directories(cacheDir / L"waveform", ec);
+            std::ofstream o(cacheDir / L"waveform" / L"notes.txt", std::ios::binary | std::ios::trunc);
+            o << "keep";
+        }
+        EXPECT_TRUE(MediaCache::PurgeDiskCache(cacheUtf8, true, true, &files, nullptr).Ok());
+        EXPECT_EQ(files, static_cast<uint64_t>(0));
+        EXPECT_TRUE(fs::is_regular_file(cacheDir / L"waveform" / L"notes.txt"));
+        // After a purge the next request rebuilds from the media
+        cache.ClearMemoryCache();
+        auto rebuilt = cache.GetWaveform(wr);
+        EXPECT_TRUE(rebuilt.Ok());
+        EXPECT_FALSE(rebuilt.value.fromDiskCache);
+        EXPECT_FALSE(rebuilt.value.fromMemoryCache);
+        EXPECT_TRUE(rebuilt.value.minValues == w1.value.minValues);
+    }
+
+    // PNG helpers: signature, file round trip (v0.7 loader), invalid arguments
+    {
+        const uint32_t w = 8;
+        const uint32_t h = 4;
+        std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4u);
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                uint8_t* p = bgra.data() + (static_cast<size_t>(y) * w + x) * 4u;
+                p[0] = static_cast<uint8_t>(x * 30);
+                p[1] = static_cast<uint8_t>(y * 60);
+                p[2] = static_cast<uint8_t>(255 - x * 20);
+                p[3] = 255;
+            }
+        }
+        std::vector<uint8_t> png;
+        EXPECT_TRUE(MediaCache::SaveBgraPngMemory(bgra.data(), w, h, png).Ok());
+        EXPECT_TRUE(png.size() > 8u);
+        EXPECT_EQ(png[0], 0x89u);
+        EXPECT_EQ(png[1], 0x50u);
+        EXPECT_EQ(png[2], 0x4Eu);
+        EXPECT_EQ(png[3], 0x47u);
+        const fs::path pngPath = root / L"out" / L"test.png";
+        EXPECT_TRUE(MediaCache::SaveBgraPng(bgra.data(), w, h, PathToUtf8(pngPath)).Ok());
+        std::vector<uint8_t> onDisk;
+        EXPECT_TRUE(ReadFileBytes(pngPath, onDisk));
+        EXPECT_TRUE(onDisk == png);
+        uint32_t rw = 0;
+        uint32_t rh = 0;
+        std::vector<uint8_t> rb;
+        EXPECT_TRUE(LoadPngToBgraBuffer(PathToUtf8(pngPath), rw, rh, rb).Ok());
+        EXPECT_EQ(rw, w);
+        EXPECT_EQ(rh, h);
+        EXPECT_TRUE(rb == bgra);
+        std::vector<uint8_t> png2;
+        EXPECT_FALSE(MediaCache::SaveBgraPngMemory(nullptr, w, h, png2).Ok());
+        EXPECT_FALSE(MediaCache::SaveBgraPngMemory(bgra.data(), 0, h, png2).Ok());
+        EXPECT_TRUE(png2.empty());
+        EXPECT_FALSE(MediaCache::SaveBgraPng(bgra.data(), w, h, "").Ok());
+    }
+
+    // RenderWaveformBgra: clamped size, background / centre line / waveform colours
+    {
+        auto isColour = [](const uint8_t* p, uint8_t b, uint8_t g, uint8_t r) { return p[0] == b && p[1] == g && p[2] == r && p[3] == 255u; };
+        // Empty envelope: background everywhere except the centre line (no waveform drawn)
+        std::vector<uint8_t> imgE = MediaCache::RenderWaveformBgra(WaveformEnvelope{}, 200, 100);
+        EXPECT_EQ(imgE.size(), static_cast<size_t>(200u * 100u * 4u));
+        auto pxE = [&](uint32_t x, uint32_t y) { return imgE.data() + (static_cast<size_t>(y) * 200 + x) * 4u; };
+        EXPECT_TRUE(isColour(pxE(5, 50), 60u, 64u, 70u)); // centre line R=70 G=64 B=60
+        EXPECT_TRUE(isColour(pxE(5, 49), 36u, 32u, 30u)); // background B=36 G=32 R=30
+        EXPECT_TRUE(isColour(pxE(5, 51), 36u, 32u, 30u));
+        EXPECT_TRUE(isColour(pxE(199, 99), 36u, 32u, 30u));
+
+        std::vector<uint8_t> img = MediaCache::RenderWaveformBgra(w1.value, 200, 100);
+        EXPECT_EQ(img.size(), static_cast<size_t>(200u * 100u * 4u));
+        auto px = [&](uint32_t x, uint32_t y) { return img.data() + (static_cast<size_t>(y) * 200 + x) * 4u; };
+        EXPECT_TRUE(px(0, 99)[3] == 255u);
+        // The tone spans the centre row at every column (waveform drawn over the centre line)
+        EXPECT_TRUE(isColour(px(5, 50), 0x35u, 0x6Bu, 0xFFu));
+        EXPECT_TRUE(isColour(px(5, 5), 36u, 32u, 30u)); // quiet tone: top rows stay background
+        bool anyWave = false;
+        for (uint32_t y = 0; y < 50; ++y) {
+            const uint8_t* p = px(100, y);
+            if (isColour(p, 0x35u, 0x6Bu, 0xFFu)) anyWave = true;
+        }
+        EXPECT_TRUE(anyWave);
+        bool anyBelow = false;
+        for (uint32_t y = 51; y < 100; ++y) {
+            const uint8_t* p = px(100, y);
+            if (isColour(p, 0x35u, 0x6Bu, 0xFFu)) anyBelow = true;
+        }
+        EXPECT_TRUE(anyBelow);
+        // Silent track: a single flat waveform row on the centre, nothing above / below
+        std::vector<uint8_t> imgS = MediaCache::RenderWaveformBgra(mic.value, 200, 100);
+        for (uint32_t x = 0; x < 200; x += 7) {
+            const uint8_t* p = imgS.data() + (static_cast<size_t>(50) * 200 + x) * 4u;
+            EXPECT_TRUE(isColour(p, 0x35u, 0x6Bu, 0xFFu));
+            for (uint32_t y = 0; y < 100; ++y) {
+                if (y == 50) continue;
+                const uint8_t* q = imgS.data() + (static_cast<size_t>(y) * 200 + x) * 4u;
+                EXPECT_TRUE(isColour(q, 36u, 32u, 30u));
+            }
+        }
+        EXPECT_EQ(MediaCache::RenderWaveformBgra(WaveformEnvelope{}, 4, 4).size(), static_cast<size_t>(16u * 16u * 4u));
+        EXPECT_EQ(MediaCache::RenderWaveformBgra(w1.value, 100, 50).size(), static_cast<size_t>(100u * 50u * 4u));
+    }
+}
+
+} // namespace v08
+
+// ===========================================================================
+// v0.8 Part 3: export pipeline (frame-accurate multi-segment rendering, A/V
+// sync, ranges, letterbox, compositor parity, cancel / error contracts)
+// ===========================================================================
+
+namespace v08 {
+
+// Exact output-clock timestamp of video frame n: round(n * 1e7 / fps).
+int64_t OutputFrameTs(uint64_t n, uint32_t fps) {
+    return static_cast<int64_t>((n * static_cast<uint64_t>(kSec) + fps / 2u) / std::max(1u, fps));
+}
+
+// Quality tier used by exports whose frames are luma-code verified. At the
+// Compact tier (Low preset, ~2 Mbps for 320x180) the H.264 encoder may drop a
+// uniform 5-level luma step on a P-frame (quantised to zero), which shifts the
+// synthetic code by one; frame selection is independent of the tier, so the
+// content checks run at High. Compact is still exercised by the count / size /
+// atomic-replace / cancellation / compositor tests.
+constexpr TimelineExportQuality kCodeVerifyQuality = TimelineExportQuality::High;
+
+// Per-source decoded frame timestamps (the exact 100 ns clock the container
+// hands to the exporter) plus the luma code offset, so expected codes follow
+// the same floor rule the exporter applies on real decoder output.
+struct SourceCodeMap {
+    struct Entry {
+        std::string sourceId;
+        uint32_t codeOffset = 0;
+        std::vector<int64_t> ts100ns; // ascending
+        // false: the clip's frames carry no readable code (chroma-split / flat
+        // fixtures); its frames are decoded but never code-checked
+        bool verified = true;
+    };
+    std::vector<Entry> perSource;
+
+    const Entry* Find(const std::string& id) const {
+        for (const auto& e : perSource) {
+            if (e.sourceId == id) return &e;
+        }
+        return nullptr;
+    }
+    // Floor rule: index of the greatest timestamp <= t (-1 when none).
+    static int FrameIndexAt(const Entry& e, int64_t t) {
+        int k = -1;
+        for (size_t i = 0; i < e.ts100ns.size(); ++i) {
+            if (e.ts100ns[i] <= t) k = static_cast<int>(i);
+            else break;
+        }
+        return k;
+    }
+};
+
+bool RegisterCodes(SourceCodeMap& codes, const std::string& sourceId, const fs::path& mp4, uint32_t codeOffset,
+                   bool verified = true) {
+    DecodedVideo dv;
+    if (!DecodeMp4Frames(mp4, dv, 0) || dv.frames.empty()) {
+        std::cerr << "[v0.8] RegisterCodes: decode failed for " << PathToUtf8(mp4) << ": " << dv.error << "\n";
+        return false;
+    }
+    SourceCodeMap::Entry e;
+    e.sourceId = sourceId;
+    e.codeOffset = codeOffset;
+    e.verified = verified;
+    for (const auto& f : dv.frames) e.ts100ns.push_back(f.ts100ns);
+    for (size_t i = 1; i < e.ts100ns.size(); ++i) {
+        if (e.ts100ns[i] < e.ts100ns[i - 1]) {
+            std::cerr << "[v0.8] RegisterCodes: non-monotonic timestamps in " << PathToUtf8(mp4) << "\n";
+            return false;
+        }
+    }
+    if (verified) {
+        // Sanity: the decoded luma code must match the frame position (the
+        // synthetic sources are luma-coded frame-by-frame); otherwise the
+        // floor-rule expectation would silently disagree with the content.
+        size_t contentMismatch = 0;
+        for (size_t i = 0; i < dv.frames.size(); ++i) {
+            const int want = static_cast<int>(codeOffset) + static_cast<int>(i);
+            if (dv.frames[i].encodedFrameIndex != want) {
+                if (contentMismatch < 12) {
+                    std::cerr << "[v0.8] RegisterCodes: " << PathToUtf8(mp4) << " frame " << i << " (ts=" << dv.frames[i].ts100ns
+                              << ") decodes as code " << dv.frames[i].encodedFrameIndex << " (meanY=" << dv.frames[i].meanY
+                              << " meanCb=" << dv.frames[i].meanCb << ") but position says " << want << "\n";
+                }
+                ++contentMismatch;
+            }
+        }
+        if (contentMismatch) {
+            std::cerr << "[v0.8] RegisterCodes: " << contentMismatch << " content mismatches in " << PathToUtf8(mp4) << "\n";
+            return false;
+        }
+    }
+    codes.perSource.push_back(std::move(e));
+    return true;
+}
+
+// Reference-imports root/file (created from spec) at the end of tl and
+// registers its code table. Returns the new source id ("" on failure).
+std::string AppendExternal(Fixture& fx, EditTimeline& tl, SourceCodeMap& codes, const wchar_t* file,
+                           const SynthMp4Spec& spec) {
+    if (!fx.MakeExternalWithSpec(file, spec)) return std::string();
+    ImportMediaRequest req;
+    req.packageDirUtf8 = PathToUtf8(fx.pkg);
+    req.mediaPathUtf8 = PathToUtf8(fx.root / file);
+    req.mode = ImportMediaMode::Reference;
+    auto r = ImportMedia(tl, req);
+    if (!r.Ok()) {
+        std::cerr << "[v0.8] AppendExternal: ImportMedia failed: " << r.error.message << "\n";
+        return std::string();
+    }
+    tl = r.value.timeline;
+    // Chroma-split / flat fixtures do not carry a readable frame code
+    const bool verified = spec.lumaCoded && spec.chromaSplitRow < 0;
+    if (!RegisterCodes(codes, r.value.sourceId, fx.root / file, spec.codeOffset, verified)) return std::string();
+    return r.value.sourceId;
+}
+
+struct CodeReport {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<int> codes;       // decoded luma code per output frame (-1 = black / no code)
+    std::vector<int64_t> ts100ns; // decoded output timestamps
+    std::vector<bool> encoderSkip; // true where a frame deviates only by encoder quantisation (see below)
+    size_t blacks = 0;
+    size_t mismatches = 0;
+    size_t encoderSkips = 0;      // tolerated encoder-side deviations (bounded, isolated)
+    std::string firstMismatch;
+};
+
+// Decodes the export and checks every frame against the exporter's selection
+// rule: floor source frame at MapOutputTimeToSource(rangeStart + round(n*1e7/fps)).
+// Frames from `unverifiedFrom` on are decoded but not code-checked (sources
+// whose central region is letterboxed and therefore not representative).
+//
+// Encoder tolerance: the platform H.264/HEVC encoder occasionally codes a
+// frame whose only change is a uniform luma step as a P-skip (decoded frame
+// repeats its predecessor) followed by a coarsely quantised catch-up (code off
+// by one). Such a run is at most 2 frames long, starts with a duplicate of a
+// correct frame, sits between correct frames and is capped per export; it is
+// reported as `encoderSkips`. Every other deviation is a mismatch.
+CodeReport VerifyExportCodes(const fs::path& mp4, const EditTimeline& tl, int64_t rangeStart100ns,
+                             uint32_t fps, const SourceCodeMap& codes,
+                             size_t unverifiedFrom = std::numeric_limits<size_t>::max()) {
+    CodeReport rep;
+    DecodedVideo dv;
+    if (!DecodeMp4Frames(mp4, dv, 0)) {
+        std::cerr << "[v0.8] VerifyExportCodes: decode failed: " << dv.error << "\n";
+        return rep;
+    }
+    rep.width = dv.width;
+    rep.height = dv.height;
+    const size_t count = dv.frames.size();
+    std::vector<int> expected(count, -1);    // -1: black / no code; -2: source not code-verified
+    for (size_t n = 0; n < count; ++n) {
+        const EditSourceTimeRef ref = MapOutputTimeToSource(tl, rangeStart100ns + OutputFrameTs(n, fps));
+        if (!ref.source) continue;
+        const SourceCodeMap::Entry* e = codes.Find(ref.source->id);
+        if (!e) continue;
+        if (!e->verified) {
+            expected[n] = -2;
+            continue;
+        }
+        const int k = SourceCodeMap::FrameIndexAt(*e, ref.source100ns);
+        if (k >= 0) expected[n] = static_cast<int>(e->codeOffset) + k;
+    }
+    std::vector<bool> ok(count, false);
+    rep.encoderSkip.assign(count, false);
+    for (size_t n = 0; n < count; ++n) {
+        const DecodedFrame& f = dv.frames[n];
+        if (expected[n] == -1) ++rep.blacks;
+        rep.codes.push_back(f.encodedFrameIndex);
+        rep.ts100ns.push_back(f.ts100ns);
+        ok[n] = (f.encodedFrameIndex == expected[n]);
+    }
+    const size_t kMaxEncoderSkips = 4;
+    auto mismatchAt = [&](size_t n) {
+        if (rep.mismatches < 8) {
+            std::ostringstream os;
+            os << "frame " << n << " (t=" << OutputFrameTs(n, fps) << "): expected code " << expected[n] << ", decoded "
+               << dv.frames[n].encodedFrameIndex << " (meanY=" << dv.frames[n].meanY << " meanCb=" << dv.frames[n].meanCb
+               << " ts=" << dv.frames[n].ts100ns << ")";
+            if (rep.mismatches == 0) rep.firstMismatch = os.str();
+            else std::cerr << "[v0.8]   also: " << os.str() << "\n";
+        }
+        ++rep.mismatches;
+    };
+    const size_t limit = std::min(unverifiedFrom, count);
+    for (size_t n = 0; n < limit; ++n) {
+        if (expected[n] == -2 || ok[n]) continue;
+        // Deviation run: [n, m) of at most 2 frames; first is a duplicate of the
+        // previous correct frame, the rest are within one code; the frame after is correct.
+        size_t m = n + 1;
+        while (m < limit && m - n < 2 && !ok[m] && expected[m] >= 0 &&
+               std::abs(dv.frames[m].encodedFrameIndex - expected[m]) <= 1) {
+            ++m;
+        }
+        const bool startsWithDup = n > 0 && dv.frames[n].encodedFrameIndex == dv.frames[n - 1].encodedFrameIndex && ok[n - 1];
+        const bool endsCorrect = (m >= limit) || ok[m] || expected[m] == -2;
+        if (startsWithDup && endsCorrect && rep.encoderSkips + (m - n) <= kMaxEncoderSkips) {
+            for (size_t i = n; i < m; ++i) rep.encoderSkip[i] = true;
+            rep.encoderSkips += (m - n);
+            n = m;
+            continue;
+        }
+        mismatchAt(n);
+    }
+    return rep;
+}
+
+// Output timestamps must sit exactly on the round(n * 1e7 / fps) grid
+// (container timescale rounding may cost a few 100 ns units).
+void ExpectOutputTimestampsOnGrid(const CodeReport& rep, uint32_t fps) {
+    int64_t maxDiff = 0;
+    for (size_t n = 0; n < rep.ts100ns.size(); ++n) {
+        const int64_t grid = OutputFrameTs(n, fps);
+        const int64_t diff = rep.ts100ns[n] > grid ? rep.ts100ns[n] - grid : grid - rep.ts100ns[n];
+        maxDiff = std::max(maxDiff, diff);
+    }
+    if (maxDiff > 500) std::cerr << "[v0.8] output ts off grid by " << maxDiff << " units\n";
+    EXPECT_TRUE(maxDiff <= 500);
+}
+
+// Zeroes the creation / modification timestamps of every `mvhd` / `tkhd` /
+// `mdhd` box so two exports of the same content can be compared byte for byte
+// although the MP4 muxer stamps the wall-clock time into the movie, track and
+// media headers.
+void MaskMp4CreationTimes(std::vector<uint8_t>& mp4) {
+    auto be32 = [&](size_t i) -> uint32_t {
+        if (i + 4 > mp4.size()) return 0;
+        return (static_cast<uint32_t>(mp4[i]) << 24) | (static_cast<uint32_t>(mp4[i + 1]) << 16) |
+               (static_cast<uint32_t>(mp4[i + 2]) << 8) | static_cast<uint32_t>(mp4[i + 3]);
+    };
+    auto typeIs = [&](size_t i, const char* t) { return i + 8 <= mp4.size() && std::memcmp(&mp4[i + 4], t, 4) == 0; };
+    auto clear = [&](size_t i, size_t n) { for (size_t k = 0; k < n && i + k < mp4.size(); ++k) mp4[i + k] = 0; };
+    std::function<void(size_t, size_t)> walk = [&](size_t begin, size_t end) {
+        size_t i = begin;
+        while (i + 8 <= end && i + 8 <= mp4.size()) {
+            uint64_t size = be32(i);
+            size_t hdr = 8;
+            if (size == 1 && i + 16 <= end) {
+                size = (static_cast<uint64_t>(be32(i + 8)) << 32) | be32(i + 12);
+                hdr = 16;
+            } else if (size == 0) {
+                size = end - i;
+            }
+            if (size < hdr || i + size > end) return;
+            const size_t body = i + hdr;
+            if (typeIs(i, "mvhd") || typeIs(i, "tkhd") || typeIs(i, "mdhd")) {
+                const uint8_t version = body < mp4.size() ? mp4[body] : 0;
+                // version 0: 32-bit creation + modification times, version 1: 64-bit each
+                clear(body + 4, version == 1 ? 16 : 8);
+            } else if (typeIs(i, "moov") || typeIs(i, "trak") || typeIs(i, "mdia") || typeIs(i, "edts") ||
+                       typeIs(i, "minf") || typeIs(i, "stbl") || typeIs(i, "udta") || typeIs(i, "mvex")) {
+                walk(body, i + static_cast<size_t>(size));
+            }
+            i += static_cast<size_t>(size);
+        }
+    };
+    walk(0, mp4.size());
+}
+
+// ---- audio helpers (decoded 48 kHz stereo) ----------------------------------
+
+double RmsAt(const DecodedAudio& a, double tSec, double windowSec = 0.02) {
+    const int64_t start = static_cast<int64_t>(std::llround(tSec * a.sampleRate));
+    const int64_t len = static_cast<int64_t>(std::llround(windowSec * a.sampleRate));
+    if (start < 0 || len <= 0 || start + len > static_cast<int64_t>(a.Frames())) return -1.0;
+    return RmsLinear(a.pcm.data() + static_cast<size_t>(start) * 2, static_cast<size_t>(len));
+}
+
+double DominantAt(const DecodedAudio& a, double tSec, double minHz = 150.0, double maxHz = 1500.0, double windowSec = 0.04) {
+    const int64_t start = static_cast<int64_t>(std::llround(tSec * a.sampleRate));
+    const int64_t len = static_cast<int64_t>(std::llround(windowSec * a.sampleRate));
+    if (start < 0 || len <= 0 || start + len > static_cast<int64_t>(a.Frames())) return 0.0;
+    return GoertzelDominantHz(a.pcm.data() + static_cast<size_t>(start) * 2, static_cast<size_t>(len),
+                              a.sampleRate, minHz, maxHz);
+}
+
+// First time at/after fromSec where a 10 ms window exceeds threshold (2 ms steps); -1 when never.
+double FirstTimeWithTone(const DecodedAudio& a, double threshold = 0.05, double fromSec = 0.0) {
+    const int64_t step = static_cast<int64_t>(a.sampleRate) / 500;
+    const int64_t len = static_cast<int64_t>(a.sampleRate) / 100;
+    const int64_t total = static_cast<int64_t>(a.Frames());
+    for (int64_t s = static_cast<int64_t>(std::llround(fromSec * a.sampleRate)); s >= 0 && s + len <= total; s += step) {
+        if (RmsLinear(a.pcm.data() + static_cast<size_t>(s) * 2, static_cast<size_t>(len)) > threshold) {
+            return static_cast<double>(s) / a.sampleRate;
+        }
+    }
+    return -1.0;
+}
+
+// First time at/after fromSec where a 10 ms window is at/below threshold; -1 when never.
+double FirstTimeSilent(const DecodedAudio& a, double threshold = 0.05, double fromSec = 0.0) {
+    const int64_t step = static_cast<int64_t>(a.sampleRate) / 500;
+    const int64_t len = static_cast<int64_t>(a.sampleRate) / 100;
+    const int64_t total = static_cast<int64_t>(a.Frames());
+    for (int64_t s = static_cast<int64_t>(std::llround(fromSec * a.sampleRate)); s >= 0 && s + len <= total; s += step) {
+        if (RmsLinear(a.pcm.data() + static_cast<size_t>(s) * 2, static_cast<size_t>(len)) <= threshold) {
+            return static_cast<double>(s) / a.sampleRate;
+        }
+    }
+    return -1.0;
+}
+
+// First time at/after fromSec where a 40 ms window is loud and its dominant
+// frequency is hz +/- tol; -1 when never.
+double FirstTimeWithFreq(const DecodedAudio& a, double hz, double tol, double fromSec,
+                         double minHz = 150.0, double maxHz = 1500.0) {
+    const int64_t step = static_cast<int64_t>(a.sampleRate) / 200;
+    const int64_t len = static_cast<int64_t>(a.sampleRate) * 40 / 1000;
+    const int64_t total = static_cast<int64_t>(a.Frames());
+    for (int64_t s = static_cast<int64_t>(std::llround(fromSec * a.sampleRate)); s >= 0 && s + len <= total; s += step) {
+        const int16_t* p = a.pcm.data() + static_cast<size_t>(s) * 2;
+        if (RmsLinear(p, static_cast<size_t>(len)) <= 0.05) continue;
+        const double d = GoertzelDominantHz(p, static_cast<size_t>(len), a.sampleRate, minHz, maxHz);
+        if (std::abs(d - hz) <= tol) return static_cast<double>(s) / a.sampleRate;
+    }
+    return -1.0;
+}
+
+bool ExpectNear(double actual, double expected, double tol, const char* what) {
+    const bool ok = (actual >= 0.0) && std::abs(actual - expected) <= tol;
+    if (!ok) std::cerr << "[v0.8] " << what << ": actual=" << actual << " expected=" << expected << " tol=" << tol << "\n";
+    EXPECT_TRUE(ok);
+    return ok;
+}
+
+TimelineExportResult ExportTimeline(const Fixture& fx, const EditTimeline& tl, const fs::path& out, TimelineExportOptions opts) {
+    return ExportEditTimelineToMp4(PathToUtf8(fx.pkg), tl, PathToUtf8(out), &opts);
+}
+
+MediaVerificationResult VerifyExport(const fs::path& mp4, uint32_t w, uint32_t h, bool withAudio = true) {
+    MediaVerificationResult ver = VerifyMp4File(PathToUtf8(mp4));
+    EXPECT_TRUE(ver.valid);
+    if (!ver.valid) std::cerr << "[v0.8] VerifyMp4File: " << ver.error.message << "\n";
+    EXPECT_EQ(ver.videoWidth, w);
+    EXPECT_EQ(ver.videoHeight, h);
+    EXPECT_TRUE(LowerAscii(ver.videoCodec).find("264") != npos);
+    EXPECT_EQ(ver.hasAudio, withAudio);
+    if (withAudio) {
+        EXPECT_EQ(ver.audioSampleRate, 48000u);
+        EXPECT_EQ(ver.audioChannels, 2u);
+    }
+    return ver;
+}
+
+// ---------------------------------------------------------------------------
+// Export options: enums, presets, dimension fitting, validation, estimate,
+// fast-path eligibility (pure, no rendering)
+// ---------------------------------------------------------------------------
+
+void TestV08ExportOptions() {
+    // Enum <-> text
+    {
+        TimelineExportResolution r = TimelineExportResolution::Original;
+        EXPECT_TRUE(ParseTimelineExportResolution("1080P", r));
+        EXPECT_TRUE(r == TimelineExportResolution::P1080);
+        EXPECT_TRUE(ParseTimelineExportResolution("original", r));
+        EXPECT_TRUE(r == TimelineExportResolution::Original);
+        EXPECT_TRUE(ParseTimelineExportResolution("4K", r));
+        EXPECT_TRUE(r == TimelineExportResolution::P2160);
+        EXPECT_TRUE(ParseTimelineExportResolution("1440", r));
+        EXPECT_TRUE(r == TimelineExportResolution::P1440);
+        EXPECT_TRUE(ParseTimelineExportResolution("uhd", r));
+        EXPECT_TRUE(r == TimelineExportResolution::P2160);
+        EXPECT_FALSE(ParseTimelineExportResolution("720p", r));
+        EXPECT_FALSE(ParseTimelineExportResolution("", r));
+        EXPECT_EQ(std::string(ToString(TimelineExportResolution::Original)), std::string("original"));
+        EXPECT_EQ(std::string(ToString(TimelineExportResolution::P1080)), std::string("1080p"));
+        EXPECT_EQ(std::string(ToString(TimelineExportResolution::P1440)), std::string("1440p"));
+        EXPECT_EQ(std::string(ToString(TimelineExportResolution::P2160)), std::string("4k"));
+        TimelineExportQuality q = TimelineExportQuality::High;
+        EXPECT_TRUE(ParseTimelineExportQuality("compact", q));
+        EXPECT_TRUE(q == TimelineExportQuality::Compact);
+        EXPECT_TRUE(ParseTimelineExportQuality("体积优先", q));
+        EXPECT_TRUE(q == TimelineExportQuality::Compact);
+        EXPECT_TRUE(ParseTimelineExportQuality("High", q));
+        EXPECT_TRUE(q == TimelineExportQuality::High);
+        EXPECT_TRUE(ParseTimelineExportQuality("高质量", q));
+        EXPECT_TRUE(q == TimelineExportQuality::High);
+        EXPECT_TRUE(ParseTimelineExportQuality("master", q));
+        EXPECT_TRUE(q == TimelineExportQuality::Master);
+        EXPECT_TRUE(ParseTimelineExportQuality("极致", q));
+        EXPECT_TRUE(q == TimelineExportQuality::Master);
+        EXPECT_FALSE(ParseTimelineExportQuality("ultra", q));
+        EXPECT_EQ(std::string(ToString(TimelineExportQuality::Compact)), std::string("compact"));
+        EXPECT_EQ(std::string(ToString(TimelineExportQuality::High)), std::string("high"));
+        EXPECT_EQ(std::string(ToString(TimelineExportQuality::Master)), std::string("master"));
+        EXPECT_TRUE(ToQualityPreset(TimelineExportQuality::Compact) == QualityPreset::Low);
+        EXPECT_TRUE(ToQualityPreset(TimelineExportQuality::High) == QualityPreset::High);
+        EXPECT_TRUE(ToQualityPreset(TimelineExportQuality::Master) == QualityPreset::Master);
+        EXPECT_EQ(std::string(TimelineExportQualityLabel(TimelineExportQuality::Compact)), std::string("体积优先"));
+        EXPECT_EQ(std::string(TimelineExportQualityLabel(TimelineExportQuality::High)), std::string("高质量"));
+        EXPECT_EQ(std::string(TimelineExportQualityLabel(TimelineExportQuality::Master)), std::string("极致"));
+        VideoCodec vc = VideoCodec::H264;
+        EXPECT_TRUE(ParseVideoCodec("h264", vc));
+        EXPECT_TRUE(vc == VideoCodec::H264);
+        EXPECT_TRUE(ParseVideoCodec("AVC", vc));
+        EXPECT_TRUE(vc == VideoCodec::H264);
+        EXPECT_TRUE(ParseVideoCodec("H.265", vc));
+        EXPECT_TRUE(vc == VideoCodec::Hevc);
+        EXPECT_TRUE(ParseVideoCodec("hevc", vc));
+        EXPECT_TRUE(vc == VideoCodec::Hevc);
+        EXPECT_TRUE(ParseVideoCodec("x265", vc));
+        EXPECT_TRUE(vc == VideoCodec::Hevc);
+        EXPECT_FALSE(ParseVideoCodec("vp9", vc));
+    }
+    // Resolution boxes and source-aspect fitting (even-aligned)
+    {
+        Dimensions b = TimelineExportResolutionBox(TimelineExportResolution::Original);
+        EXPECT_EQ(b.width, 0u);
+        EXPECT_EQ(b.height, 0u);
+        b = TimelineExportResolutionBox(TimelineExportResolution::P1080);
+        EXPECT_EQ(b.width, 1920u);
+        EXPECT_EQ(b.height, 1080u);
+        b = TimelineExportResolutionBox(TimelineExportResolution::P1440);
+        EXPECT_EQ(b.width, 2560u);
+        EXPECT_EQ(b.height, 1440u);
+        b = TimelineExportResolutionBox(TimelineExportResolution::P2160);
+        EXPECT_EQ(b.width, 3840u);
+        EXPECT_EQ(b.height, 2160u);
+
+        // Presets are the output frame size (v0.7 convention); the source is
+        // letterboxed / pillarboxed inside by the renderer
+        Dimensions d = ResolveTimelineExportDimensions(320, 180, TimelineExportResolution::P1080);
+        EXPECT_EQ(d.width, 1920u);
+        EXPECT_EQ(d.height, 1080u);
+        d = ResolveTimelineExportDimensions(240, 180, TimelineExportResolution::P1440); // 4:3 -> 2560x1440 with pillar bars
+        EXPECT_EQ(d.width, 2560u);
+        EXPECT_EQ(d.height, 1440u);
+        d = ResolveTimelineExportDimensions(0, 0, TimelineExportResolution::P1080);
+        EXPECT_EQ(d.width, 1920u);
+        EXPECT_EQ(d.height, 1080u);
+        d = ResolveTimelineExportDimensions(1, 1, TimelineExportResolution::Original);
+        EXPECT_EQ(d.width, 1920u);
+        EXPECT_EQ(d.height, 1080u);
+        d = ResolveTimelineExportDimensions(1080, 1920, TimelineExportResolution::P1080); // portrait -> letterboxed
+        EXPECT_EQ(d.width, 1920u);
+        EXPECT_EQ(d.height, 1080u);
+        d = ResolveTimelineExportDimensions(320, 180, TimelineExportResolution::Original);
+        EXPECT_EQ(d.width, 320u);
+        EXPECT_EQ(d.height, 180u);
+        d = ResolveTimelineExportDimensions(3840, 2160, TimelineExportResolution::P1080);
+        EXPECT_EQ(d.width, 1920u);
+        EXPECT_EQ(d.height, 1080u);
+        d = ResolveTimelineExportDimensions(100, 100, TimelineExportResolution::P1440);
+        EXPECT_EQ(d.width, 2560u);
+        EXPECT_EQ(d.height, 1440u);
+        d = ResolveTimelineExportDimensions(1080, 1921, TimelineExportResolution::Original); // odd -> even
+        EXPECT_EQ(d.width, 1080u);
+        EXPECT_EQ(d.height, 1920u);
+    }
+
+    Fixture fx(L"mortalsc_v08_options");
+    EXPECT_TRUE(fx.MakeScreen(30, 60)); // 2.0 s
+    if (!fx.ready) return;
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    const int64_t total = tl.Duration100ns();
+    EXPECT_EQ(total, 2 * kSec);
+
+    // Option validation
+    {
+        TimelineExportOptions o;
+        EXPECT_TRUE(ValidateTimelineExportOptions(o, tl).Ok());
+        o.fps = 25;
+        ErrorInfo e = ValidateTimelineExportOptions(o, tl);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_TRUE(e.code == ErrorCode::InvalidArgument);
+        EXPECT_TRUE(e.message.find("30") != npos);
+        o.fps = 60;
+        EXPECT_TRUE(ValidateTimelineExportOptions(o, tl).Ok());
+        o.bitrateMbpsOverride = 201;
+        e = ValidateTimelineExportOptions(o, tl);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_TRUE(e.code == ErrorCode::InvalidArgument);
+        o.bitrateMbpsOverride = 200;
+        EXPECT_TRUE(ValidateTimelineExportOptions(o, tl).Ok());
+        o.bitrateMbpsOverride = 0;
+        o.rangeStart100ns = total;
+        e = ValidateTimelineExportOptions(o, tl);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_TRUE(e.code == ErrorCode::InvalidArgument);
+        o.rangeStart100ns = kSec;
+        o.rangeEnd100ns = total + 1;
+        e = ValidateTimelineExportOptions(o, tl);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_TRUE(e.message.find("末尾") != npos);
+        o.rangeEnd100ns = kSec; // end <= start
+        EXPECT_FALSE(ValidateTimelineExportOptions(o, tl).Ok());
+        o.rangeEnd100ns = total;
+        EXPECT_TRUE(ValidateTimelineExportOptions(o, tl).Ok());
+        o.rangeStart100ns = -1;
+        o.rangeEnd100ns = -1;
+        EXPECT_FALSE(ValidateTimelineExportOptions(o, tl).Ok());
+
+        // Empty / structurally invalid timelines
+        ErrorInfo empty = ValidateTimelineExportOptions(TimelineExportOptions{}, EditTimeline{});
+        EXPECT_FALSE(empty.Ok());
+        EXPECT_TRUE(empty.code == ErrorCode::InvalidArgument);
+        EXPECT_TRUE(empty.message.find("为空") != npos);
+        EditTimeline broken = tl;
+        broken.clips[0].sourceId = "no-such-source";
+        empty = ValidateTimelineExportOptions(TimelineExportOptions{}, broken);
+        EXPECT_FALSE(empty.Ok());
+        EXPECT_TRUE(empty.message.find("结构无效") != npos);
+    }
+    // Range resolution (clamped to the timeline)
+    {
+        TimelineExportOptions o;
+        TimelineExportRange r = ResolveTimelineExportRange(tl, o);
+        EXPECT_EQ(r.start100ns, 0);
+        EXPECT_EQ(r.end100ns, total);
+        o.rangeStart100ns = kSec;
+        r = ResolveTimelineExportRange(tl, o);
+        EXPECT_EQ(r.start100ns, kSec);
+        EXPECT_EQ(r.end100ns, total);
+        o.rangeEnd100ns = 100 * kSec;
+        r = ResolveTimelineExportRange(tl, o);
+        EXPECT_EQ(r.start100ns, kSec);
+        EXPECT_EQ(r.end100ns, total);
+        o.rangeStart100ns = total;
+        r = ResolveTimelineExportRange(tl, o);
+        EXPECT_EQ(r.Duration100ns(), 0);
+        o.rangeStart100ns = 0;
+        o.rangeEnd100ns = 0;
+        r = ResolveTimelineExportRange(tl, o);
+        EXPECT_EQ(r.Duration100ns(), 0);
+    }
+    // Pure size estimate
+    {
+        TimelineExportOptions o;
+        auto est = EstimateTimelineExport(tl, o);
+        EXPECT_TRUE(est.Ok());
+        if (!est.Ok()) return;
+        EXPECT_EQ(est.value.duration100ns, total);
+        EXPECT_EQ(est.value.width, 320u);
+        EXPECT_EQ(est.value.height, 180u);
+        EXPECT_EQ(est.value.fps, 30u);
+        EXPECT_TRUE(est.value.codec == VideoCodec::H264);
+        EXPECT_TRUE(est.value.quality == TimelineExportQuality::High);
+        EXPECT_EQ(est.value.audioKbps, 192u);
+        EXPECT_FALSE(est.value.hevcSpaceSaving);
+        const uint32_t expectBr = ComputeTargetBitrateMbps(320, 180, 30, QualityPreset::High, VideoCodec::H264, 0, false);
+        EXPECT_EQ(est.value.videoBitrateMbps, expectBr);
+        const double expectBytes = 2.0 * (static_cast<double>(expectBr) * 1e6 / 8.0 + 192000.0 / 8.0) * 1.03;
+        EXPECT_TRUE(std::abs(static_cast<double>(est.value.estimatedSizeBytes) - expectBytes) <= expectBytes * 0.01);
+
+        TimelineExportOptions c = o;
+        c.quality = TimelineExportQuality::Compact;
+        TimelineExportOptions m = o;
+        m.quality = TimelineExportQuality::Master;
+        auto ec = EstimateTimelineExport(tl, c);
+        auto em = EstimateTimelineExport(tl, m);
+        EXPECT_TRUE(ec.Ok() && em.Ok());
+        if (ec.Ok() && em.Ok()) {
+            EXPECT_TRUE(ec.value.videoBitrateMbps < est.value.videoBitrateMbps);
+            EXPECT_TRUE(est.value.videoBitrateMbps < em.value.videoBitrateMbps);
+            EXPECT_TRUE(ec.value.estimatedSizeBytes < est.value.estimatedSizeBytes);
+            EXPECT_TRUE(est.value.estimatedSizeBytes < em.value.estimatedSizeBytes);
+            EXPECT_TRUE(ec.value.quality == TimelineExportQuality::Compact);
+            EXPECT_TRUE(em.value.quality == TimelineExportQuality::Master);
+            EXPECT_EQ(ec.value.videoBitrateMbps, ComputeTargetBitrateMbps(320, 180, 30, QualityPreset::Low, VideoCodec::H264, 0, false));
+            EXPECT_EQ(em.value.videoBitrateMbps, ComputeTargetBitrateMbps(320, 180, 30, QualityPreset::Master, VideoCodec::H264, 0, false));
+        }
+        // HEVC space-saving bitrate only on the Compact tier
+        c.codec = VideoCodec::Hevc;
+        auto eh = EstimateTimelineExport(tl, c);
+        EXPECT_TRUE(eh.Ok());
+        EXPECT_TRUE(eh.value.hevcSpaceSaving);
+        EXPECT_TRUE(eh.value.codec == VideoCodec::Hevc);
+        EXPECT_EQ(eh.value.videoBitrateMbps, ComputeTargetBitrateMbps(320, 180, 30, QualityPreset::Low, VideoCodec::Hevc, 0, true));
+        m.codec = VideoCodec::Hevc;
+        auto mh = EstimateTimelineExport(tl, m);
+        EXPECT_TRUE(mh.Ok());
+        EXPECT_FALSE(mh.value.hevcSpaceSaving);
+        // 1080p
+        TimelineExportOptions hd = o;
+        hd.resolution = TimelineExportResolution::P1080;
+        auto ehd = EstimateTimelineExport(tl, hd);
+        EXPECT_TRUE(ehd.Ok());
+        EXPECT_EQ(ehd.value.width, 1920u);
+        EXPECT_EQ(ehd.value.height, 1080u);
+        EXPECT_EQ(ehd.value.videoBitrateMbps, ComputeTargetBitrateMbps(1920, 1080, 30, QualityPreset::High, VideoCodec::H264, 0, false));
+        EXPECT_TRUE(ehd.value.estimatedSizeBytes > est.value.estimatedSizeBytes);
+        // 60 fps
+        TimelineExportOptions f60 = o;
+        f60.fps = 60;
+        auto e60 = EstimateTimelineExport(tl, f60);
+        EXPECT_TRUE(e60.Ok());
+        EXPECT_EQ(e60.value.fps, 60u);
+        EXPECT_EQ(e60.value.videoBitrateMbps, ComputeTargetBitrateMbps(320, 180, 60, QualityPreset::High, VideoCodec::H264, 0, false));
+        // no audio
+        TimelineExportOptions na = o;
+        na.includeAudio = false;
+        auto ena = EstimateTimelineExport(tl, na);
+        EXPECT_TRUE(ena.Ok());
+        EXPECT_EQ(ena.value.audioKbps, 0u);
+        EXPECT_TRUE(ena.value.estimatedSizeBytes < est.value.estimatedSizeBytes);
+        // range halves the size at the same bitrate
+        TimelineExportOptions rg = o;
+        rg.rangeStart100ns = kSec / 2;
+        rg.rangeEnd100ns = kSec + kSec / 2;
+        auto erg = EstimateTimelineExport(tl, rg);
+        EXPECT_TRUE(erg.Ok());
+        EXPECT_EQ(erg.value.duration100ns, kSec);
+        EXPECT_EQ(erg.value.videoBitrateMbps, est.value.videoBitrateMbps);
+        EXPECT_TRUE(erg.value.estimatedSizeBytes < est.value.estimatedSizeBytes * 0.55);
+        // explicit bitrate override
+        TimelineExportOptions ov = o;
+        ov.bitrateMbpsOverride = 12;
+        auto eov = EstimateTimelineExport(tl, ov);
+        EXPECT_TRUE(eov.Ok());
+        EXPECT_EQ(eov.value.videoBitrateMbps, 12u);
+        // explicit primary dimensions win over the probed source size
+        auto ex = EstimateTimelineExport(tl, o, 1920, 1080);
+        EXPECT_TRUE(ex.Ok());
+        EXPECT_EQ(ex.value.width, 1920u);
+        EXPECT_EQ(ex.value.height, 1080u);
+        // invalid options rejected
+        TimelineExportOptions bad = o;
+        bad.fps = 50;
+        EXPECT_FALSE(EstimateTimelineExport(tl, bad).Ok());
+        bad = o;
+        bad.rangeEnd100ns = total + 1;
+        EXPECT_FALSE(EstimateTimelineExport(tl, bad).Ok());
+    }
+    // Fast-path eligibility matrix (delegation to the v0.7 single-segment export)
+    {
+        auto fp = [&](const TimelineExportOptions& o, uint32_t num, uint32_t den) {
+            return IsTimelineExportFastPathEligible(tl, o, num, den);
+        };
+        TimelineExportOptions o;
+        EXPECT_TRUE(fp(o, 30, 1));
+        EXPECT_FALSE(fp(o, 0, 1));        // unknown source fps
+        EXPECT_FALSE(fp(o, 25, 1));
+        EXPECT_FALSE(fp(o, 24, 1));
+        EXPECT_FALSE(fp(o, 60, 1));       // 60 fps source into a 30 fps output
+        EXPECT_TRUE(fp(o, 30000, 1001));  // 29.97 rounds to 30: still the v0.7 path
+        o.quality = TimelineExportQuality::Compact;
+        EXPECT_FALSE(fp(o, 30, 1));
+        o.quality = TimelineExportQuality::Master;
+        EXPECT_FALSE(fp(o, 30, 1));
+        o = TimelineExportOptions{};
+        o.codec = VideoCodec::Hevc;
+        EXPECT_FALSE(fp(o, 30, 1));
+        o = TimelineExportOptions{};
+        o.resolution = TimelineExportResolution::P1080;
+        EXPECT_FALSE(fp(o, 30, 1));
+        o = TimelineExportOptions{};
+        o.includeAudio = false;
+        EXPECT_FALSE(fp(o, 30, 1));
+        o = TimelineExportOptions{};
+        o.includeCamera = false;
+        EXPECT_FALSE(fp(o, 30, 1));
+        o = TimelineExportOptions{};
+        o.bitrateMbpsOverride = 8;
+        EXPECT_FALSE(fp(o, 30, 1));
+        o = TimelineExportOptions{};
+        o.rangeStart100ns = kSec;
+        EXPECT_FALSE(fp(o, 30, 1));
+        o.rangeStart100ns = 0;
+        o.rangeEnd100ns = total; // explicit whole range still qualifies
+        EXPECT_TRUE(fp(o, 30, 1));
+        o.rangeEnd100ns = kSec;
+        EXPECT_FALSE(fp(o, 30, 1));
+        o = TimelineExportOptions{};
+        o.estimateOnly = true;
+        EXPECT_FALSE(fp(o, 30, 1));
+        o = TimelineExportOptions{};
+        o.fps = 60;
+        EXPECT_FALSE(fp(o, 30, 1));
+        EXPECT_TRUE(fp(o, 60, 1));
+        // Edited timelines never take the fast path
+        auto split = SplitClip(tl, "clip-1", kSec);
+        EXPECT_TRUE(split.Ok());
+        if (split.Ok()) {
+            EXPECT_FALSE(IsTimelineExportFastPathEligible(split.value, TimelineExportOptions{}, 30, 1));
+        }
+        auto sp = SetClipSpeed(tl, "clip-1", 2.0);
+        EXPECT_TRUE(sp.Ok());
+        if (sp.Ok()) {
+            EXPECT_FALSE(IsTimelineExportFastPathEligible(sp.value, TimelineExportOptions{}, 30, 1));
+        }
+        auto trim = RippleTrimClip(tl, "clip-1", EditTrimSide::Before, kSec / 2);
+        EXPECT_TRUE(trim.Ok());
+        if (trim.Ok()) {
+            EXPECT_FALSE(IsTimelineExportFastPathEligible(trim.value, TimelineExportOptions{}, 30, 1));
+        }
+        EditTimeline ext = tl;
+        ext.sources[0].kind = EditSourceKind::External;
+        EXPECT_FALSE(IsTimelineExportFastPathEligible(ext, TimelineExportOptions{}, 30, 1));
+        EditTimeline ref = tl;
+        ref.sources[0].external = true;
+        EXPECT_FALSE(IsTimelineExportFastPathEligible(ref, TimelineExportOptions{}, 30, 1));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mixed 30 + 60 fps timeline: frame repeats / drops follow the floor rule,
+// the audio switches sources at the exact segment boundary
+// ---------------------------------------------------------------------------
+
+void TestV08ExportMixedFps() {
+    Fixture fx(L"mortalsc_v08_mixedfps");
+    EXPECT_TRUE(fx.MakeScreen(30, 60)); // 2.0 s, codes 0-59, 220 Hz system tone
+    if (!fx.ready) return;
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    SourceCodeMap codes;
+    EXPECT_TRUE(RegisterCodes(codes, tl.sources[0].id, fx.screenMp4, 0));
+    EXPECT_FALSE(AppendExternal(fx, tl, codes, L"ext60.mp4", ExtSpec(60, 60, 60, 320, 180, 440.0)).empty()); // 1.0 s
+    if (codes.perSource.size() != 2 || tl.clips.size() != 2) return;
+    if (tl.Duration100ns() != 3 * kSec) {
+        // informational (AAC padding adds ~2.6 ms to the probed external duration); stderr is failures only
+        std::cout << "[v0.8] mixedfps: ext duration=" << tl.sources[1].duration100ns << " total=" << tl.Duration100ns() << std::endl;
+    }
+    EXPECT_TRUE(std::abs(tl.Duration100ns() - 3 * kSec) <= 10 * kMs); // probed external duration
+    EXPECT_TRUE(tl.clips[1].sourceId == codes.perSource[1].sourceId);
+    const uint32_t expectFrames30 = static_cast<uint32_t>((tl.Duration100ns() * 30 + kSec - 1) / kSec);
+    const uint32_t expectFrames60 = static_cast<uint32_t>((tl.Duration100ns() * 60 + kSec - 1) / kSec);
+    const uint32_t expectAudio = static_cast<uint32_t>((tl.Duration100ns() * 48000 + kSec / 2) / kSec);
+
+    // 30 fps output: screen 1:1, the 60 fps clip drops every other frame
+    {
+        TimelineExportOptions o;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx.root / L"mixed30.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_TRUE(r.success);
+        EXPECT_FALSE(r.usedFastPath);
+        if (!r.success) {
+            std::cerr << "[v0.8] mixed30 export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, expectFrames30);
+        EXPECT_EQ(r.audioFramesWritten, expectAudio);
+        EXPECT_TRUE(AreSameFilePath(r.outputPath, PathToUtf8(out)));
+        EXPECT_TRUE(r.fileSizeBytes > 0);
+        EXPECT_EQ(r.estimate.duration100ns, tl.Duration100ns());
+        CodeReport rep = VerifyExportCodes(out, tl, 0, 30, codes);
+        EXPECT_EQ(rep.width, 320u);
+        EXPECT_EQ(rep.height, 180u);
+        EXPECT_EQ(rep.codes.size(), expectFrames30);
+        EXPECT_EQ(rep.mismatches, 0u);
+        if (rep.mismatches) std::cerr << "[v0.8] mixed30: " << rep.firstMismatch << "\n";
+        if (rep.codes.size() == 90u) {
+            EXPECT_EQ(rep.codes[0], 0);
+            EXPECT_EQ(rep.codes[1], 1);
+            EXPECT_EQ(rep.codes[59], 59);
+            EXPECT_EQ(rep.codes[60], 60); // first 60 fps frame shown exactly at 2.0 s
+            EXPECT_EQ(rep.codes[61], 62);
+            EXPECT_EQ(rep.codes[62], 64);
+            EXPECT_EQ(rep.codes[89], 118);
+        }
+        ExpectOutputTimestampsOnGrid(rep, 30);
+        MediaVerificationResult ver = VerifyExport(out, 320, 180);
+        EXPECT_TRUE(std::abs(ver.containerDurationSec - 3.0) < 0.1);
+
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(std::abs(static_cast<double>(da.Frames()) - 144000.0) < 3000.0);
+        EXPECT_TRUE(std::abs(DominantAt(da, 0.5) - 220.0) < 10.0);
+        EXPECT_TRUE(std::abs(DominantAt(da, 1.9) - 220.0) < 10.0);
+        EXPECT_TRUE(std::abs(DominantAt(da, 2.1) - 440.0) < 15.0);
+        EXPECT_TRUE(std::abs(DominantAt(da, 2.9) - 440.0) < 15.0);
+        // The audio switches sources where the picture switches (frame 60 = 2.0 s)
+        ExpectNear(FirstTimeWithFreq(da, 440.0, 15.0, 1.5), 2.0, 0.03, "mixed30 audio switch");
+        ExpectNear(FirstTimeWithTone(da), 0.0, 0.03, "mixed30 audio start");
+    }
+    // 60 fps output: the 30 fps clip repeats every frame, the 60 fps clip is 1:1
+    {
+        TimelineExportOptions o;
+        o.fps = 60;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx.root / L"mixed60.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_TRUE(r.success);
+        EXPECT_FALSE(r.usedFastPath);
+        if (!r.success) {
+            std::cerr << "[v0.8] mixed60 export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, expectFrames60);
+        EXPECT_EQ(r.audioFramesWritten, expectAudio);
+        EXPECT_EQ(r.estimate.fps, 60u);
+        CodeReport rep = VerifyExportCodes(out, tl, 0, 60, codes);
+        EXPECT_EQ(rep.codes.size(), expectFrames60);
+        EXPECT_EQ(rep.mismatches, 0u);
+        if (rep.mismatches) std::cerr << "[v0.8] mixed60: " << rep.firstMismatch << "\n";
+        if (rep.codes.size() == 180u) {
+            EXPECT_EQ(rep.codes[0], 0);
+            EXPECT_EQ(rep.codes[1], 0);
+            EXPECT_EQ(rep.codes[2], 1);
+            EXPECT_EQ(rep.codes[3], 1);
+            EXPECT_EQ(rep.codes[118], 59);
+            EXPECT_EQ(rep.codes[119], 59);
+            EXPECT_EQ(rep.codes[120], 60);
+            EXPECT_EQ(rep.codes[121], 61);
+            EXPECT_EQ(rep.codes[122], 62);
+            EXPECT_EQ(rep.codes[179], 119);
+        }
+        ExpectOutputTimestampsOnGrid(rep, 60);
+        MediaVerificationResult ver = VerifyExport(out, 320, 180);
+        EXPECT_TRUE(std::abs(ver.nominalFps - 60.0) < 0.2);
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(std::abs(DominantAt(da, 1.0) - 220.0) < 10.0);
+        ExpectNear(FirstTimeWithFreq(da, 440.0, 15.0, 1.5), 2.0, 0.03, "mixed60 audio switch");
+    }
+    // Range export [1 s, 2 s): only the screen frames 30-59, 30 frames
+    {
+        TimelineExportOptions o;
+        o.rangeStart100ns = kSec;
+        o.rangeEnd100ns = 2 * kSec;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx.root / L"range.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] range export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 30u);
+        EXPECT_EQ(r.audioFramesWritten, 48000u);
+        EXPECT_EQ(r.estimate.duration100ns, kSec);
+        CodeReport rep = VerifyExportCodes(out, tl, kSec, 30, codes);
+        EXPECT_EQ(rep.codes.size(), 30u);
+        EXPECT_EQ(rep.mismatches, 0u);
+        if (rep.mismatches) std::cerr << "[v0.8] range: " << rep.firstMismatch << "\n";
+        if (rep.codes.size() == 30) {
+            EXPECT_EQ(rep.codes[0], 30);
+            EXPECT_EQ(rep.codes[29], 59);
+        }
+        MediaVerificationResult ver = VerifyExport(out, 320, 180);
+        EXPECT_TRUE(std::abs(ver.containerDurationSec - 1.0) < 0.1);
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(std::abs(static_cast<double>(da.Frames()) - 48000.0) < 2000.0);
+        EXPECT_TRUE(std::abs(DominantAt(da, 0.5) - 220.0) < 10.0);
+        EXPECT_TRUE(FirstTimeWithFreq(da, 440.0, 15.0, 0.0) < 0.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Speed changes (frame selection + pitch), freeze frames, black segments
+// ---------------------------------------------------------------------------
+
+void TestV08ExportSpeedFreezeBlack() {
+    Fixture fx(L"mortalsc_v08_speedfreeze");
+    EXPECT_TRUE(fx.MakeScreen(30, 90)); // 3.0 s
+    if (!fx.ready) return;
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    SourceCodeMap codes;
+    EXPECT_TRUE(RegisterCodes(codes, tl.sources[0].id, fx.screenMp4, 0));
+
+    auto expectCodes = [&](const CodeReport& rep, size_t frames, const std::vector<std::pair<size_t, int>>& spots,
+                           const char* what) {
+        EXPECT_EQ(rep.codes.size(), frames);
+        EXPECT_EQ(rep.mismatches, 0u);
+        if (rep.mismatches) std::cerr << "[v0.8] " << what << ": " << rep.firstMismatch << "\n";
+        for (const auto& s : spots) {
+            if (s.first >= rep.codes.size()) continue;
+            // a spot may land on a tolerated encoder skip (see VerifyExportCodes)
+            const bool skip = s.first < rep.encoderSkip.size() && rep.encoderSkip[s.first];
+            if (!skip && rep.codes[s.first] != s.second) {
+                std::cerr << "[v0.8] " << what << ": spot frame " << s.first << " expected code " << s.second << ", decoded "
+                          << rep.codes[s.first] << "\n";
+            }
+            if (!skip) EXPECT_EQ(rep.codes[s.first], s.second);
+        }
+    };
+
+    // 2x: 45 frames, pitch doubles
+    {
+        auto s = SetClipSpeed(tl, "clip-1", 2.0);
+        EXPECT_TRUE(s.Ok());
+        if (!s.Ok()) return;
+        EXPECT_EQ(s.value.Duration100ns(), 15 * kSec / 10);
+        TimelineExportOptions o;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx.root / L"speed2.mp4";
+        TimelineExportResult r = ExportTimeline(fx, s.value, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] speed2 export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_FALSE(r.usedFastPath);
+        EXPECT_EQ(r.videoFramesWritten, 45u);
+        EXPECT_EQ(r.audioFramesWritten, 72000u);
+        CodeReport rep = VerifyExportCodes(out, s.value, 0, 30, codes);
+        expectCodes(rep, 45, {{0, 0}, {2, 4}, {10, 20}, {44, 88}}, "speed2");
+        ExpectOutputTimestampsOnGrid(rep, 30);
+        VerifyExport(out, 320, 180);
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(std::abs(DominantAt(da, 0.2) - 440.0) < 10.0);
+        EXPECT_TRUE(std::abs(DominantAt(da, 1.4) - 440.0) < 10.0);
+        EXPECT_TRUE(RmsAt(da, 1.45) > 0.1);
+        ExpectNear(FirstTimeSilent(da, 0.05, 1.4), 1.5, 0.03, "speed2 audio end"); // audio ends with the picture (1.5 s)
+    }
+    // 3x: 30 frames
+    {
+        auto s = SetClipSpeed(tl, "clip-1", 3.0);
+        EXPECT_TRUE(s.Ok());
+        if (!s.Ok()) return;
+        EXPECT_EQ(s.value.Duration100ns(), kSec);
+        TimelineExportOptions o;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx.root / L"speed3.mp4";
+        TimelineExportResult r = ExportTimeline(fx, s.value, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] speed3 export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 30u);
+        EXPECT_EQ(r.audioFramesWritten, 48000u);
+        CodeReport rep = VerifyExportCodes(out, s.value, 0, 30, codes);
+        expectCodes(rep, 30, {{0, 0}, {11, 33}, {29, 87}}, "speed3");
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(std::abs(DominantAt(da, 0.2) - 660.0) < 15.0);
+    }
+    // 100x: the whole clip collapses into a single 30 ms frame
+    {
+        auto s = SetClipSpeed(tl, "clip-1", 100.0);
+        EXPECT_TRUE(s.Ok());
+        if (!s.Ok()) return;
+        EXPECT_EQ(s.value.Duration100ns(), 30 * kMs);
+        TimelineExportOptions o;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx.root / L"speed100.mp4";
+        TimelineExportResult r = ExportTimeline(fx, s.value, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] speed100 export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 1u);
+        EXPECT_EQ(r.audioFramesWritten, 1440u);
+        CodeReport rep = VerifyExportCodes(out, s.value, 0, 30, codes);
+        expectCodes(rep, 1, {{0, 0}}, "speed100");
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(static_cast<double>(da.Frames()) < 6000.0);
+    }
+    // Freeze frame at 1.0 s for 0.5 s: picture held, audio silent, content continues
+    {
+        auto f = InsertFreezeFrame(tl, "clip-1", kSec, kSec / 2);
+        EXPECT_TRUE(f.Ok());
+        if (!f.Ok()) return;
+        EXPECT_EQ(f.value.clips.size(), 3u);
+        EXPECT_TRUE(f.value.clips[1].kind == EditClipKind::Freeze);
+        EXPECT_EQ(f.value.clips[1].sourceIn100ns, kSec);
+        EXPECT_EQ(f.value.Duration100ns(), 7 * kSec / 2);
+        TimelineExportOptions o;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx.root / L"freeze.mp4";
+        TimelineExportResult r = ExportTimeline(fx, f.value, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] freeze export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 105u);
+        EXPECT_EQ(r.audioFramesWritten, 168000u);
+        CodeReport rep = VerifyExportCodes(out, f.value, 0, 30, codes);
+        expectCodes(rep, 105, {{29, 29}, {30, 30}, {44, 30}, {45, 30}, {47, 32}, {104, 89}}, "freeze");
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(RmsAt(da, 0.5) > 0.1);
+        EXPECT_TRUE(RmsAt(da, 1.2) < 0.02); // freeze = silence
+        EXPECT_TRUE(RmsAt(da, 1.7) > 0.1);
+        EXPECT_TRUE(std::abs(DominantAt(da, 1.7) - 220.0) < 10.0);
+        ExpectNear(FirstTimeSilent(da, 0.05, 0.5), 1.0, 0.03, "freeze silence start");
+        ExpectNear(FirstTimeWithTone(da, 0.05, 1.2), 1.5, 0.03, "freeze silence end");
+    }
+    // Black at 1.0 s for 0.5 s: limited-range black (Y=16, UV=128), silent
+    {
+        auto b = InsertBlack(tl, kSec, kSec / 2);
+        EXPECT_TRUE(b.Ok());
+        if (!b.Ok()) return;
+        EXPECT_EQ(b.value.clips.size(), 3u);
+        EXPECT_TRUE(b.value.clips[1].kind == EditClipKind::Black);
+        EXPECT_EQ(b.value.Duration100ns(), 7 * kSec / 2);
+        TimelineExportOptions o;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx.root / L"black.mp4";
+        TimelineExportResult r = ExportTimeline(fx, b.value, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] black export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 105u);
+        EXPECT_EQ(r.audioFramesWritten, 168000u);
+        CodeReport rep = VerifyExportCodes(out, b.value, 0, 30, codes);
+        expectCodes(rep, 105, {{29, 29}, {45, 30}, {104, 89}}, "black");
+        EXPECT_EQ(rep.blacks, 15u);
+        for (size_t n = 30; n < 45 && n < rep.codes.size(); ++n) EXPECT_EQ(rep.codes[n], -1);
+        {
+            DecodedVideo dv;
+            EXPECT_TRUE(DecodeMp4Frames(out, dv, 0));
+            if (dv.frames.size() == 105) {
+                EXPECT_TRUE(std::abs(dv.frames[30].meanY - 16.0) < 6.0);
+                EXPECT_TRUE(std::abs(dv.frames[30].meanCb - 128.0) < 6.0);
+                EXPECT_TRUE(std::abs(dv.frames[44].meanY - 16.0) < 6.0);
+                EXPECT_TRUE(std::abs(dv.frames[29].meanY - (16.0 + 29 * 5.0)) < 3.0);
+                EXPECT_TRUE(std::abs(dv.frames[45].meanY - (16.0 + 30 * 5.0)) < 3.0);
+            }
+        }
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(RmsAt(da, 1.2) < 0.02);
+        ExpectNear(FirstTimeSilent(da, 0.05, 0.5), 1.0, 0.03, "black silence start");
+        ExpectNear(FirstTimeWithTone(da, 0.05, 1.2), 1.5, 0.03, "black silence end");
+    }
+    // Freeze at the very end of a clip holds the last frame (beyond the last source timestamp)
+    {
+        Fixture fx2(L"mortalsc_v08_freeze_end");
+        EXPECT_TRUE(fx2.MakeScreen(30, 60)); // 2.0 s
+        if (!fx2.ready) return;
+        EditTimeline t2 = LegacyTimeline(fx2);
+        if (t2.clips.size() != 1) return;
+        SourceCodeMap c2;
+        EXPECT_TRUE(RegisterCodes(c2, t2.sources[0].id, fx2.screenMp4, 0));
+        auto f = InsertFreezeFrame(t2, "clip-1", 2 * kSec, 300 * kMs);
+        EXPECT_TRUE(f.Ok());
+        if (!f.Ok()) return;
+        EXPECT_EQ(f.value.clips.size(), 2u);
+        EXPECT_TRUE(f.value.clips[1].kind == EditClipKind::Freeze);
+        EXPECT_EQ(f.value.clips[1].sourceIn100ns, 2 * kSec);
+        TimelineExportOptions o;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx2.root / L"freeze_end.mp4";
+        TimelineExportResult r = ExportTimeline(fx2, f.value, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] freeze_end export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 69u);
+        CodeReport rep = VerifyExportCodes(out, f.value, 0, 30, c2);
+        expectCodes(rep, 69, {{58, 58}, {59, 59}, {60, 59}, {68, 59}}, "freeze_end");
+        EXPECT_EQ(rep.blacks, 0u);
+    }
+    // Split + 4x on the second half (2 s -> 0.5 s): 45 frames, 880 Hz tail, audio ends at 1.5 s
+    {
+        auto s = SplitClip(tl, "clip-1", kSec);
+        EXPECT_TRUE(s.Ok());
+        if (!s.Ok()) return;
+        auto sp = SetClipSpeed(s.value, s.value.clips[1].id, 4.0);
+        EXPECT_TRUE(sp.Ok());
+        if (!sp.Ok()) return;
+        EXPECT_EQ(sp.value.Duration100ns(), kSec + kSec / 2);
+        TimelineExportOptions o;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx.root / L"split4x.mp4";
+        TimelineExportResult r = ExportTimeline(fx, sp.value, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] split4x export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 45u); // ceil(1.5 s * 30)
+        EXPECT_EQ(r.audioFramesWritten, 72000u);
+        CodeReport rep = VerifyExportCodes(out, sp.value, 0, 30, codes);
+        // frame 37: t=12333333 -> (t-1s)*4 = 9333332 -> source 19333332 < ts(frame 58)=19333333 -> 57
+        expectCodes(rep, 45, {{0, 0}, {29, 29}, {30, 30}, {32, 38}, {35, 50}, {37, 57}, {44, 86}}, "split4x");
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(std::abs(DominantAt(da, 0.5) - 220.0) < 10.0);
+        EXPECT_TRUE(std::abs(DominantAt(da, 1.1) - 880.0) < 15.0);
+        ExpectNear(FirstTimeSilent(da, 0.05, 0.5), 1.5, 0.03, "split4x audio end");
+        // Marker on the second clip follows the re-timed content
+        auto withMarker = AddMarker(sp.value, kSec + kSec / 8, "tail");
+        EXPECT_TRUE(withMarker.Ok());
+        EXPECT_EQ(withMarker.value.markers.size(), 1u);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Range export, estimate-only, 1080p upscale, pillarbox / letterbox fitting
+// ---------------------------------------------------------------------------
+
+void TestV08ExportRangeLetterbox() {
+    Fixture fx(L"mortalsc_v08_range");
+    EXPECT_TRUE(fx.MakeScreen(30, 60)); // 2.0 s, 320x180
+    if (!fx.ready) return;
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    const EditTimeline single = tl; // untouched legacy single-clip timeline
+    SourceCodeMap codes;
+    EXPECT_TRUE(RegisterCodes(codes, tl.sources[0].id, fx.screenMp4, 0));
+    EXPECT_FALSE(AppendExternal(fx, tl, codes, L"ext.mp4", ExtSpec(30, 30, 60, 320, 180, 0.0)).empty()); // 1.0 s silent
+    if (codes.perSource.size() != 2 || tl.clips.size() != 2) return;
+    // The imported clip takes the container-reported duration (AAC padding may
+    // add a few ms at the tail): 3 s within 10 ms
+    const int64_t total = tl.Duration100ns();
+    EXPECT_TRUE(std::abs(total - 3 * kSec) <= kSec / 100);
+    const uint64_t totalFrames = (static_cast<uint64_t>(total) * 30u + static_cast<uint64_t>(kSec) - 1) / static_cast<uint64_t>(kSec);
+
+    // Range [0.5 s, 1.5 s): 30 screen frames, 1.0 s of audio
+    {
+        TimelineExportOptions o;
+        o.rangeStart100ns = kSec / 2;
+        o.rangeEnd100ns = 3 * kSec / 2;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx.root / L"range.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] range export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 30u);
+        EXPECT_EQ(r.audioFramesWritten, 48000u);
+        EXPECT_EQ(r.estimate.duration100ns, kSec);
+        CodeReport rep = VerifyExportCodes(out, tl, kSec / 2, 30, codes);
+        EXPECT_EQ(rep.codes.size(), 30u);
+        EXPECT_EQ(rep.mismatches, 0u);
+        if (rep.mismatches) std::cerr << "[v0.8] range: " << rep.firstMismatch << "\n";
+        if (rep.codes.size() == 30) {
+            EXPECT_EQ(rep.codes[0], 15);
+            EXPECT_EQ(rep.codes[29], 44);
+        }
+        ExpectOutputTimestampsOnGrid(rep, 30);
+        MediaVerificationResult ver = VerifyExport(out, 320, 180);
+        EXPECT_TRUE(std::abs(ver.containerDurationSec - 1.0) < 0.1);
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(std::abs(DominantAt(da, 0.2) - 220.0) < 10.0);
+    }
+    // Explicit end == total behaves like the whole timeline
+    {
+        TimelineExportOptions o;
+        o.rangeEnd100ns = total;
+        o.quality = TimelineExportQuality::Compact;
+        const fs::path out = fx.root / L"whole.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_TRUE(r.success);
+        EXPECT_EQ(r.videoFramesWritten, totalFrames);
+        EXPECT_FALSE(r.usedFastPath);
+    }
+    // Invalid ranges / pre-set cancel: no output, no temp file
+    {
+        const fs::path bad = fx.root / L"bad.mp4";
+        TimelineExportOptions o;
+        o.quality = TimelineExportQuality::Compact;
+        o.rangeEnd100ns = total + 1;
+        TimelineExportResult r = ExportTimeline(fx, tl, bad, o);
+        EXPECT_FALSE(r.success);
+        EXPECT_FALSE(r.cancelled);
+        EXPECT_TRUE(r.error.code == ErrorCode::InvalidArgument);
+        o.rangeStart100ns = total;
+        o.rangeEnd100ns = -1;
+        r = ExportTimeline(fx, tl, bad, o);
+        EXPECT_FALSE(r.success);
+        EXPECT_TRUE(r.error.code == ErrorCode::InvalidArgument);
+        o.rangeStart100ns = kSec;
+        o.rangeEnd100ns = kSec;
+        r = ExportTimeline(fx, tl, bad, o);
+        EXPECT_FALSE(r.success);
+        EXPECT_TRUE(r.error.code == ErrorCode::InvalidArgument);
+        o = TimelineExportOptions{};
+        o.quality = TimelineExportQuality::Compact;
+        o.fps = 24;
+        r = ExportTimeline(fx, tl, bad, o);
+        EXPECT_FALSE(r.success);
+        EXPECT_TRUE(r.error.code == ErrorCode::InvalidArgument);
+        std::error_code ec;
+        EXPECT_FALSE(fs::exists(bad, ec));
+        EXPECT_FALSE(fs::exists(fx.root / L"bad.partial.mp4", ec));
+        // Empty timeline package: nothing to export
+        EXPECT_TRUE(SaveEditTimeline(PathToUtf8(fx.pkg), EditTimeline{}).Ok());
+        r = ExportEditTimelineToMp4(PathToUtf8(fx.pkg), EditTimeline{}, PathToUtf8(bad), nullptr);
+        EXPECT_FALSE(r.success);
+        EXPECT_TRUE(r.error.code == ErrorCode::InvalidArgument);
+        EXPECT_FALSE(fs::exists(bad, ec));
+        EXPECT_TRUE(SaveEditTimeline(PathToUtf8(fx.pkg), tl).Ok()); // restore the real timeline for later blocks
+    }
+    // Estimate only: success, sizes filled, nothing written, never the fast path
+    {
+        TimelineExportOptions o;
+        o.resolution = TimelineExportResolution::P1080;
+        o.estimateOnly = true;
+        const fs::path out = fx.root / L"estimate.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_TRUE(r.success);
+        EXPECT_FALSE(r.usedFastPath);
+        EXPECT_FALSE(r.cancelled);
+        EXPECT_TRUE(r.error.Ok());
+        EXPECT_EQ(r.estimate.width, 1920u);
+        EXPECT_EQ(r.estimate.height, 1080u);
+        EXPECT_EQ(r.estimate.duration100ns, total);
+        EXPECT_TRUE(r.estimate.estimatedSizeBytes > 0);
+        EXPECT_EQ(r.videoFramesWritten, 0u);
+        EXPECT_EQ(r.audioFramesWritten, 0u);
+        EXPECT_TRUE(r.outputPath.empty());
+        std::error_code ec;
+        EXPECT_FALSE(fs::exists(out, ec));
+        // Estimate on the untouched legacy timeline (single clip) is also not the fast path
+        r = ExportEditTimelineToMp4(PathToUtf8(fx.pkg), single, PathToUtf8(out), &o);
+        EXPECT_TRUE(r.success);
+        EXPECT_FALSE(r.usedFastPath);
+        EXPECT_FALSE(fs::exists(out, ec));
+    }
+    // 1080p upscale keeps the frame codes and the exact frame grid
+    {
+        TimelineExportOptions o;
+        o.resolution = TimelineExportResolution::P1080;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx.root / L"hd.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] hd export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, totalFrames);
+        EXPECT_EQ(r.estimate.width, 1920u);
+        EXPECT_EQ(r.estimate.height, 1080u);
+        EXPECT_EQ(r.estimate.videoBitrateMbps,
+                  ComputeTargetBitrateMbps(1920, 1080, 30, QualityPreset::High, VideoCodec::H264, 0, false));
+        CodeReport rep = VerifyExportCodes(out, tl, 0, 30, codes);
+        EXPECT_EQ(rep.width, 1920u);
+        EXPECT_EQ(rep.height, 1080u);
+        EXPECT_EQ(rep.codes.size(), totalFrames);
+        EXPECT_EQ(rep.mismatches, 0u);
+        if (rep.mismatches) std::cerr << "[v0.8] hd: " << rep.firstMismatch << "\n";
+        VerifyExport(out, 1920, 1080);
+    }
+    // Pillarbox (240x180 inside 320x180) and letterbox bands (320x60 inside 320x180)
+    {
+        Fixture f2(L"mortalsc_v08_letterbox");
+        EXPECT_TRUE(f2.MakeScreen(30, 30)); // 1.0 s, 320x180
+        if (!f2.ready) return;
+        EditTimeline t2 = LegacyTimeline(f2);
+        if (t2.clips.size() != 1) return;
+        SourceCodeMap c2;
+        EXPECT_TRUE(RegisterCodes(c2, t2.sources[0].id, f2.screenMp4, 0));
+        EXPECT_FALSE(AppendExternal(f2, t2, c2, L"pillar.mp4", ExtSpec(30, 30, 60, 240, 180, 0.0)).empty());
+        SynthMp4Spec bandSpec = ExtSpec(30, 30, 100, 320, 60, 0.0);
+        bandSpec.flatLuma = 128;
+        bandSpec.chromaSplitRow = 30;
+        bandSpec.chromaTopCb = 64;
+        bandSpec.chromaBottomCb = 200;
+        EXPECT_FALSE(AppendExternal(f2, t2, c2, L"band.mp4", bandSpec).empty());
+        if (t2.clips.size() != 3) return;
+        const int64_t total2 = t2.Duration100ns();
+        EXPECT_TRUE(std::abs(total2 - 3 * kSec) <= kSec / 50); // container-reported ext durations
+        const uint64_t total2Frames = (static_cast<uint64_t>(total2) * 30u + static_cast<uint64_t>(kSec) - 1) / static_cast<uint64_t>(kSec);
+        TimelineExportOptions o;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = f2.root / L"fit.mp4";
+        TimelineExportResult r = ExportTimeline(f2, t2, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] letterbox export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, total2Frames);
+        // band.mp4 carries a chroma split instead of a frame code -> not code-checked
+        CodeReport rep = VerifyExportCodes(out, t2, 0, 30, c2);
+        EXPECT_EQ(rep.width, 320u);
+        EXPECT_EQ(rep.height, 180u);
+        EXPECT_EQ(rep.codes.size(), total2Frames);
+        EXPECT_EQ(rep.mismatches, 0u);
+        if (rep.mismatches) std::cerr << "[v0.8] letterbox: " << rep.firstMismatch << "\n";
+        EXPECT_EQ(rep.codes[0], 0);
+        EXPECT_EQ(rep.codes[29], 29);
+        EXPECT_EQ(rep.codes[30], 60);
+        EXPECT_EQ(rep.codes[59], 89);
+        DecodedVideo dv;
+        EXPECT_TRUE(DecodeMp4Frames(out, dv, 0));
+        if (dv.frames.size() >= 90) {
+            // Screen frames: full picture, no bars
+            EXPECT_TRUE(dv.frames[15].edgeMeanY > 50.0);
+            EXPECT_TRUE(dv.frames[15].bandMeanY > 50.0);
+            // Pillarbox: 40 px black bars left/right, picture rows intact
+            EXPECT_TRUE(std::abs(dv.frames[45].edgeMeanY - 16.0) < 6.0);
+            EXPECT_TRUE(dv.frames[45].bandMeanY > 50.0);
+            EXPECT_EQ(dv.frames[45].encodedFrameIndex, 75);
+            // Letterbox bands: 60 px black bars top/bottom, chroma rows laid out correctly
+            EXPECT_TRUE(std::abs(dv.frames[75].bandMeanY - 16.0) < 6.0);
+            EXPECT_TRUE(dv.frames[75].edgeMeanY > 50.0);
+            EXPECT_EQ(dv.frames[75].cbRows.size(), 90u);
+            int split = -1;
+            for (size_t cy = 0; cy < dv.frames[75].cbRows.size(); ++cy) {
+                if (dv.frames[75].cbRows[cy] > 128) {
+                    split = static_cast<int>(cy);
+                    break;
+                }
+            }
+            EXPECT_TRUE(split >= 44 && split <= 46); // ext chroma row 15 + band offset 30
+            EXPECT_TRUE(std::abs(static_cast<int>(dv.frames[75].cbRows[0]) - 128) <= 6);
+            EXPECT_TRUE(std::abs(static_cast<int>(dv.frames[75].cbRows[40]) - 64) <= 8);
+            EXPECT_TRUE(std::abs(static_cast<int>(dv.frames[75].cbRows[50]) - 200) <= 8);
+            EXPECT_TRUE(std::abs(static_cast<int>(dv.frames[75].cbRows[80]) - 128) <= 6);
+        }
+        // A 1080p export of the same timeline scales each clip into the same 16:9 box
+        TimelineExportOptions hd = o;
+        hd.resolution = TimelineExportResolution::P1080;
+        const fs::path outHd = f2.root / L"fit_hd.mp4";
+        TimelineExportResult rh = ExportTimeline(f2, t2, outHd, hd);
+        EXPECT_TRUE(rh.success);
+        if (rh.success) {
+            DecodedVideo dh;
+            EXPECT_TRUE(DecodeMp4Frames(outHd, dh, 0));
+            EXPECT_EQ(dh.width, 1920u);
+            EXPECT_EQ(dh.height, 1080u);
+            if (dh.frames.size() >= 90) {
+                // pillar: 1440x1080 picture, 240 px bars
+                EXPECT_TRUE(std::abs(dh.frames[45].edgeMeanY - 16.0) < 6.0);
+                EXPECT_TRUE(dh.frames[45].bandMeanY > 50.0);
+                // bands: 1920x360 picture, 360 px bars
+                EXPECT_TRUE(std::abs(dh.frames[75].bandMeanY - 16.0) < 6.0);
+                EXPECT_TRUE(dh.frames[75].edgeMeanY > 50.0);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A/V sync: external tone windows land exactly at their clip positions,
+// through splits / ripple trims / speed changes of the package audio
+// ---------------------------------------------------------------------------
+
+void TestV08ExportAvSync() {
+    Fixture fx(L"mortalsc_v08_avsync");
+    EXPECT_TRUE(fx.MakeScreen(30, 30)); // 1.0 s
+    if (!fx.ready) return;
+    EXPECT_TRUE(fx.WriteSystemSchedule({}, 1.0)); // silent system track
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    SourceCodeMap codes;
+    EXPECT_TRUE(RegisterCodes(codes, tl.sources[0].id, fx.screenMp4, 0));
+    SynthMp4Spec spec = ExtSpec(30, 60, 60, 320, 180, 0.0);
+    spec.toneWindows = {{0.0, 0.5, 440.0}, {1.0, 1.5, 880.0}};
+    EXPECT_FALSE(AppendExternal(fx, tl, codes, L"sync.mp4", spec).empty());
+    if (tl.clips.size() != 2) return;
+    EXPECT_TRUE(std::abs(tl.Duration100ns() - 3 * kSec) <= 10 * kMs); // probed external duration
+
+    // Whole timeline: tone onsets at 1.0 s / 2.0 s, offsets at 1.5 s / 2.5 s
+    {
+        TimelineExportOptions o;
+        o.quality = kCodeVerifyQuality;
+        const fs::path out = fx.root / L"sync_out.mp4"; // must differ from the referenced sync.mp4
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] sync export failed: " << r.error.message << "\n";
+            return;
+        }
+        const uint32_t expectFrames = static_cast<uint32_t>((tl.Duration100ns() * 30 + kSec - 1) / kSec);
+        EXPECT_TRUE(expectFrames == 90u || expectFrames == 91u);
+        EXPECT_EQ(r.videoFramesWritten, expectFrames);
+        EXPECT_EQ(r.audioFramesWritten, static_cast<uint32_t>((tl.Duration100ns() * 48000 + kSec / 2) / kSec));
+        CodeReport rep = VerifyExportCodes(out, tl, 0, 30, codes);
+        EXPECT_EQ(rep.codes.size(), expectFrames);
+        EXPECT_EQ(rep.mismatches, 0u);
+        if (rep.mismatches) std::cerr << "[v0.8] sync: " << rep.firstMismatch << "\n";
+        if (rep.codes.size() == 90) {
+            EXPECT_EQ(rep.codes[29], 29); // last screen frame
+            EXPECT_EQ(rep.codes[30], 60); // first external frame exactly at 1.0 s (first tone onset)
+        }
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(RmsAt(da, 0.5) < 0.02);
+        EXPECT_TRUE(RmsAt(da, 2.8) < 0.02);
+        ExpectNear(FirstTimeWithTone(da), 1.0, 0.03, "sync onset 1");
+        ExpectNear(FirstTimeSilent(da, 0.05, 1.05), 1.5, 0.03, "sync offset 1");
+        ExpectNear(FirstTimeWithTone(da, 0.05, 1.6), 2.0, 0.03, "sync onset 2");
+        ExpectNear(FirstTimeSilent(da, 0.05, 2.05), 2.5, 0.03, "sync offset 2");
+        EXPECT_TRUE(std::abs(DominantAt(da, 1.2) - 440.0) < 10.0);
+        EXPECT_TRUE(std::abs(DominantAt(da, 2.2) - 880.0) < 15.0);
+        EXPECT_TRUE(RmsAt(da, 1.7) < 0.02);
+    }
+    // Range that starts inside the external clip keeps its audio phase (2.2-2.8 s -> 880 Hz)
+    {
+        TimelineExportOptions o;
+        o.quality = kCodeVerifyQuality;
+        o.rangeStart100ns = 22 * kSec / 10;
+        o.rangeEnd100ns = 28 * kSec / 10;
+        const fs::path out = fx.root / L"sync_range.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_TRUE(r.success);
+        EXPECT_EQ(r.videoFramesWritten, 18u);
+        EXPECT_EQ(r.audioFramesWritten, 28800u);
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(std::abs(DominantAt(da, 0.1) - 880.0) < 15.0);
+        EXPECT_TRUE(RmsAt(da, 0.05) > 0.1);
+        ExpectNear(FirstTimeSilent(da, 0.05, 0.1), 0.3, 0.03, "range 880 end");
+    }
+
+    // Package audio (system WAV schedule) through split / trim / speed
+    Fixture f2(L"mortalsc_v08_avsync2");
+    EXPECT_TRUE(f2.MakeScreen(30, 60)); // 2.0 s
+    if (!f2.ready) return;
+    EXPECT_TRUE(f2.WriteSystemSchedule({{0.2, 0.6, 330.0}}, 2.0));
+    EditTimeline t2 = LegacyTimeline(f2);
+    if (t2.clips.size() != 1) return;
+    SourceCodeMap c2;
+    EXPECT_TRUE(RegisterCodes(c2, t2.sources[0].id, f2.screenMp4, 0));
+    TimelineExportOptions o;
+    o.quality = kCodeVerifyQuality;
+    // Whole: tone at [0.2, 0.6). High on an untouched legacy single clip is the
+    // v0.7-compatible fast path (verified in export_cancel); use Master here so
+    // the multi-segment pipeline itself is exercised.
+    EXPECT_TRUE(IsTimelineExportFastPathEligible(t2, o, 30, 1));
+    {
+        o.quality = TimelineExportQuality::Master;
+        const fs::path out = f2.root / L"wav.mp4";
+        TimelineExportResult r = ExportTimeline(f2, t2, out, o);
+        EXPECT_TRUE(r.success);
+        EXPECT_FALSE(r.usedFastPath);
+        if (!r.success) {
+            std::cerr << "[v0.8] wav export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 60u);
+        EXPECT_EQ(r.audioFramesWritten, 96000u);
+        CodeReport rep = VerifyExportCodes(out, t2, 0, 30, c2);
+        EXPECT_EQ(rep.mismatches, 0u);
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        ExpectNear(FirstTimeWithTone(da), 0.2, 0.03, "wav onset");
+        ExpectNear(FirstTimeSilent(da, 0.05, 0.25), 0.6, 0.03, "wav end");
+        EXPECT_TRUE(std::abs(DominantAt(da, 0.4) - 330.0) < 10.0);
+    }
+    // Split + ripple-trim the head by 0.3 s: tone at [0, 0.3), 51 frames
+    {
+        auto s = SplitClip(t2, "clip-1", kSec);
+        EXPECT_TRUE(s.Ok());
+        if (!s.Ok()) return;
+        auto tr = RippleTrimClip(s.value, s.value.clips[0].id, EditTrimSide::Before, 300 * kMs);
+        EXPECT_TRUE(tr.Ok());
+        if (!tr.Ok()) return;
+        EXPECT_EQ(tr.value.Duration100ns(), 17 * kSec / 10);
+        EXPECT_EQ(tr.value.clips.size(), 2u);
+        const fs::path out = f2.root / L"wav_trim.mp4";
+        TimelineExportResult r = ExportTimeline(f2, tr.value, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] wav_trim export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 51u);
+        EXPECT_EQ(r.audioFramesWritten, 81600u);
+        CodeReport rep = VerifyExportCodes(out, tr.value, 0, 30, c2);
+        EXPECT_EQ(rep.codes.size(), 51u);
+        EXPECT_EQ(rep.mismatches, 0u);
+        if (rep.mismatches) std::cerr << "[v0.8] wav_trim: " << rep.firstMismatch << "\n";
+        if (rep.codes.size() == 51) {
+            EXPECT_EQ(rep.codes[0], 9);
+            EXPECT_EQ(rep.codes[20], 29);
+            EXPECT_EQ(rep.codes[21], 30);
+            EXPECT_EQ(rep.codes[50], 59);
+        }
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        ExpectNear(FirstTimeWithTone(da), 0.0, 0.03, "wav_trim onset");
+        ExpectNear(FirstTimeSilent(da, 0.05, 0.05), 0.3, 0.03, "wav_trim end");
+        EXPECT_TRUE(std::abs(DominantAt(da, 0.15) - 330.0) < 10.0);
+        EXPECT_TRUE(RmsAt(da, 0.5) < 0.02);
+    }
+    // 2x: tone at [0.1, 0.3) at 660 Hz
+    {
+        auto sp = SetClipSpeed(t2, "clip-1", 2.0);
+        EXPECT_TRUE(sp.Ok());
+        if (!sp.Ok()) return;
+        const fs::path out = f2.root / L"wav_2x.mp4";
+        TimelineExportResult r = ExportTimeline(f2, sp.value, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] wav_2x export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 30u);
+        EXPECT_EQ(r.audioFramesWritten, 48000u);
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        ExpectNear(FirstTimeWithTone(da), 0.1, 0.03, "wav_2x onset");
+        ExpectNear(FirstTimeSilent(da, 0.05, 0.15), 0.3, 0.03, "wav_2x end");
+        EXPECT_TRUE(std::abs(DominantAt(da, 0.2) - 660.0) < 15.0);
+    }
+    // Ripple-trim the tail after 0.4 s: tone at [0.2, 0.4), 12 frames, audio ends with the picture
+    {
+        auto tr = RippleTrimClip(t2, "clip-1", EditTrimSide::After, 400 * kMs);
+        EXPECT_TRUE(tr.Ok());
+        if (!tr.Ok()) return;
+        EXPECT_EQ(tr.value.Duration100ns(), 400 * kMs);
+        const fs::path out = f2.root / L"wav_tail.mp4";
+        TimelineExportResult r = ExportTimeline(f2, tr.value, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] wav_tail export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 12u);
+        EXPECT_EQ(r.audioFramesWritten, 19200u);
+        DecodedAudio da;
+        EXPECT_TRUE(DecodeMp4Audio(out, da));
+        EXPECT_TRUE(std::abs(static_cast<double>(da.Frames()) - 19200.0) < 2000.0);
+        EXPECT_TRUE(std::abs(DominantAt(da, 0.3) - 330.0) < 10.0);
+        EXPECT_TRUE(RmsAt(da, 0.1) < 0.02);
+    }
+    // No audio requested: valid file without an audio stream, same frame count
+    {
+        TimelineExportOptions na = o;
+        na.includeAudio = false;
+        const fs::path out = f2.root / L"noaudio.mp4";
+        TimelineExportResult r = ExportTimeline(f2, t2, out, na);
+        EXPECT_TRUE(r.success);
+        EXPECT_EQ(r.videoFramesWritten, 60u);
+        EXPECT_EQ(r.audioFramesWritten, 0u);
+        EXPECT_EQ(r.estimate.audioKbps, 0u);
+        MediaVerificationResult ver = VerifyExport(out, 320, 180, false);
+        EXPECT_TRUE(std::abs(ver.containerDurationSec - 2.0) < 0.1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation, progress contract, missing sources, fast-path parity,
+// HEVC, output path rules
+// ---------------------------------------------------------------------------
+
+void TestV08ExportCancelMissingHevc() {
+    Fixture fx(L"mortalsc_v08_cancel");
+    EXPECT_TRUE(fx.MakeScreen(30, 60)); // 2.0 s
+    if (!fx.ready) return;
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    const std::string pkgUtf8 = PathToUtf8(fx.pkg);
+    TimelineExportOptions compact;
+    compact.quality = TimelineExportQuality::Compact; // multi-segment pipeline
+
+    // Pre-set cancel: no progress callbacks, no output, no temp file
+    {
+        std::atomic<bool> c{true};
+        TimelineExportOptions o = compact;
+        o.cancelFlag = &c;
+        std::vector<double> prog;
+        o.progressCallback = [&](double p) { prog.push_back(p); };
+        const fs::path out = fx.root / L"precancel.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_FALSE(r.success);
+        EXPECT_TRUE(r.cancelled);
+        EXPECT_TRUE(r.error.code == ErrorCode::Cancelled);
+        EXPECT_TRUE(prog.empty());
+        std::error_code ec;
+        EXPECT_FALSE(fs::exists(out, ec));
+        EXPECT_FALSE(fs::exists(fx.root / L"precancel.partial.mp4", ec));
+    }
+    // Progress-cancel mid-render: monotonic progress from 0.0, temp removed
+    {
+        std::atomic<bool> c{false};
+        TimelineExportOptions o = compact;
+        o.cancelFlag = &c;
+        std::vector<double> prog;
+        o.progressCallback = [&](double p) {
+            prog.push_back(p);
+            if (p >= 0.08) c.store(true);
+        };
+        const fs::path out = fx.root / L"cancel.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_FALSE(r.success);
+        EXPECT_TRUE(r.cancelled);
+        EXPECT_TRUE(r.error.code == ErrorCode::Cancelled);
+        EXPECT_FALSE(r.error.message.empty());
+        EXPECT_EQ(r.videoFramesWritten, 0u);
+        std::error_code ec;
+        EXPECT_FALSE(fs::exists(out, ec));
+        EXPECT_FALSE(fs::exists(fx.root / L"cancel.partial.mp4", ec));
+        EXPECT_TRUE(prog.size() >= 3);
+        if (!prog.empty()) {
+            EXPECT_EQ(prog.front(), 0.0);
+            EXPECT_TRUE(prog.back() >= 0.08);
+            EXPECT_TRUE(prog.back() < 1.0);
+        }
+        for (size_t i = 1; i < prog.size(); ++i) EXPECT_TRUE(prog[i] >= prog[i - 1]);
+    }
+    // Full export: progress reaches exactly 1.0, frame counts reported
+    {
+        TimelineExportOptions o = compact;
+        std::vector<double> prog;
+        o.progressCallback = [&](double p) { prog.push_back(p); };
+        const fs::path out = fx.root / L"full.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] full export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_FALSE(r.usedFastPath);
+        EXPECT_FALSE(r.cancelled);
+        EXPECT_EQ(r.videoFramesWritten, 60u);
+        EXPECT_EQ(r.audioFramesWritten, 96000u);
+        EXPECT_TRUE(r.fileSizeBytes > 0);
+        EXPECT_TRUE(r.outputPath.find("full.mp4") != npos);
+        EXPECT_TRUE(prog.size() >= 5);
+        if (!prog.empty()) {
+            EXPECT_EQ(prog.front(), 0.0);
+            EXPECT_EQ(prog.back(), 1.0);
+        }
+        for (size_t i = 1; i < prog.size(); ++i) EXPECT_TRUE(prog[i] >= prog[i - 1]);
+        VerifyExport(out, 320, 180);
+        // Second run over an existing output replaces it atomically
+        TimelineExportResult again = ExportTimeline(fx, tl, out, o);
+        EXPECT_TRUE(again.success);
+        std::error_code ec;
+        EXPECT_FALSE(fs::exists(fx.root / L"full.partial.mp4", ec));
+    }
+    // Ghost source: IoError naming --timeline-relink, an existing file stays untouched
+    {
+        EditTimeline ghost = tl;
+        ghost.sources[0].external = true;
+        ghost.sources[0].path = PathToUtf8(fx.root / L"ghost.mp4");
+        EXPECT_TRUE(ValidateEditTimeline(ghost).empty());
+        const fs::path out = fx.root / L"ghost_out.mp4";
+        {
+            std::ofstream of(out, std::ios::binary | std::ios::trunc);
+            of << "OLD";
+        }
+        TimelineExportResult r = ExportTimeline(fx, ghost, out, compact);
+        EXPECT_FALSE(r.success);
+        EXPECT_FALSE(r.cancelled);
+        EXPECT_TRUE(r.error.code == ErrorCode::IoError);
+        EXPECT_TRUE(r.error.message.find("--timeline-relink") != npos);
+        std::vector<uint8_t> bytes;
+        EXPECT_TRUE(ReadFileBytes(out, bytes));
+        EXPECT_TRUE(bytes.size() == 3 && bytes[0] == 'O' && bytes[1] == 'L' && bytes[2] == 'D');
+        // Estimate-only does not touch the sources
+        TimelineExportOptions est = compact;
+        est.estimateOnly = true;
+        r = ExportTimeline(fx, ghost, out, est);
+        EXPECT_FALSE(r.success);
+        EXPECT_TRUE(r.error.code == ErrorCode::IoError);
+        // An existing but unreadable media file passes the path-level validation (no MF probe)
+        // and fails at export time with an actionable decoder error
+        const fs::path junk = fx.root / L"junk.mp4";
+        {
+            std::ofstream jf(junk, std::ios::binary | std::ios::trunc);
+            jf << "not an mp4";
+        }
+        EditTimeline junkTl = tl;
+        junkTl.sources[0].external = true;
+        junkTl.sources[0].path = PathToUtf8(junk);
+        const std::vector<ErrorInfo> errs = ValidateEditSourceFiles(junkTl, pkgUtf8);
+        EXPECT_TRUE(errs.empty());
+        const fs::path junkOut = fx.root / L"junk_out.mp4";
+        r = ExportTimeline(fx, junkTl, junkOut, compact);
+        EXPECT_FALSE(r.success);
+        EXPECT_TRUE(r.error.code == ErrorCode::MediaFoundationError);
+        std::error_code ec;
+        EXPECT_FALSE(fs::exists(junkOut, ec));
+    }
+    // Output path equal to a source: InvalidArgument (checked before the fast path too)
+    {
+        TimelineExportResult r = ExportTimeline(fx, tl, fx.screenMp4, TimelineExportOptions{});
+        EXPECT_FALSE(r.success);
+        EXPECT_FALSE(r.cancelled);
+        EXPECT_TRUE(r.error.code == ErrorCode::InvalidArgument);
+        EXPECT_TRUE(r.error.message.find("相同") != npos);
+        r = ExportTimeline(fx, tl, fx.screenMp4, compact);
+        EXPECT_FALSE(r.success);
+        EXPECT_TRUE(r.error.code == ErrorCode::InvalidArgument);
+        std::error_code ec;
+        EXPECT_FALSE(fs::exists(fx.root / L"tracks.partial.mp4", ec));
+        EXPECT_TRUE(fs::file_size(fx.screenMp4, ec) > 0);
+        // ... and via the package-relative spelling / wrong extension
+        r = ExportTimeline(fx, tl, fx.pkg / L"tracks" / L"screen.avi", compact);
+        EXPECT_FALSE(r.success);
+        EXPECT_TRUE(r.error.code == ErrorCode::InvalidArgument);
+        EXPECT_FALSE(fs::exists(fx.pkg / L"tracks" / L"screen.partial.mp4", ec));
+    }
+    // Fast path: byte-identical to the v0.7 export
+    {
+        const fs::path fast = fx.root / L"fast.mp4";
+        const fs::path legacy = fx.root / L"legacy.mp4";
+        std::vector<double> prog;
+        TimelineExportOptions o;
+        o.progressCallback = [&](double p) { prog.push_back(p); };
+        TimelineExportResult r = ExportTimeline(fx, tl, fast, o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] fast path export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_TRUE(r.usedFastPath);
+        EXPECT_EQ(r.videoFramesWritten, 0u);
+        EXPECT_EQ(r.audioFramesWritten, 0u);
+        EXPECT_EQ(r.estimate.duration100ns, 2 * kSec);
+        EXPECT_TRUE(prog.size() >= 2);
+        if (!prog.empty()) {
+            EXPECT_EQ(prog.front(), 0.0);
+            EXPECT_EQ(prog.back(), 1.0);
+        }
+        ProjectExportResult l = ExportProjectToMp4(pkgUtf8, PathToUtf8(legacy), nullptr);
+        EXPECT_TRUE(l.success);
+        ProjectExportResult l2 = ExportProjectToMp4(pkgUtf8, PathToUtf8(fx.root / L"legacy2.mp4"), nullptr);
+        EXPECT_TRUE(l2.success);
+        std::vector<uint8_t> a, b, b2;
+        EXPECT_TRUE(ReadFileBytes(fast, a));
+        EXPECT_TRUE(ReadFileBytes(legacy, b));
+        EXPECT_TRUE(ReadFileBytes(fx.root / L"legacy2.mp4", b2));
+        EXPECT_TRUE(!a.empty());
+        // The fast path is the v0.7 export itself. With a deterministic encoder the
+        // files are byte-identical once the muxer's wall-clock creation /
+        // modification stamps (mvhd / tkhd / mdhd) are masked. The platform
+        // encoder occasionally varies a few bytes between runs (the two v0.7
+        // exports tell whether it does); in that case the outputs must still
+        // agree in size (within 2 %), frame count, timestamps and decoded content.
+        MaskMp4CreationTimes(a);
+        MaskMp4CreationTimes(b);
+        MaskMp4CreationTimes(b2);
+        if (a != b) {
+            size_t diff = 0;
+            while (diff < a.size() && diff < b.size() && a[diff] == b[diff]) ++diff;
+            std::cerr << "[v0.8] fast path not byte-identical to the v0.7 export (sizes " << a.size() << " vs " << b.size()
+                      << ", first diff at " << diff << "); v0.7 export reproducible across runs: " << (b == b2 ? "yes" : "no")
+                      << " -> checking structural parity\n";
+            EXPECT_TRUE(a.size() > 0 && b.size() > 0);
+            EXPECT_TRUE(std::llabs(static_cast<long long>(a.size()) - static_cast<long long>(b.size())) * 50 <
+                        static_cast<long long>(std::max(a.size(), b.size())));
+            DecodedVideo da, db;
+            EXPECT_TRUE(DecodeMp4Frames(fast, da, 0));
+            EXPECT_TRUE(DecodeMp4Frames(legacy, db, 0));
+            EXPECT_EQ(da.frames.size(), db.frames.size());
+            const size_t common = std::min(da.frames.size(), db.frames.size());
+            for (size_t i = 0; i < common; ++i) {
+                EXPECT_EQ(da.frames[i].ts100ns, db.frames[i].ts100ns);
+                EXPECT_EQ(da.frames[i].encodedFrameIndex, db.frames[i].encodedFrameIndex);
+            }
+            // a reproducible v0.7 export must be reproduced exactly by the fast path
+            EXPECT_TRUE(b != b2);
+        }
+        EXPECT_EQ(r.fileSizeBytes, a.size());
+        EXPECT_EQ(l.fileSizeBytes, b.size());
+        VerifyExport(fast, 320, 180);
+        // A compositor override is forwarded to the v0.7 export
+        TimelineExportOptions ov;
+        ov.useCompositorOverride = true;
+        ov.compositorOverride.cursorEnabled = false;
+        r = ExportTimeline(fx, tl, fast, ov);
+        EXPECT_TRUE(r.success);
+        EXPECT_TRUE(r.usedFastPath);
+        // Cancel is forwarded too
+        std::atomic<bool> c{true};
+        ov.cancelFlag = &c;
+        r = ExportTimeline(fx, tl, fx.root / L"fastcancel.mp4", ov);
+        EXPECT_FALSE(r.success);
+        EXPECT_TRUE(r.cancelled);
+        EXPECT_TRUE(r.error.code == ErrorCode::Cancelled);
+    }
+    // HEVC: encoded when an encoder exists, otherwise an actionable error
+    {
+        SourceCodeMap codes;
+        EXPECT_TRUE(RegisterCodes(codes, tl.sources[0].id, fx.screenMp4, 0));
+        TimelineExportOptions hevc = compact;
+        hevc.quality = kCodeVerifyQuality; // frame codes must survive the encode
+        hevc.codec = VideoCodec::Hevc;
+        const fs::path out = fx.root / L"hevc.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, hevc);
+        std::error_code ec;
+        if (r.success) {
+            EXPECT_EQ(r.videoFramesWritten, 60u);
+            EXPECT_TRUE(r.estimate.codec == VideoCodec::Hevc);
+            MediaVerificationResult ver = VerifyMp4File(PathToUtf8(out));
+            EXPECT_TRUE(ver.valid);
+            const std::string codec = LowerAscii(ver.videoCodec);
+            EXPECT_TRUE(codec.find("265") != npos || codec.find("hevc") != npos);
+            EXPECT_EQ(ver.videoWidth, 320u);
+            if (ver.videoHeight != 180u) std::cerr << "[v0.8] hevc container size " << ver.videoWidth << "x" << ver.videoHeight << "\n";
+            EXPECT_EQ(ver.videoHeight, 180u);
+            CodeReport rep = VerifyExportCodes(out, tl, 0, 30, codes);
+            EXPECT_EQ(rep.codes.size(), 60u);
+            EXPECT_EQ(rep.mismatches, 0u);
+            if (rep.mismatches) std::cerr << "[v0.8] hevc: " << rep.firstMismatch << "\n";
+            if (rep.width != 320u || rep.height != 180u) std::cerr << "[v0.8] hevc decoded " << rep.width << "x" << rep.height << "\n";
+            EXPECT_TRUE(std::abs(ver.containerDurationSec - 2.0) < 0.1);
+            std::cout << "[v0.8] HEVC encoder available: codec=" << ver.videoCodec << " " << ver.videoWidth << "x" << ver.videoHeight << std::endl;
+        } else {
+            EXPECT_FALSE(r.cancelled);
+            EXPECT_TRUE(r.error.code == ErrorCode::EncoderUnavailable || r.error.code == ErrorCode::MediaFoundationError);
+            EXPECT_TRUE(r.error.message.find("h264") != npos);
+            EXPECT_FALSE(fs::exists(out, ec));
+            std::cout << "[v0.8] HEVC encoder unavailable: " << r.error.message << std::endl;
+        }
+        EXPECT_FALSE(fs::exists(fx.root / L"hevc.partial.mp4", ec));
+        // Estimate-only HEVC always succeeds (no encoder needed) and writes nothing;
+        // the Compact tier applies the HEVC space-saving bitrate factor
+        TimelineExportOptions est = compact;
+        est.codec = VideoCodec::Hevc;
+        est.estimateOnly = true;
+        const fs::path estOut = fx.root / L"hevc_est.mp4";
+        r = ExportTimeline(fx, tl, estOut, est);
+        EXPECT_TRUE(r.success);
+        EXPECT_TRUE(r.estimate.codec == VideoCodec::Hevc);
+        EXPECT_TRUE(r.estimate.hevcSpaceSaving);
+        EXPECT_EQ(r.estimate.videoBitrateMbps, ComputeTargetBitrateMbps(320, 180, 30, QualityPreset::Low, VideoCodec::Hevc, 0, true));
+        EXPECT_FALSE(fs::exists(estOut, ec));
+        // HEVC never takes the fast path
+        EXPECT_FALSE(IsTimelineExportFastPathEligible(tl, hevc, 30, 1));
+    }
+    // Output path rules (shared with v0.7): directory -> <name>.mp4, extension fixed
+    {
+        const fs::path dir = fx.root / L"outdir";
+        std::error_code ec;
+        EXPECT_TRUE(fs::create_directories(dir, ec) || fs::is_directory(dir, ec));
+        TimelineExportResult r = ExportTimeline(fx, tl, dir, compact);
+        EXPECT_TRUE(r.success);
+        EXPECT_TRUE(fs::is_regular_file(dir / L"V08.mp4", ec));
+        EXPECT_TRUE(AreSameFilePath(r.outputPath, PathToUtf8(dir / L"V08.mp4")));
+        // trailing separator: directory is created
+        std::string trailing = PathToUtf8(fx.root / L"outdir2") + "/";
+        r = ExportTimeline(fx, tl, trailing, compact);
+        EXPECT_TRUE(r.success);
+        EXPECT_TRUE(fs::is_regular_file(fx.root / L"outdir2" / L"V08.mp4", ec));
+        // wrong extension replaced
+        r = ExportTimeline(fx, tl, fx.root / L"wrong.avi", compact);
+        EXPECT_TRUE(r.success);
+        EXPECT_TRUE(fs::is_regular_file(fx.root / L"wrong.mp4", ec));
+        EXPECT_FALSE(fs::exists(fx.root / L"wrong.avi", ec));
+        // temp tag is sanitized into the temp name and nothing is left behind
+        TimelineExportOptions tagged = compact;
+        tagged.tempFileTag = "job 1";
+        r = ExportTimeline(fx, tl, fx.root / L"tagged.mp4", tagged);
+        EXPECT_TRUE(r.success);
+        EXPECT_FALSE(fs::exists(fx.root / L"tagged.job1.partial.mp4", ec));
+        // relative path resolves against the process working directory (same as v0.7): skipped
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v0.7 compositor (cursor / click ripple) stays glued to the picture under
+// speed changes, ripple trims and freeze frames
+// ---------------------------------------------------------------------------
+
+void TestV08ExportCompositor() {
+    Fixture fx(L"mortalsc_v08_compositor");
+    SynthMp4Spec spec;
+    spec.fps = 30;
+    spec.frameCount = 60;
+    spec.lumaCoded = false;
+    spec.flatLuma = 128; // neutral grey: overlay pixels are unambiguous
+    EXPECT_TRUE(fx.MakeScreenWithSpec(spec, 2.0));
+    if (!fx.ready) return;
+    CompositorSettings cs;
+    cs.cursorEnabled = true;
+    cs.cursorScale = 2.0f;
+    cs.smoothPreset = CursorSmoothPreset::Moderate;
+    cs.clickEffect = ClickEffectStyle::Ripple;
+    cs.clickColorRgba = 0x00D4FFFFu; // cyan
+    cs.clickOpacity = 0.95f;
+    cs.clickRadiusPx = 40.0f;
+    cs.idleHideEnabled = true;
+    cs.idleHideTimeoutSec = 3.0f;
+    cs.smoothPreset = CursorSmoothPreset::Raw; // no spring filter: the track interpolates linearly between the moves
+    EXPECT_TRUE(fx.SaveManifest(30, 320, 180, 2.0, &cs, true));
+    // The cursor track interpolates between consecutive move events, so hold the
+    // first position with a second move: (80,90) for 0-400 ms, glide to (160,90)
+    // at 400-450 ms, stay there; click 500-560 ms (ripple 500-950 ms)
+    EXPECT_TRUE(fx.WriteMouseEvents(
+        "{\"t\":0,\"type\":\"move\",\"x\":80,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":400,\"type\":\"move\",\"x\":80,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":450,\"type\":\"move\",\"x\":160,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":500,\"type\":\"down\",\"x\":160,\"y\":90,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":560,\"type\":\"up\",\"x\":160,\"y\":90,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"));
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    EXPECT_EQ(tl.sources[0].width, 320u);
+
+    auto countCyan = [&](const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        int n = 0;
+        for (uint32_t y = y0; y < std::min(y1, h); ++y) {
+            for (uint32_t x = x0; x < std::min(x1, w); ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+                if (bgra[off] > 70 && bgra[off] > bgra[off + 2] + 25) ++n;
+            }
+        }
+        return n;
+    };
+    auto countWhite = [&](const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        int n = 0;
+        for (uint32_t y = y0; y < std::min(y1, h); ++y) {
+            for (uint32_t x = x0; x < std::min(x1, w); ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+                if (bgra[off] > 180 && bgra[off + 1] > 180 && bgra[off + 2] > 180) ++n;
+            }
+        }
+        return n;
+    };
+    struct Grab {
+        std::vector<uint8_t> bgra;
+        uint32_t w = 0;
+        uint32_t h = 0;
+    };
+    auto grab = [&](const fs::path& mp4, double tSec, Grab& g) -> bool {
+        fs::path png = mp4;
+        png += L"." + std::to_wstring(static_cast<long long>(std::llround(tSec * 1000.0))) + L".png";
+        if (!ExtractMp4FrameToPng(PathToUtf8(mp4), PathToUtf8(png), tSec).Ok()) return false;
+        return LoadPngToBgraBuffer(PathToUtf8(png), g.w, g.h, g.bgra).Ok() && g.bgra.size() == static_cast<size_t>(g.w) * g.h * 4u;
+    };
+    auto near160 = [&](const Grab& g) { return countWhite(g.bgra, g.w, g.h, 110, 40, 210, 140); };
+    auto near80 = [&](const Grab& g) { return countWhite(g.bgra, g.w, g.h, 30, 40, 130, 140); };
+    auto cyanAll = [&](const Grab& g) { return countCyan(g.bgra, g.w, g.h, 0, 0, g.w, g.h); };
+    auto report = [&](const char* what, double t, const Grab& g) {
+        // informational sample dump; stderr is reserved for failures (scripts/test.ps1 treats it as fatal)
+        std::cout << "[v0.8] " << what << " @" << t << "s: cyan=" << cyanAll(g) << " near80=" << near80(g)
+                  << " near160=" << near160(g) << std::endl;
+    };
+
+    TimelineExportOptions o;
+    o.quality = TimelineExportQuality::Compact;
+
+    // 2x speed: output 0.30 s shows source 0.60 s (cursor at 160,90 + cyan ripple),
+    // output 0.10 s shows source 0.20 s (cursor at 80,90, no ripple yet)
+    {
+        auto s = SetClipSpeed(tl, "clip-1", 2.0);
+        EXPECT_TRUE(s.Ok());
+        if (!s.Ok()) return;
+        const fs::path out = fx.root / L"comp2x.mp4";
+        TimelineExportResult r = ExportTimeline(fx, s.value, out, o);
+        EXPECT_TRUE(r.success);
+        EXPECT_TRUE(r.compositorApplied);
+        EXPECT_FALSE(r.usedFastPath);
+        if (!r.success) {
+            std::cerr << "[v0.8] comp2x export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 30u);
+        Grab g;
+        EXPECT_TRUE(grab(out, 0.30, g));
+        if (!g.bgra.empty()) {
+            report("comp2x", 0.30, g);
+            EXPECT_TRUE(cyanAll(g) > 20);
+            EXPECT_TRUE(near160(g) > 20);
+        }
+        EXPECT_TRUE(grab(out, 0.10, g));
+        if (!g.bgra.empty()) {
+            report("comp2x", 0.10, g);
+            EXPECT_EQ(cyanAll(g), 0);
+            EXPECT_TRUE(near80(g) > 20);
+            EXPECT_TRUE(near160(g) * 4 < near80(g)); // the cursor sits near x=80, not x=160
+        }
+    }
+    // Ripple-trim 0.4 s off the head: output 0.20 s shows source 0.60 s (ripple), 0.05 s shows 0.45 s (no ripple)
+    {
+        auto tr = RippleTrimClip(tl, "clip-1", EditTrimSide::Before, 400 * kMs);
+        EXPECT_TRUE(tr.Ok());
+        if (!tr.Ok()) return;
+        const fs::path out = fx.root / L"comptrim.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tr.value, out, o);
+        EXPECT_TRUE(r.success);
+        EXPECT_TRUE(r.compositorApplied);
+        EXPECT_EQ(r.videoFramesWritten, 48u);
+        if (!r.success) {
+            std::cerr << "[v0.8] comptrim export failed: " << r.error.message << "\n";
+            return;
+        }
+        Grab g;
+        EXPECT_TRUE(grab(out, 0.20, g));
+        if (!g.bgra.empty()) {
+            report("comptrim", 0.20, g);
+            EXPECT_TRUE(cyanAll(g) > 20);
+            EXPECT_TRUE(near160(g) > 20);
+        }
+        EXPECT_TRUE(grab(out, 0.05, g));
+        if (!g.bgra.empty()) {
+            report("comptrim", 0.05, g);
+            EXPECT_TRUE(cyanAll(g) == 0);
+        }
+        // The ripple is gone once the source passes 0.95 s (output 0.60 s)
+        EXPECT_TRUE(grab(out, 0.70, g));
+        if (!g.bgra.empty()) {
+            report("comptrim", 0.70, g);
+            EXPECT_EQ(cyanAll(g), 0);
+        }
+    }
+    // Freeze at 0.6 s: every frozen frame carries the overlays of source 0.6 s
+    {
+        auto f = InsertFreezeFrame(tl, "clip-1", 600 * kMs, kSec / 2);
+        EXPECT_TRUE(f.Ok());
+        if (!f.Ok()) return;
+        EXPECT_EQ(f.value.clips.size(), 3u);
+        const fs::path out = fx.root / L"compfreeze.mp4";
+        TimelineExportResult r = ExportTimeline(fx, f.value, out, o);
+        EXPECT_TRUE(r.success);
+        EXPECT_TRUE(r.compositorApplied);
+        EXPECT_EQ(r.videoFramesWritten, 75u);
+        if (!r.success) {
+            std::cerr << "[v0.8] compfreeze export failed: " << r.error.message << "\n";
+            return;
+        }
+        Grab g;
+        EXPECT_TRUE(grab(out, 0.80, g));
+        if (!g.bgra.empty()) {
+            EXPECT_TRUE(cyanAll(g) > 20);
+            EXPECT_TRUE(near160(g) > 20);
+        }
+        EXPECT_TRUE(grab(out, 1.05, g));
+        if (!g.bgra.empty()) {
+            EXPECT_TRUE(cyanAll(g) > 20); // identical frozen picture (ripple not advancing)
+        }
+        EXPECT_TRUE(grab(out, 0.30, g));
+        if (!g.bgra.empty()) {
+            EXPECT_EQ(cyanAll(g), 0);
+        }
+        // After the freeze the content continues at source 0.6 s: output 1.2 s is
+        // source 0.7 s (ripple still active, cursor at 160), output 1.5 s is source
+        // 1.0 s (ripple over)
+        EXPECT_TRUE(grab(out, 1.2, g));
+        if (!g.bgra.empty()) {
+            EXPECT_TRUE(cyanAll(g) > 20);
+            EXPECT_TRUE(near160(g) > 20);
+        }
+        EXPECT_TRUE(grab(out, 1.5, g));
+        if (!g.bgra.empty()) {
+            EXPECT_EQ(cyanAll(g), 0);
+            EXPECT_TRUE(near160(g) > 20);
+        }
+    }
+    // Compositor override: cursor + click effect off -> plain frames, compositorApplied = false
+    {
+        TimelineExportOptions off = o;
+        off.useCompositorOverride = true;
+        off.compositorOverride.cursorEnabled = false;
+        off.compositorOverride.clickEffect = ClickEffectStyle::None;
+        const fs::path out = fx.root / L"compoff.mp4";
+        TimelineExportResult r = ExportTimeline(fx, tl, out, off);
+        EXPECT_TRUE(r.success);
+        EXPECT_FALSE(r.compositorApplied);
+        Grab g;
+        EXPECT_TRUE(grab(out, 0.60, g));
+        if (!g.bgra.empty()) {
+            EXPECT_EQ(cyanAll(g), 0);
+            EXPECT_EQ(countWhite(g.bgra, g.w, g.h, 0, 0, g.w, g.h), 0);
+            // neutral grey everywhere (BT.601 limited -> full: 128 -> ~130)
+            const size_t mid = (static_cast<size_t>(g.h / 2) * g.w + g.w / 2) * 4u;
+            EXPECT_TRUE(std::abs(static_cast<int>(g.bgra[mid]) - static_cast<int>(g.bgra[mid + 2])) <= 3);
+        }
+    }
+    // Black segments never receive overlays even with the compositor on
+    {
+        auto b = InsertBlack(tl, 600 * kMs, kSec / 2);
+        EXPECT_TRUE(b.Ok());
+        if (!b.Ok()) return;
+        const fs::path out = fx.root / L"compblack.mp4";
+        TimelineExportResult r = ExportTimeline(fx, b.value, out, o);
+        EXPECT_TRUE(r.success);
+        EXPECT_TRUE(r.compositorApplied);
+        Grab g;
+        EXPECT_TRUE(grab(out, 0.80, g));
+        if (!g.bgra.empty()) {
+            EXPECT_EQ(cyanAll(g), 0);
+            EXPECT_EQ(countWhite(g.bgra, g.w, g.h, 0, 0, g.w, g.h), 0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chroma plane layout regression: NV12 -> NV12 copy, letterbox scaling and
+// the thumbnail reader must keep UV rows aligned with their luma rows
+// ---------------------------------------------------------------------------
+
+void TestV08ChromaLayoutRegression() {
+    Fixture fx(L"mortalsc_v08_chroma");
+    SynthMp4Spec spec;
+    spec.fps = 30;
+    spec.frameCount = 30;
+    spec.lumaCoded = false;
+    spec.flatLuma = 128;
+    spec.chromaSplitRow = 90; // luma rows: top Cb 64 / bottom Cb 200 -> chroma row 45
+    spec.chromaTopCb = 64;
+    spec.chromaBottomCb = 200;
+    EXPECT_TRUE(fx.MakeScreenWithSpec(spec, 1.0));
+    if (!fx.ready) return;
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+
+    auto firstCbAbove = [](const DecodedFrame& f, uint8_t threshold) {
+        for (size_t cy = 0; cy < f.cbRows.size(); ++cy) {
+            if (f.cbRows[cy] > threshold) return static_cast<int>(cy);
+        }
+        return -1;
+    };
+    auto checkLayout = [&](const fs::path& mp4, uint32_t w, uint32_t h, int expectSplit, int tol, const char* what) {
+        DecodedVideo dv;
+        if (!DecodeMp4Frames(mp4, dv, 0)) {
+            std::cerr << "[v0.8] " << what << ": decode failed: " << dv.error << "\n";
+            EXPECT_TRUE(false);
+            return;
+        }
+        EXPECT_EQ(dv.width, w);
+        EXPECT_EQ(dv.height, h);
+        if (dv.frames.empty()) {
+            EXPECT_TRUE(false);
+            return;
+        }
+        const DecodedFrame& f = dv.frames[dv.frames.size() / 2];
+        EXPECT_EQ(f.cbRows.size(), static_cast<size_t>(h / 2));
+        if (f.cbRows.size() != static_cast<size_t>(h / 2)) return;
+        const int split = firstCbAbove(f, 128);
+        if (std::abs(split - expectSplit) > tol) {
+            std::cerr << "[v0.8] " << what << ": chroma split at row " << split << ", expected " << expectSplit << "\n";
+        }
+        EXPECT_TRUE(std::abs(split - expectSplit) <= tol);
+        EXPECT_TRUE(f.bandMeanY > 100.0); // no letterbox bands
+        EXPECT_TRUE(f.edgeMeanY > 100.0); // no pillarbox bars
+        // UV rows above the split are Cb 64, below are Cb 200 (sampled around the centre column)
+        const size_t lo = static_cast<size_t>(std::max(0, split - 4));
+        const size_t hi = std::min(f.cbRows.size() - 1, static_cast<size_t>(split + 4));
+        EXPECT_TRUE(std::abs(static_cast<int>(f.cbRows[lo]) - 64) <= 12);
+        EXPECT_TRUE(std::abs(static_cast<int>(f.cbRows[hi]) - 200) <= 12);
+    };
+
+    // Source itself: split exactly at chroma row 45 of 90
+    checkLayout(fx.screenMp4, 320, 180, 45, 1, "source");
+
+    // v0.7 export (reference) vs v0.8 Compact export (NV12 memcpy path, same size)
+    const fs::path v07 = fx.root / L"v07.mp4";
+    ProjectExportResult legacy = ExportProjectToMp4(PathToUtf8(fx.pkg), PathToUtf8(v07), nullptr);
+    EXPECT_TRUE(legacy.success);
+    if (legacy.success) checkLayout(v07, 320, 180, 45, 1, "v0.7 export");
+
+    TimelineExportOptions o;
+    o.quality = TimelineExportQuality::Compact;
+    const fs::path v08 = fx.root / L"v08.mp4";
+    TimelineExportResult r = ExportTimeline(fx, tl, v08, o);
+    EXPECT_TRUE(r.success);
+    EXPECT_FALSE(r.usedFastPath);
+    if (r.success) checkLayout(v08, 320, 180, 45, 1, "v0.8 export");
+
+    // 1080p upscale through the v0.8 letterbox scaler (bilinear, chroma at half size)
+    TimelineExportOptions hd = o;
+    hd.resolution = TimelineExportResolution::P1080;
+    const fs::path v08hd = fx.root / L"v08hd.mp4";
+    r = ExportTimeline(fx, tl, v08hd, hd);
+    EXPECT_TRUE(r.success);
+    if (r.success) checkLayout(v08hd, 1920, 1080, 270, 2, "v0.8 1080p export");
+
+    // 1440p preset with a 4:3 source: 1920x1440 picture inside 2560x1440, pillar bars, chroma split at 240
+    {
+        Fixture f2(L"mortalsc_v08_chroma_43");
+        SynthMp4Spec s4 = spec;
+        s4.width = 240;
+        s4.height = 180;
+        s4.chromaSplitRow = 60;
+        EXPECT_TRUE(f2.MakeScreenWithSpec(s4, 1.0));
+        if (!f2.ready) return;
+        EditTimeline t2 = LegacyTimeline(f2);
+        TimelineExportOptions qhd;
+        qhd.resolution = TimelineExportResolution::P1440;
+        qhd.quality = TimelineExportQuality::Compact;
+        const fs::path out = f2.root / L"qhd.mp4";
+        TimelineExportResult rq = ExportTimeline(f2, t2, out, qhd);
+        EXPECT_TRUE(rq.success);
+        if (rq.success) {
+            DecodedVideo dv;
+            EXPECT_TRUE(DecodeMp4Frames(out, dv, 0));
+            EXPECT_EQ(dv.width, 2560u);
+            EXPECT_EQ(dv.height, 1440u);
+            if (!dv.frames.empty()) {
+                const DecodedFrame& f = dv.frames[0];
+                EXPECT_EQ(f.cbRows.size(), 720u);
+                EXPECT_TRUE(std::abs(f.edgeMeanY - 16.0) < 6.0); // pillar bars span the side bands
+                // top/bottom bands: picture between the bars, (128 * 1920 + 16 * 640) / 2560 = 100
+                EXPECT_TRUE(f.bandMeanY > 90.0);
+                const int split = firstCbAbove(f, 128);
+                EXPECT_TRUE(std::abs(split - 240) <= 3); // 60/180 * 1440 / 2
+            }
+        }
+    }
+    // Thumbnail strip (media cache) renders the same source with the chroma split at the same relative row
+    {
+        MediaCache cache(PathToUtf8(fx.root / L"cache"));
+        ThumbnailRequest tr;
+        tr.pathUtf8 = PathToUtf8(fx.screenMp4);
+        tr.width = 64;
+        tr.count = 6;
+        std::atomic<bool> cancel{false};
+        auto thumbs = cache.GetThumbnails(tr, &cancel);
+        EXPECT_TRUE(thumbs.Ok());
+        if (thumbs.Ok() && !thumbs.value.thumbs.empty()) {
+            const ThumbnailImage& im = thumbs.value.thumbs[0];
+            EXPECT_EQ(im.width, 64u);
+            EXPECT_EQ(im.height, 36u);
+            int firstBlueRow = -1;
+            for (uint32_t y = 0; y < 36 && firstBlueRow < 0; ++y) {
+                for (uint32_t x = 16; x < 48; ++x) {
+                    const uint8_t* p = im.bgra.data() + (static_cast<size_t>(y) * 64 + x) * 4u;
+                    // Cb 200 at Y 128 -> strongly blue; Cb 64 -> strongly yellow/red
+                    if (p[0] > 200 && p[0] > p[2] + 40) {
+                        firstBlueRow = static_cast<int>(y);
+                        break;
+                    }
+                }
+            }
+            EXPECT_TRUE(firstBlueRow >= 16 && firstBlueRow <= 20); // 45/90 of the height = 18
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+struct V08TestEntry {
+    const char* name;
+    void (*fn)();
+};
+
+const V08TestEntry kV08Tests[] = {
+    {"timeline", TestV08TimelineModel},
+    {"editops", TestV08EditOps},
+    {"events", TestV08EventMapping},
+    {"persistence", TestV08Persistence},
+    {"history", TestV08History},
+    {"import", TestV08ImportRelink},
+    {"mediacache", TestV08MediaCache},
+    {"export_options", TestV08ExportOptions},
+    {"export_mixedfps", TestV08ExportMixedFps},
+    {"export_speed", TestV08ExportSpeedFreezeBlack},
+    {"export_range", TestV08ExportRangeLetterbox},
+    {"export_avsync", TestV08ExportAvSync},
+    {"export_cancel", TestV08ExportCancelMissingHevc},
+    {"export_compositor", TestV08ExportCompositor},
+    {"chroma", TestV08ChromaLayoutRegression},
+};
+
+// Runs every v0.8 test (or only those whose name contains `filter`).
+// Returns the number of failed assertions.
+int RunV08Tests(const char* filter) {
+    const int failed0 = g_failed;
+    const std::string f = filter ? LowerAscii(std::string(filter)) : std::string();
+    for (const auto& t : kV08Tests) {
+        if (!f.empty() && LowerAscii(std::string(t.name)).find(f) == npos) continue;
+        std::cout << "[v0.8] " << t.name << " ..." << std::endl;
+        const int p0 = g_passed;
+        const int f0 = g_failed;
+        t.fn();
+        std::cout << "[v0.8] " << t.name << " done: +" << (g_passed - p0) << " passed, +"
+                  << (g_failed - f0) << " failed" << std::endl;
+    }
+    return g_failed - failed0;
+}
+
+} // namespace v08
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::cout << "=== Running MortalSC Core Unit Tests ===" << std::endl;
+    // `--v08-only [filter]` runs just the v0.8 NLE tests (developer shortcut).
+    const bool v08Only = (argc > 1 && std::string(argv[1]) == "--v08-only");
+    const char* v08Filter = (v08Only && argc > 2) ? argv[2] : nullptr;
+    std::cout << "[v0.8] Running v0.8 NLE core tests..." << std::endl;
+    v08::RunV08Tests(v08Filter);
+    std::cout << "[v0.8] NLE core tests done." << std::endl;
+    if (v08Only) {
+        std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
+        return (g_failed == 0) ? 0 : 1;
+    }
     TestUtf8RoundtripAndPaths();
     TestConfigValidation();
     TestDimensionsAndAspectFit();
