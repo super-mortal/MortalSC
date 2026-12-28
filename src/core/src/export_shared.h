@@ -148,13 +148,20 @@ struct CameraFrameReader {
     TrackClockModel clock{};
     // Previous AdvanceCameraTo() target (track time, 100 ns); -1 = none yet.
     LONGLONG lastTargetTs = -1;
+    // No frame stored since Open()/SeekTo(): the next pending sample is the
+    // first frame of the stream position and is always shown (see AdvanceTo).
+    bool primed = false;
 
     bool Open(const std::filesystem::path& p, std::string& error);
     bool ReadNext();
     bool StoreSample(IMFSample* sample);
     // Advances the camera stream forward so the latest stored frame is the
-    // newest one with timestamp <= targetTs + tolerance. Forward only: once
-    // the stream moved past a frame it is never shown again (use
+    // newest one with timestamp <= targetTs + tolerance. The first frame of
+    // the stream position is always shown: a target before it (software
+    // encoders stamp the first frame of a file one frame late) would else
+    // leave the picture empty, or hold the frame from before a jump back,
+    // while the screen picture already shows its first frame. Forward only:
+    // once the stream moved past a frame it is never shown again (use
     // AdvanceCameraTo for random access).
     bool AdvanceTo(LONGLONG targetTs);
     // Positions the stream for `targetTs` (track time, 100 ns) with the same

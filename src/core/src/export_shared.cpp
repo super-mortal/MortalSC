@@ -556,6 +556,7 @@ bool CameraFrameReader::Open(const std::filesystem::path& p, std::string& error)
     }
     if (nominalFrameDur <= 0) nominalFrameDur = kHnsPerSecond / 30;
     lastTargetTs = -1;
+    primed = false;
     return true;
 }
 
@@ -619,6 +620,18 @@ bool CameraFrameReader::StoreSample(IMFSample* sample) {
 bool CameraFrameReader::AdvanceTo(LONGLONG targetTs) {
     if (!pending && !eos) ReadNext();
     bool updated = false;
+    // First frame after opening or seeking: software encoders stamp the first
+    // frame of a file one frame late, so a target at the start of the track
+    // lies before it. Show that frame anyway -- SourceVideoReader::FrameAt
+    // does the same for the screen picture -- instead of no picture at all
+    // (or, after a jump back, the frame from before the jump) while the
+    // screen already shows its first frame.
+    if (pending && !primed) {
+        primed = true;
+        if (StoreSample(pending.Get())) updated = true;
+        pending.Reset();
+        ReadNext();
+    }
     while (pending && pendingTs <= targetTs + nominalFrameDur / 2) {
         if (StoreSample(pending.Get())) updated = true;
         pending.Reset();
@@ -650,6 +663,7 @@ void CameraFrameReader::SeekTo(LONGLONG targetTs) {
     pending.Reset();
     eos = false;
     lastTargetTs = -1;
+    primed = false;
 }
 
 bool HasCameraFrame(const CameraFrameReader& cam) { return cam.latest.valid; }

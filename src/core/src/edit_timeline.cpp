@@ -226,14 +226,21 @@ std::string AbsolutePathUtf8(const std::string& pathUtf8) {
     return PathToUtf8(std::filesystem::weakly_canonical(p, ec).lexically_normal());
 }
 
+// Canonical form of `path` for comparisons and relative paths: weakly
+// canonical when possible (resolves the 8.3 short name, casing and reparse
+// points of the existing prefix), else the lexically normal path.
+std::filesystem::path CanonicalForCompare(const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
+    if (ec) return path.lexically_normal();
+    return canonical;
+}
+
 // True when `path` lies inside `dir` (both absolute, lexical comparison after
 // canonicalization when possible).
 bool IsPathInside(const std::filesystem::path& path, const std::filesystem::path& dir) {
-    std::error_code ec;
-    std::filesystem::path cPath = std::filesystem::weakly_canonical(path, ec);
-    if (ec) cPath = path.lexically_normal();
-    std::filesystem::path cDir = std::filesystem::weakly_canonical(dir, ec);
-    if (ec) cDir = dir.lexically_normal();
+    const std::filesystem::path cPath = CanonicalForCompare(path);
+    const std::filesystem::path cDir = CanonicalForCompare(dir);
     auto rel = cPath.lexically_relative(cDir);
     if (rel.empty() || rel.is_absolute()) return false;
     for (const auto& part : rel) {
@@ -243,9 +250,13 @@ bool IsPathInside(const std::filesystem::path& path, const std::filesystem::path
 }
 
 // Package-relative paths are always stored with '/' separators (stable in
-// edit_timeline.json and CLI output regardless of the platform).
+// edit_timeline.json and CLI output regardless of the platform). Both paths
+// are brought to the same canonical form first, like IsPathInside does: the
+// package directory and a media file inside it may be handed over in
+// different forms (8.3 short name vs. long name, casing), and the lexical
+// relative path of mismatched forms would not resolve back to the file.
 std::string PackageRelativeUtf8(const std::filesystem::path& absPath, const std::filesystem::path& packageDir) {
-    std::string rel = PathToUtf8(absPath.lexically_relative(packageDir));
+    std::string rel = PathToUtf8(CanonicalForCompare(absPath).lexically_relative(CanonicalForCompare(packageDir)));
     for (auto& ch : rel) {
         if (ch == '\\') ch = '/';
     }
