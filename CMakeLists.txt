@@ -47,6 +47,7 @@ add_library(mortal_core STATIC
     src/core/src/media_cache.cpp
     src/core/src/export_shared.cpp
     src/core/src/timeline_export.cpp
+    src/core/src/timeline_preview.cpp
 )
 
 target_include_directories(mortal_core

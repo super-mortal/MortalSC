@@ -382,7 +382,31 @@ AppConfig MakeDefaultAppConfig() {
     cfg.memoWidth = 420;
     cfg.memoHeight = 260;
     cfg.compositorDefaults = SanitizeCompositorSettings(CompositorSettings{});
+    cfg.editor = MakeDefaultEditorLayout();
     return cfg;
+}
+
+EditorLayoutConfig MakeDefaultEditorLayout() noexcept {
+    return EditorLayoutConfig{};
+}
+
+EditorLayoutConfig SanitizeEditorLayout(const EditorLayoutConfig& in) noexcept {
+    EditorLayoutConfig out = in;
+    if (!std::isfinite(out.zoomPxPerSec)) out.zoomPxPerSec = EditorLayoutConfig{}.zoomPxPerSec;
+    out.zoomPxPerSec = std::clamp(out.zoomPxPerSec, 4.0, 2000.0);
+    if (!std::isfinite(out.playheadSec) || out.playheadSec < 0.0) out.playheadSec = 0.0;
+    if (out.playheadSec > 12.0 * 3600.0) out.playheadSec = 12.0 * 3600.0;
+    out.mediaBinWidth = std::clamp(out.mediaBinWidth, 200, 480);
+    out.inspectorWidth = std::clamp(out.inspectorWidth, 240, 520);
+    out.timelineHeight = std::clamp(out.timelineHeight, 160, 640);
+    auto clampCoord = [](int32_t v) {
+        return static_cast<int32_t>(std::clamp<int64_t>(v, -32000, 32000));
+    };
+    out.windowX = clampCoord(out.windowX);
+    out.windowY = clampCoord(out.windowY);
+    out.windowWidth = out.windowWidth <= 0 ? 0 : static_cast<int32_t>(std::clamp<int64_t>(out.windowWidth, 640, 16384));
+    out.windowHeight = out.windowHeight <= 0 ? 0 : static_cast<int32_t>(std::clamp<int64_t>(out.windowHeight, 480, 16384));
+    return out;
 }
 
 std::string AudioAppImageNameFromPath(const std::string& pathUtf8) {
@@ -514,7 +538,23 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
         oss << "  \"compositorKeyHintFontSize\": " << std::setprecision(6) << cs.keyHintFontSize << ",\n";
         oss << "  \"compositorKeyHintOpacity\": " << std::setprecision(6) << cs.keyHintOpacity << ",\n";
         oss << "  \"compositorKeyHintPosition\": \"" << ToString(cs.keyHintPosition) << "\",\n";
-        oss << "  \"compositorForceCursorOnBakedTrack\": " << (cs.forceCursorOnBakedTrack ? "true" : "false") << "\n";
+        oss << "  \"compositorForceCursorOnBakedTrack\": " << (cs.forceCursorOnBakedTrack ? "true" : "false") << ",\n";
+    }
+    {
+        const EditorLayoutConfig ed = SanitizeEditorLayout(config.editor);
+        oss << "  \"editorMediaBinVisible\": " << (ed.mediaBinVisible ? "true" : "false") << ",\n";
+        oss << "  \"editorInspectorVisible\": " << (ed.inspectorVisible ? "true" : "false") << ",\n";
+        oss << "  \"editorLowResPreview\": " << (ed.lowResPreview ? "true" : "false") << ",\n";
+        oss << "  \"editorSnapEnabled\": " << (ed.snapEnabled ? "true" : "false") << ",\n";
+        oss << "  \"editorWindowX\": " << ed.windowX << ",\n";
+        oss << "  \"editorWindowY\": " << ed.windowY << ",\n";
+        oss << "  \"editorWindowWidth\": " << ed.windowWidth << ",\n";
+        oss << "  \"editorWindowHeight\": " << ed.windowHeight << ",\n";
+        oss << "  \"editorMediaBinWidth\": " << ed.mediaBinWidth << ",\n";
+        oss << "  \"editorInspectorWidth\": " << ed.inspectorWidth << ",\n";
+        oss << "  \"editorTimelineHeight\": " << ed.timelineHeight << ",\n";
+        oss << "  \"editorZoomPxPerSec\": " << std::setprecision(6) << ed.zoomPxPerSec << ",\n";
+        oss << "  \"editorPlayheadSec\": " << std::setprecision(6) << ed.playheadSec << "\n";
     }
     oss << "}\n";
     return oss.str();
@@ -744,6 +784,25 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
         if (!tmpStr.empty()) ParseKeyHintPosition(tmpStr, cs.keyHintPosition);
         getBool("compositorForceCursorOnBakedTrack", cs.forceCursorOnBakedTrack);
         cfg.compositorDefaults = SanitizeCompositorSettings(cs);
+    }
+
+    // v0.8 editor layout memory (missing in older configs -> defaults).
+    {
+        EditorLayoutConfig ed = cfg.editor;
+        getBool("editorMediaBinVisible", ed.mediaBinVisible);
+        getBool("editorInspectorVisible", ed.inspectorVisible);
+        getBool("editorLowResPreview", ed.lowResPreview);
+        getBool("editorSnapEnabled", ed.snapEnabled);
+        if (getInt("editorWindowX", num)) ed.windowX = static_cast<int32_t>(num);
+        if (getInt("editorWindowY", num)) ed.windowY = static_cast<int32_t>(num);
+        if (getInt("editorWindowWidth", num)) ed.windowWidth = static_cast<int32_t>(num);
+        if (getInt("editorWindowHeight", num)) ed.windowHeight = static_cast<int32_t>(num);
+        if (getInt("editorMediaBinWidth", num)) ed.mediaBinWidth = static_cast<int32_t>(num);
+        if (getInt("editorInspectorWidth", num)) ed.inspectorWidth = static_cast<int32_t>(num);
+        if (getInt("editorTimelineHeight", num)) ed.timelineHeight = static_cast<int32_t>(num);
+        if (getDouble("editorZoomPxPerSec", dbl)) ed.zoomPxPerSec = dbl;
+        if (getDouble("editorPlayheadSec", dbl)) ed.playheadSec = dbl;
+        cfg.editor = SanitizeEditorLayout(ed);
     }
 
     // Compact HEVC only applies to HEVC; ignore stale true value saved with H.264.

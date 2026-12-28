@@ -922,6 +922,55 @@ Result<EditTimeline> InsertBlack(
     return InsertClipAt(std::move(next), timeline100ns, black);
 }
 
+Result<EditTimeline> InsertClipFromSource(
+    const EditTimeline& timeline,
+    const std::string& sourceId,
+    int64_t atTimeline100ns,
+    int64_t sourceIn100ns,
+    int64_t sourceOut100ns,
+    double speed,
+    const std::string& label)
+{
+    const EditMediaSource* source = timeline.FindSource(sourceId);
+    if (!source) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "媒体源不存在：" + sourceId);
+    }
+    if (!IsSpeedValid(speed)) {
+        return Result<EditTimeline>::Failure(
+            ErrorCode::InvalidArgument,
+            "速度无效（允许 1x~100x）：" + std::to_string(speed));
+    }
+    int64_t out = sourceOut100ns;
+    if (out < 0) {
+        if (source->duration100ns <= 0) {
+            return Result<EditTimeline>::Failure(
+                ErrorCode::InvalidArgument, "媒体源时长未知，无法插入到结尾：" + source->displayName);
+        }
+        out = source->duration100ns;
+    }
+    if (sourceIn100ns < 0 || out <= sourceIn100ns) {
+        return Result<EditTimeline>::Failure(
+            ErrorCode::InvalidArgument, "插入的源范围无效（入点必须小于出点且不小于 0）。");
+    }
+    if (source->duration100ns > 0 && out > source->duration100ns) {
+        out = source->duration100ns;
+    }
+    EditTimeline next = timeline;
+    EditClip clip{};
+    clip.id = MakeUniqueId(next, "clip");
+    clip.kind = EditClipKind::Media;
+    clip.sourceId = sourceId;
+    clip.sourceIn100ns = sourceIn100ns;
+    clip.sourceOut100ns = out;
+    clip.speed = speed;
+    clip.duration100ns = MediaDuration100ns(sourceIn100ns, out, speed);
+    clip.label = label.empty() ? source->displayName : label;
+    const int64_t total = next.Duration100ns();
+    int64_t at = atTimeline100ns;
+    if (at < 0 || at > total) at = total;
+    return InsertClipAt(std::move(next), at, clip);
+}
+
 Result<EditTimeline> SetClipSpeed(
     const EditTimeline& timeline,
     const std::string& clipId,

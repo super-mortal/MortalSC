@@ -9,6 +9,7 @@
 #include "export_shared.h"
 #include "mf_scope.h"
 #include "nv12_normalize.h"
+#include "source_video_reader.h"
 
 #include <algorithm>
 #include <cctype>
@@ -41,14 +42,12 @@ using export_detail::ExportVideoCodec;
 using export_detail::FillNv12Black;
 using export_detail::ResolveExportOutputPath;
 using export_detail::ScaleNv12Letterbox;
+using export_detail::SourceVideoReader;
 using export_detail::TryCreateExportSink;
 using export_detail::VideoStreamSpec;
 
 constexpr uint32_t kTimelineExportAudioKbps = 192;
 constexpr uint32_t kMaxExportBitrateMbps = 200;
-// Forward source gaps longer than this are handled by seeking instead of
-// decoding every frame in between.
-constexpr int64_t kVideoSeekGapThreshold100ns = 2 * kHnsPerSecond;
 constexpr int64_t kAudioSeekGapFrames = 2LL * kOutAudioSampleRate;
 constexpr int64_t kAudioKeepBehindFrames = kOutAudioSampleRate / 2;
 constexpr uint32_t kAudioChunkFrames = 960;
@@ -98,217 +97,8 @@ std::string JoinErrors(const std::vector<ErrorInfo>& errors, size_t maxItems = 5
     return joined;
 }
 
-// ---------------------------------------------------------------------------
-// Per-source video decoder (NV12, floor selection rule)
-// ---------------------------------------------------------------------------
-
-struct SourceVideoReader {
-    std::string sourceId;
-    std::filesystem::path path;
-    const std::atomic<bool>* cancelFlag = nullptr;
-    ComPtr<IMFSourceReader> reader;
-    uint32_t codedW = 0;
-    uint32_t codedH = 0;
-    LONG stride = 0;
-    uint32_t cropX = 0;
-    uint32_t cropY = 0;
-    uint32_t frameW = 0; // even-aligned visible size of the tight NV12 frames
-    uint32_t frameH = 0;
-    int64_t nominalFrameDur100ns = kHnsPerSecond / 30;
-    bool readerNeedsSeek = true;
-    bool readerAtEos = false;
-    bool haveCurrent = false;
-    int64_t currentTs = 0;
-    std::vector<uint8_t> currentNv12;
-    bool haveNext = false;
-    int64_t nextTs = 0;
-    std::vector<uint8_t> nextNv12;
-    uint64_t framesDecoded = 0;
-    std::string lastError;
-
-    ErrorInfo Open() {
-        ComPtr<IMFAttributes> attrs;
-        MFCreateAttributes(&attrs, 1);
-        // Identical reader attributes to the v0.7 export decode path (software NV12).
-        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-        HRESULT hr = MFCreateSourceReaderFromURL(path.wstring().c_str(), attrs.Get(), &reader);
-        if (FAILED(hr) || !reader) {
-            return ErrorInfo::Make(
-                ErrorCode::MediaFoundationError,
-                "无法打开源视频：" + PathToUtf8(path) + "：" + FormatHResult(hr),
-                hr);
-        }
-        ComPtr<IMFMediaType> nativeType;
-        hr = reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &nativeType);
-        if (FAILED(hr) || !nativeType) {
-            return ErrorInfo::Make(ErrorCode::RuntimeError, "源视频缺少可解码视频流：" + PathToUtf8(path));
-        }
-        MFGetAttributeSize(nativeType.Get(), MF_MT_FRAME_SIZE, &frameW, &frameH);
-        MFVideoArea natArea{};
-        UINT32 natAreaSize = 0;
-        if (SUCCEEDED(nativeType->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&natArea), sizeof(natArea), &natAreaSize)) &&
-            natAreaSize == sizeof(natArea) && natArea.Area.cx >= 2 && natArea.Area.cy >= 2) {
-            cropX = static_cast<UINT32>(std::max<INT32>(0, natArea.OffsetX.value)) & ~1u;
-            cropY = static_cast<UINT32>(std::max<INT32>(0, natArea.OffsetY.value)) & ~1u;
-            frameW = static_cast<UINT32>(natArea.Area.cx);
-            frameH = static_cast<UINT32>(natArea.Area.cy);
-        }
-        UINT32 fpsNum = 0, fpsDen = 1;
-        if (SUCCEEDED(MFGetAttributeRatio(nativeType.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen)) &&
-            fpsNum > 0 && fpsDen > 0) {
-            nominalFrameDur100ns = static_cast<int64_t>(
-                static_cast<double>(kHnsPerSecond) * fpsDen / fpsNum);
-        }
-        nativeType.Reset();
-
-        reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
-        reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
-        ComPtr<IMFMediaType> reqType;
-        MFCreateMediaType(&reqType);
-        reqType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        reqType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-        hr = reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, reqType.Get());
-        if (FAILED(hr)) {
-            return ErrorInfo::Make(
-                ErrorCode::MediaFoundationError,
-                "无法将源视频解码为 NV12：" + PathToUtf8(path) + "：" + FormatHResult(hr),
-                hr);
-        }
-        InspectCurrentType();
-        const Dimensions aligned = AlignEvenDimensions(frameW, frameH);
-        frameW = aligned.width;
-        frameH = aligned.height;
-        if (frameW < 2 || frameH < 2) {
-            return ErrorInfo::Make(ErrorCode::RuntimeError, "源视频分辨率无效：" + PathToUtf8(path));
-        }
-        return ErrorInfo::Success();
-    }
-
-    void InspectCurrentType() {
-        ComPtr<IMFMediaType> cur;
-        if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) && cur) {
-            InspectMfVideoType(cur.Get(), codedW, codedH, stride, cropX, cropY, frameW, frameH);
-        }
-    }
-
-    bool DecodeSample(IMFSample* sample, std::vector<uint8_t>& outNv12) {
-        if (!sample) return false;
-        ComPtr<IMFMediaBuffer> buf;
-        if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || !buf) return false;
-        BYTE* data = nullptr;
-        DWORD len = 0;
-        if (FAILED(buf->Lock(&data, nullptr, &len)) || !data) return false;
-        const size_t total = static_cast<size_t>(frameW) * frameH * 3u / 2u;
-        outNv12.resize(total);
-        const bool ok = NormalizeNv12Buffer(
-            data, static_cast<size_t>(len), frameW, frameH, codedW, codedH, stride, cropX, cropY,
-            outNv12.data(), total);
-        buf->Unlock();
-        return ok;
-    }
-
-    void Seek(int64_t srcTime100ns) {
-        PROPVARIANT pos;
-        PropVariantInit(&pos);
-        pos.vt = VT_I8;
-        pos.hVal.QuadPart = std::max<int64_t>(0, srcTime100ns);
-        reader->SetCurrentPosition(GUID_NULL, pos);
-        PropVariantClear(&pos);
-        readerAtEos = false;
-        haveCurrent = false;
-        haveNext = false;
-        readerNeedsSeek = false;
-    }
-
-    // Returns the tight NV12 frame (frameW*frameH*3/2) displayed at
-    // srcTime100ns: the decoded frame with the greatest timestamp <= srcTime.
-    // Returns nullptr on decoder failure (lastError set) or when the source
-    // never produced a frame. At the end of the source the last frame is held.
-    const std::vector<uint8_t>* FrameAt(int64_t srcTime100ns) {
-        if (!reader) {
-            lastError = "源视频尚未打开。";
-            return nullptr;
-        }
-        if (readerNeedsSeek || (haveCurrent && srcTime100ns < currentTs) ||
-            (haveNext && haveCurrent && srcTime100ns - nextTs > kVideoSeekGapThreshold100ns)) {
-            Seek(srcTime100ns);
-        }
-        if (haveNext && haveCurrent && nextTs <= srcTime100ns) {
-            currentNv12.swap(nextNv12);
-            currentTs = nextTs;
-            haveNext = false;
-        }
-        std::vector<uint8_t> decoded;
-        while (!(haveNext && nextTs > srcTime100ns)) {
-            if (readerAtEos) break;
-            if (cancelFlag && cancelFlag->load()) {
-                lastError = "cancelled";
-                return nullptr;
-            }
-            DWORD streamIdx = 0;
-            DWORD flags = 0;
-            LONGLONG ts = 0;
-            ComPtr<IMFSample> sample;
-            const HRESULT hr = reader->ReadSample(
-                MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample);
-            if (FAILED(hr)) {
-                readerNeedsSeek = true;
-                lastError = "读取源视频帧失败：" + FormatHResult(hr);
-                return nullptr;
-            }
-            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-                InspectCurrentType();
-            }
-            if (flags & MF_SOURCE_READERF_ERROR) {
-                readerNeedsSeek = true;
-                lastError = "源视频解码器报告错误：" + PathToUtf8(path);
-                return nullptr;
-            }
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
-                readerAtEos = true;
-                break;
-            }
-            if (!sample) continue;
-            if (!DecodeSample(sample.Get(), decoded)) {
-                readerNeedsSeek = true;
-                lastError = "解码帧缓冲布局无效：" + PathToUtf8(path);
-                return nullptr;
-            }
-            ++framesDecoded;
-            if (!haveCurrent) {
-                if (ts > srcTime100ns) {
-                    nextNv12 = std::move(decoded);
-                    nextTs = ts;
-                    haveNext = true;
-                } else {
-                    currentNv12 = std::move(decoded);
-                    currentTs = ts;
-                    haveCurrent = true;
-                }
-            } else if (ts <= srcTime100ns) {
-                currentNv12 = std::move(decoded);
-                currentTs = ts;
-            } else {
-                nextNv12 = std::move(decoded);
-                nextTs = ts;
-                haveNext = true;
-            }
-        }
-        if (!haveCurrent && haveNext) {
-            // Requested time lies before the first frame: show the first frame.
-            currentNv12.swap(nextNv12);
-            currentTs = nextTs;
-            haveCurrent = true;
-            haveNext = false;
-        }
-        if (!haveCurrent) {
-            lastError = "源视频未解码出任何视频帧：" + PathToUtf8(path);
-            return nullptr;
-        }
-        lastError.clear();
-        return &currentNv12;
-    }
-};
+// Per-source video decoder (SourceVideoReader) lives in source_video_reader.h so
+// the editor preview (timeline_preview.cpp) applies the identical floor rule.
 
 // ---------------------------------------------------------------------------
 // Package WAV track reader (random access, 48 kHz stereo s16 with linear

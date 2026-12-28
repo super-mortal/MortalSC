@@ -318,6 +318,30 @@ double SamplePlaneBilinear(
     return (p00 * (1.0 - fx) + p10 * fx) * (1.0 - fy) + (p01 * (1.0 - fx) + p11 * fx) * fy;
 }
 
+// Bilinear sample of one component of an interleaved NV12 chroma plane
+// (component 0 = Cb at even byte offsets, 1 = Cr at odd). (x, y) are chroma
+// PIXEL coordinates (half-resolution grid); `stride` is the byte stride of the
+// interleaved rows, so chroma pixel (x, y) lives at byte y*stride + 2*x +
+// component. Shared with the v0.8 letterbox scaler below.
+inline double SampleNv12ChromaBilinear(
+    const uint8_t* uv, uint32_t cw, uint32_t ch, uint32_t stride, int component, double x, double y) {
+    const double cx = std::clamp(x, 0.0, static_cast<double>(cw) - 1.0);
+    const double cy = std::clamp(y, 0.0, static_cast<double>(ch) - 1.0);
+    const uint32_t x0 = static_cast<uint32_t>(cx);
+    const uint32_t y0 = static_cast<uint32_t>(cy);
+    const uint32_t x1 = std::min<uint32_t>(x0 + 1, cw - 1);
+    const uint32_t y1 = std::min<uint32_t>(y0 + 1, ch - 1);
+    const double fx = cx - static_cast<double>(x0);
+    const double fy = cy - static_cast<double>(y0);
+    const uint8_t* row0 = uv + static_cast<size_t>(y0) * stride + component;
+    const uint8_t* row1 = uv + static_cast<size_t>(y1) * stride + component;
+    const double p00 = row0[2 * x0];
+    const double p10 = row0[2 * x1];
+    const double p01 = row1[2 * x0];
+    const double p11 = row1[2 * x1];
+    return (p00 * (1.0 - fx) + p10 * fx) * (1.0 - fy) + (p01 * (1.0 - fx) + p11 * fx) * fy;
+}
+
 } // namespace
 
 // Checked PiP compositing: validates every dimension/buffer bound before any
@@ -397,10 +421,15 @@ bool CompositeCameraPipNv12Checked(
                     const double camY = cover.y + py * cover.height / static_cast<double>(pip.height);
 
                     const double camYv = SamplePlaneBilinear(yPlane, cam.width, cam.height, yStride, camX - 0.5, camY - 0.5);
-                    const double camU = SamplePlaneBilinear(uvPlane, uvW, uvH, uvStride,
-                        std::max(0.0, camX * 0.5 - 0.5), std::max(0.0, camY * 0.5 - 0.5));
-                    const double camV = SamplePlaneBilinear(uvPlane + 1, uvW, uvH, uvStride,
-                        std::max(0.0, camX * 0.5 - 0.5), std::max(0.0, camY * 0.5 - 0.5));
+                    // Camera chroma lives on a half-resolution grid inside the
+                    // interleaved UV plane (Cb at even byte offsets, Cr at odd).
+                    // Sample it by chroma PIXEL coordinate + component; using
+                    // the chroma x as a byte offset would read the wrong half
+                    // of the picture and mix Cb/Cr of neighbouring pixels.
+                    const double camCx = std::max(0.0, camX * 0.5 - 0.5);
+                    const double camCy = std::max(0.0, camY * 0.5 - 0.5);
+                    const double camU = SampleNv12ChromaBilinear(uvPlane, uvW, uvH, uvStride, 0, camCx, camCy);
+                    const double camV = SampleNv12ChromaBilinear(uvPlane, uvW, uvH, uvStride, 1, camCx, camCy);
 
                     // Blend in RGB against the current screen pixel.
                     const size_t yi = static_cast<size_t>(dy) * outW + static_cast<size_t>(dx);
@@ -597,6 +626,18 @@ bool CameraFrameReader::AdvanceTo(LONGLONG targetTs) {
     return updated;
 }
 
+void CameraFrameReader::SeekTo(LONGLONG targetTs) {
+    if (!reader) return;
+    PROPVARIANT pos;
+    PropVariantInit(&pos);
+    pos.vt = VT_I8;
+    pos.hVal.QuadPart = std::max<LONGLONG>(0, targetTs);
+    reader->SetCurrentPosition(GUID_NULL, pos);
+    PropVariantClear(&pos);
+    pending.Reset();
+    eos = false;
+}
+
 bool HasCameraFrame(const CameraFrameReader& cam) { return cam.latest.valid; }
 
 // ---------------------------------------------------------------------------
@@ -777,28 +818,6 @@ LetterboxMap BuildLetterboxMap(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t d
         m.sy[y] = (static_cast<double>(y) + 0.5) * static_cast<double>(sh) / static_cast<double>(fitH) - 0.5;
     }
     return m;
-}
-
-// Bilinear sample of one component of an interleaved NV12 chroma plane
-// (component 0 = Cb at even byte offsets, 1 = Cr at odd). (x, y) are chroma
-// pixel coordinates; `stride` is the byte stride of the interleaved rows.
-inline double SampleNv12ChromaBilinear(
-    const uint8_t* uv, uint32_t cw, uint32_t ch, uint32_t stride, int component, double x, double y) {
-    const double cx = std::clamp(x, 0.0, static_cast<double>(cw) - 1.0);
-    const double cy = std::clamp(y, 0.0, static_cast<double>(ch) - 1.0);
-    const uint32_t x0 = static_cast<uint32_t>(cx);
-    const uint32_t y0 = static_cast<uint32_t>(cy);
-    const uint32_t x1 = std::min<uint32_t>(x0 + 1, cw - 1);
-    const uint32_t y1 = std::min<uint32_t>(y0 + 1, ch - 1);
-    const double fx = cx - static_cast<double>(x0);
-    const double fy = cy - static_cast<double>(y0);
-    const uint8_t* row0 = uv + static_cast<size_t>(y0) * stride + component;
-    const uint8_t* row1 = uv + static_cast<size_t>(y1) * stride + component;
-    const double p00 = row0[2 * x0];
-    const double p10 = row0[2 * x1];
-    const double p01 = row1[2 * x0];
-    const double p11 = row1[2 * x1];
-    return (p00 * (1.0 - fx) + p10 * fx) * (1.0 - fy) + (p01 * (1.0 - fx) + p11 * fx) * fy;
 }
 
 } // namespace

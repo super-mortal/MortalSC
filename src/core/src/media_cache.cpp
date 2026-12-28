@@ -1265,6 +1265,13 @@ Result<ThumbnailStrip> MediaCache::GetThumbnails(const ThumbnailRequest& request
         return Result<ThumbnailStrip>::Failure(CancelledError("缩略图提取"));
     }
 
+    // The disk entry is stored as PNGs, so both decoding a cached strip and
+    // encoding a freshly extracted one need WIC, i.e. COM on this thread. The
+    // CLI and the cache worker thread do not initialize COM themselves (the
+    // extraction scopes its own init), so scope it here; on an already
+    // initialized thread this nests as a balanced no-op.
+    ScopedMfInit com;
+
     const std::filesystem::path file = PathFromUtf8(impl_->thumbDir) / PathFromUtf8(HashKeyToFileName(key) + ".bin");
     std::vector<uint8_t> bytes;
     if (ReadAllBytes(file, bytes)) {

@@ -233,6 +233,20 @@ Result<EditTimeline> InsertBlack(
     int64_t timeline100ns,
     int64_t duration100ns);
 
+// Inserts a Media clip of an EXISTING source (media bin -> timeline) at
+// timeline100ns (splits the covered clip; appends at the end when
+// timeline100ns == total duration or -1). The clip plays [sourceIn100ns,
+// sourceOut100ns) of the source at `speed`; sourceOut100ns < 0 means "to the
+// end of the source" (requires the probed source duration to be known).
+Result<EditTimeline> InsertClipFromSource(
+    const EditTimeline& timeline,
+    const std::string& sourceId,
+    int64_t atTimeline100ns,
+    int64_t sourceIn100ns = 0,
+    int64_t sourceOut100ns = -1,
+    double speed = 1.0,
+    const std::string& label = {});
+
 Result<EditTimeline> SetClipSpeed(
     const EditTimeline& timeline,
     const std::string& clipId,

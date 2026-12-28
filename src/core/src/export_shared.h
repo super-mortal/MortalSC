@@ -153,6 +153,11 @@ struct CameraFrameReader {
     // Advances the camera stream so the latest stored frame is the newest one
     // with timestamp <= targetTs + tolerance.
     bool AdvanceTo(LONGLONG targetTs);
+    // Random access for the interactive timeline preview: repositions the
+    // stream and drops the pending frame so a following AdvanceTo(target)
+    // also serves backward jumps (the export never needs this: it only
+    // advances forward).
+    void SeekTo(LONGLONG targetTs);
 };
 
 // Returns true when the pending/latest camera frame is aligned enough to draw.

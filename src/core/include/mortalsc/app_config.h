@@ -9,6 +9,32 @@
 
 namespace mortalsc {
 
+// ---------------------------------------------------------------------------
+// v0.8 timeline editor layout memory
+// ---------------------------------------------------------------------------
+
+// Layout / visibility / preview mode / snap state of the 剪辑台 window. All
+// values are sanitized on load; MakeDefaultEditorLayout() backs the one-click
+// "恢复默认布局" action.
+struct EditorLayoutConfig {
+    bool mediaBinVisible = true;    // left pane (媒体区)
+    bool inspectorVisible = true;   // right pane (属性区)
+    bool lowResPreview = true;      // 低分辨率流畅模式 (false = 原画模式)
+    bool snapEnabled = true;        // playhead / marker snapping
+    int32_t windowX = -1;           // -1 = system default position
+    int32_t windowY = -1;
+    int32_t windowWidth = 0;        // 0 = default size (DIPs), else clamped [640, 16384]
+    int32_t windowHeight = 0;        // 0 = default size, else clamped [480, 16384]
+    int32_t mediaBinWidth = 280;    // DIPs, clamped [200, 480]
+    int32_t inspectorWidth = 320;   // DIPs, clamped [240, 520]
+    int32_t timelineHeight = 280;   // DIPs, clamped [160, 640]
+    double zoomPxPerSec = 80.0;     // timeline zoom (DIPs per second), clamped [4, 2000]
+    double playheadSec = 0.0;       // last playhead position of the last opened project
+};
+
+EditorLayoutConfig MakeDefaultEditorLayout() noexcept;
+EditorLayoutConfig SanitizeEditorLayout(const EditorLayoutConfig& in) noexcept;
+
 struct AppConfig {
     std::string recordingDir;
     std::string exportDir;
@@ -83,7 +109,12 @@ struct AppConfig {
 
     // v0.7 default post-production cursor, spring smoothing, click effects & key hints
     CompositorSettings compositorDefaults{};
+
+    // v0.8 timeline editor (剪辑台) layout memory. Every key is optional in
+    // config.json (older configs load with defaults).
+    EditorLayoutConfig editor{};
 };
+
 
 // Resolves persisted hotkey strings into validated bindings, falling back to defaults per action.
 HotkeySettings ResolveHotkeySettings(const AppConfig& config);

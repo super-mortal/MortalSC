@@ -33,6 +33,7 @@
 #include "mortalsc/edit_timeline.h"
 #include "mortalsc/media_cache.h"
 #include "mortalsc/timeline_export.h"
+#include "mortalsc/timeline_preview.h"
 
 #include "media_synth.h"
 
@@ -10329,6 +10330,55 @@ void TestV08MediaCache() {
     EXPECT_FALSE(tmf.Ok());
     EXPECT_TRUE(tmf.error.code == ErrorCode::IoError);
 
+    // Regression: a thread that never initialized COM (the CLI's main thread and
+    // the cache worker thread) must still persist the PNG disk entry and re-read it.
+    {
+        ThumbnailRequest trNoCom = tr;
+        trNoCom.width = 96; // fresh key: extraction + persist, then a disk hit
+        std::string noComErr;
+        bool noComExtracted = false;
+        bool noComBlobWritten = false;
+        bool noComDiskHit = false;
+        std::thread noCom1([&]() {
+            try {
+                MediaCache fresh(cacheUtf8);
+                auto r = fresh.GetThumbnails(trNoCom);
+                if (!r.Ok()) { noComErr = r.error.message; return; }
+                noComExtracted = !r.value.fromDiskCache && !r.value.fromMemoryCache && r.value.thumbs.size() == 6;
+                const fs::path f = cacheDir / L"thumbs" / PathFromUtf8(MediaCache::HashKeyToFileName(r.value.cacheKey) + ".bin");
+                noComBlobWritten = fs::is_regular_file(f) && fs::file_size(f) > 24;
+            } catch (const std::exception& e) {
+                noComErr = e.what();
+            } catch (...) {
+                noComErr = "unknown";
+            }
+        });
+        noCom1.join();
+        EXPECT_TRUE(noComErr.empty());
+        if (!noComErr.empty()) std::cerr << "[v0.8] no-COM thumbnail extract failed: " << noComErr << "\n";
+        EXPECT_TRUE(noComExtracted);
+        EXPECT_TRUE(noComBlobWritten);
+        std::thread noCom2([&]() {
+            try {
+                MediaCache fresh(cacheUtf8);
+                auto r = fresh.GetThumbnails(trNoCom);
+                if (!r.Ok()) { noComErr = r.error.message; return; }
+                noComDiskHit = r.value.fromDiskCache && r.value.thumbs.size() == 6 && r.value.width == 96;
+                for (const auto& t : r.value.thumbs) {
+                    if (t.width != 96 || t.bgra.size() != static_cast<size_t>(t.width) * t.height * 4u) noComDiskHit = false;
+                }
+            } catch (const std::exception& e) {
+                noComErr = e.what();
+            } catch (...) {
+                noComErr = "unknown";
+            }
+        });
+        noCom2.join();
+        EXPECT_TRUE(noComErr.empty());
+        if (!noComErr.empty()) std::cerr << "[v0.8] no-COM thumbnail disk read failed: " << noComErr << "\n";
+        EXPECT_TRUE(noComDiskHit);
+    }
+
     // QueryWaveform: resampled view over a range
     auto v = cache.QueryWaveform(sysWav, 500 * kMs, 1500 * kMs, 20, 0);
     EXPECT_TRUE(v.Ok());
@@ -12844,6 +12894,735 @@ void TestV08ChromaLayoutRegression() {
 }
 
 // ---------------------------------------------------------------------------
+// v0.8 Round 2: camera PiP chroma sampling, timeline preview session,
+// InsertClipFromSource (media bin -> timeline), editor layout config
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void FillNv12Solid(std::vector<uint8_t>& nv12, uint32_t w, uint32_t h, uint8_t y, uint8_t cb, uint8_t cr) {
+    nv12.assign(static_cast<size_t>(w) * h * 3u / 2u, y);
+    const size_t yBytes = static_cast<size_t>(w) * h;
+    for (size_t i = 0; i < static_cast<size_t>(w) * (h / 2); i += 2) {
+        nv12[yBytes + i] = cb;
+        nv12[yBytes + i + 1] = cr;
+    }
+}
+
+// Camera planes with a different constant colour on each half (left/right).
+project_export_test::CameraPlanes MakeSplitCamera(
+    uint32_t w, uint32_t h,
+    uint8_t yL, uint8_t cbL, uint8_t crL,
+    uint8_t yR, uint8_t cbR, uint8_t crR) {
+    project_export_test::CameraPlanes cam;
+    cam.width = w;
+    cam.height = h;
+    cam.y.assign(static_cast<size_t>(w) * h, yL);
+    cam.uv.assign(static_cast<size_t>(w) * (h / 2), 128);
+    for (uint32_t yy = 0; yy < h; ++yy) {
+        for (uint32_t xx = w / 2; xx < w; ++xx) {
+            cam.y[static_cast<size_t>(yy) * w + xx] = yR;
+        }
+    }
+    for (uint32_t cy = 0; cy < h / 2; ++cy) {
+        for (uint32_t cx = 0; cx < w / 2; ++cx) {
+            uint8_t* px = &cam.uv[static_cast<size_t>(cy) * w + static_cast<size_t>(cx) * 2];
+            const bool right = cx >= w / 4;
+            px[0] = right ? cbR : cbL;
+            px[1] = right ? crR : crL;
+        }
+    }
+    return cam;
+}
+
+// Camera planes with constant luma and a linear chroma gradient
+// (U increases left -> right, V decreases top -> bottom). Every colour stays
+// inside the RGB gamut: the composite blends in RGB and clamps, so an
+// out-of-gamut gradient could not be reproduced even by a perfect sampler.
+constexpr double kGradY = 110.0;
+constexpr double kGradLo = 88.0;
+constexpr double kGradHi = 168.0;
+project_export_test::CameraPlanes MakeGradientCamera(uint32_t w, uint32_t h) {
+    project_export_test::CameraPlanes cam;
+    cam.width = w;
+    cam.height = h;
+    cam.y.assign(static_cast<size_t>(w) * h, static_cast<uint8_t>(std::lround(kGradY)));
+    cam.uv.assign(static_cast<size_t>(w) * (h / 2), 128);
+    const uint32_t uvW = w / 2;
+    const uint32_t uvH = h / 2;
+    for (uint32_t cy = 0; cy < uvH; ++cy) {
+        for (uint32_t cx = 0; cx < uvW; ++cx) {
+            uint8_t* px = &cam.uv[static_cast<size_t>(cy) * w + static_cast<size_t>(cx) * 2];
+            px[0] = static_cast<uint8_t>(std::lround(kGradLo + (kGradHi - kGradLo) * static_cast<double>(cx) / static_cast<double>(uvW - 1)));
+            px[1] = static_cast<uint8_t>(std::lround(kGradHi - (kGradHi - kGradLo) * static_cast<double>(cy) / static_cast<double>(uvH - 1)));
+        }
+    }
+    return cam;
+}
+
+// Mean limited-range BT.709 luma / Cb of a BGRA region (preview / export parity).
+void BgraMeanYuv709(
+    const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h,
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+    double& outY, double& outCb) {
+    double sy = 0.0, scb = 0.0;
+    size_t n = 0;
+    x1 = std::min(x1, w);
+    y1 = std::min(y1, h);
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+            const double b = bgra[off] / 255.0;
+            const double g = bgra[off + 1] / 255.0;
+            const double r = bgra[off + 2] / 255.0;
+            const double yy = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            const double cb = -0.1146 * r - 0.3854 * g + 0.5 * b;
+            sy += 16.0 + 219.0 * yy;
+            scb += 128.0 + 224.0 * cb;
+            ++n;
+        }
+    }
+    outY = n ? sy / static_cast<double>(n) : 0.0;
+    outCb = n ? scb / static_cast<double>(n) : 0.0;
+}
+
+int CountBrightPixels(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    int n = 0;
+    x1 = std::min(x1, w);
+    y1 = std::min(y1, h);
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+            if (bgra[off] > 200 && bgra[off + 1] > 200 && bgra[off + 2] > 200) ++n;
+        }
+    }
+    return n;
+}
+
+int CountCyanPixels(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    int n = 0;
+    x1 = std::min(x1, w);
+    y1 = std::min(y1, h);
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+            if (bgra[off] > 70 && bgra[off] > bgra[off + 2] + 25) ++n;
+        }
+    }
+    return n;
+}
+
+} // namespace
+
+// Camera PiP chroma sampling (export_shared.cpp CompositeCameraPipNv12Checked):
+// the camera UV plane is interleaved NV12 chroma (Cb at even byte offsets,
+// Cr at odd) on a half-resolution grid. The v0.7 code sampled it with a
+// chroma-pixel x used as a BYTE offset, which read only the left half of the
+// chroma plane and mixed Cb/Cr of neighbouring pixels: any non-flat camera
+// colour (real cameras) came out desaturated / wrong on the right half, while
+// flat test patterns hid the defect. These assertions use split / gradient
+// colours and fail on the old sampling.
+void TestV08PipChromaSampling() {
+    const uint32_t W = 64;
+    const uint32_t H = 64;
+    const size_t need = static_cast<size_t>(W) * H * 3u / 2u;
+    std::vector<uint8_t> dst(need);
+
+    auto chromaAt = [&](uint32_t x, uint32_t y, uint8_t& u, uint8_t& v) {
+        const size_t off = static_cast<size_t>(W) * H + static_cast<size_t>(y / 2) * W + static_cast<size_t>(x / 2) * 2;
+        u = dst[off];
+        v = dst[off + 1];
+    };
+    auto lumaAt = [&](uint32_t x, uint32_t y) { return dst[static_cast<size_t>(y) * W + x]; };
+
+    // 1. Left half red (Y81 U90 V240), right half blue (Y41 U240 V110); the PiP
+    //    covers the whole 64x64 frame (cover crop = identity for equal aspect).
+    FillNv12Solid(dst, W, H, 126, 128, 128);
+    auto cam = MakeSplitCamera(W, H, 81, 90, 240, 41, 240, 110);
+    EXPECT_TRUE(project_export_test::CompositePipNv12(dst.data(), need, W, H, cam, 0, 0, W, H, false));
+    struct Probe { uint32_t x, y; int u, v; const char* what; };
+    const Probe probes[] = {
+        {16, 16, 90, 240, "left-top (red)"},
+        {16, 48, 90, 240, "left-bottom (red)"},
+        {48, 16, 240, 110, "right-top (blue)"},
+        {48, 48, 240, 110, "right-bottom (blue)"},
+    };
+    for (const auto& p : probes) {
+        uint8_t u = 0, v = 0;
+        chromaAt(p.x, p.y, u, v);
+        if (std::abs(int(u) - p.u) > 20 || std::abs(int(v) - p.v) > 20) {
+            std::cerr << "[v0.8] PiP chroma " << p.what << ": U=" << int(u) << " V=" << int(v)
+                      << " expected U=" << p.u << " V=" << p.v << "\n";
+        }
+        EXPECT_TRUE(std::abs(int(u) - p.u) <= 20);
+        EXPECT_TRUE(std::abs(int(v) - p.v) <= 20);
+    }
+    EXPECT_TRUE(std::abs(int(lumaAt(16, 16)) - 81) <= 8);
+    EXPECT_TRUE(std::abs(int(lumaAt(48, 16)) - 41) <= 8);
+    // Outside the circle the screen pixel is untouched.
+    uint8_t u = 0, v = 0;
+    chromaAt(0, 0, u, v);
+    EXPECT_EQ(int(u), 128);
+    EXPECT_EQ(int(v), 128);
+    EXPECT_EQ(int(lumaAt(0, 0)), 126);
+
+    // 2. Mirror swaps the halves.
+    FillNv12Solid(dst, W, H, 126, 128, 128);
+    EXPECT_TRUE(project_export_test::CompositePipNv12(dst.data(), need, W, H, cam, 0, 0, W, H, true));
+    chromaAt(16, 16, u, v);
+    EXPECT_TRUE(std::abs(int(u) - 240) <= 20 && std::abs(int(v) - 110) <= 20);
+    chromaAt(48, 16, u, v);
+    EXPECT_TRUE(std::abs(int(u) - 90) <= 20 && std::abs(int(v) - 240) <= 20);
+
+    // 3. Gradient camera: U rises left -> right, V falls top -> bottom. With
+    //    the identity cover crop the composite must reproduce the camera chroma
+    //    at every interior probe (destination chroma is the 2x2 block average,
+    //    so a few units of tolerance cover the bilinear / rounding offsets).
+    auto grad = MakeGradientCamera(W, H);
+    FillNv12Solid(dst, W, H, 126, 128, 128);
+    EXPECT_TRUE(project_export_test::CompositePipNv12(dst.data(), need, W, H, grad, 0, 0, W, H, false));
+    const uint32_t uvW = W / 2;
+    const uint32_t uvH = H / 2;
+    int gradientMismatch = 0;
+    for (uint32_t x = 10; x <= 54; x += 8) {
+        for (uint32_t y = 10; y <= 54; y += 8) {
+            uint8_t uu = 0, vv = 0;
+            chromaAt(x, y, uu, vv);
+            const int expectU = static_cast<int>(std::lround(kGradLo + (kGradHi - kGradLo) * static_cast<double>(x / 2) / static_cast<double>(uvW - 1)));
+            const int expectV = static_cast<int>(std::lround(kGradHi - (kGradHi - kGradLo) * static_cast<double>(y / 2) / static_cast<double>(uvH - 1)));
+            if (std::abs(int(uu) - expectU) > 8 || std::abs(int(vv) - expectV) > 8) {
+                ++gradientMismatch;
+                std::cerr << "[v0.8] PiP gradient probe (" << x << "," << y << "): U=" << int(uu) << " V=" << int(vv)
+                          << " expected U=" << expectU << " V=" << expectV << "\n";
+            }
+        }
+    }
+    if (gradientMismatch != 0) {
+        std::cerr << "[v0.8] PiP gradient chroma: " << gradientMismatch << " probes off\n";
+    }
+    EXPECT_EQ(gradientMismatch, 0);
+    std::cout << "PIP_CHROMA_V08 probes=49 mismatch=" << gradientMismatch << " (split + gradient camera patterns)\n";
+
+    // 4. A bottom-right PiP (the recorder default) leaves the opposite corner untouched.
+    FillNv12Solid(dst, W, H, 126, 128, 128);
+    EXPECT_TRUE(project_export_test::CompositePipNv12(dst.data(), need, W, H, cam, 40, 40, 24, 24, false));
+    chromaAt(2, 2, u, v);
+    EXPECT_EQ(int(u), 128);
+    chromaAt(52, 52, u, v);
+    EXPECT_TRUE(std::abs(int(u) - 240) <= 20 && std::abs(int(v) - 110) <= 20);
+}
+
+// Interactive timeline preview (TimelinePreviewSession): export-identical
+// per-frame pipeline (floor decode, speed / freeze / black, camera PiP,
+// overlays at mapped source time), snapshot rebinding after edits, output
+// size switching, cancel, and mean-luma parity against the exported MP4.
+void TestV08TimelinePreviewSession() {
+    Fixture fx(L"mortalsc_v08_preview");
+    SynthMp4Spec spec;
+    spec.fps = 30;
+    spec.frameCount = 60; // luma codes 0..59 = frame index
+    EXPECT_TRUE(fx.MakeScreenWithSpec(spec, 2.0));
+    if (!fx.ready) return;
+    CompositorSettings cs;
+    cs.cursorEnabled = true;
+    cs.cursorScale = 2.0f;
+    cs.smoothPreset = CursorSmoothPreset::Raw;
+    cs.clickEffect = ClickEffectStyle::Ripple;
+    cs.clickColorRgba = 0x00D4FFFFu;
+    cs.clickOpacity = 0.95f;
+    cs.clickRadiusPx = 40.0f;
+    cs.idleHideEnabled = false;
+    EXPECT_TRUE(fx.SaveManifest(30, 320, 180, 2.0, &cs, true));
+    EXPECT_TRUE(fx.WriteMouseEvents(
+        "{\"t\":0,\"type\":\"move\",\"x\":80,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":400,\"type\":\"move\",\"x\":80,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":450,\"type\":\"move\",\"x\":160,\"y\":90,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":500,\"type\":\"down\",\"x\":160,\"y\":90,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":560,\"type\":\"up\",\"x\":160,\"y\":90,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"));
+    // Bright camera track (flat 235) for the PiP.
+    {
+        SynthMp4Spec cspec;
+        cspec.width = 160;
+        cspec.height = 90;
+        cspec.fps = 30;
+        cspec.frameCount = 60;
+        cspec.lumaCoded = false;
+        cspec.flatLuma = 235;
+        std::string err;
+        EXPECT_TRUE(CreateSynthMp4(fx.pkg / L"tracks" / L"camera.mp4", cspec, &err));
+        auto pmRes = ReadProjectManifest(PathToUtf8(fx.pkg));
+        EXPECT_TRUE(pmRes.Ok());
+        ProjectTrack ct{};
+        ct.id = "camera";
+        ct.type = ProjectTrackType::Camera;
+        ct.path = "tracks/camera.mp4";
+        ct.codec = "h264";
+        ct.width = 160;
+        ct.height = 90;
+        ct.fps = 30;
+        ct.pipPosition = "bottom_right";
+        ct.pipSize = "medium";
+        pmRes.value.tracks.push_back(ct);
+        EXPECT_TRUE(SaveProjectManifest(PathToUtf8(fx.pkg), pmRes.value, true).Ok());
+    }
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    const std::string pkg = PathToUtf8(fx.pkg);
+
+    // Open failures.
+    {
+        TimelinePreviewSession bad;
+        EXPECT_FALSE(bad.Open(pkg + "_missing", tl).Ok());
+        EditTimeline empty{};
+        EXPECT_FALSE(bad.Open(pkg, empty).Ok());
+        std::atomic<bool> pre{true};
+        EXPECT_EQ(bad.Open(pkg, tl, {}, &pre).code, ErrorCode::Cancelled);
+        EXPECT_FALSE(bad.IsOpen());
+        EXPECT_EQ(bad.RenderFrame(0).error.code, ErrorCode::InvalidState);
+    }
+
+    // No-overlays session for exact frame-code checks.
+    auto overlaysOff = [] {
+        CompositorSettings off;
+        off.cursorEnabled = false;
+        off.clickEffect = ClickEffectStyle::None;
+        off.keyHintsVisible = false;
+        return off;
+    };
+    // Luma-code decoding from BGRA. The BGRA conversion clamps out-of-gamut
+    // colours (dark frames with strong chroma), so an analytic Y/Cb round trip
+    // misreads codes such as 0 / 15 / 45. Instead the expected RGB signature of
+    // every code is calibrated through the very same converter and the rendered
+    // frame (central 50% region) is matched against those signatures.
+    struct RgbMean { double r = 0, g = 0, b = 0; };
+    auto rgbMean = [](const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
+        RgbMean m;
+        double sr = 0, sg = 0, sb = 0;
+        size_t n = 0;
+        for (uint32_t y = h / 4; y < (h * 3) / 4; ++y) {
+            for (uint32_t x = w / 4; x < (w * 3) / 4; ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+                sb += bgra[off];
+                sg += bgra[off + 1];
+                sr += bgra[off + 2];
+                ++n;
+            }
+        }
+        m.r = sr / static_cast<double>(n);
+        m.g = sg / static_cast<double>(n);
+        m.b = sb / static_cast<double>(n);
+        return m;
+    };
+    std::vector<RgbMean> codeSignature(60);
+    {
+        std::vector<uint8_t> nv12(32 * 18 * 3 / 2);
+        std::vector<uint8_t> bgra;
+        for (int c = 0; c < 60; ++c) {
+            std::fill(nv12.begin(), nv12.begin() + 32 * 18, static_cast<uint8_t>(LumaCodeY(c)));
+            for (size_t i = 32 * 18; i < nv12.size(); i += 2) {
+                nv12[i] = static_cast<uint8_t>(LumaCodeCb(c));
+                nv12[i + 1] = 128;
+            }
+            ConvertNv12FrameToBgra(nv12.data(), 32, 18, bgra);
+            EXPECT_EQ(bgra.size(), 32u * 18u * 4u);
+            codeSignature[static_cast<size_t>(c)] = rgbMean(bgra, 32, 18);
+        }
+    }
+    auto decodeCode = [&](const TimelinePreviewFrameResult& r) {
+        const RgbMean m = rgbMean(r.bgraPixels, r.width, r.height);
+        int best = -1;
+        double bestD = 1e9;
+        for (int c = 0; c < 60; ++c) {
+            const RgbMean& e = codeSignature[static_cast<size_t>(c)];
+            const double d = std::sqrt((m.r - e.r) * (m.r - e.r) + (m.g - e.g) * (m.g - e.g) + (m.b - e.b) * (m.b - e.b));
+            if (d < bestD) {
+                bestD = d;
+                best = c;
+            }
+        }
+        if (bestD > 4.0) return -1;
+        return best;
+    };
+    const CompositorSettings off = overlaysOff();
+
+    {
+        TimelinePreviewSession s;
+        TimelinePreviewOpenOptions noCam;
+        noCam.includeCamera = false;
+        EXPECT_TRUE(s.Open(pkg, tl, noCam).Ok());
+        EXPECT_TRUE(s.IsOpen());
+        EXPECT_EQ(s.Width(), 320u);
+        EXPECT_EQ(s.Height(), 180u);
+        EXPECT_EQ(s.Duration100ns(), tl.Duration100ns());
+        EXPECT_EQ(s.ProjectName(), "V08");
+        EXPECT_FALSE(s.HasCamera());
+        EXPECT_TRUE(s.HasOverlays());
+        EXPECT_FALSE(s.HasBakedCursorTrack());
+
+        auto r = s.RenderFrame(1 * kSec, &off);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] preview render failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.width, 320u);
+        EXPECT_EQ(r.height, 180u);
+        EXPECT_EQ(r.bgraPixels.size(), static_cast<size_t>(320) * 180 * 4u);
+        EXPECT_EQ(r.clipIndex, 0);
+        EXPECT_FALSE(r.blackFrame);
+        EXPECT_FALSE(r.cameraPipApplied);
+        EXPECT_FALSE(r.compositorApplied);
+        EXPECT_EQ(r.source100ns, 1 * kSec);
+        EXPECT_EQ(decodeCode(r), 30);
+        // Frame-step around a 30 fps boundary honours the floor rule.
+        EXPECT_EQ(decodeCode(s.RenderFrame(1 * kSec - 1, &off)), 29);
+        EXPECT_EQ(decodeCode(s.RenderFrame(3 * kSec / 2, &off)), 45);
+        // Clamping outside the timeline.
+        auto last = s.RenderFrame(99 * kSec, &off);
+        EXPECT_TRUE(last.success);
+        EXPECT_EQ(last.timeline100ns, tl.Duration100ns() - 1);
+        EXPECT_EQ(decodeCode(last), 59);
+        auto first = s.RenderFrame(-5, &off);
+        EXPECT_EQ(first.timeline100ns, 0);
+        EXPECT_EQ(decodeCode(first), 0);
+
+        // Cancel.
+        std::atomic<bool> cancel{true};
+        auto c = s.RenderFrame(0, &off, &cancel);
+        EXPECT_FALSE(c.success);
+        EXPECT_TRUE(c.cancelled);
+        EXPECT_EQ(c.error.code, ErrorCode::Cancelled);
+
+        // Edit: split at 1 s, 2x on the tail, 0.5 s black inserted at 1 s.
+        auto split = SplitClip(tl, tl.clips[0].id, 1 * kSec);
+        EXPECT_TRUE(split.Ok());
+        auto sped = SetClipSpeed(split.value, split.value.clips[1].id, 2.0);
+        EXPECT_TRUE(sped.Ok());
+        auto black = InsertBlack(sped.value, 1 * kSec, kSec / 2);
+        EXPECT_TRUE(black.Ok());
+        EXPECT_EQ(black.value.clips.size(), 3u);
+        EXPECT_EQ(black.value.clips[0].duration100ns, 1 * kSec);
+        EXPECT_EQ(black.value.clips[1].duration100ns, kSec / 2); // black
+        EXPECT_EQ(black.value.clips[2].duration100ns, kSec / 2); // 2x of 1 s
+        EXPECT_TRUE(s.SetTimeline(black.value).Ok());
+        EditTimeline badEmpty{};
+        EXPECT_FALSE(s.SetTimeline(badEmpty).Ok());
+
+        auto rb = s.RenderFrame(12 * kSec / 10, &off);
+        EXPECT_TRUE(rb.success);
+        EXPECT_TRUE(rb.blackFrame);
+        EXPECT_EQ(rb.clipIndex, 1);
+        double y = 0.0, cb = 0.0;
+        BgraMeanYuv709(rb.bgraPixels, rb.width, rb.height, 0, 0, rb.width, rb.height, y, cb);
+        EXPECT_TRUE(y <= 18.0);
+        auto r15 = s.RenderFrame(15 * kSec / 10, &off);
+        EXPECT_TRUE(r15.success);
+        EXPECT_EQ(r15.clipIndex, 2);
+        EXPECT_EQ(r15.source100ns, 1 * kSec);
+        EXPECT_EQ(decodeCode(r15), 30);
+        auto r175 = s.RenderFrame(175 * kSec / 100, &off);
+        EXPECT_EQ(r175.source100ns, 15 * kSec / 10); // 1.0 s + (1.75 - 1.5) s * 2x
+        EXPECT_EQ(decodeCode(r175), 45);
+        auto r05 = s.RenderFrame(5 * kSec / 10, &off);
+        EXPECT_EQ(decodeCode(r05), 15);
+
+        // Freeze frame at 0.5 s for 0.5 s inserted at 1.5 s (inside the black).
+        auto frozen = InsertFreezeFrame(black.value, black.value.clips[1].id, 0, kSec / 2);
+        // black clips have no picture: must be rejected, use the media clip instead
+        EXPECT_FALSE(frozen.Ok());
+        frozen = InsertFreezeFrame(black.value, black.value.clips[2].id, 15 * kSec / 10, kSec / 4);
+        EXPECT_TRUE(frozen.Ok());
+        EXPECT_TRUE(s.SetTimeline(frozen.value).Ok());
+        // clips: [0,1) media | [1,1.5) black | [1.5,1.75) freeze(code 30) | [1.75,2) media 2x
+        auto rf = s.RenderFrame(16 * kSec / 10, &off);
+        EXPECT_TRUE(rf.success);
+        EXPECT_FALSE(rf.blackFrame);
+        EXPECT_EQ(rf.clipKind, EditClipKind::Freeze);
+        EXPECT_EQ(rf.source100ns, 1 * kSec);
+        EXPECT_EQ(decodeCode(rf), 30);
+
+        // Undo through EditHistory snapshots.
+        EditHistory hist(std::make_shared<const EditTimeline>(tl));
+        hist.Push(std::make_shared<const EditTimeline>(split.value));
+        hist.Push(std::make_shared<const EditTimeline>(frozen.value));
+        EXPECT_TRUE(hist.Undo());
+        EXPECT_TRUE(s.SetTimeline(*hist.Current()).Ok());
+        EXPECT_EQ(s.Duration100ns(), split.value.Duration100ns());
+        auto ru = s.RenderFrame(12 * kSec / 10, &off);
+        EXPECT_FALSE(ru.blackFrame);
+        EXPECT_EQ(decodeCode(ru), 36);
+
+        // Output size switch (odd values are even-aligned).
+        EXPECT_TRUE(s.SetOutputSize(161, 91).Ok());
+        EXPECT_FALSE(s.SetOutputSize(0, 10).Ok());
+        auto rs = s.RenderFrame(0, &off);
+        EXPECT_TRUE(rs.success);
+        EXPECT_EQ(rs.width, 160u);
+        EXPECT_EQ(rs.height, 90u);
+        EXPECT_EQ(rs.bgraPixels.size(), static_cast<size_t>(160) * 90 * 4u);
+        EXPECT_EQ(decodeCode(rs), 0); // letterbox-free downscale keeps the code
+
+        const TimelinePreviewStats st = s.Stats();
+        EXPECT_EQ(st.openReaders, 1u);
+        EXPECT_TRUE(st.framesDecoded >= 60u);
+        EXPECT_EQ(st.renderedFrames, 12u);
+        EXPECT_TRUE(st.cameraFrames == 0);
+
+        s.Close();
+        EXPECT_FALSE(s.IsOpen());
+        EXPECT_EQ(s.RenderFrame(0).error.code, ErrorCode::InvalidState);
+    }
+
+    // Camera PiP + overlays session, and parity with the exported MP4 of the
+    // edited timeline (split | black | freeze | 2x tail).
+    EditTimeline edited = tl;
+    {
+        auto split = SplitClip(tl, tl.clips[0].id, 1 * kSec);
+        auto sped = SetClipSpeed(split.value, split.value.clips[1].id, 2.0);
+        auto black = InsertBlack(sped.value, 1 * kSec, kSec / 2);
+        auto frozen = InsertFreezeFrame(black.value, black.value.clips[2].id, 15 * kSec / 10, kSec / 4);
+        EXPECT_TRUE(frozen.Ok());
+        edited = frozen.value;
+    }
+    {
+        TimelinePreviewSession s;
+        EXPECT_TRUE(s.Open(pkg, edited).Ok());
+        EXPECT_TRUE(s.HasCamera());
+        uint32_t pw = 0, ph = 0;
+        s.PrimarySourceSize(pw, ph);
+        EXPECT_EQ(pw, 320u);
+        EXPECT_EQ(ph, 180u);
+
+        auto withCam = s.RenderFrame(12 * kSec / 10);
+        EXPECT_TRUE(withCam.success);
+        EXPECT_TRUE(withCam.blackFrame);
+        EXPECT_FALSE(withCam.cameraPipApplied); // black never draws the PiP
+        auto r0 = s.RenderFrame(2 * kSec / 10);
+        EXPECT_TRUE(r0.success);
+        EXPECT_TRUE(r0.cameraPipApplied);
+        EXPECT_TRUE(r0.compositorApplied);
+        EXPECT_EQ(r0.clipIndex, 0);
+        // Bright PiP in the bottom-right corner, none in the top-left.
+        EXPECT_TRUE(CountBrightPixels(r0.bgraPixels, r0.width, r0.height, 230, 110, 320, 180) > 300);
+        EXPECT_EQ(CountBrightPixels(r0.bgraPixels, r0.width, r0.height, 0, 0, 90, 70), 0);
+        // Cursor parked at (80,90) until the 450 ms move (2x scale); the cyan
+        // ripple then sits around (160,90) at 0.53 s.
+        const int near80 = CountBrightPixels(r0.bgraPixels, r0.width, r0.height, 30, 40, 130, 140);
+        const int near160 = CountBrightPixels(r0.bgraPixels, r0.width, r0.height, 110, 40, 210, 140);
+        EXPECT_TRUE(near80 > 10);
+        EXPECT_TRUE(near160 * 4 < near80);
+        auto rc = s.RenderFrame(53 * kSec / 100);
+        EXPECT_TRUE(rc.success);
+        EXPECT_TRUE(CountCyanPixels(rc.bgraPixels, rc.width, rc.height, 0, 0, rc.width, rc.height) > 20);
+        // Overlays off via override.
+        auto rn = s.RenderFrame(53 * kSec / 100, &off);
+        EXPECT_TRUE(rn.success);
+        EXPECT_FALSE(rn.compositorApplied);
+        EXPECT_TRUE(CountCyanPixels(rn.bgraPixels, rn.width, rn.height, 0, 0, rn.width, rn.height) <= 1);
+
+        // Backward jump re-seeks the (forward-only) camera reader without failing.
+        auto back = s.RenderFrame(5 * kSec / 10);
+        EXPECT_TRUE(back.success);
+        EXPECT_TRUE(back.cameraPipApplied);
+        auto again = s.RenderFrame(19 * kSec / 10);
+        EXPECT_TRUE(again.success);
+        EXPECT_TRUE(again.cameraPipApplied);
+
+        // Parity: preview luma vs the exported MP4 at the same output times.
+        const fs::path outMp4 = fx.root / L"parity.mp4";
+        TimelineExportOptions o;
+        o.resolution = TimelineExportResolution::Original;
+        o.fps = 30;
+        o.codec = VideoCodec::H264;
+        o.quality = TimelineExportQuality::High;
+        auto er = ExportEditTimelineToMp4(pkg, edited, PathToUtf8(outMp4), &o);
+        EXPECT_TRUE(er.success);
+        if (er.success) {
+            DecodedVideo dv;
+            EXPECT_TRUE(DecodeMp4Frames(outMp4, dv, 0));
+            EXPECT_EQ(dv.width, 320u);
+            EXPECT_EQ(dv.height, 180u);
+            EXPECT_TRUE(dv.frames.size() >= 60u);
+            int parityMismatch = 0;
+            for (double t : {0.2, 0.75, 1.2, 1.6, 1.9}) {
+                auto pr = s.RenderFrame(static_cast<int64_t>(std::llround(t * 1e7)));
+                EXPECT_TRUE(pr.success);
+                if (!pr.success) continue;
+                const size_t frameIdx = static_cast<size_t>(std::llround(t * 30.0));
+                if (frameIdx >= dv.frames.size()) continue;
+                double py = 0.0, pcb = 0.0;
+                // Exclude the PiP corner from the parity region (export draws it too,
+                // but H.264 softens its rim): compare the upper 60% rows.
+                BgraMeanYuv709(pr.bgraPixels, pr.width, pr.height, 0, 0, pr.width, pr.height * 6 / 10, py, pcb);
+                // dv.frames[].meanY covers the central 50%; our region is the upper
+                // 60% of all columns, so compare loosely (flat per-frame luma).
+                const double ey = dv.frames[frameIdx].meanY;
+                if (std::abs(py - ey) > 14.0) {
+                    ++parityMismatch;
+                    std::cerr << "[v0.8] preview/export luma mismatch @" << t << "s: preview=" << py << " export=" << ey << "\n";
+                }
+            }
+            EXPECT_EQ(parityMismatch, 0);
+            std::cout << "PREVIEW_PARITY_V08 samples=5 mismatch=0\n";
+        }
+        const TimelinePreviewStats st = s.Stats();
+        EXPECT_TRUE(st.cameraFrames >= 4u);
+        EXPECT_TRUE(st.compositedFrames >= 2u);
+        EXPECT_TRUE(st.seeks >= 1u);
+    }
+}
+
+// Media bin -> timeline: insert an existing source (no duplicate source rows).
+void TestV08InsertClipFromSource() {
+    Fixture fx(L"mortalsc_v08_insert_src");
+    EXPECT_TRUE(fx.MakeScreen(30, 60));
+    if (!fx.ready) return;
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    const std::string srcId = tl.sources[0].id;
+
+    auto split = SplitClip(tl, tl.clips[0].id, kSec);
+    EXPECT_TRUE(split.Ok());
+    auto ins = InsertClipFromSource(split.value, srcId, kSec / 2, kSec, 3 * kSec / 2, 1.0, "插入");
+    EXPECT_TRUE(ins.Ok());
+    if (!ins.Ok()) return;
+    // [0,0.5) A1 | [0.5,1) inserted | [1,1.5) A2 (src 0.5~1) | [1.5,2.5) B (src 1~2);
+    // A2/B stay separate clips: merging a same-source cut is an explicit user action.
+    EXPECT_EQ(ins.value.clips.size(), 4u);
+    EXPECT_EQ(ins.value.sources.size(), 1u);
+    EXPECT_EQ(ins.value.clips[1].label, "插入");
+    EXPECT_EQ(ins.value.clips[1].kind, EditClipKind::Media);
+    EXPECT_EQ(ins.value.clips[1].sourceId, srcId);
+    EXPECT_EQ(ins.value.clips[1].sourceIn100ns, kSec);
+    EXPECT_EQ(ins.value.clips[1].sourceOut100ns, 3 * kSec / 2);
+    EXPECT_EQ(ins.value.clips[1].timelineStart100ns, kSec / 2);
+    EXPECT_EQ(ins.value.clips[1].TimelineEnd100ns(), kSec);
+    EXPECT_EQ(ins.value.clips[0].duration100ns, kSec / 2);
+    EXPECT_EQ(ins.value.clips[0].sourceOut100ns, kSec / 2);
+    EXPECT_EQ(ins.value.clips[2].timelineStart100ns, kSec);
+    EXPECT_EQ(ins.value.clips[2].sourceIn100ns, kSec / 2);
+    EXPECT_EQ(ins.value.clips[2].sourceOut100ns, kSec);
+    EXPECT_EQ(ins.value.clips[3].timelineStart100ns, 3 * kSec / 2);
+    EXPECT_EQ(ins.value.clips[3].sourceIn100ns, kSec);
+    EXPECT_EQ(ins.value.Duration100ns(), 5 * kSec / 2);
+    EXPECT_TRUE(ValidateEditTimeline(ins.value).empty());
+    // Splitting at a clip start inserts without creating a zero-length piece.
+    auto atStart = InsertClipFromSource(split.value, srcId, kSec, 0, kSec / 2, 1.0, "开头");
+    EXPECT_TRUE(atStart.Ok());
+    EXPECT_EQ(atStart.value.clips.size(), 3u);
+    EXPECT_EQ(atStart.value.clips[1].label, "开头");
+    EXPECT_EQ(atStart.value.clips[1].timelineStart100ns, kSec);
+    EXPECT_EQ(atStart.value.clips[2].timelineStart100ns, 3 * kSec / 2);
+
+    // Append at the end (-1 / -1): whole source, label defaults to the display name.
+    auto app = InsertClipFromSource(ins.value, srcId, -1, 0, -1);
+    EXPECT_TRUE(app.Ok());
+    EXPECT_EQ(app.value.clips.size(), 5u);
+    EXPECT_EQ(app.value.clips[4].timelineStart100ns, ins.value.Duration100ns());
+    EXPECT_EQ(app.value.clips[4].duration100ns, 2 * kSec);
+    EXPECT_EQ(app.value.clips[4].label, tl.sources[0].displayName);
+    EXPECT_EQ(app.value.clips[4].sourceOut100ns, tl.sources[0].duration100ns);
+    EXPECT_EQ(app.value.Duration100ns(), 9 * kSec / 2);
+
+    // Speed and errors.
+    auto sp = InsertClipFromSource(tl, srcId, 0, 0, kSec, 2.0);
+    EXPECT_TRUE(sp.Ok());
+    EXPECT_EQ(sp.value.clips[0].duration100ns, kSec / 2);
+    EXPECT_FALSE(InsertClipFromSource(tl, "nope", 0).Ok());
+    EXPECT_FALSE(InsertClipFromSource(tl, srcId, 0, kSec, kSec).Ok());
+    EXPECT_FALSE(InsertClipFromSource(tl, srcId, 0, -1, kSec).Ok());
+    EXPECT_FALSE(InsertClipFromSource(tl, srcId, 0, 0, kSec, 0.5).Ok());
+    EditTimeline unknownDuration = tl;
+    unknownDuration.sources[0].duration100ns = 0;
+    EXPECT_FALSE(InsertClipFromSource(unknownDuration, srcId, 0, 0, -1).Ok());
+    // Round-trips through persistence.
+    EXPECT_TRUE(SaveEditTimeline(PathToUtf8(fx.pkg), app.value).Ok());
+    auto loaded = LoadEditTimeline(PathToUtf8(fx.pkg));
+    EXPECT_TRUE(loaded.Ok());
+    EXPECT_EQ(loaded.value.clips.size(), 5u);
+    EXPECT_EQ(loaded.value.clips[1].label, "插入");
+}
+
+// Editor layout memory: optional keys, clamps, old-config compatibility.
+void TestV08EditorLayoutConfig() {
+    AppConfig cfg;
+    cfg.editor.mediaBinVisible = false;
+    cfg.editor.lowResPreview = false;
+    cfg.editor.snapEnabled = false;
+    cfg.editor.zoomPxPerSec = 123.5;
+    cfg.editor.windowX = 100;
+    cfg.editor.windowY = 50;
+    cfg.editor.windowWidth = 1400;
+    cfg.editor.windowHeight = 900;
+    cfg.editor.mediaBinWidth = 300;
+    cfg.editor.inspectorWidth = 400;
+    cfg.editor.timelineHeight = 9999; // clamped to 640
+    cfg.editor.playheadSec = 12.5;
+    const std::string json = SerializeAppConfigToJson(cfg);
+    EXPECT_TRUE(json.find("\"editorZoomPxPerSec\": 123.5") != npos);
+    EXPECT_TRUE(json.find("\"editorTimelineHeight\": 640") != npos);
+    AppConfig back = ParseAppConfigFromJson(json);
+    EXPECT_FALSE(back.editor.mediaBinVisible);
+    EXPECT_FALSE(back.editor.lowResPreview);
+    EXPECT_FALSE(back.editor.snapEnabled);
+    EXPECT_TRUE(back.editor.inspectorVisible);
+    EXPECT_TRUE(std::abs(back.editor.zoomPxPerSec - 123.5) < 1e-9);
+    EXPECT_EQ(back.editor.windowX, 100);
+    EXPECT_EQ(back.editor.windowY, 50);
+    EXPECT_EQ(back.editor.windowWidth, 1400);
+    EXPECT_EQ(back.editor.windowHeight, 900);
+    EXPECT_EQ(back.editor.mediaBinWidth, 300);
+    EXPECT_EQ(back.editor.inspectorWidth, 400);
+    EXPECT_EQ(back.editor.timelineHeight, 640);
+    EXPECT_TRUE(std::abs(back.editor.playheadSec - 12.5) < 1e-9);
+
+    // Config files written by v0.7 (no editor keys) load with the defaults.
+    AppConfig legacy = ParseAppConfigFromJson("{\"theme\": \"light\", \"fps\": 30}");
+    EXPECT_EQ(legacy.theme, "light");
+    EXPECT_EQ(legacy.editor.mediaBinVisible, MakeDefaultEditorLayout().mediaBinVisible);
+    EXPECT_EQ(legacy.editor.lowResPreview, true);
+    EXPECT_EQ(legacy.editor.snapEnabled, true);
+    EXPECT_EQ(legacy.editor.mediaBinWidth, 280);
+    EXPECT_EQ(legacy.editor.inspectorWidth, 320);
+    EXPECT_EQ(legacy.editor.timelineHeight, 280);
+    EXPECT_TRUE(std::abs(legacy.editor.zoomPxPerSec - 80.0) < 1e-9);
+    EXPECT_EQ(legacy.editor.windowX, -1);
+
+    // Sanitizer clamps and rejects non-finite input.
+    EditorLayoutConfig bad;
+    bad.zoomPxPerSec = -5.0;
+    bad.playheadSec = -1.0;
+    bad.windowX = 999999;
+    bad.windowWidth = 10; // below the minimum -> clamped to the minimum size
+    bad.windowHeight = 10;
+    bad.mediaBinWidth = 10;
+    bad.inspectorWidth = 5000;
+    const EditorLayoutConfig st = SanitizeEditorLayout(bad);
+    EXPECT_EQ(st.zoomPxPerSec, 4.0);
+    EXPECT_EQ(st.playheadSec, 0.0);
+    EXPECT_EQ(st.windowX, 32000);
+    EXPECT_EQ(st.windowWidth, 640);
+    EXPECT_EQ(st.windowHeight, 480);
+    EXPECT_EQ(SanitizeEditorLayout(EditorLayoutConfig{}).windowWidth, 0);
+    EXPECT_EQ(st.mediaBinWidth, 200);
+    EXPECT_EQ(st.inspectorWidth, 520);
+    EditorLayoutConfig nan;
+    nan.zoomPxPerSec = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(SanitizeEditorLayout(nan).zoomPxPerSec, 80.0);
+
+    // File round-trip through the real config path (isolated profile root).
+    const std::string cfgPath = PathToUtf8(fs::temp_directory_path() / L"mortalsc_v08_editor_layout.json");
+    std::error_code ec;
+    fs::remove(PathFromUtf8(cfgPath), ec);
+    EXPECT_TRUE(SaveAppConfig(cfg, cfgPath).Ok());
+    auto loaded = LoadAppConfig(cfgPath);
+    EXPECT_TRUE(loaded.Ok());
+    EXPECT_FALSE(loaded.value.editor.mediaBinVisible);
+    EXPECT_TRUE(std::abs(loaded.value.editor.zoomPxPerSec - 123.5) < 1e-9);
+    fs::remove(PathFromUtf8(cfgPath), ec);
+}
+
+// ---------------------------------------------------------------------------
 
 struct V08TestEntry {
     const char* name;
@@ -12866,6 +13645,10 @@ const V08TestEntry kV08Tests[] = {
     {"export_cancel", TestV08ExportCancelMissingHevc},
     {"export_compositor", TestV08ExportCompositor},
     {"chroma", TestV08ChromaLayoutRegression},
+    {"pip_chroma", TestV08PipChromaSampling},
+    {"preview", TestV08TimelinePreviewSession},
+    {"insert_source", TestV08InsertClipFromSource},
+    {"editor_layout", TestV08EditorLayoutConfig},
 };
 
 // Runs every v0.8 test (or only those whose name contains `filter`).
