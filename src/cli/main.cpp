@@ -94,6 +94,9 @@ void PrintUsage() {
 
         << "v0.8 Timeline Editing (edits edit_timeline.json inside the package; project.json is never touched):\n"
         << "  mortalsc-cli --timeline-info <project.mortalsc>\n"
+        << "      exit 0 = loadable, structurally valid, every media file present; 1 = package / edit_timeline.json unreadable;\n"
+        << "      2 = loaded but invalid (TIMELINE_INFO valid=0) or media missing (missingFiles>0). The TIMELINE_INFO line\n"
+        << "      appended by --project-info is informational only (exit 0 unless the package itself cannot be opened).\n"
         << "  mortalsc-cli --timeline-split <project.mortalsc> --clip-id <id> --at-sec <sec>\n"
         << "  mortalsc-cli --timeline-trim <project.mortalsc> --clip-id <id> --side <before|after> --at-sec <sec>\n"
         << "  mortalsc-cli --timeline-delete <project.mortalsc> (--clip-id <id> | --range <start>-<end>)\n"
@@ -109,7 +112,7 @@ void PrintUsage() {
         << "  --at-sec <sec>                  Output-timeline position in seconds (default: end for --timeline-import)\n"
         << "  --duration <sec>                Freeze / black segment length in seconds\n"
         << "  --speed <1-100>                 Clip playback speed multiplier\n"
-        << "  --range <start>-<end>           Output range in seconds (either end may be omitted)\n"
+        << "  --range [<start>]-[<end>]       Output range in seconds; either end may be omitted (1- = from 1 s to the end)\n"
         << "  --import-mode <copy|reference>  Copy media into the package (default: copy) or reference it in place\n"
         << "  --media <path>                  Media file (or .mortalsc package) to import / relink to\n"
         << "  --dry-run                       Apply the edit and print the result without saving edit_timeline.json\n"
@@ -667,7 +670,13 @@ int RunTimelineInfoCommand(const std::string& packagePath) {
         std::cerr << "Timeline info failed [" << ToString(tl.error.code) << "]: " << tl.error.message << "\n";
         return 1;
     }
-    PrintTimelineInfo(dir, tl.value);
+    // Exit contract: 0 = valid and complete, 2 = loaded but structurally invalid
+    // or with missing media (details are in the listing / TIMELINE_INFO line),
+    // 1 = the package or edit_timeline.json could not be read at all.
+    if (!PrintTimelineInfo(dir, tl.value)) {
+        std::cerr << "Timeline info: timeline is invalid or media is missing (see TIMELINE_INFO valid= / missingFiles= above).\n";
+        return 2;
+    }
     return 0;
 }
 
@@ -690,6 +699,7 @@ struct TimelineEditArgs {
     bool hasRange = false;
     double rangeStartSec = 0.0;
     double rangeEndSec = 0.0;
+    bool hasRangeEnd = false;   // false = open end (delete through the timeline end)
     bool dryRun = false;
 };
 
@@ -729,9 +739,16 @@ int RunTimelineEditCommand(const TimelineEditArgs& ed) {
     } else if (ed.op == "trim") {
         next = RippleTrimClip(tl, ed.clipId, ed.side, SecTo100ns(ed.atSec));
     } else if (ed.op == "delete") {
+        // An open-ended --range (<start>-) deletes through the timeline end.
+        const int64_t rangeStart = SecTo100ns(ed.rangeStartSec);
+        const int64_t rangeEnd = ed.hasRangeEnd ? SecTo100ns(ed.rangeEndSec) : tl.Duration100ns();
         next = ed.hasClipId
             ? RippleDeleteClip(tl, ed.clipId)
-            : RippleDeleteRange(tl, SecTo100ns(ed.rangeStartSec), SecTo100ns(ed.rangeEndSec));
+            : RippleDeleteRange(tl, rangeStart, rangeEnd);
+        if (!ed.hasClipId) {
+            detail = " deletedRange=" + FormatSec3(static_cast<double>(rangeStart) / 1e7) + "-" +
+                     FormatSec3(static_cast<double>(rangeEnd) / 1e7) + (ed.hasRangeEnd ? "" : " (open end)");
+        }
     } else if (ed.op == "merge") {
         if (ed.hasClipId) {
             auto it = std::find_if(tl.clips.begin(), tl.clips.end(),
@@ -1337,11 +1354,12 @@ int wmain(int argc, wchar_t* argv[]) {
             editOnlyOptions.push_back(a);
         } else if (a == "--range") {
             bool rangeHasEnd = false;
-            if (!needVal(val) || !ParseRangeSec(val, editArgs.rangeStartSec, editArgs.rangeEndSec, rangeHasEnd) || !rangeHasEnd) {
-                std::cerr << "Invalid --range value (expected <start>-<end> in seconds): " << val << "\n";
+            if (!needVal(val) || !ParseRangeSec(val, editArgs.rangeStartSec, editArgs.rangeEndSec, rangeHasEnd)) {
+                std::cerr << "Invalid --range value (expected [<start>]-[<end>] in seconds, e.g. 1.5- or -2 or 1-2): " << val << "\n";
                 return 1;
             }
             editArgs.hasRange = true;
+            editArgs.hasRangeEnd = rangeHasEnd;
             editOnlyOptions.push_back(a);
         } else if (a == "--dry-run") {
             editArgs.dryRun = true;
