@@ -412,10 +412,24 @@ constexpr uint32_t kDefaultReadTimeoutMs = 10'000;
 constexpr int kMaxReaderRebuilds = 2;
 // A refused seek (MF_E_INVALIDREQUEST from the asynchronous reader although no
 // read is in flight) is transient: retry with this backoff, rebuilding the
-// reader before the third and fifth attempt.
+// reader before the third and fifth attempt. The wait polls the cancel flag
+// in fixed steps so a cancelled job leaves the backoff within one step.
 constexpr int kMaxSeekAttempts = 6;
 constexpr DWORD kSeekRetryDelayMs[kMaxSeekAttempts - 1] = {25, 50, 100, 200, 200};
+constexpr DWORD kSeekRetryPollMs = 50;
 constexpr int kShutdownWaitSec = 5;
+
+// Sleeps `ms` in kSeekRetryPollMs steps; false when the job was cancelled.
+bool SleepSeekRetry(DWORD ms, const std::atomic<bool>* cancelFlag) noexcept {
+    DWORD waited = 0;
+    for (;;) {
+        if (IsCancelled(cancelFlag)) return false;
+        const DWORD step = (std::min)(kSeekRetryPollMs, ms - waited);
+        Sleep(step);
+        waited += step;
+        if (waited >= ms) return !IsCancelled(cancelFlag);
+    }
+}
 
 // Test seams (0 = production behaviour).
 std::atomic<uint32_t> g_readTimeoutMsForTest{0};
@@ -1081,7 +1095,9 @@ Result<ThumbnailStrip> ExtractThumbnails(
             redo = false;
             HRESULT hr = seekTo(target);
             for (int attempt = 1; FAILED(hr) && hr == MF_E_INVALIDREQUEST && attempt < kMaxSeekAttempts; ++attempt) {
-                Sleep(kSeekRetryDelayMs[attempt - 1]);
+                if (!SleepSeekRetry(kSeekRetryDelayMs[attempt - 1], cancelFlag)) {
+                    return Result<ThumbnailStrip>::Failure(CancelledError("缩略图提取"));
+                }
                 if ((attempt == 2 || attempt == 4) && rebuilds < kMaxReaderRebuilds) {
                     ++rebuilds;
                     ErrorInfo openErr = openReader();

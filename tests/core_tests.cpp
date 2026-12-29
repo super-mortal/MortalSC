@@ -11101,6 +11101,28 @@ void TestV08MediaCache() {
         auto tAfter = sc.GetThumbnails(tq5);
         EXPECT_TRUE(tAfter.Ok() && tAfter.value.thumbs.size() == 5u);
 
+        // A cancel during the seek backoff (every seek refused) ends the
+        // extraction as Cancelled within one poll step of the remaining
+        // backoff, instead of sleeping through the full 575 ms and then
+        // reporting the seek error of a job that is already gone.
+        ThumbnailRequest tq4 = tr;
+        tq4.count = 4; // fresh key -> real extraction
+        MediaCache::FailNextSeeksForTest(1000);
+        std::atomic<bool> cancelSeek{false};
+        Result<ThumbnailStrip> thSeek;
+        std::thread tsk([&]() { thSeek = sc.GetThumbnails(tq4, &cancelSeek); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        const auto tsk0 = std::chrono::steady_clock::now();
+        cancelSeek.store(true);
+        tsk.join();
+        const auto seekCancelMs = msOf(tsk0);
+        MediaCache::FailNextSeeksForTest(0);
+        EXPECT_FALSE(thSeek.Ok());
+        EXPECT_TRUE(thSeek.error.code == ErrorCode::Cancelled);
+        EXPECT_TRUE(seekCancelMs < 2000);
+        auto tSeekAfter = sc.GetThumbnails(tq4);
+        EXPECT_TRUE(tSeekAfter.Ok() && tSeekAfter.value.thumbs.size() == 4u);
+
         // A cancel interrupts a pending (stalled) read within one poll instead
         // of waiting for the 60 s timeout.
         WaveformRequest wq2 = wr;
@@ -18208,6 +18230,88 @@ void TestV09Export() {
         ErrorInfo after = SaveEditTimeline(PathToUtf8(fx.pkg), tl, true);
         EXPECT_TRUE(after.Ok());
     }
+    // Range export that starts inside the opening: the poster decal is still
+    // the timeline's first picture (frame 0, what the preview captures), not
+    // the frame at the range start. Grey-coded screen: Y = GreyCodeY(f), so
+    // frame 0 (24) and frame 12 (60) differ by 36 luma steps.
+    {
+        Fixture fx(L"mortalsc_v09_export_opening_range");
+        SynthMp4Spec grey;
+        grey.fps = 30;
+        grey.frameCount = 60;
+        grey.lumaCoded = false;
+        grey.greyCoded = true;
+        EXPECT_TRUE(fx.MakeScreenWithSpec(grey, 2.0));
+        if (!fx.ready) return;
+        EditTimeline tl = LegacyTimeline(fx);
+        if (tl.clips.size() != 1) return;
+        tl.motion.opening.preset = OpeningPreset::Gather;
+        tl.motion.opening.duration100ns = S(1.0);
+        tl.motion.opening.showPoster = true;
+        TimelineExportResult full = ExportTimeline(fx, tl, fx.root / L"opening_range_full.mp4", o);
+        EXPECT_TRUE(full.success);
+        EXPECT_TRUE(full.posterCaptured);
+        // [0.4 s, 1.0 s): the poster is at full alpha from 30 % to 60 % of the
+        // opening, i.e. over range frames 0..5 (timeline 0.40..0.57 s).
+        TimelineExportOptions ro = o;
+        ro.rangeStart100ns = S(0.4);
+        ro.rangeEnd100ns = S(1.0);
+        TimelineExportResult rng = ExportTimeline(fx, tl, fx.root / L"opening_range.mp4", ro);
+        EXPECT_TRUE(rng.success);
+        if (!rng.success) {
+            std::cerr << "[v0.9] opening range export failed: " << rng.error.message << "\n";
+            return;
+        }
+        EXPECT_TRUE(rng.motionApplied);
+        EXPECT_TRUE(rng.posterCaptured);
+        EXPECT_EQ(rng.videoFramesWritten, 18u);
+        EXPECT_EQ(rng.motionFrames, 18u);
+        EXPECT_EQ(rng.estimate.duration100ns, S(0.6));
+        DecodedVideo dvFull;
+        DecodedVideo dvRange;
+        if (DecodeAll(fx.root / L"opening_range_full.mp4", dvFull, 320, 180, 60, "opening full export") &&
+            DecodeAll(fx.root / L"opening_range.mp4", dvRange, 320, 180, 18, "opening range export")) {
+            // Full export sanity: frame 0 is the poster of itself (alpha 0 at
+            // t = 0 shows the black canvas), frame 12 the poster at full alpha.
+            EXPECT_TRUE(std::abs(dvFull.frames[12].meanY - GreyCodeY(0)) <= 4.0);
+            // Range frames under the full-alpha poster show frame 0, like the
+            // same timeline positions of the full export (preview parity); a
+            // poster taken at the range start would show frame 12 (Y 60).
+            for (size_t k : {size_t(0), size_t(2), size_t(5)}) {
+                if (std::abs(dvRange.frames[k].meanY - GreyCodeY(0)) > 5.0) {
+                    std::cerr << "[v0.9] opening range poster: range frame " << k << " meanY=" << dvRange.frames[k].meanY
+                              << " (want " << GreyCodeY(0) << ", range-start frame would be " << GreyCodeY(12) << ")\n";
+                }
+                EXPECT_TRUE(std::abs(dvRange.frames[k].meanY - GreyCodeY(0)) <= 5.0);
+                EXPECT_TRUE(std::abs(dvRange.frames[k].meanY - dvFull.frames[12 + k].meanY) <= 3.0);
+            }
+            // Later range frames (poster fading out, then the moving screen)
+            // match the full export at the same timeline positions.
+            for (size_t k : {size_t(14), size_t(17)}) {
+                EXPECT_TRUE(std::abs(dvRange.frames[k].meanY - dvFull.frames[12 + k].meanY) <= 3.0);
+            }
+        }
+        // Range starting at 0 (or past the opening) keeps the in-loop capture.
+        TimelineExportOptions r0 = o;
+        r0.rangeStart100ns = 0;
+        r0.rangeEnd100ns = S(1.0);
+        TimelineExportResult fromZero = ExportTimeline(fx, tl, fx.root / L"opening_range_zero.mp4", r0);
+        EXPECT_TRUE(fromZero.success);
+        EXPECT_TRUE(fromZero.posterCaptured);
+        EditTimeline pastOpening = tl;
+        TimelineExportOptions rp = o;
+        rp.rangeStart100ns = S(1.2);
+        rp.rangeEnd100ns = S(1.6);
+        TimelineExportResult later = ExportTimeline(fx, pastOpening, fx.root / L"opening_range_late.mp4", rp);
+        EXPECT_TRUE(later.success);
+        EXPECT_TRUE(later.posterCaptured);   // still captured on the first non-black frame
+        // No poster requested: the prelude is skipped too.
+        EditTimeline noPosterRange = tl;
+        noPosterRange.motion.opening.showPoster = false;
+        TimelineExportResult np = ExportTimeline(fx, noPosterRange, fx.root / L"opening_range_np.mp4", ro);
+        EXPECT_TRUE(np.success);
+        EXPECT_FALSE(np.posterCaptured);
+    }
     // Mixed layout: media | black | freeze | 2x media with zoom + 3D + blur.
     {
         Fixture fx(L"mortalsc_v09_export_mixed");
@@ -18665,6 +18769,11 @@ void TestV09Cli() {
     EXPECT_EQ(saved.value.motion.opening.duration100ns, kSec);
     EXPECT_FALSE(saved.value.motion.opening.animateCamera);
     EXPECT_TRUE(saved.value.motion.opening.showPoster);
+    // The 3D offset keeps its -1..1 range at parse time (only the focus is
+    // clamped to 0..1); a negative offset still reaches the command.
+    EXPECT_TRUE(runOk({"--timeline-motion", pkg, "--motion-add-3d", "--at-sec", "3", "--duration", "1",
+                       "--motion-offset", "-0.5,-1", "--motion-roll", "-10", "--dry-run"}));
+    expectLine("TIMELINE_MOTION op=add-3d ok=1 saved=0 (dry run)", "add-3d negative offset dry run");
 
     // Export: estimate + render with and without motion.
     EXPECT_TRUE(runOk({"--timeline-export", pkg, "--estimate-only", "--export-quality", "compact"}));
@@ -18768,6 +18877,26 @@ void TestV09Cli() {
     runFail({"--timeline-auto-zoom"});
     runFail({"--timeline-opening"});
     runFail({"--timeline-motion", pkg + "_missing", "--motion-add-zoom"});                      // unknown package
+    // Unknown v0.9 sub-options exit 1 like any unknown option; they are never
+    // dropped (a dropped option used to fall through to the default recording).
+    runFail({"--motion-bogus"});
+    runFail({"--motion-blru", "1"});
+    runFail({"--auto-zoom-bogus"});
+    runFail({"--opening-bogus"});
+    runFail({"--timeline-motion", pkg, "--motion-bogus"});
+    runFail({"--timeline-auto-zoom", pkg, "--auto-zoom-bogus"});
+    runFail({"--timeline-opening", pkg, "--opening-bogus"});
+    EXPECT_TRUE(out.find("Unknown option: --opening-bogus") != npos);
+    // Focus is [0, 1] on both axes at parse time, whatever the operation.
+    runFail({"--timeline-motion", pkg, "--motion-focus", "-0.2,0.5"});
+    runFail({"--timeline-motion", pkg, "--motion-settings", "--motion-focus", "-0.2,0.5"});
+    runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--motion-focus", "0.5,-0.2"});
+    runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--motion-focus", "1.01,0.5"});
+    runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--motion-focus", "0.5,1.2"});
+    // A bare --timeline-opening has nothing to apply: refused, file untouched.
+    runFail({"--timeline-opening", pkg});
+    runFail({"--timeline-opening", pkg, "--dry-run"});
+    EXPECT_TRUE(out.find("--timeline-opening requires at least one of --opening-") != npos);
     EXPECT_TRUE(fileBytes() == before);
     // The saved timeline is still valid and loads through the core API.
     if (!loadSaved()) return;

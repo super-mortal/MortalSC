@@ -1353,7 +1353,7 @@ std::vector<ErrorInfo> ValidateMotionTrack(
         if (duration < kMotionMinClipDuration100ns || duration > kMotionMaxClipDuration100ns) {
             errors.push_back(MotionError(where + " 的时长无效。"));
         }
-        if (start < 0 || (duration > 0 && start + duration > timelineDuration100ns)) {
+        if (start < 0 || (duration > 0 && start > timelineDuration100ns - duration)) {
             errors.push_back(MotionError(where + " 超出时间线范围。"));
         }
         if (start < prevEnd) {

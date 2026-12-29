@@ -1053,6 +1053,29 @@ TimelineExportResult ExportEditTimelineToMp4(
     const uint64_t totalAudioFrames = static_cast<uint64_t>(std::llround(
         static_cast<double>(totalDur100ns) * static_cast<double>(kOutAudioSampleRate) / 1e7));
 
+    // v0.9 camera motion: every non-black frame goes through the GPU warp, so
+    // the compositor is mandatory (no silent degradation) and the camera PiP
+    // moves to the GPU path for the whole export to keep one look.
+    const bool motionActive = !opts.disableMotion && !IsMotionIdentity(timeline.motion);
+    const bool posterWanted = motionActive
+        && timeline.motion.opening.preset != OpeningPreset::None
+        && timeline.motion.opening.duration100ns > 0
+        && timeline.motion.opening.showPoster;
+    // The opening poster is the timeline's first non-black picture (what the
+    // preview captures at t = 0). A range that starts inside the opening
+    // shows it too, so that clip's source needs a reader even when the range
+    // itself does not touch the clip.
+    const EditClip* posterClip = nullptr;
+    if (posterWanted && range.start100ns > 0 && range.start100ns < timeline.motion.opening.duration100ns) {
+        for (const EditClip& c : timeline.clips) {
+            if (c.kind != EditClipKind::Black && timeline.FindSource(c.sourceId)) {
+                posterClip = &c;
+                break;
+            }
+        }
+    }
+    int posterSourceIndex = -1;
+
     // Segment plan (clips intersecting the export range, output-clock relative).
     std::vector<ExportSegment> segments;
     std::vector<const EditMediaSource*> planSources;
@@ -1093,6 +1116,9 @@ TimelineExportResult ExportEditTimelineToMp4(
     if (segments.empty()) {
         res.error = ErrorInfo::Make(ErrorCode::InvalidArgument, "导出范围内没有任何片段。");
         return res;
+    }
+    if (posterClip) {
+        posterSourceIndex = planIndexFor(timeline.FindSource(posterClip->sourceId));
     }
 
     // Open every referenced source up-front so failures happen before any output is written.
@@ -1178,14 +1204,6 @@ TimelineExportResult ExportEditTimelineToMp4(
         !keyHintTrack.IsEmpty() && compositorSettings.keyHintsVisible &&
         compositorSettings.keyHintOpacity > 1e-3f;
     const bool needsCompositing = cursorOverlayWanted || clickOverlayWanted || keyHintOverlayWanted;
-    // v0.9 camera motion: every non-black frame goes through the GPU warp, so
-    // the compositor is mandatory (no silent degradation) and the camera PiP
-    // moves to the GPU path for the whole export to keep one look.
-    const bool motionActive = !opts.disableMotion && !IsMotionIdentity(timeline.motion);
-    const bool posterWanted = motionActive
-        && timeline.motion.opening.preset != OpeningPreset::None
-        && timeline.motion.opening.duration100ns > 0
-        && timeline.motion.opening.showPoster;
     bool posterCaptured = false;
 
     ZeroPhaseSpringTrack cursorTrack;
@@ -1434,6 +1452,51 @@ TimelineExportResult ExportEditTimelineToMp4(
     uint64_t videoFramesWritten = 0;
     int64_t videoDurationTs = 0;
     size_t segCursor = 0;
+
+    // v0.9: a range starting inside the opening keeps the poster the preview
+    // shows -- the timeline's first non-black picture with the source-aligned
+    // overlays of that moment under an identity view -- instead of a poster
+    // of the range start. Same request shape as the frame loop below.
+    if (posterClip && posterWanted && compositorActive && posterSourceIndex >= 0) {
+        SourceVideoReader* rd = readersByPlanIndex[static_cast<size_t>(posterSourceIndex)];
+        const EditMediaSource* posterSource = planSources[static_cast<size_t>(posterSourceIndex)];
+        const int64_t posterTimelineT = std::max<int64_t>(0, posterClip->timelineStart100ns);
+        const int64_t posterSrcTime = (posterClip->kind == EditClipKind::Media)
+            ? MapOutputTimeToClipSource(*posterClip, posterTimelineT)
+            : posterClip->sourceIn100ns;
+        const std::vector<uint8_t>* posterSrcFrame = rd->FrameAt(posterSrcTime);
+        if (!posterSrcFrame) {
+            if (rd->lastError == "cancelled") return cancelExport();
+            return failExport(ErrorInfo::Make(
+                ErrorCode::MediaFoundationError, "开场海报帧解码失败（" + rd->sourceId + "）：" + rd->lastError));
+        }
+        std::vector<uint8_t> posterFrame(frameBytes);
+        if (posterSrcFrame->size() == frameBytes) {
+            std::memcpy(posterFrame.data(), posterSrcFrame->data(), frameBytes);
+        } else if (!ScaleNv12Letterbox(
+                       posterSrcFrame->data(), rd->frameW, rd->frameH, posterFrame.data(), frameBytes, outW, outH)) {
+            return failExport(ErrorInfo::Make(ErrorCode::RuntimeError, "开场海报帧缩放失败。"));
+        }
+        CompositorFrameState posterState{};
+        if (posterSource == primarySource && !cursorTrack.IsEmpty()) {
+            posterState.cursor = cursorTrack.Evaluate(static_cast<double>(posterSrcTime) / 1e7, compositorSettings);
+        }
+        MotionCompositeRequest preq{};
+        preq.nv12Data = posterFrame.data();
+        preq.nv12Bytes = frameBytes;
+        preq.width = outW;
+        preq.height = outH;
+        preq.frame = posterState;
+        preq.settings = compositorSettings;
+        preq.motion.subframes.push_back(MotionViewState{});
+        preq.letterbox = export_detail::LetterboxDstRect(rd->frameW, rd->frameH, outW, outH);
+        preq.supersample = 1;
+        preq.capturePoster = true;
+        preq.writeNv12InPlace = true;   // the composite output itself is discarded
+        ErrorInfo posterErr = frameCompositor.CompositeMotionFrame(preq);
+        if (!posterErr.Ok()) return failExport(posterErr);
+        posterCaptured = true;
+    }
 
     for (uint64_t n = 0; n < totalVideoFrames; ++n) {
         if (isCancelled()) return cancelExport();

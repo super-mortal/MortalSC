@@ -156,7 +156,8 @@ void PrintUsage() {
         << "  --motion-dof <0|1>               Shallow depth of field on/off (hardware GPU only)\n"
         << "  --motion-dof-strength <0-1>      Depth of field strength (default: 0.5)\n"
         << "  --motion-edge-inset <0-0.25>     Edge-safe focus inset of min(source w, h) (default: 0.02)\n"
-        << "  mortalsc-cli --timeline-opening <project.mortalsc> [options] [--dry-run]\n"
+        << "  mortalsc-cli --timeline-opening <project.mortalsc> (--opening-preset | --opening-duration | --opening-stagger |\n"
+        << "      --opening-screen | --opening-camera | --opening-poster) [options] [--dry-run]\n"
         << "  --opening-preset <preset>        none | gather | slide | light3d (default: keep; none = no opening)\n"
         << "  --opening-duration <sec>         Total opening duration, 0-10 s (0 = no opening)\n"
         << "  --opening-stagger <sec>          Camera delay after the screen, 0-10 s (default: keep)\n"
@@ -1355,6 +1356,14 @@ int RunTimelineOpeningCommand(const OpeningArgs& oa) {
         if (!ok) std::cerr << "Error: " << message << "\n";
         return ok;
     };
+    // Like --timeline-motion, the command needs an explicit change: without
+    // any --opening-* option it would only rewrite edit_timeline.json with
+    // the loaded (unchanged) settings.
+    const bool anyOption = oa.hasPreset || oa.hasDuration || oa.hasStagger ||
+        oa.animateScreen.has_value() || oa.animateCamera.has_value() || oa.showPoster.has_value();
+    if (!require(anyOption,
+                  "--timeline-opening requires at least one of --opening-preset | --opening-duration | --opening-stagger | "
+                  "--opening-screen | --opening-camera | --opening-poster.")) return 1;
     const int64_t duration100ns = SecTo100ns(oa.durationSec);
     const int64_t stagger100ns = SecTo100ns(oa.staggerSec);
     if (oa.hasDuration &&
@@ -1582,8 +1591,11 @@ ArgParse ParseMotionArgs(
     } else if (sub == "focus" || sub == "offset") {
         double x = 0.0;
         double y = 0.0;
-        const double limit = (sub == "focus") ? 1.0 : kMotionMaxOffset;
-        if (!needValTmp() || !ParseDoublePair(val, x, y) || x < -limit || x > limit || y < -limit || y > limit) {
+        // Focus is source-normalized [0, 1] on both axes (negative values are
+        // refused here, not only by the add-zoom command); 3D offset is ±1.
+        const double lo = (sub == "focus") ? 0.0 : -kMotionMaxOffset;
+        const double hi = (sub == "focus") ? 1.0 : kMotionMaxOffset;
+        if (!needValTmp() || !ParseDoublePair(val, x, y) || x < lo || x > hi || y < lo || y > hi) {
             std::cerr << "Invalid " << a << " value (expected x,y in " << (sub == "focus" ? "0..1" : "-1..1") << "): " << val << "\n";
             return ArgParse::Error;
         }
@@ -2246,10 +2258,17 @@ int wmain(int argc, wchar_t* argv[]) {
                    a == "--export-motion" || a.rfind("--auto-zoom-", 0) == 0 ||
                    a.rfind("--motion-", 0) == 0 || a.rfind("--opening-", 0) == 0) {
             // v0.9 camera motion options live in their own parser so this
-            // chain stays within the compiler's nesting limit.
-            if (ParseMotionArgs(a, args, i, autoZoomArgs, motionArgs, openingArgs,
-                                autoZoomOnlyOptions, motionOnlyOptions, openingOnlyOptions,
-                                exportOpts, exportOptsSet, exportOnlyOptions) == ArgParse::Error) {
+            // chain stays within the compiler's nesting limit. An unknown
+            // sub-option is refused like any other unknown option instead of
+            // being dropped (a dropped option would fall through to the
+            // default recording).
+            const ArgParse r = ParseMotionArgs(a, args, i, autoZoomArgs, motionArgs, openingArgs,
+                                               autoZoomOnlyOptions, motionOnlyOptions, openingOnlyOptions,
+                                               exportOpts, exportOptsSet, exportOnlyOptions);
+            if (r == ArgParse::Error) return 1;
+            if (r == ArgParse::NotHandled) {
+                std::cerr << "Unknown option: " << a << "\n";
+                PrintUsage();
                 return 1;
             }
         } else if (a == "--timeline-export") {
