@@ -23,6 +23,7 @@
 #include "mortalsc/media_cache.h"
 #include "mortalsc/mp4_verifier.h"
 #include "mortalsc/recording_library.h"
+#include "mortalsc/scene_timeline.h"
 #include "mortalsc/timeline_export.h"
 #include "mortalsc/timeline_preview.h"
 #include "mortalsc/types.h"
@@ -84,10 +85,10 @@ namespace mortalsc::ui::te
     constexpr double kTeTrackTop = kTeRulerHeight + kTeMarkerLaneHeight;
     constexpr double kTeSnapPx = 8.0;       // snap radius in DIPs
     constexpr double kTeMergePx = 6.0;      // merge affordance hit radius
-    // v0.9 motion lanes (zoom + 3D) below the main track
+    // v0.9 + v0.10 lanes below the main track (zoom + 3D + camera motion)
     constexpr double kTeMotionLaneHeight = 22.0;  // one lane, DIPs
-    constexpr double kTeMotionLaneGap = 2.0;      // between the zoom lane and the 3D lane
-    constexpr double kTeMotionLanesBlock = 1.0 + 2.0 * kTeMotionLaneHeight + kTeMotionLaneGap;   // track bottom -> canvas bottom
+    constexpr double kTeMotionLaneGap = 2.0;      // between lanes
+    constexpr double kTeMotionLanesBlock = 1.0 + 3.0 * kTeMotionLaneHeight + 2.0 * kTeMotionLaneGap;   // track bottom -> canvas bottom
     constexpr double kTeMotionTrimPx = 7.0;       // edge handle width of a motion clip
     constexpr double kTeMotionCreateDragPx = 4.0; // lane press becomes a range drag past this distance
     constexpr double kTeDefaultFreezeSec = 1.0;
