@@ -920,10 +920,20 @@ namespace mortalsc::ui::te_motion
         double canvasH = 0.0;
         MotionRectD viewport{};
         FittedRect letterbox{};
-        uint32_t srcW = 0;
-        uint32_t srcH = 0;
-        double insetPx = 0.0;
+        // The picture the focus is clamped in, in canvas pixels: the letterbox
+        // (source aspect), exactly the size the core evaluator passes to
+        // ClampFocusToSafeArea. Never the source pixel size, so the normalized
+        // reach does not depend on the preview resolution.
+        double picW = 0.0;
+        double picH = 0.0;
+        double insetPx = 0.0;  // edge-safe inset, canvas px
         double fit = 1.0;      // canvas px -> board DIPs
+        // Focus-centre range in source-normalized units: exactly the bounds
+        // ClampFocusToSafeArea applies (independent of the canvas resolution).
+        double reachMinX = 0.5;
+        double reachMaxX = 0.5;
+        double reachMinY = 0.5;
+        double reachMaxY = 0.5;
 
         double Warp() const noexcept
         {
@@ -968,7 +978,8 @@ namespace mortalsc::ui::te_motion
         // Applies the core edge-safe clamp for this geometry.
         void ClampFocus(double& fx, double& fy) const noexcept
         {
-            ClampFocusToSafeArea(zoom, fx, fy, srcW, srcH, insetPx, &viewport);
+            if (!(picW > 0.0) || !(picH > 0.0)) return;
+            ClampFocusToSafeArea(zoom, fx, fy, static_cast<uint32_t>(picW), static_cast<uint32_t>(picH), insetPx, &viewport);
         }
 
         // Source-normalized focus of the view that a drag produced (clamped).
@@ -1057,18 +1068,23 @@ namespace mortalsc::ui::te_motion
         MotionViewState view = viewOverride ? *viewOverride : EvaluateMotionState(tl, t100ns, ctx);
         g.viewport = ViewportOf(view, ctx, canvasW, canvasH);
         g.letterbox = ctx.letterbox;
-        PrimaryPictureSize(tl, g.srcW, g.srcH);
-        g.insetPx = tl.motion.edgeSafeInset * static_cast<double>(std::min(g.srcW, g.srcH));
+        const double lbX = static_cast<double>(ctx.letterbox.left);
+        const double lbY = static_cast<double>(ctx.letterbox.top);
+        const double lbW = static_cast<double>(ctx.letterbox.right) - lbX;
+        const double lbH = static_cast<double>(ctx.letterbox.bottom) - lbY;
+        // Same picture and inset as EvaluateMotionState: the letterbox in canvas
+        // pixels, so the fluent low-resolution preview shows the reach the
+        // full-resolution export really has.
+        g.picW = lbW;
+        g.picH = lbH;
+        g.insetPx = TeClamp(std::isfinite(tl.motion.edgeSafeInset) ? tl.motion.edgeSafeInset : 0.0, 0.0, kMotionMaxEdgeSafeInset) *
+            std::min(lbW, lbH);
         g.zoom = view.zoom;
         g.focusX = view.centerX;
         g.focusY = view.centerY;
         g.threeDActive = ViewHas3d(view);
         g.motionActive = view.zoom > 1.0001 || g.threeDActive;
 
-        const double lbX = static_cast<double>(ctx.letterbox.left);
-        const double lbY = static_cast<double>(ctx.letterbox.top);
-        const double lbW = static_cast<double>(ctx.letterbox.right) - lbX;
-        const double lbH = static_cast<double>(ctx.letterbox.bottom) - lbY;
         const Pt tlPt = g.CanvasToBoard(lbX, lbY);
         const Pt brPt = g.CanvasToBoard(lbX + lbW, lbY + lbH);
         g.picture = Rect{ static_cast<float>(std::min(tlPt.x, brPt.x)), static_cast<float>(std::min(tlPt.y, brPt.y)),
@@ -1076,20 +1092,25 @@ namespace mortalsc::ui::te_motion
 
         g.anchor = g.SourceToBoard(view.centerX, view.centerY);
 
-        // Reach: per-axis centre range of ClampFocusToSafeArea.
+        // Reach: per-axis centre range of ClampFocusToSafeArea (half the
+        // viewport in units of the letterbox, plus the normalized inset).
         double halfX = 0.5 / std::max(1.0, view.zoom);
         double halfY = halfX;
-        if (g.srcW > 0 && g.srcH > 0)
+        if (lbW > 0.0 && lbH > 0.0 && g.viewport.width > 0.0 && g.viewport.height > 0.0)
         {
-            halfX = std::min(0.5, 0.5 * g.viewport.width / static_cast<double>(g.srcW));
-            halfY = std::min(0.5, 0.5 * g.viewport.height / static_cast<double>(g.srcH));
+            halfX = std::min(0.5, 0.5 * g.viewport.width / lbW);
+            halfY = std::min(0.5, 0.5 * g.viewport.height / lbH);
         }
-        const double insetX = g.srcW > 0 ? g.insetPx / static_cast<double>(g.srcW) : 0.0;
-        const double insetY = g.srcH > 0 ? g.insetPx / static_cast<double>(g.srcH) : 0.0;
+        const double insetX = lbW > 0.0 ? g.insetPx / lbW : 0.0;
+        const double insetY = lbH > 0.0 ? g.insetPx / lbH : 0.0;
         double loX = halfX + insetX, hiX = 1.0 - halfX - insetX;
         double loY = halfY + insetY, hiY = 1.0 - halfY - insetY;
         if (loX > hiX) loX = hiX = 0.5;
         if (loY > hiY) loY = hiY = 0.5;
+        g.reachMinX = loX;
+        g.reachMaxX = hiX;
+        g.reachMinY = loY;
+        g.reachMaxY = hiY;
         const Pt lo = g.SourceToBoard(loX, loY);
         const Pt hi = g.SourceToBoard(hiX, hiY);
         g.reach = Rect{ static_cast<float>(std::min(lo.x, hi.x)), static_cast<float>(std::min(lo.y, hi.y)),

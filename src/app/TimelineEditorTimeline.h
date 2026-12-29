@@ -29,13 +29,6 @@
 
 namespace mortalsc::ui
 {
-    // v0.9 motion lanes under the main track (always visible): zoom + 3D.
-    inline constexpr double kTeMotionLaneHeight = 24.0;
-    inline constexpr double kTeMotionLaneGap = 2.0;
-    inline constexpr double kTeMotionLanesBlock = kTeMotionLaneHeight * 2.0 + kTeMotionLaneGap;   // 50 px
-    inline constexpr double kTeMotionTrimPx = 7.0;          // trim handle width at the clip edges
-    inline constexpr double kTeMotionCreateDragPx = 4.0;    // click vs. drag on an empty lane
-
     // Media-bin -> timeline drag payload (owned by the window; the control
     // only reads it while a drag is in flight).
     struct TimelineEditorDragPayload

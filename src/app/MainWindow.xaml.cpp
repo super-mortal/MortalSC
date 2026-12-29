@@ -9649,9 +9649,11 @@ namespace winrt::MortalSC::implementation
     // keyframes over the automatic zoom, global motion settings + opening
     // (live edits, one history entry per gesture), Ctrl+C / Ctrl+V /
     // Ctrl+Shift+V through the window's accelerator path, undo / redo, save
-    // (schema 2) + close + reopen round trip, preview + export with motion
-    // and a clean close. Every stage is bounded by a wait budget; results
-    // are written as SMOKE_V09_* lines to mortalsc_smoke_v09.log.
+    // (schema 2) + close + reopen round trip, preview + export with motion,
+    // the focus board (resolution-independent reach / clamp, clipped overlay
+    // canvases, drag geometry per board) and a clean close. Every stage is
+    // bounded by a wait budget; results are written as SMOKE_V09_* lines to
+    // mortalsc_smoke_v09.log.
     // =======================================================================
     namespace
     {
@@ -9683,6 +9685,7 @@ namespace winrt::MortalSC::implementation
             bool openOk = false, previewOk = false, schema1Ok = false, autoZoomOk = false, zoomEditOk = false, undoRedoOk = false;
             bool d3Ok = false, settingsOk = false, openingOk = false, liveCommitOk = false, clipboardOk = false, pasteAttrsOk = false;
             bool saveOk = false, reopenOk = false, roundTripOk = false, previewMotionOk = false, exportOk = false, closeOk = false;
+            bool reachOk = false, clipOk = false, dragOk = false;   // focus board: resolution-independent reach, clipped overlays, drag geometry
             // Step 0 records across timer ticks: the live recorder and the
             // start of its ~4 s recording window.
             std::shared_ptr<mortalsc::ScreenRecorder> recorder;
@@ -10393,6 +10396,10 @@ namespace winrt::MortalSC::implementation
                 // Manual (pasted) zoom clip only, past the 3D clips: anchor + reach overlay.
                 ed->SelectMotionClip(MotionClipKind::Zoom, st->pastedZoomId);
                 ed->SetPlayhead100ns(sec(3.1));
+                // The inspector thumbnail must be laid out for the focus board
+                // checks of the next step: an earlier smoke may have persisted
+                // a hidden inspector pane in this profile.
+                ed->SetInspectorVisible(true);
                 st->framesBefore = ed->FramesRendered();
                 st->step = 9;
                 st->wait = 0;
@@ -10413,6 +10420,122 @@ namespace winrt::MortalSC::implementation
                     " overlay_mode=" + std::to_string(ed->FocusBoardOverlayVisible()) + " subframes=" + std::to_string(ed->LastFrameMotionSubframes()) +
                     " supersample=" + std::to_string(ed->LastFrameMotionSupersample()) + " frames=" + std::to_string(ed->FramesRendered()));
                 if (!st->previewMotionOk) { failNow("preview_zoom_failed"); return; }
+                // Both overlay canvases must be laid out before their clips
+                // are read (the pane shown above gets its layout pass on a
+                // later tick).
+                {
+                    const Editor::FocusOverlayClipState laid = ed->FocusOverlayClips();
+                    if (laid.monitorCanvasW <= 1.0 || laid.monitorCanvasH <= 1.0 || laid.thumbCanvasW <= 1.0 || laid.thumbCanvasH <= 1.0)
+                    {
+                        if (++st->wait > 96) { failNow("focus_overlay_layout_timeout"); }
+                        return;
+                    }
+                }
+                // Focus board at this zoomed frame (anchor + reach overlay).
+                // 1. The normalized reach and the focus clamp of the shown
+                //    frame are computed from the letterbox in canvas pixels,
+                //    so they are identical on the fluent 960x540 canvas and
+                //    on the native canvas -- for a 1080p and for a 4K picture
+                //    (the source-pixel math used to shrink the reach 2x / 4x
+                //    on the fluent canvas).
+                // 2. Both overlay canvases are clipped to their panel: the
+                //    zoomed picture's dashed rects grow with the zoom and
+                //    would otherwise paint over the neighbouring panels.
+                // 3. An anchor drag started on the inspector thumbnail draws
+                //    the monitor overlay from the monitor board, not from the
+                //    thumbnail's.
+                {
+                    const auto tl = ed->Timeline();
+                    const double inset = tl ? tl->motion.edgeSafeInset : 0.0;
+                    const int64_t t = sec(3.1);
+                    using Probe = Editor::FocusReachProbe;
+                    Probe r1080Fluent{}, r1080Native{}, r4kFluent{}, r4kNative{};
+                    const bool probed = ed->ProbeFocusReach(1920, 1080, 960, 540, t, r1080Fluent) &&
+                        ed->ProbeFocusReach(1920, 1080, 1920, 1080, t, r1080Native) &&
+                        ed->ProbeFocusReach(3840, 2160, 960, 540, t, r4kFluent) &&
+                        ed->ProbeFocusReach(3840, 2160, 3840, 2160, t, r4kNative);
+                    const auto closeTo = [](double a, double b) { return std::abs(a - b) <= 1e-6; };
+                    const auto sameReach = [&closeTo](const Probe& a, const Probe& b)
+                    {
+                        return closeTo(a.zoom, b.zoom) && closeTo(a.reachMinX, b.reachMinX) && closeTo(a.reachMaxX, b.reachMaxX) &&
+                            closeTo(a.reachMinY, b.reachMinY) && closeTo(a.reachMaxY, b.reachMaxY) &&
+                            closeTo(a.clampMinX, b.clampMinX) && closeTo(a.clampMaxX, b.clampMaxX) &&
+                            closeTo(a.clampMinY, b.clampMinY) && closeTo(a.clampMaxY, b.clampMaxY);
+                    };
+                    // 16:9 picture on a 16:9 canvas: the viewport half extent
+                    // is 0.5 / zoom per axis; the inset is a fraction of the
+                    // letterbox height, i.e. inset on Y and inset * 9 / 16 on
+                    // X. The clamp bounds are the reach.
+                    const auto expectReach = [&](const Probe& p)
+                    {
+                        const double half = 0.5 / std::max(1.0, p.zoom);
+                        const double ins = std::clamp(inset, 0.0, 0.25);
+                        return p.valid && p.zoom > 1.0001 && closeTo(p.reachMinX, half + ins * 9.0 / 16.0) &&
+                            closeTo(p.reachMaxX, 1.0 - half - ins * 9.0 / 16.0) && closeTo(p.reachMinY, half + ins) &&
+                            closeTo(p.reachMaxY, 1.0 - half - ins) && (p.reachMaxX - p.reachMinX) > 0.1 && (p.reachMaxY - p.reachMinY) > 0.1 &&
+                            closeTo(p.clampMinX, p.reachMinX) && closeTo(p.clampMaxX, p.reachMaxX) &&
+                            closeTo(p.clampMinY, p.reachMinY) && closeTo(p.clampMaxY, p.reachMaxY);
+                    };
+                    st->reachOk = probed && sameReach(r1080Fluent, r1080Native) && sameReach(r4kFluent, r4kNative) &&
+                        expectReach(r1080Fluent) && expectReach(r1080Native) && expectReach(r4kFluent) && expectReach(r4kNative);
+                    const Editor::FocusOverlayClipState clips = ed->FocusOverlayClips();
+                    const auto clipMatches = [](double cw, double ch, double rw, double rh)
+                    {
+                        return cw > 1.0 && ch > 1.0 && rw > 1.0 && rh > 1.0 && std::abs(rw - cw) <= 1.0 && std::abs(rh - ch) <= 1.0;
+                    };
+                    const bool monitorClipOk = clipMatches(clips.monitorCanvasW, clips.monitorCanvasH, clips.monitorClipW, clips.monitorClipH);
+                    const bool thumbClipOk = clipMatches(clips.thumbCanvasW, clips.thumbCanvasH, clips.thumbClipW, clips.thumbClipH);
+                    st->clipOk = monitorClipOk && thumbClipOk;
+                    const bool dirtyBefore = ed->IsDirty();
+                    Editor::FocusDragProbe drag{};
+                    // The drag source is a thumbnail-sized board. Both overlays
+                    // must then scale the same zoomed picture with their own
+                    // board (picture / board equal on both, within the
+                    // letterbox), and the monitor anchor sits at the monitor
+                    // centre: the clip's focus is the centre of the frozen
+                    // view. With the thumbnail geometry on the monitor the
+                    // picture would be zoom x 260 DIP and the anchor near
+                    // 130,73.
+                    const bool dragProbed = ed->ProbeFocusDragFromBoard(260.0, 146.0, drag);
+                    const auto rel = [](double a, double b) { return b > 0.0 && std::abs(a - b) <= 0.01 * std::max(1.0, b); };
+                    const bool monitorDragOk = dragProbed && drag.monitorBoardW > 300.0 && drag.monitorBoardH > 150.0 && drag.zoom > 1.0 &&
+                        drag.monitorPictureW > drag.monitorBoardW * 1.5 && drag.monitorPictureH > drag.monitorBoardH * 1.5 &&
+                        std::abs(drag.anchorX - drag.monitorBoardW * 0.5) <= 2.0 && std::abs(drag.anchorY - drag.monitorBoardH * 0.5) <= 2.0 &&
+                        (drag.thumbBoardW <= 1.0 || drag.thumbPictureW <= 0.0 ||
+                         (rel(drag.monitorPictureW / drag.monitorBoardW, drag.thumbPictureW / drag.thumbBoardW) &&
+                          rel(drag.monitorPictureH / drag.monitorBoardH, drag.thumbPictureH / drag.thumbBoardH)));
+                    const bool thumbDragOk = !dragProbed || drag.thumbBoardW <= 1.0 ||
+                        (drag.thumbPictureW > drag.thumbBoardW * 1.5 && drag.thumbPictureH > drag.thumbBoardH * 1.5);
+                    st->dragOk = monitorDragOk && thumbDragOk && ed->FocusBoardOverlayVisible() == 1 && ed->IsDirty() == dirtyBefore;
+                    const auto fd = [](double v, int prec)
+                    {
+                        std::ostringstream oss;
+                        oss << std::fixed << std::setprecision(prec) << v;
+                        return oss.str();
+                    };
+                    const auto reach = [&fd](const Probe& p)
+                    {
+                        return fd(p.reachMinX, 6) + ".." + fd(p.reachMaxX, 6) + "/" + fd(p.reachMinY, 6) + ".." + fd(p.reachMaxY, 6) +
+                            " clamp=" + fd(p.clampMinX, 6) + ".." + fd(p.clampMaxX, 6) + "/" + fd(p.clampMinY, 6) + ".." + fd(p.clampMaxY, 6);
+                    };
+                    logLine(std::string("SMOKE_V09_FOCUS_BOARD reach_ok=") + tf(st->reachOk) + " clip_ok=" + tf(st->clipOk) +
+                        " drag_ok=" + tf(st->dragOk) + " zoom=" + fd(r1080Fluent.zoom, 4) +
+                        " reach1080_fluent=" + reach(r1080Fluent) + " reach1080_native=" + reach(r1080Native) +
+                        " reach4k_fluent=" + reach(r4kFluent) + " reach4k_native=" + reach(r4kNative) +
+                        " monitor_clip=" + fd(clips.monitorClipW, 1) + "x" + fd(clips.monitorClipH, 1) +
+                        " monitor_canvas=" + fd(clips.monitorCanvasW, 1) + "x" + fd(clips.monitorCanvasH, 1) +
+                        " thumb_clip=" + fd(clips.thumbClipW, 1) + "x" + fd(clips.thumbClipH, 1) +
+                        " thumb_canvas=" + fd(clips.thumbCanvasW, 1) + "x" + fd(clips.thumbCanvasH, 1) +
+                        " drag_zoom=" + fd(drag.zoom, 4) + " monitor_picture=" + fd(drag.monitorPictureW, 1) + "x" + fd(drag.monitorPictureH, 1) +
+                        " monitor_board=" + fd(drag.monitorBoardW, 1) + "x" + fd(drag.monitorBoardH, 1) +
+                        " anchor=" + fd(drag.anchorX, 1) + "," + fd(drag.anchorY, 1) +
+                        " thumb_picture=" + fd(drag.thumbPictureW, 1) + "x" + fd(drag.thumbPictureH, 1) +
+                        " thumb_board=" + fd(drag.thumbBoardW, 1) + "x" + fd(drag.thumbBoardH, 1) +
+                        " dirty=" + tf(ed->IsDirty()) + " overlay_mode=" + std::to_string(ed->FocusBoardOverlayVisible()));
+                    if (!st->reachOk) { failNow("focus_reach_resolution_mismatch"); return; }
+                    if (!st->clipOk) { failNow("focus_overlay_clip_mismatch"); return; }
+                    if (!st->dragOk) { failNow("focus_drag_geometry_mismatch"); return; }
+                }
                 st->step = 10;
                 st->wait = 0;
                 return;
@@ -10552,12 +10675,13 @@ namespace winrt::MortalSC::implementation
             {
                 const bool allOk = st->schema1Ok && st->openOk && st->previewOk && st->autoZoomOk && st->zoomEditOk && st->undoRedoOk && st->d3Ok &&
                     st->settingsOk && st->openingOk && st->liveCommitOk && st->clipboardOk && st->pasteAttrsOk && st->saveOk && st->reopenOk &&
-                    st->roundTripOk && st->previewMotionOk && st->exportOk && st->closeOk;
+                    st->roundTripOk && st->previewMotionOk && st->reachOk && st->clipOk && st->dragOk && st->exportOk && st->closeOk;
                 logLine(std::string("SMOKE_V09_SUMMARY schema1=") + tf(st->schema1Ok) + " open=" + tf(st->openOk) + " preview=" + tf(st->previewOk) +
                     " auto_zoom=" + tf(st->autoZoomOk) + " zoom_edit=" + tf(st->zoomEditOk) + " undo_redo=" + tf(st->undoRedoOk) + " 3d=" + tf(st->d3Ok) +
                     " settings=" + tf(st->settingsOk) + " opening=" + tf(st->openingOk) + " live_commit=" + tf(st->liveCommitOk) +
                     " clipboard=" + tf(st->clipboardOk) + " paste_attrs=" + tf(st->pasteAttrsOk) + " save=" + tf(st->saveOk) + " reopen=" + tf(st->reopenOk) +
-                    " round_trip=" + tf(st->roundTripOk) + " preview_motion=" + tf(st->previewMotionOk) + " export=" + tf(st->exportOk) +
+                    " round_trip=" + tf(st->roundTripOk) + " preview_motion=" + tf(st->previewMotionOk) + " focus_reach=" + tf(st->reachOk) +
+                    " focus_clip=" + tf(st->clipOk) + " focus_drag=" + tf(st->dragOk) + " export=" + tf(st->exportOk) +
                     " close=" + tf(st->closeOk) + " all=" + tf(allOk));
                 finish(allOk, allOk ? "" : "v09_smoke_check_failed");
                 return;

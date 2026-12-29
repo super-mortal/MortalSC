@@ -411,6 +411,46 @@ namespace mortalsc::ui
         int LastFrameMotionSubframes() const noexcept { return m_lastFrameMotionSubframes; }
         int LastFrameMotionSupersample() const noexcept { return m_lastFrameMotionSupersample; }
         int FocusBoardOverlayVisible() const noexcept { return m_focusOverlayShown; }
+        // Smoke-test probes (read-only apart from the short-lived drag emulation).
+        // Focus reach / clamp of the shown frame for a picture of the given
+        // pixel size on the given canvas, in source-normalized units: the
+        // result must be the same on the fluent (960x540) and the
+        // full-resolution canvas, and the clamp bounds must be the reach.
+        struct FocusReachProbe
+        {
+            bool valid = false;
+            double zoom = 1.0;
+            double reachMinX = 0.0, reachMaxX = 0.0, reachMinY = 0.0, reachMaxY = 0.0;
+            double clampMinX = 0.0, clampMaxX = 0.0, clampMinY = 0.0, clampMaxY = 0.0;
+        };
+        bool ProbeFocusReach(uint32_t pictureW, uint32_t pictureH, uint32_t canvasW, uint32_t canvasH, int64_t t100ns,
+            FocusReachProbe& out) const;
+        // Clip rectangle of the two focus overlay canvases and their panel
+        // sizes (DIPs); a canvas that is not laid out reports 0.
+        struct FocusOverlayClipState
+        {
+            double monitorCanvasW = 0.0, monitorCanvasH = 0.0;
+            double monitorClipW = 0.0, monitorClipH = 0.0;
+            double thumbCanvasW = 0.0, thumbCanvasH = 0.0;
+            double thumbClipW = 0.0, thumbClipH = 0.0;
+        };
+        FocusOverlayClipState FocusOverlayClips() const noexcept;
+        // Emulates an anchor drag that started on a board of the given size
+        // (the inspector thumbnail) and reports the zoomed picture rect both
+        // overlays draw: each must follow its own board, not the drag source.
+        // Needs a selected zoom clip under the playhead; the drag state is
+        // restored before returning.
+        struct FocusDragProbe
+        {
+            bool valid = false;
+            double zoom = 1.0;
+            double monitorBoardW = 0.0, monitorBoardH = 0.0;
+            double monitorPictureW = 0.0, monitorPictureH = 0.0;
+            double thumbBoardW = 0.0, thumbBoardH = 0.0;
+            double thumbPictureW = 0.0, thumbPictureH = 0.0;
+            double anchorX = 0.0, anchorY = 0.0;        // monitor anchor (DIPs)
+        };
+        bool ProbeFocusDragFromBoard(double boardW, double boardH, FocusDragProbe& out);
         // The accelerator command path used by OnKeyDown (Ctrl+C / V /
         // Shift+V included). Returns true when the key was consumed.
         bool ProcessAccelerator(int vk, bool ctrl, bool shift, bool alt);
@@ -704,6 +744,8 @@ namespace mortalsc::ui
         void BuildFocusOverlay(FocusOverlay& overlay);
         void DrawFocusOverlay(FocusOverlay& overlay, const te_motion::BoardGeometry& g, double markerPx, bool draggable,
             const wchar_t* tagText, bool isMonitor);
+        void SetOverlayClip(FocusOverlay& overlay, double w, double h);
+        bool BeginFocusDrag(const ZoomClip& clip, const te::wf::Rect& board);
         void FocusDragStart(te::xaml::UIElement const& source, te::wf::Rect board, te::inp::PointerRoutedEventArgs const& e);
         void FocusDragMove(te::xaml::UIElement const& source, te::inp::PointerRoutedEventArgs const& e, te::wf::Rect board);
         void FocusDragEnd();
@@ -958,7 +1000,8 @@ namespace mortalsc::ui
         std::string m_motionLiveStatus;
         bool m_focusDragging = false;
         te_motion::Pt m_focusDragOffset;                     // pointer - anchor (board DIPs) at drag start
-        te_motion::BoardGeometry m_focusDragGeom;            // drag-start geometry (frozen mapping)
+        te_motion::BoardGeometry m_focusDragGeom;            // drag-start geometry (frozen mapping, drag-source board)
+        MotionViewState m_focusDragView;                     // the dragged clip's target view (frozen for the gesture)
         bool m_focusDragMoved = false;
         te_motion::BoardGeometry m_focusGeom;                // latest board geometry (monitor space)
         int m_focusOverlayShown = 0;                         // 0 hidden, 1 anchor + reach, 2 annotated (3D / opening)
@@ -6679,6 +6722,13 @@ namespace mortalsc::ui
         o.canvas = te::ctl::Canvas{};
         o.canvas.IsHitTestVisible(false);
         o.canvas.Visibility(x::Visibility::Collapsed);
+        // Clipped to the laid-out canvas (see SetOverlayClip): the board
+        // places the zoomed picture and the focus cross in coordinates that
+        // grow with the zoom, and WinUI does not clip children by default.
+        o.canvas.SizeChanged([this, &o](te::wf::IInspectable const&, x::SizeChangedEventArgs const& e)
+        {
+            SetOverlayClip(o, e.NewSize().Width, e.NewSize().Height);
+        });
         const auto dashed = [this](s::Shape const& shape, const te::med::Brush& brush, double thickness)
         {
             shape.Stroke(brush);
@@ -7381,6 +7431,45 @@ namespace mortalsc::ui
         UpdateFocusBoard();
     }
 
+    // The overlay canvas is clipped to its laid-out size like the timeline
+    // clip cards: the board places the picture, its reach and the cross lines
+    // in canvas coordinates that grow with the zoom (a 2x picture is twice
+    // the canvas), and WinUI does not clip children by default.
+    inline void TimelineEditorWindow::SetOverlayClip(FocusOverlay& o, double w, double h)
+    {
+        if (!o.canvas || !(w > 0.5) || !(h > 0.5)) return;
+        namespace m = te::med;
+        const m::RectangleGeometry current = o.canvas.Clip();
+        if (current)
+        {
+            const te::wf::Rect r = current.Rect();
+            if (std::abs(r.X) < 0.01 && std::abs(r.Y) < 0.01 &&
+                std::abs(static_cast<double>(r.Width) - w) < 0.5 && std::abs(static_cast<double>(r.Height) - h) < 0.5) return;
+        }
+        m::RectangleGeometry clipGeom{};
+        clipGeom.Rect(te::wf::Rect{ 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) });
+        o.canvas.Clip(clipGeom);
+    }
+
+    inline TimelineEditorWindow::FocusOverlayClipState TimelineEditorWindow::FocusOverlayClips() const noexcept
+    {
+        FocusOverlayClipState s{};
+        const auto read = [](const FocusOverlay& o, double& cw, double& ch, double& rw, double& rh) noexcept
+        {
+            if (!o.canvas) return;
+            cw = o.canvas.ActualWidth();
+            ch = o.canvas.ActualHeight();
+            const te::med::RectangleGeometry clip = o.canvas.Clip();
+            if (!clip) return;
+            const te::wf::Rect r = clip.Rect();
+            rw = r.Width;
+            rh = r.Height;
+        };
+        read(m_monitorOverlay, s.monitorCanvasW, s.monitorCanvasH, s.monitorClipW, s.monitorClipH);
+        read(m_motionUi.focusOverlay, s.thumbCanvasW, s.thumbCanvasH, s.thumbClipW, s.thumbClipH);
+        return s;
+    }
+
     inline void TimelineEditorWindow::DrawFocusOverlay(FocusOverlay& o, const te_motion::BoardGeometry& g, double markerPx, bool draggable,
         const wchar_t* tagText, bool isMonitor)
     {
@@ -7437,14 +7526,14 @@ namespace mortalsc::ui
     {
         auto& ui = m_motionUi;
         const bool hasTimeline = m_timeline && m_previewW > 0 && m_previewH > 0 && m_shown100ns >= 0;
+        const te::wf::Rect monitorBoard{ 0.0f, 0.0f, static_cast<float>(m_monitorFrameW), static_cast<float>(m_monitorFrameH) };
         te_motion::BoardGeometry monitorGeom{};
         int mode = 0;
         const wchar_t* tag = nullptr;
         bool draggable = false;
         if (hasTimeline)
         {
-            const te::wf::Rect board{ 0.0f, 0.0f, static_cast<float>(m_monitorFrameW), static_cast<float>(m_monitorFrameH) };
-            monitorGeom = te_motion::ComputeBoardGeometry(board, m_previewW, m_previewH, *m_timeline, m_shown100ns);
+            monitorGeom = te_motion::ComputeBoardGeometry(monitorBoard, m_previewW, m_previewH, *m_timeline, m_shown100ns);
             const MotionEvalContext ctx = te_motion::MakeEvalContext(*m_timeline, m_previewW, m_previewH);
             const bool openingActive = EvaluateOpeningState(m_timeline->motion.opening, m_shown100ns, ctx).active;
             if (monitorGeom.threeDActive || openingActive)
@@ -7462,7 +7551,10 @@ namespace mortalsc::ui
 
         // Geometry of the selected zoom clip's target view (used while the
         // anchor is dragged: the reach is the clip's, the anchor follows the
-        // cursor even inside an entry transition).
+        // cursor even inside an entry transition). Each board is computed
+        // from the frozen view with its own size: the gesture may have
+        // started on the inspector thumbnail, whose board is a fraction of
+        // the monitor's.
         const ZoomClip* dragZoom = nullptr;
         if (m_focusDragging)
         {
@@ -7471,7 +7563,7 @@ namespace mortalsc::ui
         }
         if (dragZoom)
         {
-            monitorGeom = m_focusDragGeom;
+            monitorGeom = te_motion::ComputeBoardGeometry(monitorBoard, m_previewW, m_previewH, *m_timeline, m_shown100ns, &m_focusDragView);
             monitorGeom.anchor = monitorGeom.SourceToBoard(dragZoom->focusX, dragZoom->focusY);
             draggable = true;
         }
@@ -7494,12 +7586,7 @@ namespace mortalsc::ui
                 const te::wf::Rect board{ 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) };
                 if (dragZoom)
                 {
-                    MotionViewState view = EvaluateMotionState(*m_timeline, m_shown100ns,
-                        te_motion::MakeEvalContext(*m_timeline, m_previewW, m_previewH));
-                    view.zoom = dragZoom->zoom;
-                    view.centerX = dragZoom->focusX;
-                    view.centerY = dragZoom->focusY;
-                    thumbGeom = te_motion::ComputeBoardGeometry(board, m_previewW, m_previewH, *m_timeline, m_shown100ns, &view);
+                    thumbGeom = te_motion::ComputeBoardGeometry(board, m_previewW, m_previewH, *m_timeline, m_shown100ns, &m_focusDragView);
                     thumbGeom.anchor = thumbGeom.SourceToBoard(dragZoom->focusX, dragZoom->focusY);
                 }
                 else
@@ -7529,27 +7616,34 @@ namespace mortalsc::ui
         }
     }
 
+    // Freezes the mapping for the whole gesture: the clip's target zoom /
+    // focus at the shown frame, so a drag inside an entry transition still
+    // reaches the full focus range of the clip. `board` is the drag source's
+    // rect (monitor frame or inspector thumbnail).
+    inline bool TimelineEditorWindow::BeginFocusDrag(const ZoomClip& z, const te::wf::Rect& board)
+    {
+        if (!m_timeline || !(board.Width > 0.0f) || !(board.Height > 0.0f)) return false;
+        if (m_shown100ns < z.start100ns || m_shown100ns >= z.End100ns()) return false;
+        MotionViewState view = EvaluateMotionState(*m_timeline, m_shown100ns,
+            te_motion::MakeEvalContext(*m_timeline, m_previewW, m_previewH));
+        view.zoom = z.zoom;
+        view.centerX = z.focusX;
+        view.centerY = z.focusY;
+        m_focusDragView = view;
+        m_focusDragGeom = te_motion::ComputeBoardGeometry(board, m_previewW, m_previewH, *m_timeline, m_shown100ns, &m_focusDragView);
+        return m_focusDragGeom.valid;
+    }
+
     inline void TimelineEditorWindow::FocusDragStart(te::xaml::UIElement const& source, te::wf::Rect board, te::inp::PointerRoutedEventArgs const& e)
     {
         if (!m_timeline || m_exportState == ExportState::Running) return;
         const ZoomClip* z = SelectedZoom();
         if (!z || m_focusGeom.threeDActive) return;
-        if (m_shown100ns < z->start100ns || m_shown100ns >= z->End100ns()) return;
-        if (!(board.Width > 0.0f) || !(board.Height > 0.0f)) return;
+        if (!BeginFocusDrag(*z, board)) return;
         const auto pt = e.GetCurrentPoint(source);
         if (!pt.Properties().IsLeftButtonPressed()) return;
         const te::wf::Point p = pt.Position();
         if (p.X < board.X || p.Y < board.Y || p.X > board.X + board.Width || p.Y > board.Y + board.Height) return;
-        // Frozen mapping for the whole gesture: the clip's target zoom / focus
-        // at the shown frame, so a drag inside an entry transition still
-        // reaches the full focus range of the clip.
-        MotionViewState view = EvaluateMotionState(*m_timeline, m_shown100ns,
-            te_motion::MakeEvalContext(*m_timeline, m_previewW, m_previewH));
-        view.zoom = z->zoom;
-        view.centerX = z->focusX;
-        view.centerY = z->focusY;
-        m_focusDragGeom = te_motion::ComputeBoardGeometry(board, m_previewW, m_previewH, *m_timeline, m_shown100ns, &view);
-        if (!m_focusDragGeom.valid) return;
         m_focusDragOffset = te_motion::Pt{ p.X - m_focusDragGeom.anchor.x, p.Y - m_focusDragGeom.anchor.y };
         m_focusDragging = true;
         m_focusDragMoved = false;
@@ -7584,6 +7678,7 @@ namespace mortalsc::ui
         if (!m_focusDragging) return;
         m_focusDragging = false;
         m_focusDragGeom = te_motion::BoardGeometry{};
+        m_focusDragView = MotionViewState{};
         if (m_focusDragMoved)
         {
             SetMotionLiveStatus("已调整焦点");
@@ -7591,6 +7686,100 @@ namespace mortalsc::ui
         }
         m_focusDragMoved = false;
         UpdateFocusBoard();
+    }
+
+    // -----------------------------------------------------------------------
+    // Smoke-test probes
+    // -----------------------------------------------------------------------
+
+    // The focus reach of the shown frame for a picture of the given pixel
+    // size on the given canvas. The timeline copy gets the size of its
+    // primary screen source overridden, so the probe emulates a 1080p or a
+    // 4K recording; reach and clamp bounds are source-normalized and must
+    // not depend on the canvas (preview) resolution.
+    inline bool TimelineEditorWindow::ProbeFocusReach(uint32_t pictureW, uint32_t pictureH, uint32_t canvasW, uint32_t canvasH,
+        int64_t t100ns, FocusReachProbe& out) const
+    {
+        out = FocusReachProbe{};
+        if (!m_timeline || pictureW < 2 || pictureH < 2 || canvasW < 2 || canvasH < 2 || t100ns < 0) return false;
+        EditTimeline tl = *m_timeline;
+        const EditMediaSource* primary = tl.PrimaryScreenSource();
+        bool sized = false;
+        for (EditMediaSource& src : tl.sources)
+        {
+            if (primary ? (src.id == primary->id) : (!sized && src.width >= 2 && src.height >= 2))
+            {
+                src.width = pictureW;
+                src.height = pictureH;
+                sized = true;
+            }
+        }
+        if (!sized) return false;
+        const te::wf::Rect board{ 0.0f, 0.0f, static_cast<float>(canvasW), static_cast<float>(canvasH) };
+        const te_motion::BoardGeometry g = te_motion::ComputeBoardGeometry(board, canvasW, canvasH, tl, t100ns);
+        if (!g.valid) return false;
+        double loX = -1.0, loY = -1.0;
+        double hiX = 2.0, hiY = 2.0;
+        g.ClampFocus(loX, loY);
+        g.ClampFocus(hiX, hiY);
+        out.valid = true;
+        out.zoom = g.zoom;
+        out.reachMinX = g.reachMinX;
+        out.reachMaxX = g.reachMaxX;
+        out.reachMinY = g.reachMinY;
+        out.reachMaxY = g.reachMaxY;
+        out.clampMinX = loX;
+        out.clampMinY = loY;
+        out.clampMaxX = hiX;
+        out.clampMaxY = hiY;
+        return true;
+    }
+
+    // Emulates an anchor drag that started on a board of the given size (the
+    // inspector thumbnail) and reads back what both overlays drew: each must
+    // place the zoomed picture relative to its own board, not the drag
+    // source. The drag state is restored before returning (no edit).
+    inline bool TimelineEditorWindow::ProbeFocusDragFromBoard(double boardW, double boardH, FocusDragProbe& out)
+    {
+        out = FocusDragProbe{};
+        const ZoomClip* z = SelectedZoom();
+        if (!z || m_focusDragging || m_focusGeom.threeDActive || m_exportState == ExportState::Running) return false;
+        const te::wf::Rect source{ 0.0f, 0.0f, static_cast<float>(boardW), static_cast<float>(boardH) };
+        if (!BeginFocusDrag(*z, source)) return false;
+        m_focusDragging = true;
+        m_focusDragMoved = false;
+        m_focusDragOffset = te_motion::Pt{ 0.0, 0.0 };
+        UpdateFocusBoard();
+        const bool dragging = m_focusDragging;
+        out.zoom = m_focusDragView.zoom;
+        out.monitorBoardW = m_monitorFrameW;
+        out.monitorBoardH = m_monitorFrameH;
+        const auto finiteOr0 = [](double v) noexcept { return std::isfinite(v) ? v : 0.0; };
+        if (m_monitorOverlay.picture)
+        {
+            out.monitorPictureW = finiteOr0(m_monitorOverlay.picture.Width());
+            out.monitorPictureH = finiteOr0(m_monitorOverlay.picture.Height());
+        }
+        if (m_monitorOverlay.anchor)
+        {
+            out.anchorX = finiteOr0(te::ctl::Canvas::GetLeft(m_monitorOverlay.anchor) + m_monitorOverlay.anchor.Width() * 0.5);
+            out.anchorY = finiteOr0(te::ctl::Canvas::GetTop(m_monitorOverlay.anchor) + m_monitorOverlay.anchor.Height() * 0.5);
+        }
+        if (m_motionUi.focusHost)
+        {
+            out.thumbBoardW = m_motionUi.focusHost.ActualWidth();
+            out.thumbBoardH = m_motionUi.focusHost.ActualHeight();
+        }
+        if (m_motionUi.focusOverlay.picture)
+        {
+            out.thumbPictureW = finiteOr0(m_motionUi.focusOverlay.picture.Width());
+            out.thumbPictureH = finiteOr0(m_motionUi.focusOverlay.picture.Height());
+        }
+        FocusDragEnd();
+        m_focusDragGeom = te_motion::BoardGeometry{};
+        m_focusDragView = MotionViewState{};
+        out.valid = dragging && out.monitorPictureW > 0.0 && out.monitorPictureH > 0.0;
+        return out.valid;
     }
 
     // ==== TE_DEFINITIONS_APPEND_POINT ====
