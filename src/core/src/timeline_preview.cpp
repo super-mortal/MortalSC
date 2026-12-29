@@ -6,6 +6,7 @@
 #include "export_shared.h"
 #include "mf_scope.h"
 #include "motion_pipeline.h"
+#include "scene_pipeline.h"
 #include "source_video_reader.h"
 
 #include <objbase.h>
@@ -112,6 +113,8 @@ struct TimelinePreviewSession::Impl {
     KeyHintTrack keyHintTrack;
     ZeroPhaseSpringTrack cursorTrack;
     CursorSmoothPreset cursorTrackPreset = CursorSmoothPreset::Moderate;
+    uint32_t cursorTrackW = 0;
+    uint32_t cursorTrackH = 0;
     bool cursorTrackValid = false;
     std::unique_ptr<SharedFrameCompositor> compositor;
     bool compositorReady = false;
@@ -126,8 +129,10 @@ struct TimelinePreviewSession::Impl {
     std::vector<uint8_t> posterBgra;
     std::vector<uint8_t> cameraBgra;
     bool motionActive = false;
+    bool sceneActive = false;
     bool posterWanted = false;
     int64_t frameDuration100ns = 333'333;
+    scene_pipeline::WallpaperAssetCache wallpaperCache;
     TimelinePreviewStats stats{};
 
     // Runtime lifetime: the decoders below are COM objects created lazily on
@@ -154,6 +159,7 @@ struct TimelinePreviewSession::Impl {
             readers.clear();
             compositor.reset();
             cameraReader = CameraFrameReader{};
+            wallpaperCache.Clear();
         }
         if (mfStarted) {
             MFShutdown();
@@ -176,6 +182,8 @@ struct TimelinePreviewSession::Impl {
         keyEvents.clear();
         keyHintTrack = KeyHintTrack{};
         cursorTrack = ZeroPhaseSpringTrack{};
+        cursorTrackW = 0;
+        cursorTrackH = 0;
         cursorTrackValid = false;
         compositor.reset();
         compositorReady = false;
@@ -195,14 +203,17 @@ struct TimelinePreviewSession::Impl {
         posterBgra.clear();
         cameraBgra.clear();
         motionActive = false;
+        sceneActive = false;
         posterWanted = false;
+        wallpaperCache.Clear();
         stats = TimelinePreviewStats{};
         ReleaseRuntime();
     }
 
-    // v0.9: motion flags of the bound timeline (identity track -> v0.8 path).
+    // v0.9/v0.10: motion & scene flags of the bound timeline.
     void UpdateMotionFlags() noexcept {
         motionActive = options.motionEnabled && !IsMotionIdentity(timeline.motion);
+        sceneActive = !IsSceneIdentity(timeline.scene);
         const OpeningSettings& o = timeline.motion.opening;
         posterWanted = motionActive
             && o.preset != OpeningPreset::None
@@ -364,12 +375,17 @@ struct TimelinePreviewSession::Impl {
         return true;
     }
 
-    // Resolves the output size from the options or the primary source size.
+    // Resolves the output size from the options, v0.10 canvas aspect preset,
+    // or the primary source size.
     void ResolveOutputSize() {
         if (outW > 0 && outH > 0) return;
         uint32_t w = primaryW;
         uint32_t h = primaryH;
-        if (w < 2 || h < 2) {
+        if (!IsSceneIdentity(timeline.scene)) {
+            const ResolvedCanvasDimensions cDims = scene_pipeline::ResolveTimelineCanvasDimensions(
+                timeline, w, h, TimelineExportResolution::Original, VideoCodec::H264);
+            FitEvenInsideBox(cDims.width, cDims.height, 1920, 1080, w, h);
+        } else if (w < 2 || h < 2) {
             FitEvenInsideBox(1920, 1080, 1920, 1080, w, h);
         } else {
             FitEvenInsideBox(w, h, 1920, 1080, w, h);
@@ -635,6 +651,7 @@ bool TimelinePreviewSession::HasCamera() const noexcept { return impl_->hasCamer
 bool TimelinePreviewSession::HasOverlays() const noexcept { return impl_->hasOverlays; }
 bool TimelinePreviewSession::HasBakedCursorTrack() const noexcept { return impl_->hasBakedCursor; }
 bool TimelinePreviewSession::HasMotion() const noexcept { return impl_->motionActive; }
+bool TimelinePreviewSession::HasScene() const noexcept { return impl_->sceneActive; }
 bool TimelinePreviewSession::LegacyCaptureMetadataMissing() const noexcept {
     return impl_->legacyCaptureMetadataMissing;
 }
@@ -730,12 +747,50 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
     bool primarySegment = false;
     uint32_t picW = impl_->outW;
     uint32_t picH = impl_->outH;
-    ErrorInfo picErr = impl_->RenderPictureAt(
-        t, cancelFlag, impl_->nv12, srcTime, blackFrame, primarySegment, picW, picH);
-    if (!picErr.Ok()) {
-        res.cancelled = (picErr.code == ErrorCode::Cancelled);
-        res.error = picErr;
-        return res;
+    const std::vector<uint8_t>* rawSrcFrame = nullptr;
+
+    if (impl_->sceneActive) {
+        // v0.10 scene path: decode native source frame directly (lossless crop +
+        // card/mockup + optional v0.9 3D/Auto-Zoom run in CompositeSceneFrame).
+        if (!isBlack && ref.source) {
+            ErrorInfo rdErr;
+            export_detail::SourceVideoReader* rd = impl_->ReaderFor(*ref.source, rdErr);
+            if (!rd) {
+                res.error = rdErr;
+                return res;
+            }
+            rd->cancelFlag = cancelFlag;
+            if (!impl_->primarySizeProbed && ref.source == primary) {
+                impl_->primaryW = rd->frameW;
+                impl_->primaryH = rd->frameH;
+                impl_->primarySizeProbed = true;
+            }
+            srcTime = (clip.kind == EditClipKind::Freeze) ? clip.sourceIn100ns : ref.source100ns;
+            rawSrcFrame = rd->FrameAt(srcTime);
+            if (!rawSrcFrame) {
+                if (rd->lastError == "cancelled") {
+                    res.cancelled = true;
+                    res.error = ErrorInfo::Make(ErrorCode::Cancelled, "预览渲染已取消。");
+                } else {
+                    res.error = ErrorInfo::Make(
+                        ErrorCode::MediaFoundationError,
+                        "源视频 " + ref.source->id + " 解码失败：" + rd->lastError);
+                }
+                return res;
+            }
+            blackFrame = false;
+            primarySegment = (ref.source == primary);
+            picW = rd->frameW;
+            picH = rd->frameH;
+        }
+    } else {
+        ErrorInfo picErr = impl_->RenderPictureAt(
+            t, cancelFlag, impl_->nv12, srcTime, blackFrame, primarySegment, picW, picH);
+        if (!picErr.Ok()) {
+            res.cancelled = (picErr.code == ErrorCode::Cancelled);
+            res.error = picErr;
+            return res;
+        }
     }
     const bool isBlackPicture = blackFrame;
     res.blackFrame = isBlackPicture;
@@ -744,12 +799,26 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
 
     // Camera PiP: the frame matching the mapped source time of the primary
     // screen clip (Freeze clips hold their frozen time), positioned with the
-    // export's shared helper: a target behind the current position seeks the
-    // camera stream back, an unchanged target holds the frame.
+    // export's shared helper. In v0.10 scene mode, ±10s multi-anchor sync
+    // offsets are applied before advancing the camera stream.
+    const CameraPostLayout legacyCamFallback = scene_pipeline::BuildLegacyCameraPostLayout(
+        impl_->cameraPipPosition, impl_->cameraPipSize, impl_->cameraMirror);
+    EvaluatedSceneFrameState prelimScene{};
+    if (impl_->sceneActive) {
+        prelimScene = EvaluateSceneFrame(
+            timeline, t, impl_->outW, impl_->outH,
+            impl_->cameraReader.width > 0 ? impl_->cameraReader.width : 1920u,
+            impl_->cameraReader.height > 0 ? impl_->cameraReader.height : 1080u,
+            nullptr, &legacyCamFallback);
+    }
+
     bool cameraFrameReady = false;
     if (impl_->hasCameraTrack && !isBlackPicture && primarySegment && impl_->EnsureCameraOpen()) {
-        const int64_t camTargetTs = impl_->cameraReader.clock.InverseMapTrackTime100ns(
-            impl_->screenClock.MapTrackTime100ns(srcTime));
+        const int64_t camTargetTs = impl_->sceneActive
+            ? scene_pipeline::ResolveCameraTargetTimeWithSync100ns(
+                  impl_->screenClock, impl_->cameraReader.clock, srcTime, t, prelimScene.cameraSyncCurve)
+            : impl_->cameraReader.clock.InverseMapTrackTime100ns(
+                  impl_->screenClock.MapTrackTime100ns(srcTime));
         impl_->cameraReader.AdvanceCameraTo(static_cast<LONGLONG>(camTargetTs));
         cameraFrameReady = impl_->cameraReader.latest.valid;
     }
@@ -764,6 +833,8 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
     CompositorFrameState frameState{};
     bool cursorEvalWanted = false;
     bool keyHintEvalWanted = false;
+    const uint32_t cursorMapW = impl_->sceneActive ? picW : impl_->outW;
+    const uint32_t cursorMapH = impl_->sceneActive ? picH : impl_->outH;
     if (!isBlackPicture && primarySegment && impl_->hasOverlays) {
         cursorEvalWanted =
             !impl_->mouseEvents.empty() && effective.cursorEnabled &&
@@ -776,7 +847,8 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
             effective.keyHintOpacity > 1e-3f;
         if (cursorEvalWanted || clickOverlayWanted) {
             cursorEvalWanted = true;
-            if (!impl_->cursorTrackValid || impl_->cursorTrackPreset != effective.smoothPreset) {
+            if (!impl_->cursorTrackValid || impl_->cursorTrackPreset != effective.smoothPreset ||
+                impl_->cursorTrackW != cursorMapW || impl_->cursorTrackH != cursorMapH) {
                 const ProjectTrack* screenTrack = FindProjectTrack(impl_->manifest, ProjectTrackType::Screen);
                 CursorCoordinateMapper mapper{};
                 mapper.captureOriginX = screenTrack ? screenTrack->captureOriginX : 0;
@@ -788,11 +860,11 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
                     mapper.captureWidth = screenTrack->width;
                     mapper.captureHeight = screenTrack->height;
                 } else {
-                    mapper.captureWidth = impl_->outW;
-                    mapper.captureHeight = impl_->outH;
+                    mapper.captureWidth = cursorMapW;
+                    mapper.captureHeight = cursorMapH;
                 }
-                mapper.outputWidth = impl_->outW;
-                mapper.outputHeight = impl_->outH;
+                mapper.outputWidth = cursorMapW;
+                mapper.outputHeight = cursorMapH;
                 double sourceDurationSec = impl_->manifest.durationSec;
                 if (primary && primary->duration100ns > 0) {
                     sourceDurationSec = std::max(
@@ -806,6 +878,8 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
                     return res;
                 }
                 impl_->cursorTrackPreset = effective.smoothPreset;
+                impl_->cursorTrackW = cursorMapW;
+                impl_->cursorTrackH = cursorMapH;
                 impl_->cursorTrackValid = true;
             }
         }
@@ -821,6 +895,98 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
         frameState.cursor.visible ||
         !frameState.cursor.activeClicks.empty() ||
         !frameState.keyHints.empty();
+
+    if (impl_->sceneActive) {
+        ErrorInfo compErr;
+        if (!impl_->EnsureCompositor(compErr)) {
+            res.error = ErrorInfo::Make(compErr.code, "场景预览需要 GPU 合成器，初始化失败：" + compErr.message);
+            return res;
+        }
+        motion_pipeline::MotionFramePlan plan{};
+        if (impl_->motionActive && !isBlackPicture) {
+            const FittedRect letterbox = export_detail::LetterboxDstRect(picW, picH, impl_->outW, impl_->outH);
+            const EvaluatedCursorState* cursorPtr =
+                (primarySegment && frameState.cursor.visible) ? &frameState.cursor : nullptr;
+            const PipLayout* pipPtr = cameraFrameReady ? &camPip : nullptr;
+            const MotionEvalContext motionCtx = motion_pipeline::BuildMotionEvalContext(
+                impl_->outW, impl_->outH, letterbox, cursorPtr, pipPtr);
+            plan = motion_pipeline::PlanMotionFrame(
+                timeline, *impl_->compositor, t, impl_->frameDuration100ns, motionCtx, true);
+        }
+
+        const ScreenFocusRegion focusRegion = scene_pipeline::BuildScreenFocusFromMotion(plan.frame);
+        const uint32_t camSrcW = cameraFrameReady ? impl_->cameraReader.latest.width : 1920u;
+        const uint32_t camSrcH = cameraFrameReady ? impl_->cameraReader.latest.height : 1080u;
+        const EvaluatedSceneFrameState evalScene = EvaluateSceneFrame(
+            timeline, t, impl_->outW, impl_->outH, camSrcW, camSrcH,
+            plan.motionActive ? &focusRegion : nullptr, &legacyCamFallback);
+
+        const double timelineSec = static_cast<double>(t) / 1e7;
+        const uint8_t* wp1 = nullptr;
+        uint32_t wp1W = 0, wp1H = 0;
+        const uint8_t* wp2 = nullptr;
+        uint32_t wp2W = 0, wp2H = 0;
+        if (evalScene.backgroundEnabled) {
+            impl_->wallpaperCache.Fetch(evalScene.background, timelineSec, wp1, wp1W, wp1H, cancelFlag, &impl_->warnings);
+        }
+        if (evalScene.hasSecondaryBackground) {
+            impl_->wallpaperCache.Fetch(evalScene.secondaryBackground, timelineSec, wp2, wp2W, wp2H, cancelFlag, &impl_->warnings);
+        }
+
+        SceneCompositeRequest sreq{};
+        sreq.sourceNv12 = (!isBlackPicture && rawSrcFrame) ? rawSrcFrame->data() : nullptr;
+        sreq.sourceNv12Bytes = (!isBlackPicture && rawSrcFrame) ? rawSrcFrame->size() : 0u;
+        sreq.sourceWidth = picW;
+        sreq.sourceHeight = picH;
+        sreq.blackFrame = isBlackPicture;
+        sreq.canvasWidth = impl_->outW;
+        sreq.canvasHeight = impl_->outH;
+        sreq.timelineSec = timelineSec;
+        sreq.scene = evalScene;
+        sreq.wallpaperBgra = wp1;
+        sreq.wallpaperWidth = wp1W;
+        sreq.wallpaperHeight = wp1H;
+        sreq.secondaryWallpaperBgra = wp2;
+        sreq.secondaryWallpaperWidth = wp2W;
+        sreq.secondaryWallpaperHeight = wp2H;
+        sreq.frame = frameState;
+        sreq.settings = effective;
+        sreq.cursorInSourcePixels = true;
+        sreq.motion = plan.frame;
+        sreq.supersample = plan.supersample;
+        sreq.capturePoster = impl_->posterWanted && !impl_->compositor->HasPoster();
+        sreq.drawCamera = cameraFrameReady;
+        if (cameraFrameReady) {
+            const export_detail::CameraFrameStore& cam = impl_->cameraReader.latest;
+            ConvertPlanarNv12ToBgraBt709(cam.y.data(), cam.uv.data(), cam.width, cam.height, impl_->cameraBgra);
+            sreq.cameraBgra = impl_->cameraBgra.data();
+            sreq.cameraWidth = cam.width;
+            sreq.cameraHeight = cam.height;
+        }
+        sreq.outBgra = &impl_->bgra;
+
+        ErrorInfo sceneErr = impl_->compositor->CompositeSceneFrame(sreq);
+        if (!sceneErr.Ok()) {
+            res.error = sceneErr;
+            return res;
+        }
+        res.sceneApplied = true;
+        res.motionApplied = plan.motionActive;
+        res.motionSubframes = plan.motionActive ? static_cast<int>(plan.frame.subframes.size()) : 1;
+        res.supersample = plan.motionActive ? plan.supersample : 1;
+        res.compositorApplied = hasOverlayToDraw;
+        res.cameraPipApplied = cameraFrameReady && evalScene.cameraGeometry.visible;
+        res.usedHardwareGpu = impl_->compositor->IsHardwareAccelerated();
+        if (plan.motionActive) ++impl_->stats.motionFrames;
+        if (hasOverlayToDraw) ++impl_->stats.compositedFrames;
+        if (res.cameraPipApplied) ++impl_->stats.cameraFrames;
+
+        res.bgraPixels = impl_->bgra;
+        res.success = true;
+        ++impl_->stats.renderedFrames;
+        res.warnings = impl_->warnings;
+        return res;
+    }
 
     if (impl_->motionActive && !isBlackPicture) {
         // v0.9 camera motion: same evaluation and composite call as the

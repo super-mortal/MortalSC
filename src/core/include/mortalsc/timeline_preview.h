@@ -52,6 +52,8 @@ struct TimelinePreviewFrameResult {
     bool motionApplied = false;
     int motionSubframes = 1;
     int supersample = 1;
+    // v0.10 scene composition (canvas/crop/background/card/mockup/camera-post/beauty/presets).
+    bool sceneApplied = false;
     bool usedHardwareGpu = false;
     bool legacyCaptureMetadataMissing = false;
     std::vector<uint8_t> bgraPixels;  // tightly packed B8G8R8A8 (width * 4 stride)
@@ -129,6 +131,8 @@ public:
     // v0.9: the bound timeline carries a camera-motion track that is rendered
     // (false for an identity track or when motionEnabled is off).
     bool HasMotion() const noexcept;
+    // v0.10: the bound timeline carries a non-identity visual scene track.
+    bool HasScene() const noexcept;
     bool LegacyCaptureMetadataMissing() const noexcept;
     std::string ProjectName() const;
     const std::vector<std::string>& Warnings() const noexcept;
