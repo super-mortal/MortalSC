@@ -54,6 +54,7 @@ add_library(mortal_core STATIC
     src/core/src/mockup_frame.cpp
     src/core/src/camera_post.cpp
     src/core/src/scene_preset.cpp
+    src/core/src/scene_timeline.cpp
 )
 
 target_include_directories(mortal_core
