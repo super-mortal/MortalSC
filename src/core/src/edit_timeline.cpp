@@ -144,11 +144,38 @@ void RemapMotionRemoved(MotionTrack& motion, int64_t a, int64_t b) {
         });
 }
 
+void RemapSceneRemoved(SceneTrack& scene, int64_t a, int64_t b) {
+    const int64_t d = b - a;
+    RemapSceneTrackIntervals(
+        scene,
+        [a, b, d](int64_t p) -> std::optional<int64_t> {
+            if (p < a) return p;
+            if (p < b) return a;
+            return p - d;
+        },
+        [a, b, d](int64_t p) -> std::optional<int64_t> {
+            if (p <= a) return p;
+            if (p <= b) return a;
+            return p - d;
+        });
+}
+
 // Inserts `dur` at `pos`: motion clips starting at/after pos shift right, a
 // clip ending exactly at pos is not stretched, a clip straddling pos grows.
 void RemapMotionInserted(MotionTrack& motion, int64_t pos, int64_t dur) {
     RemapMotionTrackIntervals(
         motion,
+        [pos, dur](int64_t p) -> std::optional<int64_t> {
+            return p < pos ? p : p + dur;
+        },
+        [pos, dur](int64_t p) -> std::optional<int64_t> {
+            return p <= pos ? p : p + dur;
+        });
+}
+
+void RemapSceneInserted(SceneTrack& scene, int64_t pos, int64_t dur) {
+    RemapSceneTrackIntervals(
+        scene,
         [pos, dur](int64_t p) -> std::optional<int64_t> {
             return p < pos ? p : p + dur;
         },
@@ -174,6 +201,30 @@ void RemapMotionRescaled(MotionTrack& motion, int64_t a, int64_t oldDur, int64_t
             if (p <= a + oldDur) return a + RoundTo100ns(static_cast<double>(p - a) * ratio);
             return p + delta;
         });
+}
+
+void RemapSceneRescaled(SceneTrack& scene, int64_t a, int64_t oldDur, int64_t newDur) {
+    const double ratio = oldDur > 0 ? static_cast<double>(newDur) / static_cast<double>(oldDur) : 1.0;
+    const int64_t delta = newDur - oldDur;
+    RemapSceneTrackIntervals(
+        scene,
+        [a, oldDur, ratio, delta](int64_t p) -> std::optional<int64_t> {
+            if (p < a) return p;
+            if (p < a + oldDur) return a + RoundTo100ns(static_cast<double>(p - a) * ratio);
+            return p + delta;
+        },
+        [a, oldDur, ratio, delta](int64_t p) -> std::optional<int64_t> {
+            if (p <= a) return p;
+            if (p <= a + oldDur) return a + RoundTo100ns(static_cast<double>(p - a) * ratio);
+            return p + delta;
+        });
+}
+
+void PruneSceneOverridesForTimeline(EditTimeline& t) {
+    std::vector<std::string> ids;
+    ids.reserve(t.clips.size());
+    for (const auto& c : t.clips) ids.push_back(c.id);
+    PruneSceneClipOverrides(t.scene, ids);
 }
 
 // Shift map for a removed interval [a, b): positions inside are dropped,
@@ -206,6 +257,7 @@ std::string MakeUniqueId(const EditTimeline& t, const char* prefix) {
     for (const auto& m : t.markers) note(m.id);
     for (const auto& z : t.motion.zooms) note(z.id);
     for (const auto& c : t.motion.clips3d) note(c.id);
+    for (const auto& cm : t.scene.cameraMotions) note(cm.id);
     for (size_t n = 1;; ++n) {
         if (n >= used.size() || !used[n]) {
             return std::string(prefix) + "-" + std::to_string(n);
@@ -523,11 +575,23 @@ std::vector<ErrorInfo> ValidateEditTimeline(const EditTimeline& timeline) {
     // v0.9 motion track (ids must not collide with clips / sources / markers).
     {
         std::vector<std::string> reserved;
-        reserved.reserve(timeline.clips.size() + timeline.sources.size() + timeline.markers.size());
-        for (const auto& c : timeline.clips) reserved.push_back(c.id);
+        std::vector<std::string> clipIds;
+        reserved.reserve(timeline.clips.size() + timeline.sources.size() + timeline.markers.size() +
+                         timeline.motion.zooms.size() + timeline.motion.clips3d.size());
+        clipIds.reserve(timeline.clips.size());
+        for (const auto& c : timeline.clips) {
+            reserved.push_back(c.id);
+            clipIds.push_back(c.id);
+        }
         for (const auto& s : timeline.sources) reserved.push_back(s.id);
         for (const auto& m : timeline.markers) reserved.push_back(m.id);
         for (const ErrorInfo& e : ValidateMotionTrack(timeline.motion, total, reserved)) {
+            add(e.message);
+        }
+        // v0.10 scene track (camera motion ids must not collide with motion clips either).
+        for (const auto& z : timeline.motion.zooms) reserved.push_back(z.id);
+        for (const auto& c3 : timeline.motion.clips3d) reserved.push_back(c3.id);
+        for (const ErrorInfo& e : ValidateSceneTrack(timeline.scene, total, clipIds, reserved)) {
             add(e.message);
         }
     }
@@ -549,6 +613,7 @@ Result<EditTimeline> NormalizeEditTimeline(EditTimeline timeline) {
     Relayout(timeline.clips);
     SortMarkers(timeline.markers);
     timeline.motion.Sort();
+    timeline.scene.Sort();
 
     const std::vector<ErrorInfo> problems = ValidateEditTimeline(timeline);
     if (!problems.empty()) {
@@ -725,9 +790,11 @@ Result<EditTimeline> SplitClip(
     if (rightIdx < 0) {
         return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "分割位置过靠近片段边界，无法分割出 ≥ 1 ms 的两段。");
     }
-    clips[static_cast<size_t>(rightIdx)].id = MakeUniqueId(next, "clip");
+    const std::string rightId = MakeUniqueId(next, "clip");
+    clips[static_cast<size_t>(rightIdx)].id = rightId;
     // Keep the right part's label only when it is empty; label duplicates are allowed (not an id).
     next.clips = std::move(clips);
+    PropagateSceneClipOverridesOnSplit(next.scene, clipId, rightId);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -764,6 +831,7 @@ Result<EditTimeline> RippleTrimClip(
         }
         RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, a, timeline100ns); });
         RemapMotionRemoved(next.motion, a, timeline100ns);
+        RemapSceneRemoved(next.scene, a, timeline100ns);
     } else {
         if (clip.kind == EditClipKind::Media) {
             const int64_t cut = MediaSourceTimeAt(clip, timeline100ns);
@@ -777,6 +845,7 @@ Result<EditTimeline> RippleTrimClip(
         }
         RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, timeline100ns, b); });
         RemapMotionRemoved(next.motion, timeline100ns, b);
+        RemapSceneRemoved(next.scene, timeline100ns, b);
     }
     if (clip.duration100ns < kEditMinClipDuration100ns) {
         return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "修剪后片段时长不足 1 ms。");
@@ -795,6 +864,8 @@ Result<EditTimeline> RippleDeleteClip(const EditTimeline& timeline, const std::s
     next.clips.erase(next.clips.begin() + idx);
     RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, a, b); });
     RemapMotionRemoved(next.motion, a, b);
+    RemapSceneRemoved(next.scene, a, b);
+    PruneSceneOverridesForTimeline(next);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -837,6 +908,8 @@ Result<EditTimeline> RippleDeleteRange(
     next.clips = std::move(kept);
     RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, start100ns, end100ns); });
     RemapMotionRemoved(next.motion, start100ns, end100ns);
+    RemapSceneRemoved(next.scene, start100ns, end100ns);
+    PruneSceneOverridesForTimeline(next);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -873,6 +946,7 @@ Result<EditTimeline> MergeClips(
     merged.duration100ns = MediaDuration100ns(merged.sourceIn100ns, merged.sourceOut100ns, merged.speed);
     if (merged.label.empty()) merged.label = b.label;
     next.clips.erase(next.clips.begin() + second);
+    PruneSceneOverridesForTimeline(next);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -902,6 +976,7 @@ Result<EditTimeline> MergeAllAdjacentClips(const EditTimeline& timeline, size_t*
     if (merges == 0) {
         return Result<EditTimeline>::Success(std::move(next));
     }
+    PruneSceneOverridesForTimeline(next);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -931,16 +1006,19 @@ Result<EditTimeline> InsertClipAt(EditTimeline next, int64_t pos100ns, EditClip 
                 // Too close to the clip end: insert before the next clip instead.
                 insertIdx = idx + 1;
             } else {
-                clips[static_cast<size_t>(rightIdx)].id = MakeUniqueId(next, "clip");
-                if (clips[static_cast<size_t>(rightIdx)].id == newClip.id) {
+                const std::string origClipId = covered->id;
+                std::string rightId = MakeUniqueId(next, "clip");
+                if (rightId == newClip.id) {
                     // The inserted clip already took that id: pick the next free one.
                     EditTimeline reserved = next;
                     EditClip placeholder{};
                     placeholder.id = newClip.id;
                     reserved.clips.push_back(placeholder);
-                    clips[static_cast<size_t>(rightIdx)].id = MakeUniqueId(reserved, "clip");
+                    rightId = MakeUniqueId(reserved, "clip");
                 }
+                clips[static_cast<size_t>(rightIdx)].id = rightId;
                 next.clips = std::move(clips);
+                PropagateSceneClipOverridesOnSplit(next.scene, origClipId, rightId);
                 insertIdx = rightIdx;
             }
         }
@@ -952,6 +1030,7 @@ Result<EditTimeline> InsertClipAt(EditTimeline next, int64_t pos100ns, EditClip 
         return p < pos100ns ? std::optional<int64_t>(p) : std::optional<int64_t>(p + dur);
     });
     RemapMotionInserted(next.motion, pos100ns, dur);
+    RemapSceneInserted(next.scene, pos100ns, dur);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -1095,6 +1174,7 @@ Result<EditTimeline> SetClipSpeed(
         return p + (newDur - oldDur);
     });
     RemapMotionRescaled(next.motion, a, oldDur, newDur);
+    RemapSceneRescaled(next.scene, a, oldDur, newDur);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -1573,6 +1653,15 @@ Result<EditTimeline> ParseEditTimelineJson(const std::string& jsonText) {
         t.motion = std::move(parsed.value);
     }
 
+    // v0.10 (schema 3): optional visual scene track; absent = identity scene.
+    if (const JsonValue* scene = root.Find("scene")) {
+        Result<SceneTrack> parsed = ParseSceneTrackJson(*scene);
+        if (!parsed.Ok()) {
+            return fail("edit_timeline.json 内容无效：" + parsed.error.message);
+        }
+        t.scene = std::move(parsed.value);
+    }
+
     auto normalized = NormalizeEditTimeline(std::move(t));
     if (!normalized.Ok()) {
         return Result<EditTimeline>::Failure(
@@ -1641,6 +1730,9 @@ std::string SerializeEditTimelineJson(const EditTimeline& timeline, int indent) 
     // compact v0.8 layout.
     if (!IsMotionIdentity(timeline.motion)) {
         root["motion"] = MotionTrackToJson(timeline.motion);
+    }
+    if (!IsSceneIdentity(timeline.scene)) {
+        root["scene"] = SceneTrackToJson(timeline.scene);
     }
     return SerializeJson(root, indent);
 }

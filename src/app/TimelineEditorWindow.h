@@ -26,6 +26,7 @@
 
 #include "TimelineEditorCommon.h"
 #include "TimelineEditorTimeline.h"
+#include "TimelineEditorScene.h"
 #include "AppIcon.h"
 
 #include <mmsystem.h>
@@ -455,6 +456,50 @@ namespace mortalsc::ui
         // Shift+V included). Returns true when the key was consumed.
         bool ProcessAccelerator(int vk, bool ctrl, bool shift, bool alt);
 
+        // ---- v0.10 Visual Scene public / automation APIs -------------------
+        struct SceneOverlayClipState
+        {
+            double cropCanvasW = 0.0, cropCanvasH = 0.0;
+            double cropClipW = 0.0, cropClipH = 0.0;
+            double camCanvasW = 0.0, camCanvasH = 0.0;
+            double camClipW = 0.0, camClipH = 0.0;
+        };
+        struct SceneOverlayCoordProbe
+        {
+            bool valid = false;
+            bool lowRes = false;
+            uint32_t previewW = 0, previewH = 0;
+            NormalizedRect2D cropNorm{};
+            NormalizedRect2D cameraNorm{};
+        };
+        bool SetSceneCanvasAspect(CanvasAspectPreset preset, uint32_t customW = 1920u, uint32_t customH = 1080u);
+        bool SetSceneCrop(const NormalizedRect2D& rect, bool clipOverride);
+        bool ResetSceneCrop(bool clipOverride);
+        void SetCropOverlayActive(bool active);
+        bool IsCropOverlayActive() const noexcept { return m_cropOverlayActive; }
+        void SetCameraOverlayActive(bool active);
+        bool IsCameraOverlayActive() const noexcept { return m_cameraOverlayActive; }
+        bool SetSceneBackground(const CanvasBackgroundConfig& bg, bool enabled);
+        bool SetSceneCardLayout(const CardLayoutSettings& card);
+        bool SetSceneMockup(const MockupSettings& mockup, bool follow3dMotion = true);
+        bool SetSceneCameraPost(const CameraPostLayout& cam, bool customized = true);
+        bool SetSceneCameraBeauty(const CameraBeautySettings& beauty);
+        bool AddCameraMotionClipAt(int64_t start100ns, double durationSec, CameraShapePreset targetShape, std::string* outId = nullptr);
+        bool SelectCameraMotionClip(const std::string& id);
+        void ClearCameraMotionSelection();
+        bool RemoveCameraMotionClipSelected();
+        int CameraMotionClipCount() const noexcept;
+        std::string SelectedCameraMotionId() const noexcept { return m_camMotionSelId; }
+        bool SaveCurrentScenePreset(const std::string& id, const std::string& name, bool isDefault, const std::string& presetsDirOverride = {});
+        bool ApplyScenePreset(const ScenePreset& preset, bool clipOnly);
+        bool SetSceneCutTransition(double durationSec, PresetTransitionEasing easing);
+        std::string SceneSummaryUtf8() const;
+        bool LastFrameSceneApplied() const noexcept { return m_lastFrameSceneApplied; }
+        SceneOverlayClipState SceneOverlayClips() const noexcept;
+        bool ProbeSceneOverlayCoords(SceneOverlayCoordProbe& out) const;
+        bool ProbeCodecExportEstimate(uint32_t srcW, uint32_t srcH, VideoCodec codec, TimelineExportResolution res,
+            TimelineExportEstimate& outEst, std::wstring& outNotice) const;
+
     private:
         friend struct te_detail::AliveToken;
 
@@ -762,6 +807,87 @@ namespace mortalsc::ui
         bool SelectNewMotionClip(const EditTimeline& tl, MotionClipKind kind, int64_t at100ns);
         bool AddMotionClip(MotionClipKind kind, int64_t start100ns, double durationSec, std::string* outId);
 
+        // ---- v0.10 visual scene overlays & inspector -----------------------
+        struct CropOverlay
+        {
+            te::ctl::Canvas canvas{ nullptr };
+            te::shp::Rectangle masks[4]{ nullptr, nullptr, nullptr, nullptr };
+            te::shp::Rectangle box{ nullptr };
+            te::shp::Line thirds[4]{ nullptr, nullptr, nullptr, nullptr };
+            te::shp::Rectangle handles[8]{ nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+        };
+        struct CameraOverlay
+        {
+            te::ctl::Canvas canvas{ nullptr };
+            te::shp::Rectangle box{ nullptr };
+            te::shp::Rectangle resizeHandle{ nullptr };
+        };
+        struct SceneInspectorUi
+        {
+            te::ctl::StackPanel section{ nullptr };
+            te::ctl::ComboBox aspectCombo{ nullptr };
+            te::xaml::UIElement customSizeRow{ nullptr };
+            te::ctl::TextBox customWidthBox{ nullptr };
+            te::ctl::TextBox customHeightBox{ nullptr };
+            te::ctl::Button applyCustomBtn{ nullptr };
+            te::ctl::CheckBox cropOverlayCheck{ nullptr };
+            te::ctl::CheckBox cropClipScopeCheck{ nullptr };
+            te::ctl::Button cropResetBtn{ nullptr };
+            te::ctl::TextBlock cropReadoutText{ nullptr };
+
+            te::ctl::ComboBox bgModeCombo{ nullptr };
+            MotionSlider bgDensitySlider, bgOpacitySlider, bgSpeedSlider;
+            te::ctl::Button bgPickFileBtn{ nullptr };
+            te::ctl::TextBlock bgFileText{ nullptr };
+            te::ctl::ComboBox winWallpaperCombo{ nullptr };
+            MotionSlider cardPaddingSlider, cardScaleSlider, cardRadiusSlider, cardBorderSlider, cardShadowSlider, cardBlurSlider;
+
+            te::ctl::ComboBox mockupCombo{ nullptr };
+            te::ctl::TextBox mockupTitleBox{ nullptr };
+            te::ctl::TextBox mockupUrlBox{ nullptr };
+            te::ctl::CheckBox mockupFollow3dCheck{ nullptr };
+
+            te::ctl::ComboBox camShapeCombo{ nullptr };
+            te::ctl::CheckBox camOverlayCheck{ nullptr };
+            te::ctl::CheckBox camAvoidCheck{ nullptr };
+            MotionSlider camRadiusSlider, camSizeSlider, camZoomSlider;
+            te::ctl::CheckBox beautyEnableCheck{ nullptr };
+            MotionSlider beautySmoothSlider, beautyBrightenSlider;
+            MotionSlider camSyncSlider;
+            te::ctl::Button camSyncAddBtn{ nullptr };
+            te::ctl::Button camSyncClearBtn{ nullptr };
+            te::ctl::TextBlock camSyncInfoText{ nullptr };
+            te::ctl::Button camMotionAddBtn{ nullptr };
+            te::ctl::Button camMotionDelBtn{ nullptr };
+            te::ctl::ComboBox camMotionShapeCombo{ nullptr };
+            te::ctl::TextBlock camMotionInfoText{ nullptr };
+
+            te::ctl::TextBox presetNameBox{ nullptr };
+            te::ctl::Button presetSaveBtn{ nullptr };
+            te::ctl::ComboBox presetCombo{ nullptr };
+            te::ctl::Button presetApplyAllBtn{ nullptr };
+            te::ctl::Button presetApplyClipBtn{ nullptr };
+            te::ctl::Button presetClearClipBtn{ nullptr };
+            te::ctl::Button presetSetDefaultBtn{ nullptr };
+            te::ctl::Button presetDeleteBtn{ nullptr };
+            MotionSlider cutDurationSlider;
+            te::ctl::ComboBox cutEasingCombo{ nullptr };
+        };
+        void BuildSceneOverlays();
+        void UpdateSceneOverlays();
+        void SetCanvasRectClip(te::ctl::Canvas const& canvas, double w, double h);
+        void BuildSceneInspector(te::ctl::StackPanel& body);
+        void UpdateSceneInspector();
+        void RefreshWindowsWallpapersList();
+        void RefreshScenePresetsList(const std::string& presetsDirOverride);
+        te::xaml::UIElement MakeSceneSliderRow(const std::wstring& caption, MotionSlider& out, double min, double max, double step,
+            int decimals, std::function<void(double)> onChanged);
+        void ApplySceneLive(EditTimeline next, const char* status);
+        void CommitSceneLive();
+        void OnCameraMotionClicked(const std::string& id, bool ctrl);
+        void OnCameraMotionLaneCreate(int64_t start100ns, int64_t duration100ns);
+        void OnCameraMotionDrag(const std::string& id, int64_t start100ns, int64_t duration100ns, bool final);
+
     private:
         // identity / host
         std::string m_packageDirUtf8;
@@ -928,6 +1054,7 @@ namespace mortalsc::ui
         te::dqns::DispatcherQueueTimer m_layoutTimer{ nullptr };
         te::dqns::DispatcherQueueTimer m_speedCommitTimer{ nullptr };
         te::dqns::DispatcherQueueTimer m_motionCommitTimer{ nullptr };
+        te::dqns::DispatcherQueueTimer m_sceneCommitTimer{ nullptr };
 
         // preview worker
         std::thread m_previewThread;
@@ -983,6 +1110,39 @@ namespace mortalsc::ui
         int m_expCodecIndex = 0;
         int m_expQualityIndex = 1;
         te::ctl::TextBlock m_expMotionText{ nullptr };       // export panel: motion summary + quality hint
+        te::ctl::TextBlock m_expSceneText{ nullptr };        // v0.10 export panel: scene summary
+        te::ctl::TextBlock m_expClampNoticeText{ nullptr };  // v0.10 export panel: H.264 4096px auto-clamp notice
+
+        // v0.10 visual scene UI state
+        te::ctl::Button m_sceneSettingsBtn{ nullptr };
+        te::prim::ToggleButton m_cropToggleBtn{ nullptr };
+        te::ctl::Button m_addCamMotionBtn{ nullptr };
+        te::prim::ToggleButton m_monitorCropToggleBtn{ nullptr };
+        te::prim::ToggleButton m_monitorCamToggleBtn{ nullptr };
+        CropOverlay m_cropOverlay;
+        CameraOverlay m_cameraOverlay;
+        SceneInspectorUi m_sceneUi;
+        bool m_sceneLive = false;
+        std::shared_ptr<const EditTimeline> m_sceneLiveBase;
+        std::string m_sceneLiveStatus;
+        std::string m_camMotionSelId;
+        std::string m_pendingCamMotionSelId;
+        bool m_cropOverlayActive = false;
+        bool m_cropScopeClip = false;
+        bool m_cropDragging = false;
+        CropDragHandle m_cropDragHandle = CropDragHandle::None;
+        NormalizedRect2D m_cropDragStartRect{};
+        double m_cropDragStartX = 0.0;
+        double m_cropDragStartY = 0.0;
+        bool m_cameraOverlayActive = false;
+        bool m_cameraDragging = false;
+        bool m_cameraResizing = false;
+        CameraPostLayout m_cameraDragStartLayout{};
+        double m_cameraDragStartX = 0.0;
+        double m_cameraDragStartY = 0.0;
+        bool m_lastFrameSceneApplied = false;
+        std::vector<WallpaperEntry> m_windowsWallpapers;
+        std::vector<ScenePreset> m_cachedScenePresets;
 
         // v0.9 camera motion
         te::ctl::Button m_autoZoomBtn{ nullptr };
@@ -1082,26 +1242,62 @@ namespace mortalsc::ui
         CreateWindowShell();
 
         // Timers first: UI builders install handlers that reference them.
+        auto weakTimer = weak_from_this();
+        auto aliveTimer = m_alive;
         m_playTimer = m_dq.CreateTimer();
         m_playTimer.Interval(std::chrono::milliseconds(33));
         m_playTimer.IsRepeating(true);
-        m_playTimer.Tick([this](auto&&, auto&&) { OnPlaybackTick(); });
+        m_playTimer.Tick([weakTimer, aliveTimer](auto&&, auto&&)
+        {
+            auto self = weakTimer.lock();
+            if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->OnPlaybackTick();
+        });
         m_saveTimer = m_dq.CreateTimer();
         m_saveTimer.Interval(std::chrono::milliseconds(600));
         m_saveTimer.IsRepeating(false);
-        m_saveTimer.Tick([this](auto&&, auto&&) { FlushSave(); });
+        m_saveTimer.Tick([weakTimer, aliveTimer](auto&&, auto&&)
+        {
+            auto self = weakTimer.lock();
+            if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->FlushSave();
+        });
         m_layoutTimer = m_dq.CreateTimer();
         m_layoutTimer.Interval(std::chrono::milliseconds(400));
         m_layoutTimer.IsRepeating(false);
-        m_layoutTimer.Tick([this](auto&&, auto&&) { PersistLayout(); });
+        m_layoutTimer.Tick([weakTimer, aliveTimer](auto&&, auto&&)
+        {
+            auto self = weakTimer.lock();
+            if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->PersistLayout();
+        });
         m_speedCommitTimer = m_dq.CreateTimer();
         m_speedCommitTimer.Interval(std::chrono::milliseconds(700));
         m_speedCommitTimer.IsRepeating(false);
-        m_speedCommitTimer.Tick([this](auto&&, auto&&) { CommitLiveSpeed(); });
+        m_speedCommitTimer.Tick([weakTimer, aliveTimer](auto&&, auto&&)
+        {
+            auto self = weakTimer.lock();
+            if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->CommitLiveSpeed();
+        });
         m_motionCommitTimer = m_dq.CreateTimer();
         m_motionCommitTimer.Interval(std::chrono::milliseconds(700));
         m_motionCommitTimer.IsRepeating(false);
-        m_motionCommitTimer.Tick([this](auto&&, auto&&) { CommitMotionLive(); });
+        m_motionCommitTimer.Tick([weakTimer, aliveTimer](auto&&, auto&&)
+        {
+            auto self = weakTimer.lock();
+            if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->CommitMotionLive();
+        });
+        m_sceneCommitTimer = m_dq.CreateTimer();
+        m_sceneCommitTimer.Interval(std::chrono::milliseconds(700));
+        m_sceneCommitTimer.IsRepeating(false);
+        m_sceneCommitTimer.Tick([weakTimer, aliveTimer](auto&&, auto&&)
+        {
+            auto self = weakTimer.lock();
+            if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->CommitSceneLive();
+        });
 
         BuildUi();
         m_window.Content(m_root);
@@ -1371,6 +1567,43 @@ namespace mortalsc::ui
             if (m_motionUi.section) m_motionUi.section.StartBringIntoView();
         });
         bar.Children().Append(m_motionSettingsBtn);
+        {
+            auto weak = weak_from_this();
+            auto alive = m_alive;
+            m_cropToggleBtn = MakeToolToggle(L"\uE7A8", L"裁切", L"切换无损裁切叠加层（九宫格与 8 向手柄）");
+            m_cropToggleBtn.Checked([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&)
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                if (!self->m_updatingUi) self->SetCropOverlayActive(true);
+                self->FocusRoot();
+            });
+            m_cropToggleBtn.Unchecked([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&)
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                if (!self->m_updatingUi) self->SetCropOverlayActive(false);
+                self->FocusRoot();
+            });
+            bar.Children().Append(m_cropToggleBtn);
+            m_addCamMotionBtn = MakeToolButton(L"\uE714", L"摄像头段", L"在播放头新建摄像头姿态 / 全屏口播过渡段");
+            hook(m_addCamMotionBtn, [weak, alive]()
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                self->AddCameraMotionClipAt(self->m_playhead100ns, te_scene::kDefaultCameraMotionDurationSec, CameraShapePreset::FullScreen, nullptr);
+            });
+            bar.Children().Append(m_addCamMotionBtn);
+            m_sceneSettingsBtn = MakeToolButton(L"\uE790", L"场景", L"画布比例、无损裁切、背景卡片、样机外框、摄像头美颜与预设");
+            hook(m_sceneSettingsBtn, [weak, alive]()
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                self->SetInspectorVisible(true);
+                if (self->m_sceneUi.section) self->m_sceneUi.section.StartBringIntoView();
+            });
+            bar.Children().Append(m_sceneSettingsBtn);
+        }
         bar.Children().Append(separator());
 
         m_fitBtn = MakeToolButton(L"\uE9A6", L"适应", L"适应整个时间线 (Ctrl+0)");
@@ -1469,60 +1702,74 @@ namespace mortalsc::ui
     {
         namespace x = te::xaml;
         namespace inp = te::inp;
+        auto weak = weak_from_this();
+        auto alive = m_alive;
         // Pointer positions are taken relative to the root so a splitter that
         // moves with the layout does not feed its own displacement back in.
-        splitter.PointerEntered([this, splitter](te::wf::IInspectable const&, inp::PointerRoutedEventArgs const&)
+        splitter.PointerEntered([weak, alive, splitter](te::wf::IInspectable const&, inp::PointerRoutedEventArgs const&)
         {
-            splitter.Background(m_theme.splitterHover);
+            auto self = weak.lock();
+            if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+            splitter.Background(self->m_theme.splitterHover);
         });
-        splitter.PointerExited([this, splitter, id](te::wf::IInspectable const&, inp::PointerRoutedEventArgs const&)
+        splitter.PointerExited([weak, alive, splitter, id](te::wf::IInspectable const&, inp::PointerRoutedEventArgs const&)
         {
-            if (m_splitterDrag != id) splitter.Background(m_theme.splitter);
+            auto self = weak.lock();
+            if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+            if (self->m_splitterDrag != id) splitter.Background(self->m_theme.splitter);
         });
-        splitter.PointerPressed([this, splitter, id, horizontal](te::wf::IInspectable const&, inp::PointerRoutedEventArgs const& e)
+        splitter.PointerPressed([weak, alive, splitter, id, horizontal](te::wf::IInspectable const&, inp::PointerRoutedEventArgs const& e)
         {
-            auto pt = e.GetCurrentPoint(m_root);
+            auto self = weak.lock();
+            if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+            auto pt = e.GetCurrentPoint(self->m_root);
             if (!pt.Properties().IsLeftButtonPressed()) return;
-            m_splitterDrag = id;
-            m_splitterStartPos = horizontal ? pt.Position().Y : pt.Position().X;
+            self->m_splitterDrag = id;
+            self->m_splitterStartPos = horizontal ? pt.Position().Y : pt.Position().X;
             switch (id)
             {
-            case 1: m_splitterStartValue = m_binCol.Width().Value; break;
-            case 2: m_splitterStartValue = m_inspectorCol.Width().Value; break;
-            default: m_splitterStartValue = m_timelineRow.Height().Value; break;
+            case 1: self->m_splitterStartValue = self->m_binCol.Width().Value; break;
+            case 2: self->m_splitterStartValue = self->m_inspectorCol.Width().Value; break;
+            default: self->m_splitterStartValue = self->m_timelineRow.Height().Value; break;
             }
-            m_splitterElement = splitter;
+            self->m_splitterElement = splitter;
             splitter.CapturePointer(e.Pointer());
-            splitter.Background(m_theme.splitterHover);
+            splitter.Background(self->m_theme.splitterHover);
             e.Handled(true);
         });
-        splitter.PointerMoved([this, splitter, id, horizontal](te::wf::IInspectable const&, inp::PointerRoutedEventArgs const& e)
+        splitter.PointerMoved([weak, alive, splitter, id, horizontal](te::wf::IInspectable const&, inp::PointerRoutedEventArgs const& e)
         {
-            if (m_splitterDrag != id) return;
-            auto pt = e.GetCurrentPoint(m_root);
+            auto self = weak.lock();
+            if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+            if (self->m_splitterDrag != id) return;
+            auto pt = e.GetCurrentPoint(self->m_root);
             const double pos = horizontal ? pt.Position().Y : pt.Position().X;
-            const double delta = (pos - m_splitterStartPos) * (id == 2 ? -1.0 : 1.0);
-            OnSplitterMoved(id, m_splitterStartValue + delta);
+            const double delta = (pos - self->m_splitterStartPos) * (id == 2 ? -1.0 : 1.0);
+            self->OnSplitterMoved(id, self->m_splitterStartValue + delta);
             e.Handled(true);
         });
-        auto finish = [this, splitter, id](te::wf::IInspectable const&, inp::PointerRoutedEventArgs const& e)
+        auto finish = [weak, alive, splitter, id](te::wf::IInspectable const&, inp::PointerRoutedEventArgs const& e)
         {
-            if (m_splitterDrag != id) return;
-            m_splitterDrag = 0;
-            m_splitterElement = nullptr;
+            auto self = weak.lock();
+            if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+            if (self->m_splitterDrag != id) return;
+            self->m_splitterDrag = 0;
+            self->m_splitterElement = nullptr;
             try { splitter.ReleasePointerCapture(e.Pointer()); } catch (...) {}
-            splitter.Background(m_theme.splitter);
-            PersistLayout();
+            splitter.Background(self->m_theme.splitter);
+            self->PersistLayout();
             e.Handled(true);
         };
         splitter.PointerReleased(finish);
-        splitter.PointerCaptureLost([this, splitter, id](te::wf::IInspectable const&, inp::PointerRoutedEventArgs const&)
+        splitter.PointerCaptureLost([weak, alive, splitter, id](te::wf::IInspectable const&, inp::PointerRoutedEventArgs const&)
         {
-            if (m_splitterDrag != id) return;
-            m_splitterDrag = 0;
-            m_splitterElement = nullptr;
-            splitter.Background(m_theme.splitter);
-            PersistLayout();
+            auto self = weak.lock();
+            if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+            if (self->m_splitterDrag != id) return;
+            self->m_splitterDrag = 0;
+            self->m_splitterElement = nullptr;
+            splitter.Background(self->m_theme.splitter);
+            self->PersistLayout();
         });
         splitter.PointerCanceled(finish);
     }
@@ -1623,34 +1870,47 @@ namespace mortalsc::ui
         m_monitorOverlay.canvas.IsHitTestVisible(false);
         m_monitorOverlay.canvas.Visibility(x::Visibility::Collapsed);
         m_monitorFrame.Children().Append(m_monitorOverlay.canvas);
+        BuildSceneOverlays();
+        m_monitorFrame.Children().Append(m_cropOverlay.canvas);
+        m_monitorFrame.Children().Append(m_cameraOverlay.canvas);
         m_monitorGrid.Children().Append(m_monitorFrame);
 
         // Focus-board drag on the monitor overlay (the frozen board is the
         // overlay canvas itself, which fills the fitted picture frame).
-        m_monitorOverlay.canvas.PointerPressed([this](te::wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
+        auto weakMon = weak_from_this();
+        auto aliveMon = m_alive;
+        m_monitorOverlay.canvas.PointerPressed([weakMon, aliveMon](te::wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
         {
-            FocusDragStart(m_monitorOverlay.canvas, te::wf::Rect{ 0.0f, 0.0f,
-                static_cast<float>(m_monitorOverlay.canvas.ActualWidth()), static_cast<float>(m_monitorOverlay.canvas.ActualHeight()) }, e);
+            auto self = weakMon.lock();
+            if (!self || !aliveMon->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->FocusDragStart(self->m_monitorOverlay.canvas, te::wf::Rect{ 0.0f, 0.0f,
+                static_cast<float>(self->m_monitorOverlay.canvas.ActualWidth()), static_cast<float>(self->m_monitorOverlay.canvas.ActualHeight()) }, e);
         });
-        m_monitorOverlay.canvas.PointerMoved([this](te::wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
+        m_monitorOverlay.canvas.PointerMoved([weakMon, aliveMon](te::wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
         {
-            if (!m_focusDragging) return;
-            FocusDragMove(m_monitorOverlay.canvas, e, te::wf::Rect{ 0.0f, 0.0f,
-                static_cast<float>(m_monitorOverlay.canvas.ActualWidth()), static_cast<float>(m_monitorOverlay.canvas.ActualHeight()) });
+            auto self = weakMon.lock();
+            if (!self || !aliveMon->alive.load() || self->m_closed || self->m_closingStarted) return;
+            if (!self->m_focusDragging) return;
+            self->FocusDragMove(self->m_monitorOverlay.canvas, e, te::wf::Rect{ 0.0f, 0.0f,
+                static_cast<float>(self->m_monitorOverlay.canvas.ActualWidth()), static_cast<float>(self->m_monitorOverlay.canvas.ActualHeight()) });
             e.Handled(true);
         });
-        auto endFocus = [this](te::wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
+        auto endFocus = [weakMon, aliveMon](te::wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
         {
-            if (!m_focusDragging) return;
-            try { m_monitorOverlay.canvas.ReleasePointerCapture(e.Pointer()); } catch (...) {}
-            FocusDragEnd();
+            auto self = weakMon.lock();
+            if (!self || !aliveMon->alive.load() || self->m_closed || self->m_closingStarted) return;
+            if (!self->m_focusDragging) return;
+            try { self->m_monitorOverlay.canvas.ReleasePointerCapture(e.Pointer()); } catch (...) {}
+            self->FocusDragEnd();
             e.Handled(true);
         };
         m_monitorOverlay.canvas.PointerReleased(endFocus);
         m_monitorOverlay.canvas.PointerCanceled(endFocus);
-        m_monitorOverlay.canvas.PointerCaptureLost([this](te::wf::IInspectable const&, te::wf::IInspectable const&)
+        m_monitorOverlay.canvas.PointerCaptureLost([weakMon, aliveMon](te::wf::IInspectable const&, te::wf::IInspectable const&)
         {
-            if (m_focusDragging) FocusDragEnd();
+            auto self = weakMon.lock();
+            if (!self || !aliveMon->alive.load() || self->m_closed || self->m_closingStarted) return;
+            if (self->m_focusDragging) self->FocusDragEnd();
         });
 
         m_monitorEmpty = te::TeText(m_theme, L"正在打开预览…", 13.0, true);
@@ -1659,10 +1919,12 @@ namespace mortalsc::ui
         m_monitorEmpty.IsHitTestVisible(false);
         m_monitorGrid.Children().Append(m_monitorEmpty);
 
-        m_monitorGrid.SizeChanged([this](te::wf::IInspectable const&, x::SizeChangedEventArgs const&)
+        m_monitorGrid.SizeChanged([weakMon, aliveMon](te::wf::IInspectable const&, x::SizeChangedEventArgs const&)
         {
-            ComputePreviewSize();
-            UpdateMonitorOverlaySize();
+            auto self = weakMon.lock();
+            if (!self || !aliveMon->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->ComputePreviewSize();
+            self->UpdateMonitorOverlaySize();
         });
 
         m_transportBar = te::TeCard(m_theme, 8.0, x::Thickness{ 10, 4, 10, 4 });
@@ -1680,6 +1942,42 @@ namespace mortalsc::ui
         m_durationText = te::TeText(m_theme, L"/ 00:00.000", 12.0, true, true);
         m_monitorBadge = te::TeText(m_theme, L"", 10.5, true, true);
         m_monitorBadge.Margin(x::Thickness{ 10, 0, 2, 0 });
+        {
+            auto weak = weak_from_this();
+            auto alive = m_alive;
+            m_monitorCropToggleBtn = MakeToolToggle(L"\uE7A8", L"裁切", L"交互式无损裁切");
+            m_monitorCropToggleBtn.Margin(x::Thickness{ 6, 0, 0, 0 });
+            m_monitorCropToggleBtn.Checked([weak, alive](auto&&, auto&&)
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                if (!self->m_updatingUi) self->SetCropOverlayActive(true);
+                self->FocusRoot();
+            });
+            m_monitorCropToggleBtn.Unchecked([weak, alive](auto&&, auto&&)
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                if (!self->m_updatingUi) self->SetCropOverlayActive(false);
+                self->FocusRoot();
+            });
+            m_monitorCamToggleBtn = MakeToolToggle(L"\uE714", L"摄像头框", L"画布拖动与缩放摄像头");
+            m_monitorCamToggleBtn.Margin(x::Thickness{ 4, 0, 0, 0 });
+            m_monitorCamToggleBtn.Checked([weak, alive](auto&&, auto&&)
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                if (!self->m_updatingUi) self->SetCameraOverlayActive(true);
+                self->FocusRoot();
+            });
+            m_monitorCamToggleBtn.Unchecked([weak, alive](auto&&, auto&&)
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                if (!self->m_updatingUi) self->SetCameraOverlayActive(false);
+                self->FocusRoot();
+            });
+        }
         transport.Children().Append(m_toStartBtn);
         transport.Children().Append(m_stepBackBtn);
         transport.Children().Append(m_playBtn);
@@ -1688,6 +1986,8 @@ namespace mortalsc::ui
         transport.Children().Append(m_timecodeText);
         transport.Children().Append(m_durationText);
         transport.Children().Append(m_monitorBadge);
+        transport.Children().Append(m_monitorCropToggleBtn);
+        transport.Children().Append(m_monitorCamToggleBtn);
         m_transportBar.Child(transport);
         c::Grid::SetRow(m_transportBar, 1);
         m_monitorGrid.Children().Append(m_transportBar);
@@ -1761,6 +2061,9 @@ namespace mortalsc::ui
 
         // v0.9 camera motion: selected zoom / 3D clip, focus board, track settings, opening.
         BuildMotionInspector(body);
+
+        // v0.10 visual scene: canvas ratio, lossless crop, background & card, mockup, camera post/beauty/motion, presets.
+        BuildSceneInspector(body);
 
         body.Children().Append(MakeSectionTitle(L"标记"));
         m_markerEmpty = te::TeText(m_theme, L"没有标记。双击标尺或在播放头按 M 添加。", 11.0, true);
@@ -1891,11 +2194,17 @@ namespace mortalsc::ui
         m_timelineCtl.Build(m_theme);
         m_timelineCtl.SetSourceVisuals(&m_visuals);
         auto host = c::Grid{};
-        host.SizeChanged([this](te::wf::IInspectable const&, x::SizeChangedEventArgs const& e)
         {
-            // The control's total height = track + the two motion lanes.
-            m_timelineCtl.SetTrackHeight(static_cast<double>(e.NewSize().Height) - 14.0 - te::kTeTrackTop - te::kTeMotionLanesBlock);
-        });
+            auto weak = weak_from_this();
+            auto alive = m_alive;
+            host.SizeChanged([weak, alive](te::wf::IInspectable const&, x::SizeChangedEventArgs const& e)
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                // The control's total height = track + the three motion lanes.
+                self->m_timelineCtl.SetTrackHeight(static_cast<double>(e.NewSize().Height) - 14.0 - te::kTeTrackTop - te::kTeMotionLanesBlock);
+            });
+        }
         auto controlRoot = m_timelineCtl.Root();
         controlRoot.VerticalAlignment(x::VerticalAlignment::Top);
         host.Children().Append(controlRoot);
@@ -2094,6 +2403,13 @@ namespace mortalsc::ui
         m_expMotionText = te::TeText(m_theme, L"", 11.0, true);
         m_expMotionText.TextWrapping(x::TextWrapping::Wrap);
         body.Children().Append(m_expMotionText);
+        m_expSceneText = te::TeText(m_theme, L"", 11.0, true);
+        m_expSceneText.TextWrapping(x::TextWrapping::Wrap);
+        body.Children().Append(m_expSceneText);
+        m_expClampNoticeText = te::TeTextBrush(m_theme, L"", 11.0, m_theme.amber);
+        m_expClampNoticeText.TextWrapping(x::TextWrapping::Wrap);
+        m_expClampNoticeText.Visibility(x::Visibility::Collapsed);
+        body.Children().Append(m_expClampNoticeText);
 
         auto buttons = te::TeStack(c::Orientation::Horizontal, 8);
         buttons.HorizontalAlignment(x::HorizontalAlignment::Right);
@@ -2301,6 +2617,7 @@ namespace mortalsc::ui
 
     inline void TimelineEditorWindow::UpdatePaneVisibility()
     {
+        if (m_closed || m_closingStarted) return;
         namespace x = te::xaml;
         const auto vis = [&](bool on) { return on ? x::Visibility::Visible : x::Visibility::Collapsed; };
         if (m_binPane) m_binPane.Visibility(vis(m_layout.mediaBinVisible));
@@ -2391,19 +2708,26 @@ namespace mortalsc::ui
                 });
             });
         m_activatedRevoker = m_window.Activated(winrt::auto_revoke,
-            [this](wf::IInspectable const&, x::WindowActivatedEventArgs const& e)
+            [weak = weak_from_this(), alive = m_alive](wf::IInspectable const&, x::WindowActivatedEventArgs const& e)
             {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
                 if (e.WindowActivationState() == x::WindowActivationState::Deactivated)
                 {
-                    CommitLiveSpeed();
+                    self->CommitLiveSpeed();
                     return;
                 }
-                FocusRoot();
+                self->FocusRoot();
             });
         if (m_root)
         {
             m_rootSizeRevoker = m_root.SizeChanged(winrt::auto_revoke,
-                [this](wf::IInspectable const&, x::SizeChangedEventArgs const&) { SchedulePersistLayout(); });
+                [weak = weak_from_this(), alive = m_alive](wf::IInspectable const&, x::SizeChangedEventArgs const&)
+                {
+                    auto self = weak.lock();
+                    if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                    self->SchedulePersistLayout();
+                });
         }
         HookAppWindowEvents();
     }
@@ -2480,6 +2804,13 @@ namespace mortalsc::ui
         cb.onMotionClipDrag = [this](MotionClipKind kind, const std::string& id, int64_t start, int64_t dur, bool final)
         {
             OnMotionClipDrag(kind, id, start, dur, final);
+        };
+        // v0.10 camera motion lane
+        cb.onCameraMotionClicked = [this](const std::string& id, bool ctrl) { OnCameraMotionClicked(id, ctrl); };
+        cb.onCameraMotionLaneCreate = [this](int64_t start, int64_t dur) { OnCameraMotionLaneCreate(start, dur); };
+        cb.onCameraMotionDrag = [this](const std::string& id, int64_t start, int64_t dur, bool final)
+        {
+            OnCameraMotionDrag(id, start, dur, final);
         };
         cb.onSplitAt = [this](int64_t t, const std::string& clipId)
         {
@@ -2624,6 +2955,7 @@ namespace mortalsc::ui
 
     inline void TimelineEditorWindow::ShowOverlays()
     {
+        if (m_closed || m_closingStarted) return;
         namespace x = te::xaml;
         if (m_exportPanel) m_exportPanel.Visibility(m_exportPanelVisible ? x::Visibility::Visible : x::Visibility::Collapsed);
         if (m_shortcutSheet) m_shortcutSheet.Visibility(m_shortcutSheetVisible ? x::Visibility::Visible : x::Visibility::Collapsed);
@@ -2676,6 +3008,10 @@ namespace mortalsc::ui
         m_pendingMotionSel.Clear();
         m_motionLive = false;
         m_motionLiveBase.reset();
+        m_camMotionSelId.clear();
+        m_pendingCamMotionSelId.clear();
+        m_sceneLive = false;
+        m_sceneLiveBase.reset();
         m_3dKeyframeIndex = 0;
         m_previewError.clear();
         m_playhead100ns = previousPlayhead;
@@ -2741,6 +3077,7 @@ namespace mortalsc::ui
         if (!next) return;
         if (m_speedLive) CommitLiveSpeed();
         if (m_motionLive) CommitMotionLive();
+        if (m_sceneLive) CommitSceneLive();
         if (record) m_history.Push(next);
         else if (!m_history.HasState()) m_history.Reset(next);
         m_timeline = next;
@@ -2813,6 +3150,22 @@ namespace mortalsc::ui
         {
             m_motionSel.Clear();
         }
+        // v0.10 camera motion clip selection sync
+        if (!m_pendingCamMotionSelId.empty())
+        {
+            if (te_scene::FindCameraMotion(*m_timeline, m_pendingCamMotionSelId))
+            {
+                m_camMotionSelId = m_pendingCamMotionSelId;
+                m_motionSel.Clear();
+                m_timelineCtl.SetCameraMotionSelection(m_camMotionSelId);
+            }
+            m_pendingCamMotionSelId.clear();
+        }
+        else if (!m_camMotionSelId.empty() && !te_scene::FindCameraMotion(*m_timeline, m_camMotionSelId))
+        {
+            m_camMotionSelId.clear();
+            m_timelineCtl.SetCameraMotionSelection({});
+        }
         m_timelineCtl.SetPlayhead(m_playhead100ns);
         if (structureChanged) RebuildSourceList();
         RefreshTimelineControl();
@@ -2825,6 +3178,8 @@ namespace mortalsc::ui
         UpdateTimeDisplay();
         UpdateExportPanelUi();
         UpdateFocusBoard();
+        UpdateSceneOverlays();
+        ComputePreviewSize();
         // Edits only rebind the preview session (SetTimeline); a real reopen is
         // requested by RebuildSourceList when the source set changed.
         RequestPreviewFrame(m_hover100ns >= 0 ? m_hover100ns : m_playhead100ns, false);
@@ -2959,6 +3314,7 @@ namespace mortalsc::ui
     {
         CommitLiveSpeed();
         CommitMotionLive();
+        CommitSceneLive();
         if (!m_history.Undo())
         {
             SetStatus("没有可撤销的操作");
@@ -2975,6 +3331,7 @@ namespace mortalsc::ui
     {
         CommitLiveSpeed();
         CommitMotionLive();
+        CommitSceneLive();
         if (!m_history.Redo())
         {
             SetStatus("没有可重做的操作");
@@ -3371,7 +3728,13 @@ namespace mortalsc::ui
             m_3dKeyframeIndex = 0;
             m_timelineCtl.SetMotionSelection(MotionClipKind::Zoom, std::string());
         }
+        if (!ids.empty() && !m_camMotionSelId.empty())
+        {
+            m_camMotionSelId.clear();
+            m_timelineCtl.SetCameraMotionSelection(std::string());
+        }
         UpdateSelectionUi();
+        UpdateSceneOverlays();
         UpdateInspector();
         UpdateToolbarState();
         UpdateFocusBoard();
@@ -3632,16 +3995,19 @@ namespace mortalsc::ui
         (void)force;
         if (m_closingStarted) return;
         m_closingStarted = true;
+        m_timelineCtl.Detach();
         UnhookAppWindowEvents();
         StopPlayback();
         CommitLiveSpeed();
         CommitMotionLive();
+        CommitSceneLive();
         if (m_dirty) FlushSave();
         PersistLayout();
         if (m_saveTimer) m_saveTimer.Stop();
         if (m_layoutTimer) m_layoutTimer.Stop();
         if (m_speedCommitTimer) m_speedCommitTimer.Stop();
         if (m_motionCommitTimer) m_motionCommitTimer.Stop();
+        if (m_sceneCommitTimer) m_sceneCommitTimer.Stop();
         // Background edit: cooperative cancel + bounded wait on the worker's own
         // `done` flag (the UI thread cannot pump the completion callback here).
         if (m_bgJob)
@@ -3683,6 +4049,7 @@ namespace mortalsc::ui
         if (m_closingStarted) return;
         CommitLiveSpeed();
         CommitMotionLive();
+        CommitSceneLive();
         if (!force && !m_host.automation && m_exportState == ExportState::Running)
         {
             cancel = true;
@@ -3698,6 +4065,13 @@ namespace mortalsc::ui
     {
         m_closed = true;
         BeginShutdown(true);
+        m_alive->alive.store(false);
+        m_timelineCtl.Detach();
+        try
+        {
+            if (m_window) m_window.Content(nullptr);
+        }
+        catch (...) {}
         TimelineEditorHost host = m_host;
         m_host = TimelineEditorHost{};
         if (host.onClosed) host.onClosed();
@@ -4318,6 +4692,7 @@ namespace mortalsc::ui
 
     inline void TimelineEditorWindow::UpdateInspector()
     {
+        if (m_closed || m_closingStarted) return;
         struct UiGuard
         {
             bool& flag;
@@ -4411,6 +4786,8 @@ namespace mortalsc::ui
         }
         // v0.9 motion section (nested under the same guard).
         UpdateMotionInspector();
+        // v0.10 scene section (nested under the same guard).
+        UpdateSceneInspector();
     }
 
     inline void TimelineEditorWindow::UpdateMarkerList()
@@ -4516,6 +4893,10 @@ namespace mortalsc::ui
         te_detail::TeSetToggle(m_lowResBtn, m_layout.lowResPreview);
         te_detail::TeSetToggle(m_binToggleBtn, m_layout.mediaBinVisible);
         te_detail::TeSetToggle(m_inspectorToggleBtn, m_layout.inspectorVisible);
+        te_detail::TeSetToggle(m_cropToggleBtn, m_cropOverlayActive);
+        te_detail::TeSetToggle(m_monitorCropToggleBtn, m_cropOverlayActive);
+        te_detail::TeSetToggle(m_monitorCamToggleBtn, m_cameraOverlayActive);
+        if (m_addCamMotionBtn) m_addCamMotionBtn.IsEnabled(hasClips && !busy);
         SetPlayButtonGlyph(m_playing ? L"\uE769" : L"\uE768",
             m_playing ? L"\u6682\u505C (Space)" : L"\u64AD\u653E / \u6682\u505C (Space)");
         if (m_exportBtn) m_exportBtn.IsEnabled(!busy && hasClips);
@@ -4729,12 +5110,23 @@ namespace mortalsc::ui
             const std::string summary = MotionSummaryUtf8();
             m_expMotionText.Text(winrt::hstring(summary.empty() ? std::wstring() : L"\u8FD0\u955C\uFF1A" + mortalsc::Utf8ToWide(summary)));
         }
+        if (m_expSceneText)
+        {
+            const std::string scSummary = SceneSummaryUtf8();
+            m_expSceneText.Text(winrt::hstring(scSummary.empty() ? std::wstring() : L"\u573A\u666F\uFF1A" + mortalsc::Utf8ToWide(scSummary)));
+        }
+        if (m_expClampNoticeText)
+        {
+            const std::wstring clampNotice = te_scene::FormatCodecClampNotice(e);
+            m_expClampNoticeText.Text(winrt::hstring(clampNotice));
+            m_expClampNoticeText.Visibility(clampNotice.empty() ? te::xaml::Visibility::Collapsed : te::xaml::Visibility::Visible);
+        }
     }
 
     inline void TimelineEditorWindow::UpdateExportStrip()
     {
         namespace x = te::xaml;
-        if (!m_exportStrip) return;
+        if (m_closed || m_closingStarted || !m_exportStrip) return;
         const bool running = m_exportState == ExportState::Running;
         const bool show = m_exportStripVisible &&
             (running || !m_exportLastPath.empty() || !m_exportLastError.empty() || m_exportState == ExportState::Cancelled);
@@ -4959,7 +5351,7 @@ namespace mortalsc::ui
 
     inline void TimelineEditorWindow::UpdateSourceCardBadges(const std::shared_ptr<te::TeSourceVisual>& visual)
     {
-        if (!visual) return;
+        if (m_closed || m_closingStarted || !visual) return;
         namespace x = te::xaml;
         const std::string& id = visual->sourceId;
         auto badgeText = [](const wchar_t* prefix, te::TeCacheState state, bool exists) -> std::wstring
@@ -5214,9 +5606,21 @@ namespace mortalsc::ui
         }
         const uint32_t boxW = m_layout.lowResPreview ? 960u : 1920u;
         const uint32_t boxH = m_layout.lowResPreview ? 540u : 1080u;
+        uint32_t targetSrcW = m_primaryW;
+        uint32_t targetSrcH = m_primaryH;
+        if (m_timeline && !IsSceneIdentity(m_timeline->scene) && m_primaryW >= 2u && m_primaryH >= 2u)
+        {
+            const ResolvedCanvasDimensions rcd = ResolveTimelineExportCanvasDimensions(
+                *m_timeline, m_primaryW, m_primaryH, TimelineExportResolution::Original, VideoCodec::Hevc);
+            if (rcd.width >= 2u && rcd.height >= 2u)
+            {
+                targetSrcW = rcd.width;
+                targetSrcH = rcd.height;
+            }
+        }
         uint32_t fitW = 0;
         uint32_t fitH = 0;
-        te::TeFitEven(m_primaryW, m_primaryH, boxW, boxH, fitW, fitH);
+        te::TeFitEven(targetSrcW, targetSrcH, boxW, boxH, fitW, fitH);
         // Never render more pixels than the monitor area can show (DIPs x 1.5
         // head-room for high-DPI displays), but keep a readable minimum.
         if (areaW >= 16.0 && areaH >= 16.0)
@@ -5228,11 +5632,12 @@ namespace mortalsc::ui
                 te::TeFitEven(fitW, fitH, capW, capH, fitW, fitH);
             }
         }
-        fitW = (std::max)(320u, fitW);
+        fitW = (std::max)(180u, fitW);
         fitH = (std::max)(180u, fitH);
         if (fitW == m_previewW && fitH == m_previewH) return;
         m_previewW = fitW;
         m_previewH = fitH;
+        UpdateMonitorOverlaySize();
         UpdateStatusBar();
         RequestPreviewFrame(m_hover100ns >= 0 ? m_hover100ns : m_playhead100ns, false);
     }
@@ -5270,6 +5675,7 @@ namespace mortalsc::ui
 
     inline void TimelineEditorWindow::OnPreviewFrame(uint64_t epoch, TimelinePreviewFrameResult frame)
     {
+        if (m_closed || m_closingStarted) return;
         if (epoch < m_shownEpoch) return;    // a newer frame is already on screen
         if (!frame.success)
         {
@@ -5307,12 +5713,14 @@ namespace mortalsc::ui
         m_lastFrameMotionApplied = frame.motionApplied;
         m_lastFrameMotionSubframes = frame.motionSubframes;
         m_lastFrameMotionSupersample = frame.supersample;
+        m_lastFrameSceneApplied = frame.sceneApplied;
         for (const std::string& warning : frame.warnings)
         {
             LogWarn("[timeline-editor] preview frame: " + warning);
         }
         UpdateMonitorHint();
         UpdateFocusBoard();
+        UpdateSceneOverlays();
         // The hardware / software quality hint depends on the renderer.
         if (gpuBefore != m_lastFrameUsedGpu && m_timeline && te_motion::HasMotion(*m_timeline)) UpdateMotionInspector();
         if (m_framesRendered.load() % 10u == 0u) UpdateStatusBar();
@@ -5436,6 +5844,8 @@ namespace mortalsc::ui
         }
         EnsureHevcCapability();
         CommitLiveSpeed();               // the export must see the slider's current speed
+        CommitMotionLive();
+        CommitSceneLive();
         if (m_dirty) FlushSave();
 
         const std::string dir = m_host.exportDirUtf8.empty() ? GetDefaultVideosDirUtf8() : m_host.exportDirUtf8;
@@ -5866,9 +6276,9 @@ namespace mortalsc::ui
             return true;
         case 'D':
         case VK_DELETE:
-            // A selected motion clip takes precedence over the main-track clip
-            // under the playhead (the inspector shows the motion clip).
+            // A selected motion or camera motion clip takes precedence over the main-track clip.
             if (!m_motionSel.Empty()) RemoveMotionClipSelected();
+            else if (!m_camMotionSelId.empty()) RemoveCameraMotionClipSelected();
             else DeleteSelected();
             return true;
         case 'Q':
@@ -6725,9 +7135,11 @@ namespace mortalsc::ui
         // Clipped to the laid-out canvas (see SetOverlayClip): the board
         // places the zoomed picture and the focus cross in coordinates that
         // grow with the zoom, and WinUI does not clip children by default.
-        o.canvas.SizeChanged([this, &o](te::wf::IInspectable const&, x::SizeChangedEventArgs const& e)
+        o.canvas.SizeChanged([weak = weak_from_this(), alive = m_alive, &o](te::wf::IInspectable const&, x::SizeChangedEventArgs const& e)
         {
-            SetOverlayClip(o, e.NewSize().Width, e.NewSize().Height);
+            auto self = weak.lock();
+            if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->SetOverlayClip(o, e.NewSize().Width, e.NewSize().Height);
         });
         const auto dashed = [this](s::Shape const& shape, const te::med::Brush& brush, double thickness)
         {
@@ -6912,34 +7324,44 @@ namespace mortalsc::ui
         ui.section.Children().Append(autoRow);
 
         // ---- focus board (thumbnail of the latest frame + anchor) -----------
-        auto focusDragHooks = [this](c::Canvas const& canvas)
+        auto weakFocus = weak_from_this();
+        auto aliveFocus = m_alive;
+        auto focusDragHooks = [weakFocus, aliveFocus](c::Canvas const& canvas)
         {
             auto board = [canvas]() -> wf::Rect
             {
                 return wf::Rect{ 0.0f, 0.0f, static_cast<float>(canvas.ActualWidth()), static_cast<float>(canvas.ActualHeight()) };
             };
-            canvas.PointerPressed([this, canvas, board](wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
+            canvas.PointerPressed([weakFocus, aliveFocus, canvas, board](wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
             {
-                FocusDragStart(canvas, board(), e);
+                auto self = weakFocus.lock();
+                if (!self || !aliveFocus->alive.load() || self->m_closed || self->m_closingStarted) return;
+                self->FocusDragStart(canvas, board(), e);
             });
-            canvas.PointerMoved([this, canvas, board](wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
+            canvas.PointerMoved([weakFocus, aliveFocus, canvas, board](wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
             {
-                if (!m_focusDragging) return;
-                FocusDragMove(canvas, e, board());
+                auto self = weakFocus.lock();
+                if (!self || !aliveFocus->alive.load() || self->m_closed || self->m_closingStarted) return;
+                if (!self->m_focusDragging) return;
+                self->FocusDragMove(canvas, e, board());
                 e.Handled(true);
             });
-            auto end = [this, canvas](wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
+            auto end = [weakFocus, aliveFocus, canvas](wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
             {
-                if (!m_focusDragging) return;
+                auto self = weakFocus.lock();
+                if (!self || !aliveFocus->alive.load() || self->m_closed || self->m_closingStarted) return;
+                if (!self->m_focusDragging) return;
                 try { canvas.ReleasePointerCapture(e.Pointer()); } catch (...) {}
-                FocusDragEnd();
+                self->FocusDragEnd();
                 e.Handled(true);
             };
             canvas.PointerReleased(end);
             canvas.PointerCanceled(end);
-            canvas.PointerCaptureLost([this](wf::IInspectable const&, wf::IInspectable const&)
+            canvas.PointerCaptureLost([weakFocus, aliveFocus](wf::IInspectable const&, wf::IInspectable const&)
             {
-                if (m_focusDragging) FocusDragEnd();
+                auto self = weakFocus.lock();
+                if (!self || !aliveFocus->alive.load() || self->m_closed || self->m_closingStarted) return;
+                if (self->m_focusDragging) self->FocusDragEnd();
             });
         };
         ui.focusCard = te::TeCard(m_theme);
@@ -6954,14 +7376,17 @@ namespace mortalsc::ui
         BuildFocusOverlay(ui.focusOverlay);
         focusDragHooks(ui.focusOverlay.canvas);
         ui.focusHost.Children().Append(ui.focusOverlay.canvas);
-        ui.focusHost.SizeChanged([this, &ui](wf::IInspectable const&, x::SizeChangedEventArgs const& e)
+        ui.focusHost.SizeChanged([weakFocus, aliveFocus](wf::IInspectable const&, x::SizeChangedEventArgs const& e)
         {
+            auto self = weakFocus.lock();
+            if (!self || !aliveFocus->alive.load() || self->m_closed || self->m_closingStarted) return;
+            auto& u = self->m_motionUi;
             double aspect = 9.0 / 16.0;
-            if (m_previewW > 0 && m_previewH > 0) aspect = static_cast<double>(m_previewH) / static_cast<double>(m_previewW);
-            else if (m_primaryW > 0 && m_primaryH > 0) aspect = static_cast<double>(m_primaryH) / static_cast<double>(m_primaryW);
+            if (self->m_previewW > 0 && self->m_previewH > 0) aspect = static_cast<double>(self->m_previewH) / static_cast<double>(self->m_previewW);
+            else if (self->m_primaryW > 0 && self->m_primaryH > 0) aspect = static_cast<double>(self->m_primaryH) / static_cast<double>(self->m_primaryW);
             const double h = std::round(e.NewSize().Width * aspect);
-            if (h >= 24.0 && std::abs(ui.focusHost.Height() - h) > 0.5) ui.focusHost.Height(h);
-            UpdateFocusBoard();
+            if (h >= 24.0 && std::abs(u.focusHost.Height() - h) > 0.5) u.focusHost.Height(h);
+            self->UpdateFocusBoard();
         });
         focusBody.Children().Append(ui.focusHost);
         ui.focusHint = te::TeText(m_theme, L"", 10.5, true);
@@ -7219,7 +7644,7 @@ namespace mortalsc::ui
     {
         namespace x = te::xaml;
         auto& ui = m_motionUi;
-        if (!ui.section) return;
+        if (m_closed || m_closingStarted || !ui.section) return;
         struct UiGuard
         {
             bool& flag;
@@ -7429,6 +7854,7 @@ namespace mortalsc::ui
             m_monitorFrameH = areaH;
         }
         UpdateFocusBoard();
+        UpdateSceneOverlays();
     }
 
     // The overlay canvas is clipped to its laid-out size like the timeline
@@ -7476,7 +7902,7 @@ namespace mortalsc::ui
         namespace x = te::xaml;
         (void)draggable;
         (void)isMonitor;
-        if (!o.canvas) return;
+        if (m_closed || m_closingStarted || !o.canvas) return;
         const bool annotate = tagText != nullptr;
         const bool show = g.valid && (annotate || g.motionActive);
         o.canvas.Visibility(show ? x::Visibility::Visible : x::Visibility::Collapsed);
@@ -7524,6 +7950,7 @@ namespace mortalsc::ui
 
     inline void TimelineEditorWindow::UpdateFocusBoard()
     {
+        if (m_closed || m_closingStarted) return;
         auto& ui = m_motionUi;
         const bool hasTimeline = m_timeline && m_previewW > 0 && m_previewH > 0 && m_shown100ns >= 0;
         const te::wf::Rect monitorBoard{ 0.0f, 0.0f, static_cast<float>(m_monitorFrameW), static_cast<float>(m_monitorFrameH) };
@@ -7784,3 +8211,5 @@ namespace mortalsc::ui
 
     // ==== TE_DEFINITIONS_APPEND_POINT ====
 } // namespace mortalsc::ui
+
+#include "TimelineEditorSceneUi.h"

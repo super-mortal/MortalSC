@@ -79,6 +79,10 @@ struct TimelineExportEstimate {
     uint32_t audioKbps = 0;
     uint64_t estimatedSizeBytes = 0;
     bool hevcSpaceSaving = false;
+    // v0.10 codec dimension policy diagnostics (H.264 auto-clamps > 4096px; HEVC preserves native).
+    bool clampedForCodec = false;
+    uint32_t rawCanvasWidth = 0;
+    uint32_t rawCanvasHeight = 0;
 };
 
 struct TimelineExportResult {
@@ -100,6 +104,9 @@ struct TimelineExportResult {
     int motionSupersample = 1;
     int motionMaxSubframes = 1;
     bool posterCaptured = false;
+    // v0.10 scene composition diagnostics
+    bool sceneApplied = false;
+    bool clampedForCodec = false;
     TimelineExportEstimate estimate{};
     uint64_t videoFramesWritten = 0;
     uint64_t audioFramesWritten = 0;
@@ -129,6 +136,15 @@ Dimensions ResolveTimelineExportDimensions(
     uint32_t primaryWidth,
     uint32_t primaryHeight,
     TimelineExportResolution resolution) noexcept;
+
+// v0.10: resolves timeline canvas dimensions incorporating aspect preset,
+// padding expansion, export resolution tier, and codec 4096px policy.
+ResolvedCanvasDimensions ResolveTimelineExportCanvasDimensions(
+    const EditTimeline& timeline,
+    uint32_t primaryWidth,
+    uint32_t primaryHeight,
+    TimelineExportResolution resolution,
+    VideoCodec codec) noexcept;
 
 // Pure size estimate (no I/O). When primaryWidth/Height are 0 the first
 // source's probed dimensions (or 1920x1080 as a last resort) are used.

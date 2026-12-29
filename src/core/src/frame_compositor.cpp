@@ -1403,10 +1403,11 @@ Mat3 PoseWithOverscan(
 }
 
 // Forward pose of the screen quad for one view state (drawing order):
-// zoom viewport -> 3D pose (with overscan) -> opening pose (no overscan).
+// zoom viewport -> 3D pose (with optional overscan) -> opening pose (no overscan).
 Mat3 BuildScreenPose(
     const MotionHomographyInput& input,
-    double* outOverscan) noexcept {
+    double* outOverscan,
+    bool apply3dOverscan = true) noexcept {
     const double w = static_cast<double>(input.canvasWidth);
     const double h = static_cast<double>(input.canvasHeight);
     const double cx = w * 0.5;
@@ -1437,7 +1438,9 @@ Mat3 BuildScreenPose(
         const Mat3 R = RotationMatrix(input.pitchDeg, input.yawDeg, input.rollDeg);
         const Mat3 core = PoseHomography(R, input.perspective, input.canvasWidth);
         double overscan = 1.0;
-        const Mat3 posed = PoseWithOverscan(core, cx, cy, w, h, overscan);
+        const Mat3 posed = apply3dOverscan
+            ? PoseWithOverscan(core, cx, cy, w, h, overscan)
+            : CenteredPose(core, 1.0, cx, cy);
         if (outOverscan) *outOverscan = overscan;
         pose = Mat3Mul(posed, pose);
     } else if (outOverscan) {
@@ -1483,21 +1486,22 @@ static const float2 kRingA[4] = { float2(1.0, 0.0), float2(0.0, 1.0), float2(-1.
 static const float2 kRingB[4] = { float2(0.70710678, 0.70710678), float2(-0.70710678, 0.70710678),
                                   float2(-0.70710678, -0.70710678), float2(0.70710678, -0.70710678) };
 
-float3 SamplePicture(float2 p, float radius, float2 texel) {
-    // p: input texel-centre coordinates; texel: (1 / width, 1 / height).
+float4 SamplePictureRgba(float2 p, float radius, float2 texel) {
     float2 uv = p * texel;
     if (radius < 0.35) {
-        return gInput.SampleLevel(gLinear, uv, 0).rgb;
+        return gInput.SampleLevel(gLinear, uv, 0);
     }
-    // Shallow depth of field: centre + two 4-tap rings (9 taps, weights 0.2 +
-    // 8 x 0.1 = 1 so the blur never brightens the picture).
-    float3 c = gInput.SampleLevel(gLinear, uv, 0).rgb * 0.2;
+    float4 c = gInput.SampleLevel(gLinear, uv, 0) * 0.2;
     [unroll]
     for (int i = 0; i < 4; ++i) {
-        c += gInput.SampleLevel(gLinear, (p + kRingA[i] * radius) * texel, 0).rgb * 0.1;
-        c += gInput.SampleLevel(gLinear, (p + kRingB[i] * radius * 0.70710678) * texel, 0).rgb * 0.1;
+        c += gInput.SampleLevel(gLinear, (p + kRingA[i] * radius) * texel, 0) * 0.1;
+        c += gInput.SampleLevel(gLinear, (p + kRingB[i] * radius * 0.70710678) * texel, 0) * 0.1;
     }
     return c;
+}
+
+float3 SamplePicture(float2 p, float radius, float2 texel) {
+    return SamplePictureRgba(p, radius, texel).rgb;
 }
 
 struct VsOut {
@@ -1524,6 +1528,7 @@ float4 WarpPs(VsOut input) : SV_Target {
         float dn = saturate(length(d));
         radius = dof * gParams.z * dn * dn;
     }
+    bool premulSource = (gParams.w > 1.5);
     float3 acc = float3(0.0, 0.0, 0.0);
     float covSum = 0.0;
     [loop]
@@ -1542,14 +1547,19 @@ float4 WarpPs(VsOut input) : SV_Target {
                          min(p.y + 0.5, pictureSize.y + 0.5 - p.y));
         float cov = saturate(edge + 0.5) * r0.w;
         if (cov <= 0.0) continue;
-        acc += SamplePicture(p, radius, texel) * cov;
-        covSum += cov;
+        if (premulSource) {
+            float4 s = SamplePictureRgba(p, radius, texel);
+            acc += s.rgb * cov;
+            covSum += s.a * cov;
+        } else {
+            acc += SamplePicture(p, radius, texel) * cov;
+            covSum += cov;
+        }
     }
     acc *= 1.0 / n;
     float2 nd = (canvas - 0.5 * gCanvas.xy) / (0.5 * gCanvas.xy * 1.41421356);
     float vignette = 1.0 - gParams.x * smoothstep(0.35, 1.0, length(nd));
-    // Decal pass (gParams.w = 1): premultiplied colour with coverage alpha so
-    // the picture below shows through. Screen pass: opaque canvas.
+    // gParams.w = 0: opaque screen pass; 1: decal pass; 2: premultiplied RGBA card+mockup pass.
     float outAlpha = (gParams.w > 0.5) ? covSum / n : 1.0;
     return float4(acc * vignette, outAlpha);
 }
@@ -1686,6 +1696,20 @@ struct SharedFrameCompositor::Impl {
     bool motionReady = false;  // shaders / states compiled
     bool hasPoster = false;
 
+    // v0.10 scene composition resources (created lazily on demand).
+    ComPtr<ID2D1Bitmap1> sceneBgBitmap;
+    ComPtr<ID2D1Bitmap1> sceneSourceBitmap;
+    uint32_t sceneSrcW = 0;
+    uint32_t sceneSrcH = 0;
+    CanvasBackgroundGpuRenderer bgGpuRenderer;
+    bool bgGpuTried = false;
+    CameraBeautyGpuProcessor beautyGpuProcessor;
+    bool beautyGpuTried = false;
+    std::vector<uint8_t> sceneBgBgra;
+    std::vector<uint8_t> sceneBgBgra2;
+    std::vector<uint8_t> sceneSrcBgra;
+    std::vector<uint8_t> sceneBeautyBgra;
+
     void ResetMotionResources() {
         motionInputSrv.Reset();
         posterSrv.Reset();
@@ -1696,6 +1720,10 @@ struct SharedFrameCompositor::Impl {
         posterTex.Reset();
         motionSsTex.Reset();
         cameraBitmap.Reset();
+        sceneBgBitmap.Reset();
+        sceneSourceBitmap.Reset();
+        sceneSrcW = 0;
+        sceneSrcH = 0;
         cameraW = 0;
         cameraH = 0;
         motionSs = 0;
@@ -2429,6 +2457,871 @@ struct SharedFrameCompositor::Impl {
         }
         return ErrorInfo::Success();
     }
+
+    // -----------------------------------------------------------------------
+    // v0.10 unified scene composition helpers
+    // -----------------------------------------------------------------------
+
+    static void RenderWallpaperFittedBgra(
+        const uint8_t* srcBgra,
+        uint32_t sw,
+        uint32_t sh,
+        uint32_t dstW,
+        uint32_t dstH,
+        WallpaperFitMode fitMode,
+        float tileScale,
+        uint32_t fallbackRgba,
+        std::vector<uint8_t>& outBgra)
+    {
+        outBgra.resize(static_cast<size_t>(dstW) * dstH * 4u);
+        const RgbaColorF fb = UnpackRgbaColorF(fallbackRgba);
+        const uint8_t fbB = ClampByte(static_cast<int>(std::lround(fb.b * 255.0f)));
+        const uint8_t fbG = ClampByte(static_cast<int>(std::lround(fb.g * 255.0f)));
+        const uint8_t fbR = ClampByte(static_cast<int>(std::lround(fb.r * 255.0f)));
+        if (!srcBgra || sw == 0u || sh == 0u) {
+            for (size_t i = 0; i < outBgra.size(); i += 4u) {
+                outBgra[i + 0u] = fbB;
+                outBgra[i + 1u] = fbG;
+                outBgra[i + 2u] = fbR;
+                outBgra[i + 3u] = 255u;
+            }
+            return;
+        }
+
+        const double srcAspect = static_cast<double>(sw) / static_cast<double>(sh);
+        const double dstAspect = static_cast<double>(dstW) / static_cast<double>(dstH);
+        const double safeTile = std::clamp(static_cast<double>(tileScale), 0.25, 4.0);
+
+        auto sampleBilinear = [&](double sx, double sy, uint8_t* dstPx) {
+            const double cx = std::clamp(sx, 0.0, static_cast<double>(sw - 1u));
+            const double cy = std::clamp(sy, 0.0, static_cast<double>(sh - 1u));
+            const uint32_t x0 = static_cast<uint32_t>(std::floor(cx));
+            const uint32_t y0 = static_cast<uint32_t>(std::floor(cy));
+            const uint32_t x1 = std::min(x0 + 1u, sw - 1u);
+            const uint32_t y1 = std::min(y0 + 1u, sh - 1u);
+            const double fx = cx - static_cast<double>(x0);
+            const double fy = cy - static_cast<double>(y0);
+            const uint8_t* p00 = srcBgra + (static_cast<size_t>(y0) * sw + x0) * 4u;
+            const uint8_t* p10 = srcBgra + (static_cast<size_t>(y0) * sw + x1) * 4u;
+            const uint8_t* p01 = srcBgra + (static_cast<size_t>(y1) * sw + x0) * 4u;
+            const uint8_t* p11 = srcBgra + (static_cast<size_t>(y1) * sw + x1) * 4u;
+            for (int c = 0; c < 3; ++c) {
+                const double top = p00[c] * (1.0 - fx) + p10[c] * fx;
+                const double bot = p01[c] * (1.0 - fx) + p11[c] * fx;
+                dstPx[c] = ClampByte(static_cast<int>(std::lround(top * (1.0 - fy) + bot * fy)));
+            }
+            dstPx[3] = 255u;
+        };
+
+        for (uint32_t y = 0; y < dstH; ++y) {
+            uint8_t* row = outBgra.data() + static_cast<size_t>(y) * dstW * 4u;
+            const double v = (static_cast<double>(y) + 0.5) / static_cast<double>(dstH);
+            for (uint32_t x = 0; x < dstW; ++x) {
+                const double u = (static_cast<double>(x) + 0.5) / static_cast<double>(dstW);
+                uint8_t* dstPx = row + static_cast<size_t>(x) * 4u;
+                double sx = 0.0;
+                double sy = 0.0;
+                bool inside = true;
+                if (fitMode == WallpaperFitMode::Stretch) {
+                    sx = u * static_cast<double>(sw) - 0.5;
+                    sy = v * static_cast<double>(sh) - 0.5;
+                } else if (fitMode == WallpaperFitMode::Tile) {
+                    const double tx = std::fmod(static_cast<double>(x) / safeTile, static_cast<double>(sw));
+                    const double ty = std::fmod(static_cast<double>(y) / safeTile, static_cast<double>(sh));
+                    sx = tx < 0.0 ? tx + sw : tx;
+                    sy = ty < 0.0 ? ty + sh : ty;
+                } else if (fitMode == WallpaperFitMode::Center) {
+                    sx = static_cast<double>(x) - (static_cast<double>(dstW) - static_cast<double>(sw)) * 0.5;
+                    sy = static_cast<double>(y) - (static_cast<double>(dstH) - static_cast<double>(sh)) * 0.5;
+                    inside = (sx >= 0.0 && sx < static_cast<double>(sw) && sy >= 0.0 && sy < static_cast<double>(sh));
+                } else if (fitMode == WallpaperFitMode::Contain) {
+                    double fitW = static_cast<double>(dstW);
+                    double fitH = static_cast<double>(dstH);
+                    if (srcAspect > dstAspect) {
+                        fitH = fitW / srcAspect;
+                    } else {
+                        fitW = fitH * srcAspect;
+                    }
+                    const double ox = (static_cast<double>(dstW) - fitW) * 0.5;
+                    const double oy = (static_cast<double>(dstH) - fitH) * 0.5;
+                    const double lx = (static_cast<double>(x) + 0.5 - ox) / std::max(1.0, fitW);
+                    const double ly = (static_cast<double>(y) + 0.5 - oy) / std::max(1.0, fitH);
+                    inside = (lx >= 0.0 && lx <= 1.0 && ly >= 0.0 && ly <= 1.0);
+                    sx = lx * static_cast<double>(sw) - 0.5;
+                    sy = ly * static_cast<double>(sh) - 0.5;
+                } else {
+                    // Cover
+                    double cropW = static_cast<double>(sw);
+                    double cropH = static_cast<double>(sh);
+                    if (srcAspect > dstAspect) {
+                        cropW = static_cast<double>(sh) * dstAspect;
+                    } else {
+                        cropH = static_cast<double>(sw) / dstAspect;
+                    }
+                    const double ox = (static_cast<double>(sw) - cropW) * 0.5;
+                    const double oy = (static_cast<double>(sh) - cropH) * 0.5;
+                    sx = ox + u * cropW - 0.5;
+                    sy = oy + v * cropH - 0.5;
+                }
+
+                if (inside) {
+                    sampleBilinear(sx, sy, dstPx);
+                } else {
+                    dstPx[0] = fbB;
+                    dstPx[1] = fbG;
+                    dstPx[2] = fbR;
+                    dstPx[3] = 255u;
+                }
+            }
+        }
+    }
+
+    static void ApplyFastBlurBgra(std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, double radiusPx) {
+        const int r = static_cast<int>(std::clamp(std::lround(radiusPx * 0.65), 1L, 48L));
+        if (w < 2u || h < 2u || bgra.size() < static_cast<size_t>(w) * h * 4u) return;
+        std::vector<uint8_t> tmp(bgra.size());
+        const int span = 2 * r + 1;
+        for (int pass = 0; pass < 2; ++pass) {
+            // Horizontal pass
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t* srcRow = bgra.data() + static_cast<size_t>(y) * w * 4u;
+                uint8_t* dstRow = tmp.data() + static_cast<size_t>(y) * w * 4u;
+                int sumB = 0, sumG = 0, sumR = 0;
+                for (int k = -r; k <= r; ++k) {
+                    const int cx = std::clamp(k, 0, static_cast<int>(w) - 1);
+                    sumB += srcRow[cx * 4 + 0];
+                    sumG += srcRow[cx * 4 + 1];
+                    sumR += srcRow[cx * 4 + 2];
+                }
+                for (uint32_t x = 0; x < w; ++x) {
+                    dstRow[x * 4u + 0u] = static_cast<uint8_t>(sumB / span);
+                    dstRow[x * 4u + 1u] = static_cast<uint8_t>(sumG / span);
+                    dstRow[x * 4u + 2u] = static_cast<uint8_t>(sumR / span);
+                    dstRow[x * 4u + 3u] = 255u;
+                    const int remX = std::clamp(static_cast<int>(x) - r, 0, static_cast<int>(w) - 1);
+                    const int addX = std::clamp(static_cast<int>(x) + r + 1, 0, static_cast<int>(w) - 1);
+                    sumB += srcRow[addX * 4 + 0] - srcRow[remX * 4 + 0];
+                    sumG += srcRow[addX * 4 + 1] - srcRow[remX * 4 + 1];
+                    sumR += srcRow[addX * 4 + 2] - srcRow[remX * 4 + 2];
+                }
+            }
+            // Vertical pass
+            for (uint32_t x = 0; x < w; ++x) {
+                int sumB = 0, sumG = 0, sumR = 0;
+                for (int k = -r; k <= r; ++k) {
+                    const int cy = std::clamp(k, 0, static_cast<int>(h) - 1);
+                    const uint8_t* p = tmp.data() + (static_cast<size_t>(cy) * w + x) * 4u;
+                    sumB += p[0];
+                    sumG += p[1];
+                    sumR += p[2];
+                }
+                for (uint32_t y = 0; y < h; ++y) {
+                    uint8_t* dst = bgra.data() + (static_cast<size_t>(y) * w + x) * 4u;
+                    dst[0] = static_cast<uint8_t>(sumB / span);
+                    dst[1] = static_cast<uint8_t>(sumG / span);
+                    dst[2] = static_cast<uint8_t>(sumR / span);
+                    dst[3] = 255u;
+                    const int remY = std::clamp(static_cast<int>(y) - r, 0, static_cast<int>(h) - 1);
+                    const int addY = std::clamp(static_cast<int>(y) + r + 1, 0, static_cast<int>(h) - 1);
+                    const uint8_t* pRem = tmp.data() + (static_cast<size_t>(remY) * w + x) * 4u;
+                    const uint8_t* pAdd = tmp.data() + (static_cast<size_t>(addY) * w + x) * 4u;
+                    sumB += pAdd[0] - pRem[0];
+                    sumG += pAdd[1] - pRem[1];
+                    sumR += pAdd[2] - pRem[2];
+                }
+            }
+        }
+    }
+
+    ErrorInfo RenderSingleBackgroundBgra(
+        uint32_t w,
+        uint32_t h,
+        const CanvasBackgroundConfig& bg,
+        bool bgEnabled,
+        double timeSec,
+        const uint8_t* wallpaperBgra,
+        uint32_t wallpaperW,
+        uint32_t wallpaperH,
+        std::vector<uint8_t>& outBgra)
+    {
+        if (!bgEnabled) {
+            outBgra.resize(static_cast<size_t>(w) * h * 4u);
+            for (size_t i = 0; i < outBgra.size(); i += 4u) {
+                outBgra[i + 0u] = 0u;
+                outBgra[i + 1u] = 0u;
+                outBgra[i + 2u] = 0u;
+                outBgra[i + 3u] = 255u;
+            }
+            return ErrorInfo::Success();
+        }
+        if (bg.kind == BackgroundKind::ImageFile ||
+            bg.kind == BackgroundKind::LoopVideo ||
+            bg.kind == BackgroundKind::WindowsWallpaper) {
+            RenderWallpaperFittedBgra(
+                wallpaperBgra, wallpaperW, wallpaperH, w, h,
+                bg.media.fitMode, bg.media.tileScale, bg.solidColorRgba, outBgra);
+            return ErrorInfo::Success();
+        }
+        if (bg.kind == BackgroundKind::Pattern || bg.kind == BackgroundKind::DynamicShader) {
+            if (!bgGpuTried) {
+                bgGpuTried = true;
+                bgGpuRenderer.Initialize(!hardwareAccelerated);
+            }
+            if (bgGpuRenderer.IsInitialized()) {
+                ErrorInfo gpuErr = bgGpuRenderer.RenderBackgroundBgra(w, h, bg, timeSec, outBgra);
+                if (gpuErr.Ok()) return ErrorInfo::Success();
+            }
+        }
+        return RenderBackgroundCpu(w, h, bg, timeSec, outBgra);
+    }
+
+    void DrawMockupVectorSceneOnD2D(const MockupVectorScene& scene) {
+        if (scene.primitives.empty() && scene.textSlots.empty()) return;
+        ComPtr<ID2D1SolidColorBrush> brush;
+        if (FAILED(d2dContext->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &brush)) || !brush) {
+            return;
+        }
+        for (const MockupPrimitive& prim : scene.primitives) {
+            if (prim.kind == MockupPrimitiveKind::RoundedRect ||
+                prim.kind == MockupPrimitiveKind::Capsule) {
+                const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+                    D2D1::RectF(
+                        static_cast<float>(prim.rect.left),
+                        static_cast<float>(prim.rect.top),
+                        static_cast<float>(prim.rect.Right()),
+                        static_cast<float>(prim.rect.Bottom())),
+                    static_cast<float>(prim.radiusPx),
+                    static_cast<float>(prim.radiusPx));
+                if ((prim.fillColorRgba & 0xFFu) > 0u) {
+                    brush->SetColor(ColorFromRgba(prim.fillColorRgba));
+                    d2dContext->FillRoundedRectangle(rr, brush.Get());
+                }
+                if (prim.strokeWidthPx > 0.0 && (prim.strokeColorRgba & 0xFFu) > 0u) {
+                    brush->SetColor(ColorFromRgba(prim.strokeColorRgba));
+                    d2dContext->DrawRoundedRectangle(rr, brush.Get(), static_cast<float>(prim.strokeWidthPx));
+                }
+            } else if (prim.kind == MockupPrimitiveKind::Line) {
+                if (prim.strokeWidthPx > 0.0 && (prim.strokeColorRgba & 0xFFu) > 0u) {
+                    brush->SetColor(ColorFromRgba(prim.strokeColorRgba));
+                    d2dContext->DrawLine(
+                        D2D1::Point2F(static_cast<float>(prim.p0.x), static_cast<float>(prim.p0.y)),
+                        D2D1::Point2F(static_cast<float>(prim.p1.x), static_cast<float>(prim.p1.y)),
+                        brush.Get(),
+                        static_cast<float>(prim.strokeWidthPx));
+                }
+            } else if (prim.kind == MockupPrimitiveKind::Circle) {
+                const D2D1_ELLIPSE el = D2D1::Ellipse(
+                    D2D1::Point2F(static_cast<float>(prim.p0.x), static_cast<float>(prim.p0.y)),
+                    static_cast<float>(prim.radiusPx),
+                    static_cast<float>(prim.radiusPx));
+                if ((prim.fillColorRgba & 0xFFu) > 0u) {
+                    brush->SetColor(ColorFromRgba(prim.fillColorRgba));
+                    d2dContext->FillEllipse(el, brush.Get());
+                }
+                if (prim.strokeWidthPx > 0.0 && (prim.strokeColorRgba & 0xFFu) > 0u) {
+                    brush->SetColor(ColorFromRgba(prim.strokeColorRgba));
+                    d2dContext->DrawEllipse(el, brush.Get(), static_cast<float>(prim.strokeWidthPx));
+                }
+            }
+        }
+        for (const MockupTextSlot& slot : scene.textSlots) {
+            if (slot.textUtf8.empty()) continue;
+            const std::wstring textW = Utf8ToWide(slot.textUtf8);
+            ComPtr<IDWriteTextFormat> textFormat;
+            if (SUCCEEDED(dwriteFactory->CreateTextFormat(
+                    L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    static_cast<float>(slot.fontSizePx), L"", &textFormat)) && textFormat) {
+                textFormat->SetTextAlignment(
+                    slot.centerAligned ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING);
+                textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                textFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                brush->SetColor(ColorFromRgba(slot.colorRgba));
+                const D2D1_RECT_F rectF = D2D1::RectF(
+                    static_cast<float>(slot.boundsPx.left),
+                    static_cast<float>(slot.boundsPx.top),
+                    static_cast<float>(slot.boundsPx.Right()),
+                    static_cast<float>(slot.boundsPx.Bottom()));
+                d2dContext->DrawTextW(
+                    textW.c_str(), static_cast<UINT32>(textW.size()),
+                    textFormat.Get(), rectF, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+    }
+
+    static EvaluatedCursorState MapCursorToCroppedViewport(
+        const EvaluatedCursorState& srcCursor,
+        uint32_t srcW,
+        uint32_t srcH,
+        const NormalizedRect2D& cropRect,
+        const NormalizedRect2D& screenRectNorm,
+        uint32_t canvasW,
+        uint32_t canvasH) noexcept
+    {
+        EvaluatedCursorState mapped = srcCursor;
+        if (srcW == 0u || srcH == 0u || canvasW == 0u || canvasH == 0u) return mapped;
+        const double scaleFactor =
+            (screenRectNorm.width * static_cast<double>(canvasW)) /
+            std::max(1.0, cropRect.width * static_cast<double>(srcW));
+        const NormalizedPoint2D srcNorm{
+            static_cast<double>(srcCursor.x) / static_cast<double>(srcW),
+            static_cast<double>(srcCursor.y) / static_cast<double>(srcH)};
+        const PixelPoint2D dstPx = MapSourceNormalizedToCanvasPixel(
+            srcNorm, cropRect, screenRectNorm, canvasW, canvasH);
+        mapped.x = static_cast<float>(dstPx.x);
+        mapped.y = static_cast<float>(dstPx.y);
+        mapped.scale = static_cast<float>(std::clamp(static_cast<double>(srcCursor.scale) * scaleFactor, 0.2, 8.0));
+        for (auto& click : mapped.activeClicks) {
+            const NormalizedPoint2D cNorm{
+                static_cast<double>(click.x) / static_cast<double>(srcW),
+                static_cast<double>(click.y) / static_cast<double>(srcH)};
+            const PixelPoint2D cPx = MapSourceNormalizedToCanvasPixel(
+                cNorm, cropRect, screenRectNorm, canvasW, canvasH);
+            click.x = static_cast<float>(cPx.x);
+            click.y = static_cast<float>(cPx.y);
+            click.radiusPx = static_cast<float>(std::max(4.0, static_cast<double>(click.radiusPx) * scaleFactor));
+        }
+        return mapped;
+    }
+
+    void DrawPostCameraLayerD2D(
+        const EvaluatedCameraGeometry& geom,
+        const OpeningElementState& openingCam)
+    {
+        if (!cameraBitmap || !geom.visible || geom.rectPx.width < 4.0 || geom.rectPx.height < 4.0) return;
+        const float cw = static_cast<float>(width);
+        const float ch = static_cast<float>(height);
+        const float openScale = openingCam.enabled ? std::clamp(static_cast<float>(openingCam.scale), 0.01f, 4.0f) : 1.0f;
+        const float openAlpha = openingCam.enabled ? std::clamp(static_cast<float>(openingCam.alpha), 0.0f, 1.0f) : 1.0f;
+        const float offX = openingCam.enabled ? std::clamp(static_cast<float>(openingCam.offsetX), -2.0f, 2.0f) * cw : 0.0f;
+        const float offY = openingCam.enabled ? std::clamp(static_cast<float>(openingCam.offsetY), -2.0f, 2.0f) * ch : 0.0f;
+        const float finalOpacity = std::clamp(static_cast<float>(geom.opacity) * openAlpha, 0.0f, 1.0f);
+        if (finalOpacity <= 1e-4f) return;
+
+        const float cx = static_cast<float>(geom.rectPx.CenterX()) + offX;
+        const float cy = static_cast<float>(geom.rectPx.CenterY()) + offY;
+        const float rw = static_cast<float>(geom.rectPx.width) * openScale;
+        const float rh = static_cast<float>(geom.rectPx.height) * openScale;
+        const float left = cx - rw * 0.5f;
+        const float top = cy - rh * 0.5f;
+        const float radius = std::min(
+            std::min(rw, rh) * 0.5f,
+            static_cast<float>(geom.effectiveCornerRadiusPx) * openScale);
+
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+            D2D1::RectF(left, top, left + rw, top + rh), radius, radius);
+
+        // Soft drop shadow beneath camera PiP
+        if (geom.shadowIntensity > 1e-3 && rw < cw - 2.0f) {
+            ComPtr<ID2D1SolidColorBrush> shadowBrush;
+            if (SUCCEEDED(d2dContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &shadowBrush)) && shadowBrush) {
+                for (int layer = 3; layer >= 1; --layer) {
+                    const float expand = static_cast<float>(layer) * 4.5f;
+                    const float a = static_cast<float>(geom.shadowIntensity) * finalOpacity * (0.14f / static_cast<float>(layer));
+                    shadowBrush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, a));
+                    const D2D1_ROUNDED_RECT sr = D2D1::RoundedRect(
+                        D2D1::RectF(left - expand, top - expand + 4.0f, left + rw + expand, top + rh + expand + 4.0f),
+                        radius + expand * 0.5f, radius + expand * 0.5f);
+                    d2dContext->FillRoundedRectangle(sr, shadowBrush.Get());
+                }
+            }
+        }
+
+        // Clipped rounded-rectangle camera feed with in-mask pan/zoom UV crop
+        ComPtr<ID2D1RoundedRectangleGeometry> maskGeom;
+        if (FAILED(d2dFactory->CreateRoundedRectangleGeometry(rr, &maskGeom)) || !maskGeom) return;
+
+        D2D1_LAYER_PARAMETERS1 lp{};
+        lp.contentBounds = D2D1::InfiniteRect();
+        lp.geometricMask = maskGeom.Get();
+        lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+        lp.maskTransform = D2D1::Matrix3x2F::Identity();
+        lp.opacity = 1.0f;
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->PushLayer(lp, nullptr);
+
+        // If mirrored horizontally on upload, mirror UV X span as well so panX stays intuitive.
+        const double uvL = geom.mirrorHorizontal ? (1.0 - geom.sourceUvRect.Right()) : geom.sourceUvRect.left;
+        const double uvR = geom.mirrorHorizontal ? (1.0 - geom.sourceUvRect.left) : geom.sourceUvRect.Right();
+        const D2D1_RECT_F srcRect = D2D1::RectF(
+            static_cast<float>(std::clamp(uvL, 0.0, 1.0) * cameraW),
+            static_cast<float>(std::clamp(geom.sourceUvRect.top, 0.0, 1.0) * cameraH),
+            static_cast<float>(std::clamp(uvR, 0.0, 1.0) * cameraW),
+            static_cast<float>(std::clamp(geom.sourceUvRect.Bottom(), 0.0, 1.0) * cameraH));
+
+        d2dContext->DrawBitmap(
+            cameraBitmap.Get(),
+            D2D1::RectF(left, top, left + rw, top + rh),
+            finalOpacity,
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            &srcRect,
+            nullptr);
+        d2dContext->PopLayer();
+
+        if (geom.borderWidthPx > 0.0 && (geom.borderColorRgba & 0xFFu) > 0u) {
+            ComPtr<ID2D1SolidColorBrush> borderBrush;
+            if (SUCCEEDED(d2dContext->CreateSolidColorBrush(
+                    ColorFromRgba(geom.borderColorRgba, finalOpacity), &borderBrush)) && borderBrush) {
+                d2dContext->DrawRoundedRectangle(rr, borderBrush.Get(), static_cast<float>(geom.borderWidthPx));
+            }
+        }
+    }
+
+    ErrorInfo RenderSceneFrame(const SceneCompositeRequest& req) {
+        const uint32_t w = req.canvasWidth;
+        const uint32_t h = req.canvasHeight;
+        ErrorInfo szErr = EnsureSize(w, h);
+        if (!szErr.Ok()) return szErr;
+        const int ss = (req.motion.motionActive && req.supersample == 2) ? 2 : 1;
+        ErrorInfo mrErr = EnsureMotionResources(ss);
+        if (!mrErr.Ok()) return mrErr;
+
+        // 1. Render background layer (primary + optional cross-cut blend + optional blur).
+        ErrorInfo bgErr = RenderSingleBackgroundBgra(
+            w, h, req.scene.background, req.scene.backgroundEnabled, req.timelineSec,
+            req.wallpaperBgra, req.wallpaperWidth, req.wallpaperHeight, sceneBgBgra);
+        if (!bgErr.Ok()) return bgErr;
+
+        if (req.scene.hasSecondaryBackground &&
+            req.scene.secondaryBackgroundWeight > 1e-4 &&
+            req.scene.secondaryBackgroundWeight < 1.0 - 1e-4) {
+            ErrorInfo bg2Err = RenderSingleBackgroundBgra(
+                w, h, req.scene.secondaryBackground, true, req.timelineSec,
+                req.secondaryWallpaperBgra, req.secondaryWallpaperWidth, req.secondaryWallpaperHeight, sceneBgBgra2);
+            if (bg2Err.Ok() && sceneBgBgra2.size() == sceneBgBgra.size()) {
+                const float alpha = static_cast<float>(std::clamp(req.scene.secondaryBackgroundWeight, 0.0, 1.0));
+                const float inv = 1.0f - alpha;
+                for (size_t i = 0; i < sceneBgBgra.size(); i += 4u) {
+                    sceneBgBgra[i + 0u] = ClampByte(static_cast<int>(std::lround(sceneBgBgra[i + 0u] * inv + sceneBgBgra2[i + 0u] * alpha)));
+                    sceneBgBgra[i + 1u] = ClampByte(static_cast<int>(std::lround(sceneBgBgra[i + 1u] * inv + sceneBgBgra2[i + 1u] * alpha)));
+                    sceneBgBgra[i + 2u] = ClampByte(static_cast<int>(std::lround(sceneBgBgra[i + 2u] * inv + sceneBgBgra2[i + 2u] * alpha)));
+                    sceneBgBgra[i + 3u] = 255u;
+                }
+            }
+        }
+        if (req.scene.backgroundEnabled && req.scene.card.backgroundBlurRadiusPx > 0.5) {
+            ApplyFastBlurBgra(sceneBgBgra, w, h, req.scene.card.backgroundBlurRadiusPx);
+        }
+
+        if (!sceneBgBitmap) {
+            D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                96.0f, 96.0f);
+            HRESULT hr = d2dContext->CreateBitmap(D2D1::SizeU(w, h), nullptr, 0, &bp, &sceneBgBitmap);
+            if (FAILED(hr) || !sceneBgBitmap) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建场景背景位图失败：" + FormatHResult(hr), hr);
+            }
+        }
+        {
+            const D2D1_RECT_U bgRect = D2D1::RectU(0, 0, w, h);
+            HRESULT hr = sceneBgBitmap->CopyFromMemory(&bgRect, sceneBgBgra.data(), w * 4u);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "上传场景背景至 GPU 失败：" + FormatHResult(hr), hr);
+            }
+        }
+
+        // 2. Render cropped screen + source-aligned cursor/clicks + card + mockup onto transparent targetBitmap.
+        EvaluatedCardGeometry cardGeom{};
+        EvaluatedMockupLayout mockupLayout{};
+        PixelRect2D screenRectPx{0.0, 0.0, static_cast<double>(w), static_cast<double>(h)};
+        const bool drawMockupBeforeWarp =
+            (req.scene.mockup.preset != MockupPreset::None) &&
+            (req.scene.mockupFollow3dMotion || !req.motion.motionActive);
+        const bool drawMockupAfterWarp =
+            (req.scene.mockup.preset != MockupPreset::None) && !drawMockupBeforeWarp;
+
+        d2dContext->SetTarget(targetBitmap.Get());
+        d2dContext->SetDpi(96.0f, 96.0f);
+        d2dContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        d2dContext->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->BeginDraw();
+        d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+        if (!req.blackFrame && req.sourceNv12 && req.sourceWidth >= 2u && req.sourceHeight >= 2u) {
+            ConvertNv12ToBgraBt709(req.sourceNv12, req.sourceWidth, req.sourceHeight, sceneSrcBgra);
+            if (!sceneSourceBitmap || sceneSrcW != req.sourceWidth || sceneSrcH != req.sourceHeight) {
+                sceneSourceBitmap.Reset();
+                D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_NONE,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                    96.0f, 96.0f);
+                HRESULT hr = d2dContext->CreateBitmap(
+                    D2D1::SizeU(req.sourceWidth, req.sourceHeight), nullptr, 0, &bp, &sceneSourceBitmap);
+                if (FAILED(hr) || !sceneSourceBitmap) {
+                    d2dContext->EndDraw();
+                    d2dContext->SetTarget(nullptr);
+                    return ErrorInfo::Make(ErrorCode::Direct3DError, "创建源画面位图失败：" + FormatHResult(hr), hr);
+                }
+                sceneSrcW = req.sourceWidth;
+                sceneSrcH = req.sourceHeight;
+            }
+            const D2D1_RECT_U srcCopy = D2D1::RectU(0, 0, req.sourceWidth, req.sourceHeight);
+            HRESULT hr = sceneSourceBitmap->CopyFromMemory(&srcCopy, sceneSrcBgra.data(), req.sourceWidth * 4u);
+            if (FAILED(hr)) {
+                d2dContext->EndDraw();
+                d2dContext->SetTarget(nullptr);
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "上传源画面至 GPU 失败：" + FormatHResult(hr), hr);
+            }
+
+            const NormalizedRect2D crop = ClampCropRect(req.scene.cropRect);
+            const double cropPxW = std::max(1.0, crop.width * static_cast<double>(req.sourceWidth));
+            const double cropPxH = std::max(1.0, crop.height * static_cast<double>(req.sourceHeight));
+            const double contentAspect = cropPxW / cropPxH;
+
+            cardGeom = EvaluateCardLayout(w, h, contentAspect, req.scene.card);
+            PixelRect2D contentPx = cardGeom.cardRectPx;
+            mockupLayout = EvaluateMockupLayout(contentPx, w, h, req.scene.mockup);
+
+            // Keep mockup chrome inside the padded canvas area without clipping.
+            if (req.scene.mockup.preset != MockupPreset::None &&
+                mockupLayout.outerFrameRectPx.width > 1.0 && mockupLayout.outerFrameRectPx.height > 1.0) {
+                const double availW = std::max(16.0, cardGeom.outerPaddedAreaPx.width);
+                const double availH = std::max(16.0, cardGeom.outerPaddedAreaPx.height);
+                const double sx = availW / mockupLayout.outerFrameRectPx.width;
+                const double sy = availH / mockupLayout.outerFrameRectPx.height;
+                const double shrink = std::min(1.0, std::min(sx, sy));
+                if (shrink < 0.999) {
+                    const double nw = contentPx.width * shrink;
+                    const double nh = contentPx.height * shrink;
+                    contentPx = PixelRect2D{
+                        contentPx.CenterX() - nw * 0.5,
+                        contentPx.CenterY() - nh * 0.5,
+                        nw, nh};
+                    mockupLayout = EvaluateMockupLayout(contentPx, w, h, req.scene.mockup);
+                    // Re-center the whole outer mockup frame inside the padded area.
+                    const double dx = cardGeom.cardRectPx.CenterX() - mockupLayout.outerFrameRectPx.CenterX();
+                    const double dy = cardGeom.cardRectPx.CenterY() - mockupLayout.outerFrameRectPx.CenterY();
+                    contentPx.left += dx;
+                    contentPx.top += dy;
+                    mockupLayout = EvaluateMockupLayout(contentPx, w, h, req.scene.mockup);
+                }
+            }
+
+            screenRectPx = mockupLayout.screenRectPx;
+            const PixelRect2D outerRectPx = (req.scene.mockup.preset != MockupPreset::None)
+                ? mockupLayout.outerFrameRectPx
+                : screenRectPx;
+            const double outerRadius = (req.scene.mockup.preset != MockupPreset::None)
+                ? mockupLayout.outerCornerRadiusPx
+                : cardGeom.effectiveCornerRadiusPx;
+            const double screenRadius = (req.scene.mockup.preset != MockupPreset::None)
+                ? mockupLayout.screenCornerRadiusPx
+                : cardGeom.effectiveCornerRadiusPx;
+
+            // Card drop shadow
+            if (cardGeom.effectiveShadowAlpha > 1e-3 && cardGeom.effectiveShadowBlurPx > 0.5) {
+                ComPtr<ID2D1SolidColorBrush> shBrush;
+                if (SUCCEEDED(d2dContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &shBrush)) && shBrush) {
+                    constexpr int kLayers = 4;
+                    for (int k = kLayers; k >= 1; --k) {
+                        const float frac = static_cast<float>(k) / static_cast<float>(kLayers);
+                        const float expand = static_cast<float>(cardGeom.effectiveShadowBlurPx) * 0.35f * frac;
+                        const float alpha = static_cast<float>(cardGeom.effectiveShadowAlpha) * (0.24f / static_cast<float>(k));
+                        shBrush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, alpha));
+                        const D2D1_ROUNDED_RECT sr = D2D1::RoundedRect(
+                            D2D1::RectF(
+                                static_cast<float>(outerRectPx.left) - expand,
+                                static_cast<float>(outerRectPx.top + cardGeom.effectiveShadowOffsetYPx) - expand,
+                                static_cast<float>(outerRectPx.Right()) + expand,
+                                static_cast<float>(outerRectPx.Bottom() + cardGeom.effectiveShadowOffsetYPx) + expand),
+                            static_cast<float>(outerRadius) + expand * 0.4f,
+                            static_cast<float>(outerRadius) + expand * 0.4f);
+                        d2dContext->FillRoundedRectangle(sr, shBrush.Get());
+                    }
+                }
+            }
+
+            // Mockup chrome (behind/around screen)
+            if (drawMockupBeforeWarp) {
+                DrawMockupVectorSceneOnD2D(mockupLayout.vectorScene);
+            }
+
+            // Rounded-rect clipped screen content + mapped cursor & clicks
+            const D2D1_ROUNDED_RECT screenRR = D2D1::RoundedRect(
+                D2D1::RectF(
+                    static_cast<float>(screenRectPx.left),
+                    static_cast<float>(screenRectPx.top),
+                    static_cast<float>(screenRectPx.Right()),
+                    static_cast<float>(screenRectPx.Bottom())),
+                static_cast<float>(screenRadius),
+                static_cast<float>(screenRadius));
+            ComPtr<ID2D1RoundedRectangleGeometry> screenClipGeom;
+            bool pushedClip = false;
+            if (screenRadius > 0.25 &&
+                SUCCEEDED(d2dFactory->CreateRoundedRectangleGeometry(screenRR, &screenClipGeom)) &&
+                screenClipGeom) {
+                D2D1_LAYER_PARAMETERS1 lp{};
+                lp.contentBounds = D2D1::InfiniteRect();
+                lp.geometricMask = screenClipGeom.Get();
+                lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+                lp.maskTransform = D2D1::Matrix3x2F::Identity();
+                lp.opacity = 1.0f;
+                d2dContext->PushLayer(lp, nullptr);
+                pushedClip = true;
+            } else {
+                d2dContext->PushAxisAlignedClip(screenRR.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+
+            const D2D1_RECT_F srcCropF = D2D1::RectF(
+                static_cast<float>(crop.left * req.sourceWidth),
+                static_cast<float>(crop.top * req.sourceHeight),
+                static_cast<float>(crop.Right() * req.sourceWidth),
+                static_cast<float>(crop.Bottom() * req.sourceHeight));
+            d2dContext->DrawBitmap(
+                sceneSourceBitmap.Get(),
+                screenRR.rect,
+                1.0f,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                &srcCropF,
+                nullptr);
+
+            const NormalizedRect2D screenNorm{
+                screenRectPx.left / static_cast<double>(w),
+                screenRectPx.top / static_cast<double>(h),
+                screenRectPx.width / static_cast<double>(w),
+                screenRectPx.height / static_cast<double>(h)};
+            const EvaluatedCursorState mappedCursor = req.cursorInSourcePixels
+                ? MapCursorToCroppedViewport(
+                      req.frame.cursor, req.sourceWidth, req.sourceHeight, crop, screenNorm, w, h)
+                : req.frame.cursor;
+            DrawClickEffects(d2dContext.Get(), mappedCursor.activeClicks);
+            DrawVectorCursor(d2dFactory.Get(), d2dContext.Get(), mappedCursor);
+
+            if (pushedClip) {
+                d2dContext->PopLayer();
+            } else {
+                d2dContext->PopAxisAlignedClip();
+            }
+
+            // Card border stroke (when no mockup overrides the border)
+            if (req.scene.mockup.preset == MockupPreset::None &&
+                cardGeom.outerStrokeSpec.strokeWidthPx > 0.0 &&
+                (cardGeom.outerStrokeSpec.strokeColorRgba & 0xFFu) > 0u) {
+                ComPtr<ID2D1SolidColorBrush> borderBrush;
+                if (SUCCEEDED(d2dContext->CreateSolidColorBrush(
+                        ColorFromRgba(cardGeom.outerStrokeSpec.strokeColorRgba), &borderBrush)) && borderBrush) {
+                    d2dContext->DrawRoundedRectangle(
+                        screenRR, borderBrush.Get(), static_cast<float>(cardGeom.outerStrokeSpec.strokeWidthPx));
+                }
+            }
+        }
+
+        HRESULT hr = d2dContext->EndDraw();
+        d2dContext->SetTarget(nullptr);
+        d3dContext->OMSetRenderTargets(0, nullptr, nullptr);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "场景卡片层渲染失败：" + FormatHResult(hr), hr);
+        }
+
+        // Snapshot card+mockup+screen layer into motionInputTex (and poster if requested).
+        d3dContext->CopyResource(motionInputTex.Get(), renderTargetTex.Get());
+        if (req.capturePoster) {
+            d3dContext->CopyResource(posterTex.Get(), renderTargetTex.Get());
+            hasPoster = true;
+        }
+
+        // 3. Draw background onto renderTargetTex first.
+        d2dContext->SetTarget(targetBitmap.Get());
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->BeginDraw();
+        d2dContext->DrawBitmap(
+            sceneBgBitmap.Get(),
+            D2D1::RectF(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)));
+        hr = d2dContext->EndDraw();
+        d2dContext->SetTarget(nullptr);
+        d3dContext->OMSetRenderTargets(0, nullptr, nullptr);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "绘制场景背景失败：" + FormatHResult(hr), hr);
+        }
+
+        // 4. Composite card+mockup layer over background (warped if v0.9 motion is active, else identity).
+        const float invW = 1.0f / static_cast<float>(w);
+        const float invH = 1.0f / static_cast<float>(h);
+        MotionConstantBuffer cb{};
+        int n = 1;
+        double vignette = 0.0;
+        double dof = 0.0;
+        if (req.motion.motionActive && !req.motion.subframes.empty()) {
+            const size_t frameCount = req.motion.subframes.size();
+            n = static_cast<int>(std::max<size_t>(1, std::min<size_t>(8, frameCount)));
+            MotionEvalContext viewCtx{};
+            viewCtx.canvasWidth = w;
+            viewCtx.canvasHeight = h;
+            viewCtx.letterbox = FittedRect{
+                static_cast<int32_t>(std::lround(screenRectPx.left)),
+                static_cast<int32_t>(std::lround(screenRectPx.top)),
+                static_cast<int32_t>(std::lround(screenRectPx.Right())),
+                static_cast<int32_t>(std::lround(screenRectPx.Bottom()))};
+            // When background is visible, tilt the card+mockup cleanly over the background
+            // without forcing full-canvas overscan.
+            const bool overscan3d = !req.scene.backgroundEnabled && (req.scene.mockup.preset == MockupPreset::None);
+            for (int k = 0; k < n; ++k) {
+                const MotionViewState& view = req.motion.subframes[static_cast<size_t>(
+                    std::min<int>(k, static_cast<int>(frameCount) - 1))];
+                MotionHomographyInput in{};
+                in.canvasWidth = w;
+                in.canvasHeight = h;
+                in.viewport = ComputeMotionViewport(view, viewCtx);
+                in.pitchDeg = view.pitchDeg;
+                in.yawDeg = view.yawDeg;
+                in.rollDeg = view.rollDeg;
+                in.perspective = view.perspective;
+                in.screenScale = view.screenScale;
+                in.screenOffsetX = view.screenOffsetX;
+                in.screenOffsetY = view.screenOffsetY;
+                in.screenPitchDeg = view.screenPitchDeg;
+                in.screenYawDeg = view.screenYawDeg;
+                in.screenRollDeg = view.screenRollDeg;
+                in.screenPerspective = view.screenPerspective;
+                const Mat3 forward = BuildScreenPose(in, nullptr, overscan3d);
+                Mat3 inverse{};
+                if (!Mat3Invert(forward, inverse)) inverse = Mat3Identity();
+                const float alpha = static_cast<float>(std::clamp(view.screenAlpha, 0.0, 1.0));
+                for (int r = 0; r < 3; ++r) {
+                    cb.h[k * 3 + r][0] = static_cast<float>(inverse.m[r * 3 + 0]);
+                    cb.h[k * 3 + r][1] = static_cast<float>(inverse.m[r * 3 + 1]);
+                    cb.h[k * 3 + r][2] = static_cast<float>(inverse.m[r * 3 + 2]);
+                    cb.h[k * 3 + r][3] = (r == 0) ? alpha : 0.0f;
+                }
+                vignette = std::max(vignette, view.vignette);
+                dof = std::max(dof, view.dof);
+            }
+            if (!hardwareAccelerated) dof = 0.0;
+        } else {
+            cb.h[0][0] = 1.0f; cb.h[0][1] = 0.0f; cb.h[0][2] = 0.0f; cb.h[0][3] = 1.0f;
+            cb.h[1][0] = 0.0f; cb.h[1][1] = 1.0f; cb.h[1][2] = 0.0f; cb.h[1][3] = 0.0f;
+            cb.h[2][0] = 0.0f; cb.h[2][1] = 0.0f; cb.h[2][2] = 1.0f; cb.h[2][3] = 0.0f;
+        }
+
+        cb.size[0] = invW;
+        cb.size[1] = invH;
+        cb.size[2] = 1.0f;
+        cb.size[3] = static_cast<float>(n);
+        cb.params[0] = static_cast<float>(std::clamp(vignette, 0.0, 1.0));
+        cb.params[1] = static_cast<float>(std::clamp(dof, 0.0, 1.0));
+        cb.params[2] = kDofMaxRadiusTexels;
+        cb.params[3] = 2.0f; // Premultiplied RGBA source composited over background
+        cb.canvas[0] = static_cast<float>(w);
+        cb.canvas[1] = static_cast<float>(h);
+        cb.canvas[2] = static_cast<float>(w) * 0.5f;
+        cb.canvas[3] = static_cast<float>(h) * 0.5f;
+        d3dContext->UpdateSubresource(motionCb.Get(), 0, nullptr, &cb, 0, 0);
+
+        d3dContext->IASetInputLayout(nullptr);
+        d3dContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d3dContext->VSSetShader(motionVs.Get(), nullptr, 0);
+        ID3D11Buffer* cbPtr = motionCb.Get();
+        d3dContext->VSSetConstantBuffers(0, 1, &cbPtr);
+        d3dContext->PSSetShader(warpPs.Get(), nullptr, 0);
+        d3dContext->PSSetConstantBuffers(0, 1, &cbPtr);
+        ID3D11SamplerState* samplerPtr = motionSampler.Get();
+        d3dContext->PSSetSamplers(0, 1, &samplerPtr);
+        d3dContext->RSSetState(motionRasterizer.Get());
+        ID3D11ShaderResourceView* inputSrv = motionInputSrv.Get();
+        d3dContext->PSSetShaderResources(0, 1, &inputSrv);
+        d3dContext->OMSetBlendState(blendPremultiplied.Get(), nullptr, 0xffffffffu);
+
+        D3D11_VIEWPORT vp{};
+        vp.Width = static_cast<FLOAT>(w);
+        vp.Height = static_cast<FLOAT>(h);
+        vp.MaxDepth = 1.0f;
+        d3dContext->RSSetViewports(1, &vp);
+        ID3D11RenderTargetView* rtv = renderTargetView.Get();
+        d3dContext->OMSetRenderTargets(1, &rtv, nullptr);
+        d3dContext->Draw(3, 0);
+
+        // Optional opening poster decal
+        if (req.motion.poster.enabled && hasPoster && req.motion.poster.alpha > 0.0) {
+            const MotionHomography hp = ComputePosterHomography(w, h, req.motion.poster);
+            std::memset(cb.h, 0, sizeof(cb.h));
+            for (int r = 0; r < 3; ++r) {
+                cb.h[r][0] = static_cast<float>(hp.m[r * 3 + 0]);
+                cb.h[r][1] = static_cast<float>(hp.m[r * 3 + 1]);
+                cb.h[r][2] = static_cast<float>(hp.m[r * 3 + 2]);
+            }
+            cb.h[0][3] = static_cast<float>(std::clamp(req.motion.poster.alpha, 0.0, 1.0));
+            cb.size[2] = 1.0f;
+            cb.size[3] = 1.0f;
+            cb.params[0] = 0.0f;
+            cb.params[1] = 0.0f;
+            cb.params[2] = 0.0f;
+            cb.params[3] = 2.0f;
+            d3dContext->UpdateSubresource(motionCb.Get(), 0, nullptr, &cb, 0, 0);
+            ID3D11ShaderResourceView* posterSrvPtr = posterSrv.Get();
+            d3dContext->PSSetShaderResources(0, 1, &posterSrvPtr);
+            d3dContext->Draw(3, 0);
+        }
+
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        d3dContext->PSSetShaderResources(0, 1, &nullSrv);
+        d3dContext->OMSetRenderTargets(0, nullptr, nullptr);
+
+        // 5. Static mockup (if follow3dMotion == false), post-production camera (with HLSL beauty), and key hints.
+        d2dContext->SetTarget(targetBitmap.Get());
+        d2dContext->SetDpi(96.0f, 96.0f);
+        d2dContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        d2dContext->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->BeginDraw();
+
+        if (drawMockupAfterWarp) {
+            DrawMockupVectorSceneOnD2D(mockupLayout.vectorScene);
+        }
+
+        if (req.drawCamera && req.cameraBgra && req.cameraWidth >= 2u && req.cameraHeight >= 2u &&
+            req.scene.cameraGeometry.visible) {
+            const uint8_t* camSrc = req.cameraBgra;
+            if (req.scene.beauty.enabled &&
+                (req.scene.beauty.smoothStrength > 1e-4f || req.scene.beauty.brightenStrength > 1e-4f)) {
+                if (!beautyGpuTried) {
+                    beautyGpuTried = true;
+                    beautyGpuProcessor.Initialize(!hardwareAccelerated);
+                }
+                ErrorInfo bErr{};
+                if (beautyGpuProcessor.IsInitialized()) {
+                    bErr = beautyGpuProcessor.ProcessBgra(
+                        req.cameraBgra, req.cameraWidth, req.cameraHeight, req.scene.beauty, sceneBeautyBgra);
+                } else {
+                    bErr = ApplyCameraBeautyCpu(
+                        req.cameraBgra, req.cameraWidth, req.cameraHeight, req.scene.beauty, sceneBeautyBgra);
+                }
+                if (bErr.Ok() && sceneBeautyBgra.size() == static_cast<size_t>(req.cameraWidth) * req.cameraHeight * 4u) {
+                    camSrc = sceneBeautyBgra.data();
+                }
+            }
+            ErrorInfo camErr = EnsureCameraBitmap(
+                camSrc, req.cameraWidth, req.cameraHeight, req.scene.cameraGeometry.mirrorHorizontal);
+            if (!camErr.Ok()) {
+                d2dContext->EndDraw();
+                d2dContext->SetTarget(nullptr);
+                return camErr;
+            }
+            DrawPostCameraLayerD2D(req.scene.cameraGeometry, req.motion.camera);
+        }
+
+        DrawKeyHintCapsules(d2dContext.Get(), dwriteFactory.Get(), w, h, req.frame.keyHints, req.settings);
+        hr = d2dContext->EndDraw();
+        d2dContext->SetTarget(nullptr);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "场景前景层渲染失败：" + FormatHResult(hr), hr);
+        }
+
+        // 6. Readback BGRA and/or NV12.
+        if (req.outBgra) {
+            ErrorInfo rbErr = ReadbackBgra(*req.outBgra);
+            if (!rbErr.Ok()) return rbErr;
+            if (req.outNv12) {
+                ConvertBgraToNv12Bt709(req.outBgra->data(), w, h, req.outNv12);
+            }
+        } else if (req.outNv12) {
+            ErrorInfo rbErr = ReadbackBgra(scratchBgra);
+            if (!rbErr.Ok()) return rbErr;
+            ConvertBgraToNv12Bt709(scratchBgra.data(), w, h, req.outNv12);
+        }
+        return ErrorInfo::Success();
+    }
 };
 
 SharedFrameCompositor::SharedFrameCompositor() : impl_(std::make_unique<Impl>()) {}
@@ -2600,6 +3493,35 @@ ErrorInfo SharedFrameCompositor::CompositeMotionFrame(const MotionCompositeReque
     return impl_->RenderMotionFrame(request);
 }
 
+ErrorInfo SharedFrameCompositor::CompositeSceneFrame(const SceneCompositeRequest& request) {
+    if (request.canvasWidth < 2u || request.canvasHeight < 2u ||
+        (request.canvasWidth & 1u) != 0u || (request.canvasHeight & 1u) != 0u) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "场景合成输出画布尺寸必须为 >=2 的偶数。");
+    }
+    if (!request.outNv12 && !request.outBgra) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "场景合成必须提供 outNv12 或 outBgra 输出缓冲。");
+    }
+    if (request.outNv12) {
+        const uint64_t neededOut = static_cast<uint64_t>(request.canvasWidth) * request.canvasHeight
+                                 + static_cast<uint64_t>(request.canvasWidth) * (request.canvasHeight / 2u);
+        if (static_cast<uint64_t>(request.outNv12Bytes) < neededOut) {
+            return ErrorInfo::Make(ErrorCode::InvalidArgument, "场景合成输出 NV12 缓冲长度不足。");
+        }
+    }
+    if (!request.blackFrame && request.sourceNv12) {
+        if (request.sourceWidth < 2u || request.sourceHeight < 2u ||
+            (request.sourceWidth & 1u) != 0u || (request.sourceHeight & 1u) != 0u) {
+            return ErrorInfo::Make(ErrorCode::InvalidArgument, "场景合成源画面 NV12 尺寸无效。");
+        }
+        const uint64_t neededSrc = static_cast<uint64_t>(request.sourceWidth) * request.sourceHeight
+                                 + static_cast<uint64_t>(request.sourceWidth) * (request.sourceHeight / 2u);
+        if (static_cast<uint64_t>(request.sourceNv12Bytes) < neededSrc) {
+            return ErrorInfo::Make(ErrorCode::InvalidArgument, "场景合成源画面 NV12 缓冲长度不足。");
+        }
+    }
+    return impl_->RenderSceneFrame(request);
+}
+
 bool SharedFrameCompositor::HasPoster() const noexcept {
     return impl_->hasPoster;
 }
@@ -2671,6 +3593,15 @@ ErrorInfo SaveBgraBufferToPng(
     if (FAILED(hr)) return ErrorInfo::Make(ErrorCode::IoError, "提交 PNG 文件失败：" + FormatHResult(hr), hr);
 
     return ErrorInfo::Success();
+}
+
+ErrorInfo LoadImageFileToBgra(
+    const std::string& imagePathUtf8,
+    uint32_t& outWidth,
+    uint32_t& outHeight,
+    std::vector<uint8_t>& outBgra)
+{
+    return LoadPngToBgraBuffer(imagePathUtf8, outWidth, outHeight, outBgra);
 }
 
 ErrorInfo LoadPngToBgraBuffer(

@@ -12,6 +12,8 @@
 #include "mortalsc/project.h"
 #include "mortalsc/recorder.h"
 #include "mortalsc/recovery.h"
+#include "mortalsc/scene_preset.h"
+#include "mortalsc/scene_timeline.h"
 #include "mortalsc/space_estimate.h"
 #include "mortalsc/timeline_export.h"
 #include "mortalsc/types.h"
@@ -165,6 +167,65 @@ void PrintUsage() {
         << "  --opening-camera <0|1>           Animate the camera picture-in-picture (default: 1)\n"
         << "  --opening-poster <0|1>           First-frame poster decal of the screen (default: 0)\n"
         << "  Output lines: TIMELINE_AUTO_ZOOM / TIMELINE_MOTION / TIMELINE_OPENING ok=1 saved=<0|1> ...\n\n"
+
+        << "v0.10 Canvas, Background, Mockup, Camera Post & Scene Presets (edits edit_timeline.json; --dry-run applies):\n"
+        << "  mortalsc-cli --timeline-canvas <project.mortalsc> [options] [--dry-run]\n"
+        << "  --canvas-aspect <preset>        adaptive|16:9|9:16|4:3|3:4|1:1|2.39:1|1:2.39|custom\n"
+        << "  --canvas-size <WxH>             Explicit custom canvas pixel dimensions (implies custom)\n"
+        << "  --canvas-ratio <W:H>            Custom canvas aspect ratio (implies custom)\n"
+        << "  --crop-rect <l,t,w,h>           Normalized [0,1] lossless crop (source-wide, or per-clip with --clip-id)\n"
+        << "  --crop-clear                    Reset source crop (or clear --clip-id crop override)\n"
+        << "  --bg-enable <0|1>               Enable/disable canvas background layer\n"
+        << "  --bg-kind <kind>                solid|gradient|pattern|dynamic|image|video|windows_wallpaper\n"
+        << "  --bg-color <#RRGGBB|#RRGGBBAA>  Solid background color\n"
+        << "  --bg-pattern <type>             light_grid|dark_grid|light_dots|dark_dots|isometric_grid\n"
+        << "  --bg-pattern-density <0.25-4>   Geometric pattern density\n"
+        << "  --bg-pattern-opacity <0-1>      Geometric pattern opacity\n"
+        << "  --bg-dynamic <type>             flowing_grid|flowing_dots|fluid_gradient\n"
+        << "  --bg-dynamic-speed <0-4>        Dynamic shader animation speed\n"
+        << "  --bg-media <path>               Local image or looping video wallpaper file path\n"
+        << "  --bg-fit <mode>                 cover|contain|stretch|tile|center\n"
+        << "  --bg-loop <0|1>                 Loop video wallpaper (default: 1)\n"
+        << "  --bg-windows-wallpaper <path>   Read-only Windows system wallpaper path reference\n"
+        << "  --card-padding <0-0.40>         Main card padding ratio of canvas short edge\n"
+        << "  --card-scale <0.25-2.0>         Main card scale multiplier\n"
+        << "  --card-offset <x,y>             Main card normalized offset in [-1,1]\n"
+        << "  --card-radius <0-120>           Card corner radius in px\n"
+        << "  --card-border <0-24>            Card border width in px\n"
+        << "  --card-border-color <hex>       Card border color (#RRGGBB or #RRGGBBAA)\n"
+        << "  --card-shadow <0-1>             Card shadow intensity\n"
+        << "  --card-blur <0-80>              Background blur radius in px\n"
+        << "  --mockup-preset <preset>        none|desktop_window_light|desktop_window_dark|browser_light|browser_dark|phone_auto|tablet_auto\n"
+        << "  --mockup-title <text>           Window/tab title text rendered in vector mockup\n"
+        << "  --mockup-url <text>             Address bar text rendered in browser mockup\n"
+        << "  --mockup-follow-3d <0|1>        Warp mockup frame together with v0.9 3D perspective (default: 1)\n"
+        << "  --mockup-orientation <mode>     auto|portrait|landscape (phone/tablet mockup)\n"
+        << "  --camera-post-enable <0|1>      Enable/disable post-production camera layout override\n"
+        << "  --camera-post-shape <shape>     rounded_square|landscape|portrait|original|circle|fullscreen\n"
+        << "  --camera-post-radius <0-0.5>    Continuous corner radius ratio\n"
+        << "  --camera-post-pos <x,y>         Normalized camera center position in [0,1]\n"
+        << "  --camera-post-size <0.08-1.0>   Camera size ratio of canvas short edge\n"
+        << "  --camera-post-opacity <0-1>     Camera layer opacity\n"
+        << "  --camera-post-mirror <0|1>      Mirror camera horizontally\n"
+        << "  --camera-post-zoom <1-4>        In-mask camera framing zoom\n"
+        << "  --camera-post-pan <x,y>         In-mask camera framing pan in [-1,1]\n"
+        << "  --camera-post-avoid <0|1>       Auto-shrink camera during screen Auto-Zoom\n"
+        << "  --camera-post-avoid-scale <0.3-1> Minimum avoidance shrink scale\n"
+        << "  --camera-post-sync <t:offset>   Upsert camera sync anchor (timelineSec:offsetSec, offset in -10..10)\n"
+        << "  --camera-post-sync-clear        Clear all camera sync anchors\n"
+        << "  --camera-beauty <0|1>           Enable/disable HLSL lightweight camera beauty filter\n"
+        << "  --camera-beauty-smooth <0-1>    Bilateral edge-preserving smoothing strength\n"
+        << "  --camera-beauty-brighten <0-1>  Soft skin-tone luminance lift strength\n"
+        << "  --camera-motion-add             Add a camera motion clip at --at-sec with --duration using --camera-post-*\n"
+        << "  --camera-motion-in <sec>        Camera motion ease-in duration (default: 0.4 s)\n"
+        << "  --camera-motion-out <sec>       Camera motion ease-out duration (default: 0.4 s)\n"
+        << "  --camera-motion-remove <id>     Remove a camera motion clip by id\n"
+        << "  --cut-transition <0-5>          Cross-cut scene style transition duration in seconds\n"
+        << "  --cut-easing <easing>           linear|smoothstep|cubic_in_out|quintic_in_out\n"
+        << "  mortalsc-cli --scene-preset-list [--scene-preset-dir <dir>]\n"
+        << "  mortalsc-cli --scene-preset-save <project.mortalsc> --scene-preset-id <id> [--scene-preset-name <name>] [--scene-preset-default <0|1>] [--scene-preset-dir <dir>]\n"
+        << "  mortalsc-cli --scene-preset-apply <project.mortalsc> --scene-preset-id <id> [--clip-id <id>] [--scene-preset-dir <dir>] [--dry-run]\n"
+        << "  mortalsc-cli --scene-preset-delete <id> [--scene-preset-dir <dir>]\n\n"
 
         << "v0.8 Timeline Export (--timeline-export <project.mortalsc> <output.mp4> [options]; compositor options apply):\n"
         << "  --export-resolution <preset>    original | 1080p | 1440p | 4k (default: original)\n"
@@ -1681,6 +1742,882 @@ ArgParse ParseMotionArgs(
     return ArgParse::Ok;
 }
 
+// ---------------------------------------------------------------------------
+// v0.10 CLI: canvas / crop / background / card / mockup / camera-post / beauty /
+// camera-motion / scene presets (strict validation; unknown sub-flags always fail)
+// ---------------------------------------------------------------------------
+
+struct CanvasSceneArgs {
+    std::string packagePath;
+    bool dryRun = false;
+    bool anyEdit = false;
+
+    std::optional<CanvasAspectPreset> aspectPreset;
+    bool hasCustomSize = false;
+    uint32_t customW = 0;
+    uint32_t customH = 0;
+    bool hasCustomRatio = false;
+    double customRatioW = 16.0;
+    double customRatioH = 9.0;
+
+    bool hasCropRect = false;
+    NormalizedRect2D cropRect{};
+    bool cropClear = false;
+
+    std::optional<bool> bgEnabled;
+    std::optional<BackgroundKind> bgKind;
+    std::optional<uint32_t> bgSolidColor;
+    std::optional<BackgroundPatternType> bgPattern;
+    std::optional<float> bgPatternDensity;
+    std::optional<float> bgPatternOpacity;
+    std::optional<DynamicBackgroundType> bgDynamic;
+    std::optional<float> bgDynamicSpeed;
+    std::optional<std::string> bgMediaPath;
+    std::optional<WallpaperFitMode> bgFit;
+    std::optional<bool> bgLoop;
+    std::optional<std::string> bgWinWallpaper;
+
+    std::optional<double> cardPadding;
+    std::optional<double> cardScale;
+    bool hasCardOffset = false;
+    double cardOffsetX = 0.0;
+    double cardOffsetY = 0.0;
+    std::optional<double> cardRadius;
+    std::optional<double> cardBorder;
+    std::optional<uint32_t> cardBorderColor;
+    std::optional<double> cardShadow;
+    std::optional<double> cardBlur;
+
+    std::optional<MockupPreset> mockupPreset;
+    std::optional<std::string> mockupTitle;
+    std::optional<std::string> mockupUrl;
+    std::optional<bool> mockupFollow3d;
+    std::optional<MockupOrientationMode> mockupOrientation;
+
+    std::optional<bool> camEnable;
+    std::optional<CameraShapePreset> camShape;
+    std::optional<double> camRadius;
+    bool hasCamPos = false;
+    double camCenterX = 0.86;
+    double camCenterY = 0.80;
+    std::optional<double> camSize;
+    std::optional<double> camOpacity;
+    std::optional<bool> camMirror;
+    std::optional<double> camZoom;
+    bool hasCamPan = false;
+    double camPanX = 0.0;
+    double camPanY = 0.0;
+    std::optional<bool> camAvoid;
+    std::optional<double> camAvoidScale;
+    std::vector<CameraSyncAnchor> camSyncAnchors;
+    bool camSyncClear = false;
+
+    std::optional<bool> beautyEnable;
+    std::optional<float> beautySmooth;
+    std::optional<float> beautyBrighten;
+
+    bool camMotionAdd = false;
+    double camMotionInSec = 0.4;
+    double camMotionOutSec = 0.4;
+    std::string camMotionRemoveId;
+
+    std::optional<double> cutTransitionSec;
+    std::optional<PresetTransitionEasing> cutEasing;
+};
+
+struct ScenePresetCliArgs {
+    std::string op; // list | save | apply | delete
+    std::string packagePath;
+    std::string presetId;
+    std::string presetName;
+    std::string presetsDirOverride;
+    std::optional<bool> isDefault;
+    bool dryRun = false;
+};
+
+bool ParseFourDoubles(const std::string& val, double& a, double& b, double& c, double& d) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    for (size_t i = 0; i <= val.size(); ++i) {
+        if (i == val.size() || val[i] == ',') {
+            parts.push_back(val.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    return parts.size() == 4 &&
+           ParseDoubleStrict(parts[0], a) &&
+           ParseDoubleStrict(parts[1], b) &&
+           ParseDoubleStrict(parts[2], c) &&
+           ParseDoubleStrict(parts[3], d);
+}
+
+ArgParse ParseV010SceneArgs(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    size_t& i,
+    CanvasSceneArgs& ca,
+    ScenePresetCliArgs& pa,
+    std::vector<std::string>& canvasOnlyOptions,
+    std::vector<std::string>& presetOnlyOptions)
+{
+    auto needVal = [&](std::string& out) -> bool {
+        if (i + 1 >= args.size()) {
+            std::cerr << "Missing value for option: " << a << "\n";
+            return false;
+        }
+        out = args[++i];
+        return true;
+    };
+    std::string val;
+    auto needValTmp = [&]() -> bool { return needVal(val); };
+
+    if (a == "--timeline-canvas") {
+        if (!ca.packagePath.empty()) {
+            std::cerr << "Error: --timeline-canvas specified more than once.\n";
+            return ArgParse::Error;
+        }
+        return needVal(ca.packagePath) ? ArgParse::Ok : ArgParse::Error;
+    }
+
+    // Scene preset commands & sub-options
+    if (a.rfind("--scene-preset-", 0) == 0) {
+        const std::string sub = a.substr(std::string("--scene-preset-").size());
+        auto setOp = [&](const char* opName) -> bool {
+            if (!pa.op.empty()) {
+                std::cerr << "Error: only one --scene-preset-* command per invocation.\n";
+                return false;
+            }
+            pa.op = opName;
+            return true;
+        };
+        if (sub == "list") {
+            return setOp("list") ? ArgParse::Ok : ArgParse::Error;
+        } else if (sub == "save") {
+            return (setOp("save") && needVal(pa.packagePath)) ? ArgParse::Ok : ArgParse::Error;
+        } else if (sub == "apply") {
+            return (setOp("apply") && needVal(pa.packagePath)) ? ArgParse::Ok : ArgParse::Error;
+        } else if (sub == "delete") {
+            return (setOp("delete") && needVal(pa.presetId)) ? ArgParse::Ok : ArgParse::Error;
+        } else if (sub == "id") {
+            if (!needVal(pa.presetId)) return ArgParse::Error;
+        } else if (sub == "name") {
+            if (!needVal(pa.presetName)) return ArgParse::Error;
+        } else if (sub == "dir") {
+            if (!needVal(pa.presetsDirOverride)) return ArgParse::Error;
+        } else if (sub == "default") {
+            bool flag = false;
+            if (!needValTmp() || !ParseBoolFlag(val, flag)) {
+                std::cerr << "Invalid --scene-preset-default (expected 0|1): " << val << "\n";
+                return ArgParse::Error;
+            }
+            pa.isDefault = flag;
+        } else {
+            return ArgParse::NotHandled;
+        }
+        presetOnlyOptions.push_back(a);
+        return ArgParse::Ok;
+    }
+
+    // Canvas / crop / bg / card / mockup / camera-post / camera-beauty / camera-motion / cut sub-options
+    if (a == "--canvas-aspect") {
+        CanvasAspectPreset p{};
+        if (!needValTmp() || !ParseCanvasAspectPreset(val, p)) {
+            std::cerr << "Invalid --canvas-aspect: " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.aspectPreset = p;
+    } else if (a == "--canvas-size") {
+        if (!needValTmp()) return ArgParse::Error;
+        size_t xpos = val.find('x');
+        if (xpos == std::string::npos) xpos = val.find('X');
+        uint32_t w = 0, h = 0;
+        if (xpos == std::string::npos ||
+            !ParseUInt32Strict(val.substr(0, xpos), w) ||
+            !ParseUInt32Strict(val.substr(xpos + 1), h) ||
+            w < 2u || h < 2u || w > kHevcSanityMaxCanvasEdgePx || h > kHevcSanityMaxCanvasEdgePx) {
+            std::cerr << "Invalid --canvas-size (expected WxH in 2..16384): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.hasCustomSize = true;
+        ca.customW = w;
+        ca.customH = h;
+    } else if (a == "--canvas-ratio") {
+        if (!needValTmp()) return ArgParse::Error;
+        const size_t colon = val.find(':');
+        double rw = 0.0, rh = 0.0;
+        if (colon == std::string::npos ||
+            !ParseDoubleStrict(val.substr(0, colon), rw) ||
+            !ParseDoubleStrict(val.substr(colon + 1), rh) ||
+            !(rw > 0.0) || !(rh > 0.0) || (rw / rh) < 0.1 || (rw / rh) > 10.0) {
+            std::cerr << "Invalid --canvas-ratio (expected W:H): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.hasCustomRatio = true;
+        ca.customRatioW = rw;
+        ca.customRatioH = rh;
+    } else if (a == "--crop-rect") {
+        double l = 0, t = 0, w = 0, h = 0;
+        if (!needValTmp() || !ParseFourDoubles(val, l, t, w, h) ||
+            !ValidateCropRect(NormalizedRect2D{l, t, w, h}).Ok()) {
+            std::cerr << "Invalid --crop-rect (expected l,t,w,h in [0,1]): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.hasCropRect = true;
+        ca.cropRect = NormalizedRect2D{l, t, w, h};
+    } else if (a == "--crop-clear") {
+        ca.cropClear = true;
+    } else if (a == "--bg-enable") {
+        bool flag = true;
+        if (!needValTmp() || !ParseBoolFlag(val, flag)) {
+            std::cerr << "Invalid --bg-enable (expected 0|1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.bgEnabled = flag;
+    } else if (a == "--bg-kind") {
+        BackgroundKind k{};
+        if (!needValTmp() || !ParseBackgroundKind(val, k)) {
+            std::cerr << "Invalid --bg-kind: " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.bgKind = k;
+    } else if (a == "--bg-color") {
+        uint32_t rgba = 0;
+        if (!needValTmp() || !ParseRgbHex(val, rgba)) {
+            std::cerr << "Invalid --bg-color (expected #RRGGBB|#RRGGBBAA): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.bgSolidColor = rgba;
+    } else if (a == "--bg-pattern") {
+        BackgroundPatternType pt{};
+        if (!needValTmp() || !ParseBackgroundPatternType(val, pt)) {
+            std::cerr << "Invalid --bg-pattern: " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.bgPattern = pt;
+    } else if (a == "--bg-pattern-density") {
+        double d = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, d) || d < 0.25 || d > 4.0) {
+            std::cerr << "Invalid --bg-pattern-density (expected 0.25-4.0): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.bgPatternDensity = static_cast<float>(d);
+    } else if (a == "--bg-pattern-opacity") {
+        double o = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, o) || o < 0.0 || o > 1.0) {
+            std::cerr << "Invalid --bg-pattern-opacity (expected 0-1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.bgPatternOpacity = static_cast<float>(o);
+    } else if (a == "--bg-dynamic") {
+        DynamicBackgroundType dt{};
+        if (!needValTmp() || !ParseDynamicBackgroundType(val, dt)) {
+            std::cerr << "Invalid --bg-dynamic: " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.bgDynamic = dt;
+    } else if (a == "--bg-dynamic-speed") {
+        double s = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, s) || s < 0.0 || s > 4.0) {
+            std::cerr << "Invalid --bg-dynamic-speed (expected 0-4): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.bgDynamicSpeed = static_cast<float>(s);
+    } else if (a == "--bg-media") {
+        if (!needValTmp() || val.empty()) return ArgParse::Error;
+        ca.bgMediaPath = val;
+    } else if (a == "--bg-fit") {
+        WallpaperFitMode fm{};
+        if (!needValTmp() || !ParseWallpaperFitMode(val, fm)) {
+            std::cerr << "Invalid --bg-fit: " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.bgFit = fm;
+    } else if (a == "--bg-loop") {
+        bool flag = true;
+        if (!needValTmp() || !ParseBoolFlag(val, flag)) {
+            std::cerr << "Invalid --bg-loop (expected 0|1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.bgLoop = flag;
+    } else if (a == "--bg-windows-wallpaper") {
+        if (!needValTmp() || val.empty()) return ArgParse::Error;
+        ca.bgWinWallpaper = val;
+    } else if (a == "--card-padding") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.0 || v > kMaxCanvasPaddingRatio) {
+            std::cerr << "Invalid --card-padding (expected 0-0.40): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.cardPadding = v;
+    } else if (a == "--card-scale") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.25 || v > 2.0) {
+            std::cerr << "Invalid --card-scale (expected 0.25-2.0): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.cardScale = v;
+    } else if (a == "--card-offset") {
+        double x = 0.0, y = 0.0;
+        if (!needValTmp() || !ParseDoublePair(val, x, y) || x < -1.0 || x > 1.0 || y < -1.0 || y > 1.0) {
+            std::cerr << "Invalid --card-offset (expected x,y in -1..1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.hasCardOffset = true;
+        ca.cardOffsetX = x;
+        ca.cardOffsetY = y;
+    } else if (a == "--card-radius") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.0 || v > 120.0) {
+            std::cerr << "Invalid --card-radius (expected 0-120): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.cardRadius = v;
+    } else if (a == "--card-border") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.0 || v > 24.0) {
+            std::cerr << "Invalid --card-border (expected 0-24): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.cardBorder = v;
+    } else if (a == "--card-border-color") {
+        uint32_t rgba = 0;
+        if (!needValTmp() || !ParseRgbHex(val, rgba)) {
+            std::cerr << "Invalid --card-border-color: " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.cardBorderColor = rgba;
+    } else if (a == "--card-shadow") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.0 || v > 1.0) {
+            std::cerr << "Invalid --card-shadow (expected 0-1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.cardShadow = v;
+    } else if (a == "--card-blur") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.0 || v > 80.0) {
+            std::cerr << "Invalid --card-blur (expected 0-80): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.cardBlur = v;
+    } else if (a == "--mockup-preset") {
+        MockupPreset mp{};
+        if (!needValTmp() || !ParseMockupPreset(val, mp)) {
+            std::cerr << "Invalid --mockup-preset: " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.mockupPreset = mp;
+    } else if (a == "--mockup-title") {
+        if (!needValTmp() || val.size() > 256u) {
+            std::cerr << "Invalid --mockup-title (max 256 bytes).\n";
+            return ArgParse::Error;
+        }
+        ca.mockupTitle = val;
+    } else if (a == "--mockup-url") {
+        if (!needValTmp() || val.size() > 512u) {
+            std::cerr << "Invalid --mockup-url (max 512 bytes).\n";
+            return ArgParse::Error;
+        }
+        ca.mockupUrl = val;
+    } else if (a == "--mockup-follow-3d") {
+        bool flag = true;
+        if (!needValTmp() || !ParseBoolFlag(val, flag)) {
+            std::cerr << "Invalid --mockup-follow-3d (expected 0|1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.mockupFollow3d = flag;
+    } else if (a == "--mockup-orientation") {
+        MockupOrientationMode om{};
+        if (!needValTmp() || !ParseMockupOrientationMode(val, om)) {
+            std::cerr << "Invalid --mockup-orientation: " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.mockupOrientation = om;
+    } else if (a == "--camera-post-enable") {
+        bool flag = true;
+        if (!needValTmp() || !ParseBoolFlag(val, flag)) {
+            std::cerr << "Invalid --camera-post-enable (expected 0|1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.camEnable = flag;
+    } else if (a == "--camera-post-shape") {
+        CameraShapePreset sp{};
+        if (!needValTmp() || !ParseCameraShapePreset(val, sp)) {
+            std::cerr << "Invalid --camera-post-shape: " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.camShape = sp;
+    } else if (a == "--camera-post-radius") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.0 || v > 0.5) {
+            std::cerr << "Invalid --camera-post-radius (expected 0-0.5): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.camRadius = v;
+    } else if (a == "--camera-post-pos") {
+        double x = 0.0, y = 0.0;
+        if (!needValTmp() || !ParseDoublePair(val, x, y) || x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0) {
+            std::cerr << "Invalid --camera-post-pos (expected x,y in 0..1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.hasCamPos = true;
+        ca.camCenterX = x;
+        ca.camCenterY = y;
+    } else if (a == "--camera-post-size") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < kMinCameraSizeRatio || v > kMaxCameraSizeRatio) {
+            std::cerr << "Invalid --camera-post-size (expected 0.08-1.0): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.camSize = v;
+    } else if (a == "--camera-post-opacity") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.0 || v > 1.0) {
+            std::cerr << "Invalid --camera-post-opacity (expected 0-1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.camOpacity = v;
+    } else if (a == "--camera-post-mirror") {
+        bool flag = true;
+        if (!needValTmp() || !ParseBoolFlag(val, flag)) {
+            std::cerr << "Invalid --camera-post-mirror (expected 0|1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.camMirror = flag;
+    } else if (a == "--camera-post-zoom") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 1.0 || v > kMaxCameraMaskZoom) {
+            std::cerr << "Invalid --camera-post-zoom (expected 1.0-4.0): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.camZoom = v;
+    } else if (a == "--camera-post-pan") {
+        double x = 0.0, y = 0.0;
+        if (!needValTmp() || !ParseDoublePair(val, x, y) || x < -1.0 || x > 1.0 || y < -1.0 || y > 1.0) {
+            std::cerr << "Invalid --camera-post-pan (expected x,y in -1..1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.hasCamPan = true;
+        ca.camPanX = x;
+        ca.camPanY = y;
+    } else if (a == "--camera-post-avoid") {
+        bool flag = true;
+        if (!needValTmp() || !ParseBoolFlag(val, flag)) {
+            std::cerr << "Invalid --camera-post-avoid (expected 0|1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.camAvoid = flag;
+    } else if (a == "--camera-post-avoid-scale") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.30 || v > 1.0) {
+            std::cerr << "Invalid --camera-post-avoid-scale (expected 0.30-1.0): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.camAvoidScale = v;
+    } else if (a == "--camera-post-sync") {
+        if (!needValTmp()) return ArgParse::Error;
+        const size_t colon = val.find(':');
+        double tSec = 0.0, offSec = 0.0;
+        if (colon == std::string::npos ||
+            !ParseDoubleStrict(val.substr(0, colon), tSec) ||
+            !ParseDoubleStrict(val.substr(colon + 1), offSec) ||
+            tSec < 0.0 || std::abs(offSec) > kMaxCameraSyncOffsetSec) {
+            std::cerr << "Invalid --camera-post-sync (expected timelineSec:offsetSec, offset in -10..10): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.camSyncAnchors.push_back(CameraSyncAnchor{tSec, offSec});
+    } else if (a == "--camera-post-sync-clear") {
+        ca.camSyncClear = true;
+    } else if (a == "--camera-beauty") {
+        bool flag = false;
+        if (!needValTmp() || !ParseBoolFlag(val, flag)) {
+            std::cerr << "Invalid --camera-beauty (expected 0|1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.beautyEnable = flag;
+    } else if (a == "--camera-beauty-smooth") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.0 || v > 1.0) {
+            std::cerr << "Invalid --camera-beauty-smooth (expected 0-1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.beautySmooth = static_cast<float>(v);
+    } else if (a == "--camera-beauty-brighten") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.0 || v > 1.0) {
+            std::cerr << "Invalid --camera-beauty-brighten (expected 0-1): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.beautyBrighten = static_cast<float>(v);
+    } else if (a == "--camera-motion-add") {
+        ca.camMotionAdd = true;
+    } else if (a == "--camera-motion-in") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.0 || v > 10.0) {
+            std::cerr << "Invalid --camera-motion-in (expected 0-10 s): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.camMotionInSec = v;
+    } else if (a == "--camera-motion-out") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.0 || v > 10.0) {
+            std::cerr << "Invalid --camera-motion-out (expected 0-10 s): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.camMotionOutSec = v;
+    } else if (a == "--camera-motion-remove") {
+        if (!needVal(ca.camMotionRemoveId) || ca.camMotionRemoveId.empty()) return ArgParse::Error;
+    } else if (a == "--cut-transition") {
+        double v = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, v) || v < 0.0 || v > 5.0) {
+            std::cerr << "Invalid --cut-transition (expected 0-5 s): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.cutTransitionSec = v;
+    } else if (a == "--cut-easing") {
+        PresetTransitionEasing pe{};
+        if (!needValTmp() || !ParsePresetTransitionEasing(val, pe)) {
+            std::cerr << "Invalid --cut-easing: " << val << "\n";
+            return ArgParse::Error;
+        }
+        ca.cutEasing = pe;
+    } else {
+        return ArgParse::NotHandled;
+    }
+
+    ca.anyEdit = true;
+    canvasOnlyOptions.push_back(a);
+    return ArgParse::Ok;
+}
+
+int RunTimelineCanvasCommand(
+    const CanvasSceneArgs& ca,
+    bool hasClipId,
+    const std::string& clipId,
+    bool hasAtSec,
+    double atSec,
+    bool hasDuration,
+    double durationSec)
+{
+    if (!ca.anyEdit) {
+        std::cerr << "Error: --timeline-canvas requires at least one canvas/crop/bg/card/mockup/camera/cut option.\n";
+        return 1;
+    }
+    const std::string dir = ResolvePackageDirUtf8(ca.packagePath);
+    Result<EditTimeline> loaded = LoadEditTimeline(dir);
+    if (!loaded.Ok()) {
+        std::cerr << "Timeline load failed [" << ToString(loaded.error.code) << "]: " << loaded.error.message << "\n";
+        return 1;
+    }
+    EditTimeline cur = std::move(loaded.value);
+    auto step = [&](Result<EditTimeline> r) -> bool {
+        if (!r.Ok()) {
+            std::cerr << "Timeline canvas edit failed [" << ToString(r.error.code) << "]: " << r.error.message << "\n";
+            return false;
+        }
+        cur = std::move(r.value);
+        return true;
+    };
+
+    // Canvas aspect / size / ratio
+    if (ca.aspectPreset || ca.hasCustomSize || ca.hasCustomRatio) {
+        CanvasLayoutConfig cfg = cur.scene.canvas;
+        if (ca.aspectPreset) cfg.aspectPreset = *ca.aspectPreset;
+        if (ca.hasCustomSize) {
+            cfg.aspectPreset = CanvasAspectPreset::Custom;
+            cfg.customWidth = ca.customW;
+            cfg.customHeight = ca.customH;
+        } else if (ca.hasCustomRatio) {
+            cfg.aspectPreset = CanvasAspectPreset::Custom;
+            cfg.customWidth = 0;
+            cfg.customHeight = 0;
+            cfg.customAspectWidth = ca.customRatioW;
+            cfg.customAspectHeight = ca.customRatioH;
+        }
+        if (!step(SetTimelineCanvasLayout(cur, cfg))) return 1;
+    }
+
+    // Crop
+    if (ca.cropClear) {
+        if (hasClipId) {
+            if (!step(ClearTimelineClipCrop(cur, clipId))) return 1;
+        } else {
+            if (!step(SetTimelineSourceCrop(cur, NormalizedRect2D{0.0, 0.0, 1.0, 1.0}))) return 1;
+        }
+    }
+    if (ca.hasCropRect) {
+        if (hasClipId) {
+            if (!step(SetTimelineClipCrop(cur, clipId, ca.cropRect))) return 1;
+        } else {
+            if (!step(SetTimelineSourceCrop(cur, ca.cropRect))) return 1;
+        }
+    }
+
+    // Background
+    if (ca.bgEnabled || ca.bgKind || ca.bgSolidColor || ca.bgPattern || ca.bgPatternDensity ||
+        ca.bgPatternOpacity || ca.bgDynamic || ca.bgDynamicSpeed || ca.bgMediaPath ||
+        ca.bgFit || ca.bgLoop || ca.bgWinWallpaper) {
+        CanvasBackgroundConfig bg = cur.scene.background;
+        bool enable = ca.bgEnabled.value_or(true);
+        if (ca.bgKind) bg.kind = *ca.bgKind;
+        if (ca.bgSolidColor) bg.solidColorRgba = *ca.bgSolidColor;
+        if (ca.bgPattern) {
+            bg.pattern.type = *ca.bgPattern;
+            if (!ca.bgKind) bg.kind = BackgroundKind::Pattern;
+        }
+        if (ca.bgPatternDensity) bg.pattern.density = *ca.bgPatternDensity;
+        if (ca.bgPatternOpacity) bg.pattern.opacity = *ca.bgPatternOpacity;
+        if (ca.bgDynamic) {
+            bg.dynamic.type = *ca.bgDynamic;
+            if (!ca.bgKind) bg.kind = BackgroundKind::DynamicShader;
+        }
+        if (ca.bgDynamicSpeed) bg.dynamic.speed = *ca.bgDynamicSpeed;
+        if (ca.bgMediaPath) bg.media.filePathUtf8 = *ca.bgMediaPath;
+        if (ca.bgFit) bg.media.fitMode = *ca.bgFit;
+        if (ca.bgLoop) bg.media.loopEnabled = *ca.bgLoop;
+        if (ca.bgWinWallpaper) {
+            bg.windowsWallpaperPathUtf8 = *ca.bgWinWallpaper;
+            if (!ca.bgKind) bg.kind = BackgroundKind::WindowsWallpaper;
+        }
+        if (!step(SetTimelineBackground(cur, bg, enable))) return 1;
+    }
+
+    // Card layout
+    if (ca.cardPadding || ca.cardScale || ca.hasCardOffset || ca.cardRadius ||
+        ca.cardBorder || ca.cardBorderColor || ca.cardShadow || ca.cardBlur) {
+        CardLayoutSettings card = cur.scene.card;
+        if (ca.cardPadding) card.paddingRatio = *ca.cardPadding;
+        if (ca.cardScale) card.scale = *ca.cardScale;
+        if (ca.hasCardOffset) { card.offsetX = ca.cardOffsetX; card.offsetY = ca.cardOffsetY; }
+        if (ca.cardRadius) card.cornerRadiusPx = *ca.cardRadius;
+        if (ca.cardBorder) card.borderWidthPx = *ca.cardBorder;
+        if (ca.cardBorderColor) card.borderColorRgba = *ca.cardBorderColor;
+        if (ca.cardShadow) {
+            card.shadowIntensity = *ca.cardShadow;
+            if (card.shadowBlurRadiusPx <= 0.0 && card.shadowIntensity > 0.0) {
+                card.shadowBlurRadiusPx = 36.0;
+                card.shadowOffsetYPx = 12.0;
+            }
+        }
+        if (ca.cardBlur) card.backgroundBlurRadiusPx = *ca.cardBlur;
+        if (!step(SetTimelineCardLayout(cur, card))) return 1;
+    }
+
+    // Mockup frame
+    if (ca.mockupPreset || ca.mockupTitle || ca.mockupUrl || ca.mockupFollow3d || ca.mockupOrientation) {
+        MockupSettings mk = cur.scene.mockup;
+        if (ca.mockupPreset) mk.preset = *ca.mockupPreset;
+        if (ca.mockupTitle) mk.windowTitle = *ca.mockupTitle;
+        if (ca.mockupUrl) mk.addressBarText = *ca.mockupUrl;
+        if (ca.mockupOrientation) mk.orientationMode = *ca.mockupOrientation;
+        const bool follow3d = ca.mockupFollow3d.value_or(cur.scene.mockupFollow3dMotion);
+        if (!step(SetTimelineMockup(cur, mk, follow3d))) return 1;
+    }
+
+    // Camera post layout (or target layout for --camera-motion-add)
+    auto applyCamFields = [&](CameraPostLayout& cam) -> bool {
+        if (ca.camEnable) cam.enabled = *ca.camEnable;
+        if (ca.camShape) cam.shape = *ca.camShape;
+        if (ca.camRadius) cam.cornerRadiusRatio = *ca.camRadius;
+        if (ca.hasCamPos) { cam.centerX = ca.camCenterX; cam.centerY = ca.camCenterY; }
+        if (ca.camSize) cam.sizeRatio = *ca.camSize;
+        if (ca.camOpacity) cam.opacity = *ca.camOpacity;
+        if (ca.camMirror) cam.mirrorHorizontal = *ca.camMirror;
+        if (ca.camZoom) cam.framing.zoom = *ca.camZoom;
+        if (ca.hasCamPan) { cam.framing.panX = ca.camPanX; cam.framing.panY = ca.camPanY; }
+        if (ca.camAvoid) cam.avoidance.enabled = *ca.camAvoid;
+        if (ca.camAvoidScale) cam.avoidance.minShrinkScale = *ca.camAvoidScale;
+        if (ca.camSyncClear) cam.syncCurve.anchors.clear();
+        for (const auto& anchor : ca.camSyncAnchors) {
+            ErrorInfo err = UpsertCameraSyncAnchor(cam.syncCurve, anchor);
+            if (!err.Ok()) {
+                std::cerr << "Invalid camera sync anchor: " << err.message << "\n";
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const bool hasCamPostEdits =
+        ca.camEnable || ca.camShape || ca.camRadius || ca.hasCamPos || ca.camSize ||
+        ca.camOpacity || ca.camMirror || ca.camZoom || ca.hasCamPan || ca.camAvoid ||
+        ca.camAvoidScale || !ca.camSyncAnchors.empty() || ca.camSyncClear;
+
+    if (ca.camMotionAdd) {
+        CameraMotionClip cm{};
+        cm.start100ns = SecTo100ns(hasAtSec ? atSec : 0.0);
+        cm.duration100ns = SecTo100ns(hasDuration ? durationSec : 2.0);
+        cm.transitionIn100ns = SecTo100ns(ca.camMotionInSec);
+        cm.transitionOut100ns = SecTo100ns(ca.camMotionOutSec);
+        cm.targetLayout = cur.scene.cameraPost;
+        if (!applyCamFields(cm.targetLayout)) return 1;
+        if (!step(AddCameraMotionClip(cur, std::move(cm)))) return 1;
+    } else if (hasCamPostEdits) {
+        CameraPostLayout cam = cur.scene.cameraPost;
+        if (!applyCamFields(cam)) return 1;
+        if (!step(SetTimelineCameraPost(cur, cam, true))) return 1;
+    }
+
+    if (!ca.camMotionRemoveId.empty()) {
+        if (!step(RemoveCameraMotionClip(cur, ca.camMotionRemoveId))) return 1;
+    }
+
+    // Beauty
+    if (ca.beautyEnable || ca.beautySmooth || ca.beautyBrighten) {
+        CameraBeautySettings bt = cur.scene.beauty;
+        if (ca.beautyEnable) bt.enabled = *ca.beautyEnable;
+        else bt.enabled = true;
+        if (ca.beautySmooth) bt.smoothStrength = *ca.beautySmooth;
+        if (ca.beautyBrighten) bt.brightenStrength = *ca.beautyBrighten;
+        if (!step(SetTimelineCameraBeauty(cur, bt))) return 1;
+    }
+
+    // Cut transition
+    if (ca.cutTransitionSec || ca.cutEasing) {
+        PresetTransitionConfig tr = cur.scene.cutTransition;
+        if (ca.cutTransitionSec) tr.durationSec = *ca.cutTransitionSec;
+        if (ca.cutEasing) tr.easing = *ca.cutEasing;
+        if (!step(SetTimelineCutTransition(cur, tr))) return 1;
+    }
+
+    bool saved = false;
+    if (!ca.dryRun) {
+        ErrorInfo saveErr = SaveEditTimeline(dir, cur, true);
+        if (!saveErr.Ok()) {
+            std::cerr << "Save edit_timeline.json failed [" << ToString(saveErr.code) << "]: " << saveErr.message << "\n";
+            return 1;
+        }
+        saved = true;
+    }
+
+    std::cout << "TIMELINE_CANVAS ok=1 saved=" << (saved ? 1 : 0)
+              << " schema=" << cur.schemaVersion
+              << " aspect=" << ToString(cur.scene.canvas.aspectPreset)
+              << " bgEnabled=" << (cur.scene.backgroundEnabled ? 1 : 0)
+              << " bgKind=" << ToString(cur.scene.background.kind)
+              << " mockup=" << ToString(cur.scene.mockup.preset)
+              << " cameraShape=" << ToString(cur.scene.cameraPost.shape)
+              << " cameraMotions=" << cur.scene.cameraMotions.size()
+              << " beauty=" << (cur.scene.beauty.enabled ? 1 : 0)
+              << " clipCrops=" << cur.scene.clipCropOverrides.size()
+              << " clipPresets=" << cur.scene.clipPresets.size()
+              << " summary=\"" << FormatSceneSummary(cur.scene) << "\"\n";
+    return 0;
+}
+
+int RunScenePresetCommand(
+    const ScenePresetCliArgs& pa,
+    bool hasClipId,
+    const std::string& clipId)
+{
+    const std::string presetsDir = pa.presetsDirOverride.empty()
+        ? GetScenePresetsDirUtf8()
+        : pa.presetsDirOverride;
+
+    if (pa.op == "list") {
+        std::vector<std::string> skipped;
+        auto res = ListScenePresetsInDirectory(presetsDir, &skipped);
+        if (!res.Ok()) {
+            std::cerr << "List scene presets failed: " << res.error.message << "\n";
+            return 1;
+        }
+        std::cout << "SCENE_PRESET_LIST count=" << res.value.size()
+                  << " skipped=" << skipped.size()
+                  << " dir=" << presetsDir << "\n";
+        for (const auto& p : res.value) {
+            std::cout << "SCENE_PRESET id=" << p.id
+                      << " name=\"" << p.name << "\""
+                      << " default=" << (p.isDefaultForNewRecordings ? 1 : 0)
+                      << " aspect=" << ToString(p.canvas.aspectPreset)
+                      << " bg=" << ToString(p.background.kind)
+                      << " mockup=" << ToString(p.mockup.preset) << "\n";
+        }
+        return 0;
+    }
+
+    if (pa.op == "save") {
+        if (pa.presetId.empty()) {
+            std::cerr << "Error: --scene-preset-save requires --scene-preset-id <id>.\n";
+            return 1;
+        }
+        const std::string dir = ResolvePackageDirUtf8(pa.packagePath);
+        auto loaded = LoadEditTimeline(dir);
+        if (!loaded.Ok()) {
+            std::cerr << "Timeline load failed: " << loaded.error.message << "\n";
+            return 1;
+        }
+        ScenePreset preset = BuildScenePresetFromTimeline(
+            loaded.value, pa.presetId, pa.presetName.empty() ? pa.presetId : pa.presetName);
+        if (pa.isDefault) preset.isDefaultForNewRecordings = *pa.isDefault;
+        ErrorInfo err = SaveScenePresetToDirectory(preset, presetsDir);
+        if (!err.Ok()) {
+            std::cerr << "Save scene preset failed: " << err.message << "\n";
+            return 1;
+        }
+        std::cout << "SCENE_PRESET_SAVE ok=1 id=" << preset.id
+                  << " default=" << (preset.isDefaultForNewRecordings ? 1 : 0)
+                  << " dir=" << presetsDir << "\n";
+        return 0;
+    }
+
+    if (pa.op == "apply") {
+        if (pa.presetId.empty()) {
+            std::cerr << "Error: --scene-preset-apply requires --scene-preset-id <id>.\n";
+            return 1;
+        }
+        auto filePath = BuildScenePresetFilePathUtf8(pa.presetId, presetsDir);
+        if (!filePath.Ok()) {
+            std::cerr << "Invalid preset id: " << filePath.error.message << "\n";
+            return 1;
+        }
+        auto presetRes = LoadScenePresetFromFile(filePath.value);
+        if (!presetRes.Ok()) {
+            std::cerr << "Load scene preset failed: " << presetRes.error.message << "\n";
+            return 1;
+        }
+        const std::string dir = ResolvePackageDirUtf8(pa.packagePath);
+        auto loaded = LoadEditTimeline(dir);
+        if (!loaded.Ok()) {
+            std::cerr << "Timeline load failed: " << loaded.error.message << "\n";
+            return 1;
+        }
+        Result<EditTimeline> updated = hasClipId
+            ? ApplyScenePresetToClip(loaded.value, clipId, presetRes.value)
+            : ApplyScenePresetToTimeline(loaded.value, presetRes.value);
+        if (!updated.Ok()) {
+            std::cerr << "Apply scene preset failed: " << updated.error.message << "\n";
+            return 1;
+        }
+        bool saved = false;
+        if (!pa.dryRun) {
+            ErrorInfo saveErr = SaveEditTimeline(dir, updated.value, true);
+            if (!saveErr.Ok()) {
+                std::cerr << "Save edit_timeline.json failed: " << saveErr.message << "\n";
+                return 1;
+            }
+            saved = true;
+        }
+        std::cout << "SCENE_PRESET_APPLY ok=1 saved=" << (saved ? 1 : 0)
+                  << " id=" << pa.presetId
+                  << " scope=" << (hasClipId ? "clip" : "timeline")
+                  << (hasClipId ? (" clipId=" + clipId) : std::string()) << "\n";
+        return 0;
+    }
+
+    if (pa.op == "delete") {
+        ErrorInfo err = DeleteScenePresetInDirectory(pa.presetId, presetsDir);
+        if (!err.Ok()) {
+            std::cerr << "Delete scene preset failed: " << err.message << "\n";
+            return 1;
+        }
+        std::cout << "SCENE_PRESET_DELETE ok=1 id=" << pa.presetId << " dir=" << presetsDir << "\n";
+        return 0;
+    }
+
+    std::cerr << "Unknown scene preset operation.\n";
+    return 1;
+}
+
 int RunTimelineExportCommand(
     const std::string& packagePath,
     const std::string& outputPath,
@@ -1744,7 +2681,9 @@ int RunTimelineExportCommand(
                   << " videoBitrateMbps=" << e.videoBitrateMbps << " audioKbps=" << e.audioKbps
                   << " estimatedSizeBytes=" << e.estimatedSizeBytes
                   << " hevcSpaceSaving=" << (e.hevcSpaceSaving ? 1 : 0)
-                   << " motion=" << ((!opts.disableMotion && !IsMotionIdentity(tl.value.motion)) ? 1 : 0) << "\n";
+                  << " motion=" << ((!opts.disableMotion && !IsMotionIdentity(tl.value.motion)) ? 1 : 0)
+                  << " scene=" << (!IsSceneIdentity(tl.value.scene) ? 1 : 0)
+                  << " clampedForCodec=" << (e.clampedForCodec ? 1 : 0) << "\n";
         return 0;
     }
 
@@ -1801,7 +2740,9 @@ int RunTimelineExportCommand(
               << " motionFrames=" << r.motionFrames
               << " supersample=" << r.motionSupersample
               << " maxSubframes=" << r.motionMaxSubframes
-              << " poster=" << (r.posterCaptured ? 1 : 0) << "\n";
+              << " poster=" << (r.posterCaptured ? 1 : 0)
+              << " scene=" << (r.sceneApplied ? 1 : 0)
+              << " clampedForCodec=" << (r.clampedForCodec ? 1 : 0) << "\n";
     return 0;
 }
 
@@ -1980,6 +2921,11 @@ int wmain(int argc, wchar_t* argv[]) {
     std::vector<std::string> autoZoomOnlyOptions;  // given without --timeline-auto-zoom
     std::vector<std::string> motionOnlyOptions;    // given without --timeline-motion
     std::vector<std::string> openingOnlyOptions;   // given without --timeline-opening
+    // v0.10 canvas / scene / preset arguments
+    CanvasSceneArgs canvasArgs;
+    ScenePresetCliArgs scenePresetArgs;
+    std::vector<std::string> canvasOnlyOptions;
+    std::vector<std::string> presetOnlyOptions;
     bool dryRunSeen = false;
     std::string timelineExportPath;
     std::string timelineExportMp4;
@@ -2253,7 +3199,23 @@ int wmain(int argc, wchar_t* argv[]) {
             autoZoomArgs.dryRun = true;
             motionArgs.dryRun = true;
             openingArgs.dryRun = true;
+            canvasArgs.dryRun = true;
+            scenePresetArgs.dryRun = true;
             dryRunSeen = true;
+        } else if (a == "--timeline-canvas" || a.rfind("--canvas-", 0) == 0 ||
+                   a.rfind("--crop-", 0) == 0 || a.rfind("--bg-", 0) == 0 ||
+                   a.rfind("--card-", 0) == 0 || a.rfind("--mockup-", 0) == 0 ||
+                   a.rfind("--camera-post-", 0) == 0 || a.rfind("--camera-beauty", 0) == 0 ||
+                   a.rfind("--camera-motion-", 0) == 0 || a.rfind("--cut-", 0) == 0 ||
+                   a.rfind("--scene-preset-", 0) == 0) {
+            const ArgParse r = ParseV010SceneArgs(
+                a, args, i, canvasArgs, scenePresetArgs, canvasOnlyOptions, presetOnlyOptions);
+            if (r == ArgParse::Error) return 1;
+            if (r == ArgParse::NotHandled) {
+                std::cerr << "Unknown option: " << a << "\n";
+                PrintUsage();
+                return 1;
+            }
         } else if (a == "--timeline-auto-zoom" || a == "--timeline-motion" || a == "--timeline-opening" ||
                    a == "--export-motion" || a.rfind("--auto-zoom-", 0) == 0 ||
                    a.rfind("--motion-", 0) == 0 || a.rfind("--opening-", 0) == 0) {
@@ -2643,12 +3605,16 @@ int wmain(int argc, wchar_t* argv[]) {
         return true;
     };
     if (editArgs.op.empty() && autoZoomArgs.packagePath.empty() && motionArgs.packagePath.empty() &&
-        openingArgs.packagePath.empty() && reportOrphans(editOnlyOptions, "a --timeline-* edit command")) return 1;
+        openingArgs.packagePath.empty() && canvasArgs.packagePath.empty() && scenePresetArgs.op.empty() &&
+        reportOrphans(editOnlyOptions, "a --timeline-* edit command")) return 1;
     if (autoZoomArgs.packagePath.empty() && reportOrphans(autoZoomOnlyOptions, "--timeline-auto-zoom")) return 1;
     if (motionArgs.packagePath.empty() && reportOrphans(motionOnlyOptions, "--timeline-motion")) return 1;
     if (openingArgs.packagePath.empty() && reportOrphans(openingOnlyOptions, "--timeline-opening")) return 1;
+    if (canvasArgs.packagePath.empty() && reportOrphans(canvasOnlyOptions, "--timeline-canvas")) return 1;
+    if (scenePresetArgs.op.empty() && reportOrphans(presetOnlyOptions, "a --scene-preset-* command")) return 1;
     if (dryRunSeen && editArgs.op.empty() && autoZoomArgs.packagePath.empty() &&
-        motionArgs.packagePath.empty() && openingArgs.packagePath.empty()) {
+        motionArgs.packagePath.empty() && openingArgs.packagePath.empty() &&
+        canvasArgs.packagePath.empty() && scenePresetArgs.op != "apply") {
         std::cerr << "Error: --dry-run requires a --timeline-* edit command.\n";
         return 1;
     }
@@ -2656,6 +3622,26 @@ int wmain(int argc, wchar_t* argv[]) {
     if (waveformMedia.empty() && reportOrphans(waveformOnlyOptions, "--waveform")) return 1;
     if (thumbnailsMedia.empty() && reportOrphans(thumbnailsOnlyOptions, "--thumbnails")) return 1;
     if (!timelineInfoPath.empty()) return RunTimelineInfoCommand(timelineInfoPath);
+    if (!canvasArgs.packagePath.empty()) {
+        for (const auto& opt : editOnlyOptions) {
+            if (opt != "--clip-id") {
+                std::cerr << "Error: " << opt << " is not valid with --timeline-canvas.\n";
+                return 1;
+            }
+        }
+        return RunTimelineCanvasCommand(
+            canvasArgs, editArgs.hasClipId, editArgs.clipId,
+            hasAtSec, atSec, hasDurationArg, durationSec);
+    }
+    if (!scenePresetArgs.op.empty()) {
+        for (const auto& opt : editOnlyOptions) {
+            if (opt != "--clip-id" || scenePresetArgs.op != "apply") {
+                std::cerr << "Error: " << opt << " is not valid with --scene-preset-" << scenePresetArgs.op << ".\n";
+                return 1;
+            }
+        }
+        return RunScenePresetCommand(scenePresetArgs, editArgs.hasClipId, editArgs.clipId);
+    }
     if (!autoZoomArgs.packagePath.empty()) return RunTimelineAutoZoomCommand(autoZoomArgs);
     if (!motionArgs.packagePath.empty()) {
         // --at-sec positions add-zoom / add-3d; --motion-paste-at carries its

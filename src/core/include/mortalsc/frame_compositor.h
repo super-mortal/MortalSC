@@ -2,6 +2,7 @@
 
 #include "mortalsc/cursor_motion.h"
 #include "mortalsc/motion_track.h"
+#include "mortalsc/scene_timeline.h"
 #include "mortalsc/types.h"
 
 #include <atomic>
@@ -128,6 +129,60 @@ struct MotionCompositeRequest {
     std::vector<uint8_t>* outBgra = nullptr;
 };
 
+// v0.10 unified scene composition request: renders background (solid/gradient/
+// 5 geometric patterns/3 GPU HLSL dynamic flows/image/loop-video/Windows
+// wallpaper + optional blur), lossless cropped screen + source-aligned cursor/
+// clicks, card layout (padding/scale/offset/radius/border/shadow), neutral
+// vector mockup frame (optionally warped with v0.9 3D perspective & opening),
+// post-production camera (continuous rounded-rect/fullscreen<->PiP morph,
+// pan/zoom, HLSL bilateral beauty, zoom avoidance), and top-layer key hints.
+struct SceneCompositeRequest {
+    const uint8_t* sourceNv12 = nullptr;
+    size_t sourceNv12Bytes = 0;
+    uint32_t sourceWidth = 0;
+    uint32_t sourceHeight = 0;
+    bool blackFrame = false;
+
+    uint32_t canvasWidth = 0;
+    uint32_t canvasHeight = 0;
+    double timelineSec = 0.0;
+
+    EvaluatedSceneFrameState scene{};
+
+    // Optional pre-decoded BGRA wallpaper textures (for ImageFile, WindowsWallpaper,
+    // or LoopVideo decoded by the caller's session/exporter).
+    const uint8_t* wallpaperBgra = nullptr;
+    uint32_t wallpaperWidth = 0;
+    uint32_t wallpaperHeight = 0;
+    const uint8_t* secondaryWallpaperBgra = nullptr;
+    uint32_t secondaryWallpaperWidth = 0;
+    uint32_t secondaryWallpaperHeight = 0;
+
+    CompositorFrameState frame{};
+    CompositorSettings settings{};
+    // When true, cursor & click coordinates in `frame.cursor` are in source
+    // pixel space [0..sourceWidth] x [0..sourceHeight] and are mapped through
+    // lossless crop into the card/mockup screen viewport.
+    bool cursorInSourcePixels = true;
+
+    // Optional v0.9 camera-motion state (Auto-Zoom, 3D tilt, opening, vignette,
+    // motion blur, DoF). Applied to the card+mockup+screen layer over the background.
+    MotionFrameState motion{};
+    int supersample = 1;
+    bool capturePoster = false;
+
+    // Optional raw (un-mirrored) camera frame in BGRA32.
+    bool drawCamera = false;
+    const uint8_t* cameraBgra = nullptr;
+    uint32_t cameraWidth = 0;
+    uint32_t cameraHeight = 0;
+
+    // Output targets (at least one of outNv12 or outBgra must be non-null).
+    uint8_t* outNv12 = nullptr;
+    size_t outNv12Bytes = 0;
+    std::vector<uint8_t>* outBgra = nullptr;
+};
+
 // Shared GPU Frame Compositor (Direct3D 11 + Direct2D 1.1 + DirectWrite).
 // Used identically by both real-time preview rendering and final MP4 export so
 // enabled cursor, click effect, and key-hint overlays are pixel-identical.
@@ -178,6 +233,11 @@ public:
     // is identity).
     ErrorInfo CompositeMotionFrame(const MotionCompositeRequest& request);
 
+    // v0.10: unified scene composition (background + lossless crop + card +
+    // vector mockup + optional v0.9 3D/Auto-Zoom/opening warp + post camera
+    // with HLSL beauty + top-layer key hints). Shared by preview & export.
+    ErrorInfo CompositeSceneFrame(const SceneCompositeRequest& request);
+
     // A poster decal has been captured for this compositor instance.
     bool HasPoster() const noexcept;
 
@@ -192,6 +252,13 @@ ErrorInfo SaveBgraBufferToPng(
     uint32_t width,
     uint32_t height,
     const std::string& pngPathUtf8);
+
+// Reads a PNG/JPEG/BMP/WebP image file via Windows WIC into tightly packed BGRA32 pixels.
+ErrorInfo LoadImageFileToBgra(
+    const std::string& imagePathUtf8,
+    uint32_t& outWidth,
+    uint32_t& outHeight,
+    std::vector<uint8_t>& outBgra);
 
 // Reads a PNG file via Windows WIC into tightly packed BGRA32 pixels (for
 // automated pixel comparison tests).

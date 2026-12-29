@@ -10,6 +10,7 @@
 #include "mf_scope.h"
 #include "motion_pipeline.h"
 #include "nv12_normalize.h"
+#include "scene_pipeline.h"
 #include "source_video_reader.h"
 
 #include <algorithm>
@@ -750,6 +751,16 @@ Dimensions ResolveTimelineExportDimensions(
     return AlignEvenDimensions(w, h);
 }
 
+ResolvedCanvasDimensions ResolveTimelineExportCanvasDimensions(
+    const EditTimeline& timeline,
+    uint32_t primaryWidth,
+    uint32_t primaryHeight,
+    TimelineExportResolution resolution,
+    VideoCodec codec) noexcept {
+    return scene_pipeline::ResolveTimelineCanvasDimensions(
+        timeline, primaryWidth, primaryHeight, resolution, codec);
+}
+
 FittedRect TimelineExportLetterboxRect(
     uint32_t sourceWidth,
     uint32_t sourceHeight,
@@ -827,7 +838,9 @@ Result<TimelineExportEstimate> EstimateTimelineExport(
             }
         }
     }
-    const Dimensions dims = ResolveTimelineExportDimensions(primaryWidth, primaryHeight, options.resolution);
+    const ResolvedCanvasDimensions resolvedDims = ResolveTimelineExportCanvasDimensions(
+        timeline, primaryWidth, primaryHeight, options.resolution, options.codec);
+    const Dimensions dims{resolvedDims.width, resolvedDims.height};
     const bool hevcCompact = (options.quality == TimelineExportQuality::Compact && options.codec == VideoCodec::Hevc);
     const uint32_t bitrate = ComputeTargetBitrateMbps(
         dims.width, dims.height, options.fps, ToQualityPreset(options.quality), options.codec,
@@ -846,6 +859,9 @@ Result<TimelineExportEstimate> EstimateTimelineExport(
     est.videoBitrateMbps = bitrate;
     est.audioKbps = options.includeAudio ? kTimelineExportAudioKbps : 0u;
     est.hevcSpaceSaving = hevcCompact;
+    est.clampedForCodec = resolvedDims.clampedForCodec;
+    est.rawCanvasWidth = resolvedDims.rawWidth;
+    est.rawCanvasHeight = resolvedDims.rawHeight;
     est.estimatedSizeBytes = static_cast<uint64_t>(std::clamp<double>(bytes, 0.0, 1e18));
     return Result<TimelineExportEstimate>::Success(est);
 }
@@ -871,8 +887,9 @@ bool IsTimelineExportFastPathEligible(
     if (!source || source->kind != EditSourceKind::Screen || source->external) return false;
     if (source->duration100ns > 0 && clip.sourceOut100ns != source->duration100ns) return false;
     if (primaryFpsNum == 0) return false;
-    // A camera-motion track needs the GPU warp; the v0.7 exporter cannot render it.
+    // A camera-motion or v0.10 scene track needs the GPU compositor; the v0.7 exporter cannot render it.
     if (!options.disableMotion && !IsMotionIdentity(timeline.motion)) return false;
+    if (!IsSceneIdentity(timeline.scene)) return false;
     const uint32_t sourceFps = static_cast<uint32_t>(std::lround(
         static_cast<double>(primaryFpsNum) / static_cast<double>(std::max(1u, primaryFpsDen))));
     return sourceFps == options.fps;
@@ -1043,9 +1060,18 @@ TimelineExportResult ExportEditTimelineToMp4(
     const ProjectTrack* screenTrack = FindProjectTrack(manifest, ProjectTrackType::Screen);
     const EditMediaSource* primarySource = timeline.PrimaryScreenSource();
 
-    const Dimensions outDims = ResolveTimelineExportDimensions(primaryW, primaryH, opts.resolution);
+    const ResolvedCanvasDimensions outDims = ResolveTimelineExportCanvasDimensions(
+        timeline, primaryW, primaryH, opts.resolution, opts.codec);
     const uint32_t outW = outDims.width;
     const uint32_t outH = outDims.height;
+    if (outDims.clampedForCodec) {
+        res.warnings.push_back(
+            "H.264 编码器边长上限为 4096px，画布已从 " +
+            std::to_string(outDims.rawWidth) + "x" + std::to_string(outDims.rawHeight) +
+            " 自动等比收敛至 " + std::to_string(outW) + "x" + std::to_string(outH) +
+            "（选择 HEVC 可保留原生超高像素）。");
+    }
+    const bool sceneActive = !IsSceneIdentity(timeline.scene);
     const int64_t totalDur100ns = range.Duration100ns();
     const uint64_t totalVideoFrames = static_cast<uint64_t>(
         (static_cast<uint64_t>(totalDur100ns) * opts.fps + static_cast<uint64_t>(kHnsPerSecond) - 1) /
@@ -1209,7 +1235,7 @@ TimelineExportResult ExportEditTimelineToMp4(
     ZeroPhaseSpringTrack cursorTrack;
     SharedFrameCompositor frameCompositor;
     bool compositorActive = false;
-    if (needsCompositing || motionActive) {
+    if (needsCompositing || motionActive || sceneActive) {
         if (cursorOverlayWanted || clickOverlayWanted) {
             CursorCoordinateMapper mapper{};
             mapper.captureOriginX = (screenTrack && hasCaptureMetadata) ? screenTrack->captureOriginX : 0;
@@ -1221,11 +1247,11 @@ TimelineExportResult ExportEditTimelineToMp4(
                 mapper.captureWidth = screenTrack->width;
                 mapper.captureHeight = screenTrack->height;
             } else {
-                mapper.captureWidth = outW;
-                mapper.captureHeight = outH;
+                mapper.captureWidth = sceneActive && primaryW >= 2u ? primaryW : outW;
+                mapper.captureHeight = sceneActive && primaryH >= 2u ? primaryH : outH;
             }
-            mapper.outputWidth = outW;
-            mapper.outputHeight = outH;
+            mapper.outputWidth = sceneActive && primaryW >= 2u ? primaryW : outW;
+            mapper.outputHeight = sceneActive && primaryH >= 2u ? primaryH : outH;
             double sourceDurationSec = manifest.durationSec;
             if (primarySource && primarySource->duration100ns > 0) {
                 sourceDurationSec = std::max(sourceDurationSec, static_cast<double>(primarySource->duration100ns) / 1e7);
@@ -1240,9 +1266,9 @@ TimelineExportResult ExportEditTimelineToMp4(
         }
         ErrorInfo initErr = frameCompositor.Initialize(outW, outH);
         if (!initErr.Ok()) {
-            if (motionActive) {
+            if (motionActive || sceneActive) {
                 res.error = ErrorInfo::Make(
-                    initErr.code, "运镜导出需要 GPU 合成器，初始化失败：" + initErr.message);
+                    initErr.code, "运镜/场景导出需要 GPU 合成器，初始化失败：" + initErr.message);
                 return res;
             }
             res.warnings.push_back("GPU 共享帧合成器初始化失败，已降级为跳过光标与特效合成：" + initErr.message);
@@ -1281,14 +1307,16 @@ TimelineExportResult ExportEditTimelineToMp4(
             res.warnings.push_back("摄像头轨文件缺失，导出为无摄像头画面：" + cameraTrack->path);
         }
     }
-    const PipLayout camPip = ComputePipLayout(
-        outW, outH,
-        ParsePipPosition(cameraTrack ? cameraTrack->pipPosition : std::string()),
-        ParsePipSize(cameraTrack ? cameraTrack->pipSize : std::string()));
+    const CameraPosition parsedCamPos = ParsePipPosition(cameraTrack ? cameraTrack->pipPosition : std::string());
+    const CameraSizePreset parsedCamSize = ParsePipSize(cameraTrack ? cameraTrack->pipSize : std::string());
+    const PipLayout camPip = ComputePipLayout(outW, outH, parsedCamPos, parsedCamSize);
     const bool camMirror = cameraTrack ? cameraTrack->pipMirror : false;
+    const CameraPostLayout legacyCamFallback = scene_pipeline::BuildLegacyCameraPostLayout(
+        parsedCamPos, parsedCamSize, camMirror);
+    scene_pipeline::WallpaperAssetCache wallpaperCache;
     uint64_t cameraPipFrames = 0;
     uint64_t motionFrames = 0;
-    std::vector<uint8_t> cameraBgra; // GPU PiP upload buffer (motion path)
+    std::vector<uint8_t> cameraBgra; // GPU PiP upload buffer (motion/scene path)
 
     // Audio mixer: package WAV tracks for the primary screen source, MP4 audio
     // for every other source. The binding follows the primary screen identity
@@ -1398,6 +1426,7 @@ TimelineExportResult ExportEditTimelineToMp4(
         sink.writer.Reset();
         for (auto& r : readers) r->reader.Reset();
         cameraReader.reader.Reset();
+        wallpaperCache.Clear();
         std::error_code rmEc;
         std::filesystem::remove(tempPath, rmEc);
         res.success = false;
@@ -1509,6 +1538,9 @@ TimelineExportResult ExportEditTimelineToMp4(
         const EditMediaSource* segSource = (seg.sourceIndex >= 0) ? planSources[static_cast<size_t>(seg.sourceIndex)] : nullptr;
         const bool isBlack = (seg.kind == EditClipKind::Black) || !segSource;
         bool havePicture = false;
+        const std::vector<uint8_t>* rawSceneSrcFrame = nullptr;
+        uint32_t rawSceneSrcW = outW;
+        uint32_t rawSceneSrcH = outH;
 
         if (!isBlack) {
             if (seg.kind == EditClipKind::Media) {
@@ -1521,7 +1553,11 @@ TimelineExportResult ExportEditTimelineToMp4(
                         ErrorCode::MediaFoundationError,
                         "源视频 " + segSource->id + " 解码失败：" + rd->lastError));
                 }
-                if (srcFrame->size() == frameBytes) {
+                if (sceneActive) {
+                    rawSceneSrcFrame = srcFrame;
+                    rawSceneSrcW = rd->frameW;
+                    rawSceneSrcH = rd->frameH;
+                } else if (srcFrame->size() == frameBytes) {
                     std::memcpy(frame.data(), srcFrame->data(), frameBytes);
                 } else if (!ScaleNv12Letterbox(
                                srcFrame->data(), rd->frameW, rd->frameH, frame.data(), frameBytes, outW, outH)) {
@@ -1538,22 +1574,33 @@ TimelineExportResult ExportEditTimelineToMp4(
                             ErrorCode::MediaFoundationError,
                             "定格帧解码失败（" + segSource->id + "）：" + rd->lastError));
                     }
-                    freezeFrame.resize(frameBytes);
-                    if (srcFrame->size() == frameBytes) {
-                        std::memcpy(freezeFrame.data(), srcFrame->data(), frameBytes);
-                    } else if (!ScaleNv12Letterbox(
-                                   srcFrame->data(), rd->frameW, rd->frameH, freezeFrame.data(), frameBytes, outW, outH)) {
-                        return failExport(ErrorInfo::Make(ErrorCode::RuntimeError, "定格帧缩放失败。"));
+                    if (sceneActive) {
+                        freezeFrame = *srcFrame;
+                    } else {
+                        freezeFrame.resize(frameBytes);
+                        if (srcFrame->size() == frameBytes) {
+                            std::memcpy(freezeFrame.data(), srcFrame->data(), frameBytes);
+                        } else if (!ScaleNv12Letterbox(
+                                       srcFrame->data(), rd->frameW, rd->frameH, freezeFrame.data(), frameBytes, outW, outH)) {
+                            return failExport(ErrorInfo::Make(ErrorCode::RuntimeError, "定格帧缩放失败。"));
+                        }
                     }
                     freezePlanIndex = seg.sourceIndex;
                     freezeSrcTime = seg.clip->sourceIn100ns;
                 }
-                std::memcpy(frame.data(), freezeFrame.data(), frameBytes);
+                if (sceneActive) {
+                    SourceVideoReader* rd = readersByPlanIndex[static_cast<size_t>(seg.sourceIndex)];
+                    rawSceneSrcFrame = &freezeFrame;
+                    rawSceneSrcW = rd->frameW;
+                    rawSceneSrcH = rd->frameH;
+                } else {
+                    std::memcpy(frame.data(), freezeFrame.data(), frameBytes);
+                }
                 havePicture = true;
             }
             primarySegment = (segSource == primarySource);
-            if (!havePicture) FillNv12Black(frame.data(), frameBytes, outW, outH);
-        } else {
+            if (!havePicture && !sceneActive) FillNv12Black(frame.data(), frameBytes, outW, outH);
+        } else if (!sceneActive) {
             FillNv12Black(frame.data(), frameBytes, outW, outH);
         }
 
@@ -1573,21 +1620,97 @@ TimelineExportResult ExportEditTimelineToMp4(
             !frameState.cursor.activeClicks.empty() ||
             !frameState.keyHints.empty();
 
-        // Camera PiP: the frame matching the mapped source time of the primary
-        // screen clip (Freeze clips: their frozen time, positioned once and then
-        // held). Black / external clips never draw the PiP. The stream is
-        // positioned through the same helper as the interactive preview, so a
-        // timeline whose source time runs backwards (repeated clips, speed
-        // changes) seeks the camera back instead of running ahead of it.
+        // Camera PiP: apply ±10s multi-anchor sync offset when v0.10 scene is active.
+        const int64_t absTimelineT = range.start100ns + outTs;
+        EvaluatedSceneFrameState prelimScene{};
+        if (sceneActive) {
+            prelimScene = EvaluateSceneFrame(
+                timeline, absTimelineT, outW, outH,
+                cameraReader.width > 0 ? cameraReader.width : 1920u,
+                cameraReader.height > 0 ? cameraReader.height : 1080u,
+                nullptr, &legacyCamFallback);
+        }
         bool cameraFrameReady = false;
         if (hasCamera && !isBlack && primarySegment) {
-            const int64_t camTargetTs = cameraReader.clock.InverseMapTrackTime100ns(
-                screenClock.MapTrackTime100ns(srcTime));
+            const int64_t camTargetTs = sceneActive
+                ? scene_pipeline::ResolveCameraTargetTimeWithSync100ns(
+                      screenClock, cameraReader.clock, srcTime, absTimelineT, prelimScene.cameraSyncCurve)
+                : cameraReader.clock.InverseMapTrackTime100ns(
+                      screenClock.MapTrackTime100ns(srcTime));
             cameraReader.AdvanceCameraTo(static_cast<LONGLONG>(camTargetTs));
             cameraFrameReady = cameraReader.latest.valid;
         }
 
-        if (motionActive && !isBlack && havePicture) {
+        if (sceneActive) {
+            motion_pipeline::MotionFramePlan plan{};
+            if (motionActive && !isBlack && havePicture) {
+                const FittedRect letterbox = export_detail::LetterboxDstRect(rawSceneSrcW, rawSceneSrcH, outW, outH);
+                const bool drawPip = hasCamera && primarySegment && cameraFrameReady;
+                const EvaluatedCursorState* cursorPtr =
+                    (primarySegment && frameState.cursor.visible) ? &frameState.cursor : nullptr;
+                const PipLayout* pipPtr = drawPip ? &camPip : nullptr;
+                const MotionEvalContext motionCtx = motion_pipeline::BuildMotionEvalContext(
+                    outW, outH, letterbox, cursorPtr, pipPtr);
+                plan = motion_pipeline::PlanMotionFrame(
+                    timeline, frameCompositor, absTimelineT, outDur, motionCtx, true);
+            }
+            const ScreenFocusRegion focusRegion = scene_pipeline::BuildScreenFocusFromMotion(plan.frame);
+            const uint32_t camSrcW = cameraFrameReady ? cameraReader.latest.width : 1920u;
+            const uint32_t camSrcH = cameraFrameReady ? cameraReader.latest.height : 1080u;
+            const EvaluatedSceneFrameState evalScene = EvaluateSceneFrame(
+                timeline, absTimelineT, outW, outH, camSrcW, camSrcH,
+                plan.motionActive ? &focusRegion : nullptr, &legacyCamFallback);
+
+            const double timelineSec = static_cast<double>(absTimelineT) / 1e7;
+            const uint8_t* wp1 = nullptr;
+            uint32_t wp1W = 0, wp1H = 0;
+            const uint8_t* wp2 = nullptr;
+            uint32_t wp2W = 0, wp2H = 0;
+            if (evalScene.backgroundEnabled) {
+                wallpaperCache.Fetch(evalScene.background, timelineSec, wp1, wp1W, wp1H, opts.cancelFlag, &res.warnings);
+            }
+            if (evalScene.hasSecondaryBackground) {
+                wallpaperCache.Fetch(evalScene.secondaryBackground, timelineSec, wp2, wp2W, wp2H, opts.cancelFlag, &res.warnings);
+            }
+
+            SceneCompositeRequest sreq{};
+            sreq.sourceNv12 = (!isBlack && rawSceneSrcFrame) ? rawSceneSrcFrame->data() : nullptr;
+            sreq.sourceNv12Bytes = (!isBlack && rawSceneSrcFrame) ? rawSceneSrcFrame->size() : 0u;
+            sreq.sourceWidth = rawSceneSrcW;
+            sreq.sourceHeight = rawSceneSrcH;
+            sreq.blackFrame = isBlack || !havePicture;
+            sreq.canvasWidth = outW;
+            sreq.canvasHeight = outH;
+            sreq.timelineSec = timelineSec;
+            sreq.scene = evalScene;
+            sreq.wallpaperBgra = wp1;
+            sreq.wallpaperWidth = wp1W;
+            sreq.wallpaperHeight = wp1H;
+            sreq.secondaryWallpaperBgra = wp2;
+            sreq.secondaryWallpaperWidth = wp2W;
+            sreq.secondaryWallpaperHeight = wp2H;
+            sreq.frame = frameState;
+            sreq.settings = compositorSettings;
+            sreq.cursorInSourcePixels = true;
+            sreq.motion = plan.frame;
+            sreq.supersample = plan.supersample;
+            sreq.capturePoster = posterWanted && !posterCaptured;
+            sreq.drawCamera = hasCamera && primarySegment && cameraFrameReady;
+            if (sreq.drawCamera) {
+                const export_detail::CameraFrameStore& cam = cameraReader.latest;
+                ConvertPlanarNv12ToBgraBt709(cam.y.data(), cam.uv.data(), cam.width, cam.height, cameraBgra);
+                sreq.cameraBgra = cameraBgra.data();
+                sreq.cameraWidth = cam.width;
+                sreq.cameraHeight = cam.height;
+            }
+            sreq.outNv12 = frame.data();
+            sreq.outNv12Bytes = frameBytes;
+            ErrorInfo sceneErr = frameCompositor.CompositeSceneFrame(sreq);
+            if (!sceneErr.Ok()) return failExport(sceneErr);
+            if (sreq.capturePoster) posterCaptured = true;
+            if (sreq.drawCamera && evalScene.cameraGeometry.visible) ++cameraPipFrames;
+            if (plan.motionActive) ++motionFrames;
+        } else if (motionActive && !isBlack && havePicture) {
             // v0.9: letterboxed 1x picture + source-aligned overlays -> GPU
             // warp (zoom / 3D / opening, vignette, motion blur, DoF) -> poster
             // -> GPU camera PiP + canvas-aligned key hints. One evaluation for
@@ -1689,6 +1812,7 @@ TimelineExportResult ExportEditTimelineToMp4(
     sink.writer.Reset();
     for (auto& r : readers) r->reader.Reset();
     cameraReader.reader.Reset();
+    wallpaperCache.Clear();
     if (FAILED(hr)) {
         std::filesystem::remove(tempPath, ec);
         res.error = ErrorInfo::Make(ErrorCode::MediaFoundationError, "导出 MP4 收尾失败：" + FormatHResult(hr), hr);
@@ -1735,6 +1859,8 @@ TimelineExportResult ExportEditTimelineToMp4(
     res.motionSupersample = motionActive ? motionQuality.supersample : 1;
     res.motionMaxSubframes = motionActive ? motionQuality.maxSubframes : 1;
     res.posterCaptured = posterCaptured;
+    res.sceneApplied = sceneActive;
+    res.clampedForCodec = outDims.clampedForCodec;
     res.videoFramesWritten = videoFramesWritten;
     res.audioFramesWritten = audioFramesFed;
     reportProgress(1.0);

@@ -2,6 +2,7 @@
 
 #include "mortalsc/motion_track.h"
 #include "mortalsc/project.h"
+#include "mortalsc/scene_timeline.h"
 
 #include <atomic>
 #include <cstdint>
@@ -31,9 +32,14 @@ namespace mortalsc {
 //       opening, effects). v1 files load with an empty motion track; the key
 //       is omitted when the track is empty, so motion-free projects stay
 //       byte-identical apart from the version number.
+//   3 - v0.10 adds the optional `scene` object (canvas aspect/crop, dynamic
+//       backgrounds, card layout, vector mockup frame, post-production camera
+//       layout/beauty/motion clips, scene presets & cross-cut transitions).
+//       v1/v2 files load with an identity scene; the key is omitted when the
+//       scene is identity.
 // ---------------------------------------------------------------------------
 
-constexpr int kCurrentEditTimelineSchemaVersion = 2;
+constexpr int kCurrentEditTimelineSchemaVersion = 3;
 constexpr const char* kEditTimelineFileName = "edit_timeline.json";
 
 constexpr int64_t kEditTimeUnitsPerSecond = 10'000'000LL;
@@ -116,6 +122,9 @@ struct EditTimeline {
     // v0.9 camera motion (output clock). Empty/identity for every v0.8
     // project; ripple edit operations remap it together with the markers.
     MotionTrack motion;
+    // v0.10 visual scene (canvas/crop/background/card/mockup/camera-post/presets).
+    // Identity for v0.8/v0.9 projects; ripple edits remap camera motions & clip overrides.
+    SceneTrack scene;
     // Runtime-only: true when synthesized from a package without edit_timeline.json.
     bool derivedFromLegacyProject = false;
 
