@@ -11059,6 +11059,48 @@ void TestV08MediaCache() {
         EXPECT_TRUE(thFail.error.hresult == kWaitTimeoutHr);
         EXPECT_TRUE(thFailMs >= 550 && thFailMs < 10000);
 
+        // Refused seeks (the asynchronous reader rejects SetCurrentPosition
+        // although no read is in flight): two refusals -> backoff, rebuild and
+        // re-seek -> identical frames; persistent refusal -> the seek error
+        // once the attempts are used up; afterwards extraction works again.
+        ThumbnailRequest tq8 = tr;
+        tq8.count = 8; // fresh key -> real extraction
+        auto refTh8 = cache.GetThumbnails(tq8);
+        EXPECT_TRUE(refTh8.Ok());
+        constexpr int32_t kInvalidRequestHr = static_cast<int32_t>(0xC00D36B2); // MF_E_INVALIDREQUEST
+        MediaCache::FailNextSeeksForTest(2);
+        const auto tr0 = std::chrono::steady_clock::now();
+        auto ts1 = sc.GetThumbnails(tq8);
+        const auto trMs = msOf(tr0);
+        MediaCache::FailNextSeeksForTest(0);
+        EXPECT_TRUE(ts1.Ok());
+        EXPECT_TRUE(trMs >= 70 && trMs < 10000); // 25 ms + 50 ms of backoff before the real seek
+        if (!ts1.Ok()) std::cerr << "[v0.8] refused-seek retry failed: " << ts1.error.message << "\n";
+        if (ts1.Ok() && refTh8.Ok()) {
+            EXPECT_FALSE(ts1.value.fromDiskCache || ts1.value.fromMemoryCache);
+            EXPECT_EQ(ts1.value.thumbs.size(), refTh8.value.thumbs.size());
+            bool same = ts1.value.thumbs.size() == refTh8.value.thumbs.size();
+            for (size_t i = 0; same && i < ts1.value.thumbs.size(); ++i) {
+                same = ts1.value.thumbs[i].time100ns == refTh8.value.thumbs[i].time100ns &&
+                    ts1.value.thumbs[i].bgra == refTh8.value.thumbs[i].bgra;
+            }
+            EXPECT_TRUE(same);
+        }
+        ThumbnailRequest tq5 = tr;
+        tq5.count = 5; // fresh key -> real extraction
+        MediaCache::FailNextSeeksForTest(1000);
+        const auto trf0 = std::chrono::steady_clock::now();
+        auto tRefused = sc.GetThumbnails(tq5);
+        const auto trfMs = msOf(trf0);
+        MediaCache::FailNextSeeksForTest(0);
+        EXPECT_FALSE(tRefused.Ok());
+        EXPECT_TRUE(tRefused.error.code == ErrorCode::MediaFoundationError);
+        EXPECT_TRUE(tRefused.error.message.find("视频定位失败") != std::string::npos);
+        EXPECT_TRUE(tRefused.error.hresult == kInvalidRequestHr);
+        EXPECT_TRUE(trfMs >= 500 && trfMs < 10000); // the full 575 ms of backoff
+        auto tAfter = sc.GetThumbnails(tq5);
+        EXPECT_TRUE(tAfter.Ok() && tAfter.value.thumbs.size() == 5u);
+
         // A cancel interrupts a pending (stalled) read within one poll instead
         // of waiting for the 60 s timeout.
         WaveformRequest wq2 = wr;
@@ -11099,6 +11141,7 @@ void TestV08MediaCache() {
         EXPECT_TRUE(wfAgain.Ok());
         EXPECT_TRUE(thAgain.Ok() && thAgain.value.thumbs.size() == 7u);
         EXPECT_TRUE(wfAgain2.Ok());
+        if (!thAgain2.Ok()) std::cerr << "[v0.8] thAgain2 failed: " << thAgain2.error.message << "\n";
         EXPECT_TRUE(thAgain2.Ok() && thAgain2.value.thumbs.size() == 9u);
     }
 
@@ -15020,7 +15063,7 @@ void ExpectNearValue(double actual, double expected, double tol, const char* wha
     if (!ok) std::cerr << "[v0.9] " << what << ": actual=" << actual << " expected=" << expected << " tol=" << tol << "\n";
     EXPECT_TRUE(ok);
 }
-#define NEAR(actual, expected, tol) ExpectNearValue((actual), (expected), (tol), #actual " ~ " #expected)
+#define EXPECT_NEAR(actual, expected, tol) ExpectNearValue((actual), (expected), (tol), #actual " ~ " #expected)
 
 EditMediaSource PaperScreen(int64_t duration100ns) {
     EditMediaSource src;
@@ -15404,17 +15447,17 @@ void TestV09Easing() {
         EXPECT_EQ(std::string(ToString(MotionClipKind::Zoom)), std::string("zoom"));
     }
     // Linear identity
-    NEAR(EvaluateMotionEasing(MotionEasing::Linear, 0.0, p), 0.0, 0.0);
-    NEAR(EvaluateMotionEasing(MotionEasing::Linear, 0.25, p), 0.25, 0.0);
-    NEAR(EvaluateMotionEasing(MotionEasing::Linear, 1.0, p), 1.0, 0.0);
+    EXPECT_NEAR(EvaluateMotionEasing(MotionEasing::Linear, 0.0, p), 0.0, 0.0);
+    EXPECT_NEAR(EvaluateMotionEasing(MotionEasing::Linear, 0.25, p), 0.25, 0.0);
+    EXPECT_NEAR(EvaluateMotionEasing(MotionEasing::Linear, 1.0, p), 1.0, 0.0);
     // Clamps for every easing (t <= 0 -> 0, t >= 1 -> exactly 1, NaN -> 0)
     for (MotionEasing e : all) {
-        NEAR(EvaluateMotionEasing(e, -0.5, p), 0.0, 0.0);
-        NEAR(EvaluateMotionEasing(e, 0.0, p), 0.0, 0.0);
-        NEAR(EvaluateMotionEasing(e, 1.0, p), 1.0, 0.0);
-        NEAR(EvaluateMotionEasing(e, 1.5, p), 1.0, 0.0);
-        NEAR(EvaluateMotionEasing(e, 7.0, p), 1.0, 0.0);
-        NEAR(EvaluateMotionEasing(e, std::nan(""), p), 0.0, 0.0);
+        EXPECT_NEAR(EvaluateMotionEasing(e, -0.5, p), 0.0, 0.0);
+        EXPECT_NEAR(EvaluateMotionEasing(e, 0.0, p), 0.0, 0.0);
+        EXPECT_NEAR(EvaluateMotionEasing(e, 1.0, p), 1.0, 0.0);
+        EXPECT_NEAR(EvaluateMotionEasing(e, 1.5, p), 1.0, 0.0);
+        EXPECT_NEAR(EvaluateMotionEasing(e, 7.0, p), 1.0, 0.0);
+        EXPECT_NEAR(EvaluateMotionEasing(e, std::nan(""), p), 0.0, 0.0);
     }
     // Quad / Cubic / Quint: ease in/out quarter points, symmetry, monotone
     struct {
@@ -15422,14 +15465,14 @@ void TestV09Easing() {
         double quarter;
     } curves[] = {{MotionEasing::Quad, 0.125}, {MotionEasing::Cubic, 0.0625}, {MotionEasing::Quint, 0.015625}};
     for (const auto& c : curves) {
-        NEAR(EvaluateMotionEasing(c.e, 0.25, p), c.quarter, 1e-12);
-        NEAR(EvaluateMotionEasing(c.e, 0.5, p), 0.5, 1e-12);
-        NEAR(EvaluateMotionEasing(c.e, 0.75, p), 1.0 - c.quarter, 1e-12);
+        EXPECT_NEAR(EvaluateMotionEasing(c.e, 0.25, p), c.quarter, 1e-12);
+        EXPECT_NEAR(EvaluateMotionEasing(c.e, 0.5, p), 0.5, 1e-12);
+        EXPECT_NEAR(EvaluateMotionEasing(c.e, 0.75, p), 1.0 - c.quarter, 1e-12);
         double prev = 0.0;
         for (int i = 1; i <= 100; ++i) {
             const double t = i / 100.0;
             const double v = EvaluateMotionEasing(c.e, t, p);
-            NEAR(EvaluateMotionEasing(c.e, 1.0 - t, p), 1.0 - v, 1e-12);
+            EXPECT_NEAR(EvaluateMotionEasing(c.e, 1.0 - t, p), 1.0 - v, 1e-12);
             EXPECT_TRUE(v >= prev - 1e-12);
             EXPECT_TRUE(v <= 1.0 + 1e-12);
             prev = v;
@@ -15439,8 +15482,8 @@ void TestV09Easing() {
     for (double z : {0.5, 0.75, 0.9, 1.0, 1.25, 2.0}) {
         MotionEasingParams sp;
         sp.springDampingRatio = z;
-        NEAR(EvaluateMotionEasing(MotionEasing::Spring, 0.0, sp), 0.0, 0.0);
-        NEAR(EvaluateMotionEasing(MotionEasing::Spring, 1.0, sp), 1.0, 1e-12);
+        EXPECT_NEAR(EvaluateMotionEasing(MotionEasing::Spring, 0.0, sp), 0.0, 0.0);
+        EXPECT_NEAR(EvaluateMotionEasing(MotionEasing::Spring, 1.0, sp), 1.0, 1e-12);
         EXPECT_TRUE(std::fabs(EvaluateMotionEasing(MotionEasing::Spring, 0.9, sp) - 1.0) < 0.04);
         double peak = 0.0;
         double peakT = 0.0;
@@ -15467,7 +15510,7 @@ void TestV09Easing() {
             EXPECT_TRUE(peak > 1.0);
             EXPECT_TRUE(peak <= 1.25);
         } else {
-            NEAR(peak, 1.0, 1e-9);      // monotone up to the end of the window
+            EXPECT_NEAR(peak, 1.0, 1e-9);      // monotone up to the end of the window
             EXPECT_TRUE(peakT > 0.99);
         }
     }
@@ -15494,24 +15537,24 @@ void TestV09Easing() {
         EXPECT_TRUE(peak > 1.005 && peak <= 1.06);
     }
     // Bezier (CSS cubic-bezier semantics)
-    NEAR(EvaluateMotionEasing(MotionEasing::Bezier, 0.5, p), 0.8024, 5e-3);
+    EXPECT_NEAR(EvaluateMotionEasing(MotionEasing::Bezier, 0.5, p), 0.8024, 5e-3);
     {
         MotionEasingParams b;
         b.bezierX1 = 1.0 / 3.0; b.bezierY1 = 1.0 / 3.0; b.bezierX2 = 2.0 / 3.0; b.bezierY2 = 2.0 / 3.0;
-        for (int i = 1; i < 10; ++i) NEAR(EvaluateMotionEasing(MotionEasing::Bezier, i / 10.0, b), i / 10.0, 1e-6);
+        for (int i = 1; i < 10; ++i) EXPECT_NEAR(EvaluateMotionEasing(MotionEasing::Bezier, i / 10.0, b), i / 10.0, 1e-6);
         b.bezierX1 = 0.0; b.bezierY1 = 0.0; b.bezierX2 = 1.0; b.bezierY2 = 1.0;
-        for (int i = 1; i < 10; ++i) NEAR(EvaluateMotionEasing(MotionEasing::Bezier, i / 10.0, b), i / 10.0, 1e-6);
+        for (int i = 1; i < 10; ++i) EXPECT_NEAR(EvaluateMotionEasing(MotionEasing::Bezier, i / 10.0, b), i / 10.0, 1e-6);
     }
     {
         MotionEasingParams b;
         b.bezierY1 = 2.0; b.bezierY2 = 2.0;
         double mx = 0.0;
         for (int i = 0; i <= 200; ++i) mx = std::max(mx, EvaluateMotionEasing(MotionEasing::Bezier, i / 200.0, b));
-        NEAR(mx, 1.25, 1e-9);
+        EXPECT_NEAR(mx, 1.25, 1e-9);
         b.bezierY1 = -1.0; b.bezierY2 = -1.0;
         double mn = 0.0;
         for (int i = 0; i <= 200; ++i) mn = std::min(mn, EvaluateMotionEasing(MotionEasing::Bezier, i / 200.0, b));
-        NEAR(mn, -0.25, 1e-9);
+        EXPECT_NEAR(mn, -0.25, 1e-9);
     }
 }
 
@@ -15577,7 +15620,7 @@ void TestV09AutoZoom() {
         EXPECT_EQ(mt.zooms[3].start100ns, S(5.0)); EXPECT_EQ(mt.zooms[3].duration100ns, S(0.95));
         EXPECT_EQ(mt.zooms[4].start100ns, S(5.95)); EXPECT_EQ(mt.zooms[4].duration100ns, S(1.2));
         for (const auto& z : mt.zooms) {
-            NEAR(z.zoom, 2.5, 0.0);
+            EXPECT_NEAR(z.zoom, 2.5, 0.0);
             EXPECT_TRUE(z.easing == MotionEasing::Spring);
             EXPECT_TRUE(z.holdMode == ZoomHoldMode::Hold);
             EXPECT_EQ(z.transitionIn100ns, 600LL * 10'000LL);      // 600 ms
@@ -15588,34 +15631,34 @@ void TestV09AutoZoom() {
             EXPECT_EQ(z.label, std::string("自动缩放"));
         }
         // Focus = cluster mean -> source-normalized (canvas == source here)
-        NEAR(mt.zooms[0].focusX, 110.0 / 320.0, 1e-9);
-        NEAR(mt.zooms[0].focusY, 105.0 / 180.0, 1e-9);
-        NEAR(mt.zooms[1].focusX, 300.0 / 320.0, 1e-9);
-        NEAR(mt.zooms[1].focusY, 100.0 / 180.0, 1e-9);
-        NEAR(mt.zooms[2].focusX, 300.0 / 320.0, 1e-9);
-        NEAR(mt.zooms[2].focusY, 170.0 / 180.0, 1e-9);
-        NEAR(mt.zooms[3].focusX, 1.0, 0.0);           // x = 400 is outside the canvas: clamped
-        NEAR(mt.zooms[3].focusY, 100.0 / 180.0, 1e-9);
+        EXPECT_NEAR(mt.zooms[0].focusX, 110.0 / 320.0, 1e-9);
+        EXPECT_NEAR(mt.zooms[0].focusY, 105.0 / 180.0, 1e-9);
+        EXPECT_NEAR(mt.zooms[1].focusX, 300.0 / 320.0, 1e-9);
+        EXPECT_NEAR(mt.zooms[1].focusY, 100.0 / 180.0, 1e-9);
+        EXPECT_NEAR(mt.zooms[2].focusX, 300.0 / 320.0, 1e-9);
+        EXPECT_NEAR(mt.zooms[2].focusY, 170.0 / 180.0, 1e-9);
+        EXPECT_NEAR(mt.zooms[3].focusX, 1.0, 0.0);           // x = 400 is outside the canvas: clamped
+        EXPECT_NEAR(mt.zooms[3].focusY, 100.0 / 180.0, 1e-9);
     }
     // Rendering: the generated clips zoom in and hand over seamlessly. P2's
     // core (600 ms in / 500 ms out on a 1.2 s clip) is [2.6, 2.7); the hand-over
     // A -> B at 1.5 s stays at 2.5x (both clips share the zoom level).
-    NEAR(ZoomAt(gen.value, 0.9), 1.0, 1e-12);
-    NEAR(ZoomAt(gen.value, 2.65), 2.5, 1e-9);
+    EXPECT_NEAR(ZoomAt(gen.value, 0.9), 1.0, 1e-12);
+    EXPECT_NEAR(ZoomAt(gen.value, 2.65), 2.5, 1e-9);
     EXPECT_TRUE(ZoomAt(gen.value, 2.8) > 1.0 && ZoomAt(gen.value, 2.8) < 2.5);   // out transition towards 1x
     EXPECT_TRUE(ZoomAt(gen.value, 3.0) < ZoomAt(gen.value, 2.8));
-    NEAR(ZoomAt(gen.value, 1.25), 2.5, 1e-9);
-    NEAR(ZoomAt(gen.value, 1.5), 2.5, 1e-9);
-    NEAR(ZoomAt(gen.value, 1.75), 2.5, 1e-9);
-    NEAR(StateAt(gen.value, 1.25).centerX, 110.0 / 320.0, 1e-9);                  // A's focus...
-    NEAR(StateAt(gen.value, 1.75).centerX, 0.8, 1e-9);                            // ... reframes to B's (0.9375 clamped to 1 - 1/2.5)
+    EXPECT_NEAR(ZoomAt(gen.value, 1.25), 2.5, 1e-9);
+    EXPECT_NEAR(ZoomAt(gen.value, 1.5), 2.5, 1e-9);
+    EXPECT_NEAR(ZoomAt(gen.value, 1.75), 2.5, 1e-9);
+    EXPECT_NEAR(StateAt(gen.value, 1.25).centerX, 110.0 / 320.0, 1e-9);                  // A's focus...
+    EXPECT_NEAR(StateAt(gen.value, 1.75).centerX, 0.8, 1e-9);                            // ... reframes to B's (0.9375 clamped to 1 - 1/2.5)
     // The reframe runs across A's out segment [1.25, 1.75) on the unclamped hold
     // views, so the centre is strictly between the two focuses at 1.4 s and
     // already at the clamp when B starts.
     EXPECT_TRUE(StateAt(gen.value, 1.4).centerX > 110.0 / 320.0 && StateAt(gen.value, 1.4).centerX < 0.8);
     EXPECT_TRUE(StateAt(gen.value, 1.5).centerX > 110.0 / 320.0 && StateAt(gen.value, 1.5).centerX <= 0.8);
-    NEAR(ZoomAt(gen.value, 3.2), 1.0, 1e-12);
-    NEAR(ZoomAt(gen.value, 4.0), 1.0, 1e-12);
+    EXPECT_NEAR(ZoomAt(gen.value, 3.2), 1.0, 1e-12);
+    EXPECT_NEAR(ZoomAt(gen.value, 4.0), 1.0, 1e-12);
     EXPECT_TRUE(IsMotionIdentity(tl.motion));
     EXPECT_FALSE(IsMotionIdentity(mt));
     // Idempotent: regenerating replaces the automatic clips.
@@ -15722,12 +15765,12 @@ void TestV09AutoZoom() {
             EXPECT_EQ(r.value.motion.zooms[1].duration100ns, S(1.3)); // 3.2 + 1.2 hold - 3.1
             EXPECT_EQ(r.value.motion.zooms[2].start100ns, S(6.0));
             EXPECT_EQ(r.value.motion.zooms[2].duration100ns, S(1.2));
-            NEAR(r.value.motion.zooms[0].focusX, 115.0 / 320.0, 1e-9);
-            NEAR(r.value.motion.zooms[0].focusY, 115.0 / 180.0, 1e-9);
-            NEAR(r.value.motion.zooms[1].focusX, 100.0 / 320.0, 1e-9);
-            NEAR(r.value.motion.zooms[1].focusY, 1.0, 0.0);           // y = 400 is outside the canvas: clamped
-            NEAR(r.value.motion.zooms[2].focusX, 105.0 / 320.0, 1e-9);
-            NEAR(r.value.motion.zooms[2].focusY, 100.0 / 180.0, 1e-9);
+            EXPECT_NEAR(r.value.motion.zooms[0].focusX, 115.0 / 320.0, 1e-9);
+            EXPECT_NEAR(r.value.motion.zooms[0].focusY, 115.0 / 180.0, 1e-9);
+            EXPECT_NEAR(r.value.motion.zooms[1].focusX, 100.0 / 320.0, 1e-9);
+            EXPECT_NEAR(r.value.motion.zooms[1].focusY, 1.0, 0.0);           // y = 400 is outside the canvas: clamped
+            EXPECT_NEAR(r.value.motion.zooms[2].focusX, 105.0 / 320.0, 1e-9);
+            EXPECT_NEAR(r.value.motion.zooms[2].focusY, 100.0 / 180.0, 1e-9);
         }
         EXPECT_TRUE(ValidateEditTimeline(r.value).empty());
     }
@@ -15786,14 +15829,14 @@ void TestV09AutoZoom() {
         EXPECT_EQ(full.left, 0); EXPECT_EQ(full.top, 0); EXPECT_EQ(full.right, 320); EXPECT_EQ(full.bottom, 180);
         double nx = 0.0, ny = 0.0;
         EXPECT_TRUE(CanvasToSourceNormalized(320, 180, lbx, nx, ny));
-        NEAR(nx, 0.875, 1e-12);
-        NEAR(ny, 1.0, 1e-12);
+        EXPECT_NEAR(nx, 0.875, 1e-12);
+        EXPECT_NEAR(ny, 1.0, 1e-12);
         EXPECT_TRUE(CanvasToSourceNormalized(40, 0, lbx, nx, ny));
-        NEAR(nx, 0.0, 1e-12);
-        NEAR(ny, 0.0, 1e-12);
+        EXPECT_NEAR(nx, 0.0, 1e-12);
+        EXPECT_NEAR(ny, 0.0, 1e-12);
         EXPECT_TRUE(CanvasToSourceNormalized(-50, 999, lbx, nx, ny));   // clamped into [0, 1]
-        NEAR(nx, 0.0, 1e-12);
-        NEAR(ny, 1.0, 1e-12);
+        EXPECT_NEAR(nx, 0.0, 1e-12);
+        EXPECT_NEAR(ny, 1.0, 1e-12);
         EXPECT_FALSE(CanvasToSourceNormalized(10, 10, FittedRect{0, 0, 0, 180}, nx, ny));
         EXPECT_FALSE(CanvasToSourceNormalized(10, 10, FittedRect{0, 0, 320, 0}, nx, ny));
         // A click at the canvas centre lands on the source centre.
@@ -15803,26 +15846,26 @@ void TestV09AutoZoom() {
         AutoZoomStats s3{};
         Result<EditTimeline> r = GenerateAutoZoomClips(tl, e3, options, pm2, lbx, &s3);
         EXPECT_TRUE(r.Ok());
-        NEAR(r.value.motion.zooms[0].focusX, 0.5, 1e-9);
-        NEAR(r.value.motion.zooms[0].focusY, 0.5, 1e-9);
+        EXPECT_NEAR(r.value.motion.zooms[0].focusX, 0.5, 1e-9);
+        EXPECT_NEAR(r.value.motion.zooms[0].focusY, 0.5, 1e-9);
     }
     // Edge-safe focus clamp.
     {
         double fx = 0.0, fy = 0.0;
         ClampFocusToSafeArea(2.0, fx, fy, 320, 180, 0.0);
-        NEAR(fx, 0.25, 1e-12); NEAR(fy, 0.25, 1e-12);
+        EXPECT_NEAR(fx, 0.25, 1e-12); EXPECT_NEAR(fy, 0.25, 1e-12);
         fx = 0.9; fy = 1.5;
         ClampFocusToSafeArea(2.0, fx, fy, 320, 180, 0.0);
-        NEAR(fx, 0.75, 1e-12); NEAR(fy, 0.75, 1e-12);
+        EXPECT_NEAR(fx, 0.75, 1e-12); EXPECT_NEAR(fy, 0.75, 1e-12);
         fx = 0.2; fy = 0.8;
         ClampFocusToSafeArea(2.0, fx, fy, 320, 180, 3.6);
-        NEAR(fx, 0.26125, 1e-12); NEAR(fy, 0.73, 1e-12);
+        EXPECT_NEAR(fx, 0.26125, 1e-12); EXPECT_NEAR(fy, 0.73, 1e-12);
         fx = 0.1; fy = 0.1;
         ClampFocusToSafeArea(1.0, fx, fy, 320, 180, 0.0);
-        NEAR(fx, 0.5, 1e-12); NEAR(fy, 0.5, 1e-12);
+        EXPECT_NEAR(fx, 0.5, 1e-12); EXPECT_NEAR(fy, 0.5, 1e-12);
         fx = 0.2; fy = 0.2;
         ClampFocusToSafeArea(2.0, fx, fy, 320, 180, 200.0);   // inset leaves no room: centred
-        NEAR(fx, 0.5, 1e-12); NEAR(fy, 0.5, 1e-12);
+        EXPECT_NEAR(fx, 0.5, 1e-12); EXPECT_NEAR(fy, 0.5, 1e-12);
     }
     EXPECT_TRUE(ctx.letterbox.right == 320);
 }
@@ -15838,27 +15881,27 @@ void TestV09ZoomEval() {
     {
         EditTimeline tl = PaperTimeline(20);
         tl.motion.zooms = {MakeZoom("z", 10.0, 4.0, 4.0, 0.5, 0.5, MotionEasing::Linear, S(1.0), S(1.0))};
-        NEAR(ZoomAt(tl, 9.999), 1.0, 1e-12);
-        NEAR(ZoomAt(tl, 10.0), 1.0, 1e-12);
-        NEAR(ZoomAt(tl, 10.25), std::sqrt(2.0), 1e-9);   // log-space interpolation
-        NEAR(ZoomAt(tl, 10.5), 2.0, 1e-9);
-        NEAR(ZoomAt(tl, 10.75), 4.0 / std::sqrt(2.0), 1e-9);
-        NEAR(ZoomAt(tl, 11.0), 4.0, 1e-9);
-        NEAR(ZoomAt(tl, 12.0), 4.0, 1e-9);
-        NEAR(ZoomAt(tl, 13.0), 4.0, 1e-9);
-        NEAR(ZoomAt(tl, 13.5), 2.0, 1e-9);
-        NEAR(ZoomAt(tl, 14.0), 1.0, 1e-12);
-        NEAR(ZoomAt(tl, 15.0), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 9.999), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 10.0), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 10.25), std::sqrt(2.0), 1e-9);   // log-space interpolation
+        EXPECT_NEAR(ZoomAt(tl, 10.5), 2.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 10.75), 4.0 / std::sqrt(2.0), 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 11.0), 4.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 12.0), 4.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 13.0), 4.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 13.5), 2.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 14.0), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 15.0), 1.0, 1e-12);
         // Centre stays centred; the view state is identity outside the clip.
         const MotionViewState s = StateAt(tl, 12.0);
-        NEAR(s.centerX, 0.5, 1e-12);
-        NEAR(s.centerY, 0.5, 1e-12);
+        EXPECT_NEAR(s.centerX, 0.5, 1e-12);
+        EXPECT_NEAR(s.centerY, 0.5, 1e-12);
         EXPECT_TRUE(StateAt(tl, 9.0).IsIdentity());
         EXPECT_TRUE(StateAt(tl, 15.0).IsIdentity());
         EXPECT_FALSE(s.IsIdentity());
         // Viewport at 4x: a quarter of the canvas, centred.
         const MotionRectD vp = ComputeMotionViewport(s, ctx);
-        NEAR(vp.x, 120.0, 1e-9); NEAR(vp.y, 67.5, 1e-9); NEAR(vp.width, 80.0, 1e-9); NEAR(vp.height, 45.0, 1e-9);
+        EXPECT_NEAR(vp.x, 120.0, 1e-9); EXPECT_NEAR(vp.y, 67.5, 1e-9); EXPECT_NEAR(vp.width, 80.0, 1e-9); EXPECT_NEAR(vp.height, 45.0, 1e-9);
     }
     // Spring transitions overshoot smoothly and end exactly at the target.
     {
@@ -15874,12 +15917,12 @@ void TestV09ZoomEval() {
         }
         EXPECT_TRUE(peak > 4.0 && peak <= 4.2);
         EXPECT_TRUE(maxStep < 0.15);
-        NEAR(ZoomAt(tl, 11.0), 4.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 11.0), 4.0, 1e-9);
         tl.motion.zooms[0].easingParams.springDampingRatio = 0.5;
         peak = 0.0;
         for (int ms = 0; ms < 1000; ++ms) peak = std::max(peak, ZoomAt(tl, 10.0 + ms / 1000.0));
         EXPECT_TRUE(peak > 4.3);
-        NEAR(ZoomAt(tl, 11.0), 4.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 11.0), 4.0, 1e-9);
     }
     // SlowPush keeps zooming across the whole clip; in 0 / out 1 s.
     {
@@ -15888,12 +15931,12 @@ void TestV09ZoomEval() {
         z.holdMode = ZoomHoldMode::SlowPush;
         z.pushZoom = 1.5;
         tl.motion.zooms = {z};
-        NEAR(ZoomAt(tl, 10.0), 2.0, 1e-12);
-        NEAR(ZoomAt(tl, 11.0), 2.25, 1e-9);
-        NEAR(ZoomAt(tl, 12.0), 2.5, 1e-9);
-        NEAR(ZoomAt(tl, 13.0), 2.75, 1e-9);
-        NEAR(ZoomAt(tl, 13.5), std::sqrt(2.875), 1e-9);
-        NEAR(ZoomAt(tl, 14.0), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 10.0), 2.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 11.0), 2.25, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 12.0), 2.5, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 13.0), 2.75, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 13.5), std::sqrt(2.875), 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 14.0), 1.0, 1e-12);
     }
     // Edge-safe inset keeps the viewport off the picture border.
     {
@@ -15901,15 +15944,15 @@ void TestV09ZoomEval() {
         tl.motion.edgeSafeInset = 0.02;
         tl.motion.zooms = {MakeZoom("z", 10.0, 4.0, 2.0, 0.2, 0.8, MotionEasing::Linear, 0, 0)};
         const MotionViewState s = StateAt(tl, 12.0);
-        NEAR(s.centerX, 0.26125, 1e-9);
-        NEAR(s.centerY, 0.73, 1e-9);
+        EXPECT_NEAR(s.centerX, 0.26125, 1e-9);
+        EXPECT_NEAR(s.centerY, 0.73, 1e-9);
         tl.motion.edgeSafeInset = 0.0;
-        NEAR(StateAt(tl, 12.0).centerX, 0.25, 1e-12);
-        NEAR(StateAt(tl, 12.0).centerY, 0.75, 1e-12);
+        EXPECT_NEAR(StateAt(tl, 12.0).centerX, 0.25, 1e-12);
+        EXPECT_NEAR(StateAt(tl, 12.0).centerY, 0.75, 1e-12);
         tl.motion.edgeSafeInset = 0.02;
         tl.motion.zooms = {MakeZoom("z", 10.0, 4.0, 4.0, 0.25, 0.75, MotionEasing::Linear, 0, 0)};
-        NEAR(StateAt(tl, 12.0).centerX, 0.25, 1e-12);   // room for the inset: unchanged
-        NEAR(StateAt(tl, 12.0).centerY, 0.75, 1e-12);
+        EXPECT_NEAR(StateAt(tl, 12.0).centerX, 0.25, 1e-12);   // room for the inset: unchanged
+        EXPECT_NEAR(StateAt(tl, 12.0).centerY, 0.75, 1e-12);
         // Inset alone is still an identity track.
         tl.motion.zooms.clear();
         EXPECT_TRUE(IsMotionIdentity(tl.motion));
@@ -15919,19 +15962,19 @@ void TestV09ZoomEval() {
         EditTimeline tl = PaperTimeline(20);
         tl.motion.zooms = {MakeZoom("a", 10.0, 2.0, 2.0, 0.3, 0.3, MotionEasing::Linear, S(0.5), S(0.5)),
                            MakeZoom("b", 12.5, 2.5, 3.0, 0.7, 0.7, MotionEasing::Linear, S(0.5), S(0.5))};
-        NEAR(ZoomAt(tl, 10.0), 1.0, 1e-12);
-        NEAR(ZoomAt(tl, 10.25), std::sqrt(2.0), 1e-9);
-        NEAR(ZoomAt(tl, 10.5), 2.0, 1e-9);
-        NEAR(ZoomAt(tl, 11.5), 2.0, 1e-9);
-        NEAR(ZoomAt(tl, 12.0), 2.0 * std::pow(1.5, 1.0 / 3.0), 1e-9);   // 1/3 of the way (log) from 2x to 3x
-        NEAR(ZoomAt(tl, 12.25), std::sqrt(6.0), 1e-9);
-        NEAR(ZoomAt(tl, 12.5), std::cbrt(18.0), 1e-9);
-        NEAR(ZoomAt(tl, 13.0), 3.0, 1e-9);
-        NEAR(ZoomAt(tl, 14.5), 3.0, 1e-9);
-        NEAR(ZoomAt(tl, 15.0), 1.0, 1e-12);
-        NEAR(StateAt(tl, 12.25).centerX, 0.5, 1e-9);
-        NEAR(StateAt(tl, 12.25).centerY, 0.5, 1e-9);
-        NEAR(StateAt(tl, 12.0).centerX, 0.3 + 0.4 / 3.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 10.0), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 10.25), std::sqrt(2.0), 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 10.5), 2.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 11.5), 2.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 12.0), 2.0 * std::pow(1.5, 1.0 / 3.0), 1e-9);   // 1/3 of the way (log) from 2x to 3x
+        EXPECT_NEAR(ZoomAt(tl, 12.25), std::sqrt(6.0), 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 12.5), std::cbrt(18.0), 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 13.0), 3.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 14.5), 3.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 15.0), 1.0, 1e-12);
+        EXPECT_NEAR(StateAt(tl, 12.25).centerX, 0.5, 1e-9);
+        EXPECT_NEAR(StateAt(tl, 12.25).centerY, 0.5, 1e-9);
+        EXPECT_NEAR(StateAt(tl, 12.0).centerX, 0.3 + 0.4 / 3.0, 1e-9);
         // Never dips below the previous zoom between the two clips; continuous at the hand-over.
         for (int ms = 11500; ms < 13000; ms += 10) {
             const double z = ZoomAt(tl, ms / 1000.0);
@@ -15941,11 +15984,11 @@ void TestV09ZoomEval() {
         // A chain of three keeps the continuity at every hand-over.
         tl.motion.zooms.push_back(MakeZoom("c", 15.5, 2.5, 4.0, 0.5, 0.5, MotionEasing::Linear, S(0.5), S(0.5)));
         EXPECT_TRUE(ValidateEditTimeline(tl).empty());
-        NEAR(ZoomAt(tl, 12.5), ZoomAt(tl, 12.499), 0.005);
-        NEAR(ZoomAt(tl, 15.5), ZoomAt(tl, 15.499), 0.005);
-        NEAR(ZoomAt(tl, 15.5), std::cbrt(48.0), 1e-9);
-        NEAR(ZoomAt(tl, 17.75), 2.0, 1e-9);
-        NEAR(ZoomAt(tl, 18.0), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 12.5), ZoomAt(tl, 12.499), 0.005);
+        EXPECT_NEAR(ZoomAt(tl, 15.5), ZoomAt(tl, 15.499), 0.005);
+        EXPECT_NEAR(ZoomAt(tl, 15.5), std::cbrt(48.0), 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 17.75), 2.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 18.0), 1.0, 1e-12);
     }
     // Not seamless (2 s gap): the camera returns to 1x inside the clip's own
     // out transition and stays there until the next clip starts.
@@ -15953,51 +15996,51 @@ void TestV09ZoomEval() {
         EditTimeline tl = PaperTimeline(20);
         tl.motion.zooms = {MakeZoom("a", 10.0, 2.0, 2.0, 0.5, 0.5, MotionEasing::Linear, S(0.5), S(0.5)),
                            MakeZoom("b", 14.0, 2.0, 3.0, 0.5, 0.5, MotionEasing::Linear, S(0.5), S(0.5))};
-        NEAR(ZoomAt(tl, 11.75), std::sqrt(2.0), 1e-9);   // back towards 1x, not towards B
-        NEAR(ZoomAt(tl, 12.0), 1.0, 1e-12);
-        NEAR(ZoomAt(tl, 12.25), 1.0, 1e-12);
-        NEAR(ZoomAt(tl, 13.5), 1.0, 1e-12);
-        NEAR(ZoomAt(tl, 14.0), 1.0, 1e-12);
-        NEAR(ZoomAt(tl, 14.25), std::sqrt(3.0), 1e-9);
-        NEAR(ZoomAt(tl, 14.5), 3.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 11.75), std::sqrt(2.0), 1e-9);   // back towards 1x, not towards B
+        EXPECT_NEAR(ZoomAt(tl, 12.0), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 12.25), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 13.5), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 14.0), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 14.25), std::sqrt(3.0), 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 14.5), 3.0, 1e-9);
         // Exactly the seamless gap (1.5 s) still counts as seamless: A's out
         // transition runs until B's core starts (14.0) and aims at 3x.
         tl.motion.zooms[1].start100ns = S(13.5);
         tl.motion.zooms[1].duration100ns = S(2.5);
-        NEAR(ZoomAt(tl, 13.0), 2.0 * std::pow(1.5, 0.6), 1e-9);
-        NEAR(ZoomAt(tl, 14.0), 3.0, 1e-9);
-        NEAR(ZoomAt(tl, 11.5), 2.0, 1e-9);                    // A's core end
+        EXPECT_NEAR(ZoomAt(tl, 13.0), 2.0 * std::pow(1.5, 0.6), 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 14.0), 3.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 11.5), 2.0, 1e-9);                    // A's core end
         EXPECT_TRUE(ZoomAt(tl, 12.0) > 2.0 && ZoomAt(tl, 12.0) < 2.5);   // no dip to 1x inside the gap
         // One 100 ns tick beyond the gap is not seamless.
         tl.motion.zooms[1].start100ns = S(13.5) + 1;
-        NEAR(ZoomAt(tl, 13.0), 1.0, 1e-12);
-        NEAR(ZoomAt100(tl, S(13.5) + 1), 1.0, 1e-12);         // B starts from 1x
-        NEAR(ZoomAt(tl, 13.5 + 1), 3.0, 1e-9);                // ... and holds 3x in its core (14.5 s)
+        EXPECT_NEAR(ZoomAt(tl, 13.0), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt100(tl, S(13.5) + 1), 1.0, 1e-12);         // B starts from 1x
+        EXPECT_NEAR(ZoomAt(tl, 13.5 + 1), 3.0, 1e-9);                // ... and holds 3x in its core (14.5 s)
     }
     // Transition lengths are clamped to half the clip duration.
     {
         EditTimeline tl = PaperTimeline(20);
         tl.motion.zooms = {MakeZoom("z", 10.0, 2.0, 2.0, 0.5, 0.5, MotionEasing::Linear, S(3.0), S(3.0))};
-        NEAR(ZoomAt(tl, 10.5), std::sqrt(2.0), 1e-9);
-        NEAR(ZoomAt(tl, 11.0), 2.0, 1e-9);
-        NEAR(ZoomAt(tl, 12.0), 1.0, 1e-12);
+        EXPECT_NEAR(ZoomAt(tl, 10.5), std::sqrt(2.0), 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 11.0), 2.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 12.0), 1.0, 1e-12);
     }
     // 3D clips: keyframe interpolation (Cubic transitions in / out), pose fields.
     {
         EditTimeline tl = PaperTimeline(20);
         tl.motion.clips3d = {MakeClip3d("t", 10.0, 3.0, {Kf(0.0), Kf(2.0, 20.0, 10.0)}, S(1.0), S(1.0))};
         const auto pitch = [&](double sec) { return StateAt(tl, sec).pitchDeg; };
-        NEAR(pitch(10.0), 0.0, 1e-12);
-        NEAR(pitch(10.25), 0.15625, 1e-9);   // Cubic(0.25) = 0.0625 of the 2.5 the keyframes reach at 0.25 s
-        NEAR(pitch(10.5), 2.5, 1e-9);
-        NEAR(pitch(11.0), 10.0, 1e-9);
-        NEAR(pitch(11.5), 15.0, 1e-9);
-        NEAR(pitch(12.0), 20.0, 1e-9);
-        NEAR(pitch(12.25), 18.75, 1e-9);
-        NEAR(pitch(12.5), 10.0, 1e-9);
-        NEAR(pitch(12.75), 1.25, 1e-9);
-        NEAR(pitch(13.0), 0.0, 1e-12);
-        NEAR(StateAt(tl, 11.0).yawDeg, 5.0, 1e-9);
+        EXPECT_NEAR(pitch(10.0), 0.0, 1e-12);
+        EXPECT_NEAR(pitch(10.25), 0.15625, 1e-9);   // Cubic(0.25) = 0.0625 of the 2.5 the keyframes reach at 0.25 s
+        EXPECT_NEAR(pitch(10.5), 2.5, 1e-9);
+        EXPECT_NEAR(pitch(11.0), 10.0, 1e-9);
+        EXPECT_NEAR(pitch(11.5), 15.0, 1e-9);
+        EXPECT_NEAR(pitch(12.0), 20.0, 1e-9);
+        EXPECT_NEAR(pitch(12.25), 18.75, 1e-9);
+        EXPECT_NEAR(pitch(12.5), 10.0, 1e-9);
+        EXPECT_NEAR(pitch(12.75), 1.25, 1e-9);
+        EXPECT_NEAR(pitch(13.0), 0.0, 1e-12);
+        EXPECT_NEAR(StateAt(tl, 11.0).yawDeg, 5.0, 1e-9);
         // The last keyframe holds until the clip ends.
         tl.motion.clips3d[0].transitionIn100ns = 0;
         tl.motion.clips3d[0].transitionOut100ns = 0;
@@ -16007,30 +16050,30 @@ void TestV09ZoomEval() {
         v.offsetX = 0.5;
         v.offsetY = -0.25;
         const MotionViewState s = StateAt(tl, 11.0);
-        NEAR(s.pitchDeg, 20.0, 1e-9);
-        NEAR(s.yawDeg, 10.0, 1e-9);
-        NEAR(s.rollDeg, -4.0, 1e-9);
-        NEAR(s.perspective, 0.6, 1e-9);
-        NEAR(s.zoom, 2.0, 1e-9);                 // 3D zoom multiplies the (identity) Auto-Zoom
-        NEAR(s.centerX, 0.5 + 0.5 * 0.25, 1e-9);  // offset scaled by the slack 0.5 * (1 - 1 / zoom)
-        NEAR(s.centerY, 0.5 - 0.25 * 0.25, 1e-9);
+        EXPECT_NEAR(s.pitchDeg, 20.0, 1e-9);
+        EXPECT_NEAR(s.yawDeg, 10.0, 1e-9);
+        EXPECT_NEAR(s.rollDeg, -4.0, 1e-9);
+        EXPECT_NEAR(s.perspective, 0.6, 1e-9);
+        EXPECT_NEAR(s.zoom, 2.0, 1e-9);                 // 3D zoom multiplies the (identity) Auto-Zoom
+        EXPECT_NEAR(s.centerX, 0.5 + 0.5 * 0.25, 1e-9);  // offset scaled by the slack 0.5 * (1 - 1 / zoom)
+        EXPECT_NEAR(s.centerY, 0.5 - 0.25 * 0.25, 1e-9);
         // Zoom clip and 3D zoom multiply; 3D zoom alone never goes below 1.
         tl.motion.zooms = {MakeZoom("z", 10.0, 3.0, 2.0, 0.5, 0.5, MotionEasing::Linear, 0, 0)};
-        NEAR(ZoomAt(tl, 11.0), 4.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 11.0), 4.0, 1e-9);
         tl.motion.zooms.clear();
         v.zoom = 0.5;
-        NEAR(ZoomAt(tl, 11.0), 1.0, 1e-9);
+        EXPECT_NEAR(ZoomAt(tl, 11.0), 1.0, 1e-9);
         // Offsets are clamped so the viewport stays inside the picture.
         v.zoom = 1.0;
         v.offsetX = 1.0;
         tl.motion.zooms = {MakeZoom("z", 10.0, 3.0, 2.0, 0.5, 0.5, MotionEasing::Linear, 0, 0)};
-        NEAR(StateAt(tl, 11.0).centerX, 0.75, 1e-9);
+        EXPECT_NEAR(StateAt(tl, 11.0).centerX, 0.75, 1e-9);
         v.offsetX = 2.0;
-        NEAR(StateAt(tl, 11.0).centerX, 0.75, 1e-9);
+        EXPECT_NEAR(StateAt(tl, 11.0).centerX, 0.75, 1e-9);
         v.offsetX = -1.0;
-        NEAR(StateAt(tl, 11.0).centerX, 0.25, 1e-9);
+        EXPECT_NEAR(StateAt(tl, 11.0).centerX, 0.25, 1e-9);
         tl.motion.zooms.clear();
-        NEAR(StateAt(tl, 11.0).centerX, 0.5, 1e-9);   // zoom 1: no slack, centred
+        EXPECT_NEAR(StateAt(tl, 11.0).centerX, 0.5, 1e-9);   // zoom 1: no slack, centred
     }
     // Mouse-follow micro-parallax, vignette and depth of field values.
     {
@@ -16042,42 +16085,42 @@ void TestV09ZoomEval() {
         ctxR.cursorX = 320.0;
         ctxR.cursorY = 90.0;
         MotionViewState s = StateAt(tl, 1.0, ctxR);
-        NEAR(s.yawDeg, -6.0, 1e-9);   // cursor right: right edge tilts away
-        NEAR(s.pitchDeg, 0.0, 1e-9);
+        EXPECT_NEAR(s.yawDeg, -6.0, 1e-9);   // cursor right: right edge tilts away
+        EXPECT_NEAR(s.pitchDeg, 0.0, 1e-9);
         ctxR.cursorX = 0.0;
         s = StateAt(tl, 1.0, ctxR);
-        NEAR(s.yawDeg, 6.0, 1e-9);
+        EXPECT_NEAR(s.yawDeg, 6.0, 1e-9);
         ctxR.cursorX = 160.0; ctxR.cursorY = 0.0;
         s = StateAt(tl, 1.0, ctxR);
-        NEAR(s.pitchDeg, -6.0, 1e-9);
+        EXPECT_NEAR(s.pitchDeg, -6.0, 1e-9);
         ctxR.cursorY = 180.0;
         s = StateAt(tl, 1.0, ctxR);
-        NEAR(s.pitchDeg, 6.0, 1e-9);
+        EXPECT_NEAR(s.pitchDeg, 6.0, 1e-9);
         ctxR.cursorX = 160.0; ctxR.cursorY = 90.0;
         s = StateAt(tl, 1.0, ctxR);
-        NEAR(s.pitchDeg, 0.0, 1e-9);
-        NEAR(s.yawDeg, 0.0, 1e-9);
+        EXPECT_NEAR(s.pitchDeg, 0.0, 1e-9);
+        EXPECT_NEAR(s.yawDeg, 0.0, 1e-9);
         s = StateAt(tl, 1.0, ctx);     // no cursor: no parallax
-        NEAR(s.pitchDeg, 0.0, 1e-9);
+        EXPECT_NEAR(s.pitchDeg, 0.0, 1e-9);
         tl.motion.parallax.strengthDeg = 30.0;   // clamped to the 15 degree maximum
         ctxR.cursorX = 320.0; ctxR.cursorY = 90.0;
         s = StateAt(tl, 1.0, ctxR);
-        NEAR(s.yawDeg, -15.0, 1e-9);
+        EXPECT_NEAR(s.yawDeg, -15.0, 1e-9);
         tl.motion.parallax.strengthDeg = 0.0;
         s = StateAt(tl, 1.0, ctxR);
-        NEAR(s.yawDeg, 0.0, 1e-9);
+        EXPECT_NEAR(s.yawDeg, 0.0, 1e-9);
         tl.motion.parallax.enabled = false;
         tl.motion.parallax.strengthDeg = 6.0;
         tl.motion.vignette.enabled = true;
         tl.motion.vignette.strength = 2.0;
-        NEAR(StateAt(tl, 1.0).vignette, 1.0, 1e-12);
+        EXPECT_NEAR(StateAt(tl, 1.0).vignette, 1.0, 1e-12);
         tl.motion.vignette.strength = -1.0;
-        NEAR(StateAt(tl, 1.0).vignette, 0.0, 1e-12);
+        EXPECT_NEAR(StateAt(tl, 1.0).vignette, 0.0, 1e-12);
         tl.motion.vignette.enabled = false;
-        NEAR(StateAt(tl, 1.0).vignette, 0.0, 1e-12);
+        EXPECT_NEAR(StateAt(tl, 1.0).vignette, 0.0, 1e-12);
         tl.motion.dof.enabled = true;
         tl.motion.dof.strength = 0.8;
-        NEAR(StateAt(tl, 1.0).dof, 0.8, 1e-12);
+        EXPECT_NEAR(StateAt(tl, 1.0).dof, 0.8, 1e-12);
         tl.motion.motionBlur.enabled = true;
         EXPECT_FALSE(IsMotionIdentity(tl.motion));
     }
@@ -16121,10 +16164,10 @@ void TestV09ZoomEval() {
         s.zoom = 2.0;
         s.centerX = 0.5; s.centerY = 0.5;
         MotionRectD vp = ComputeMotionViewport(s, ctx);
-        NEAR(vp.x, 80.0, 1e-9); NEAR(vp.y, 45.0, 1e-9); NEAR(vp.width, 160.0, 1e-9); NEAR(vp.height, 90.0, 1e-9);
+        EXPECT_NEAR(vp.x, 80.0, 1e-9); EXPECT_NEAR(vp.y, 45.0, 1e-9); EXPECT_NEAR(vp.width, 160.0, 1e-9); EXPECT_NEAR(vp.height, 90.0, 1e-9);
         s.centerX = -1.0; s.centerY = 3.0;
         vp = ComputeMotionViewport(s, ctx);
-        NEAR(vp.x, 0.0, 1e-9); NEAR(vp.y, 90.0, 1e-9);
+        EXPECT_NEAR(vp.x, 0.0, 1e-9); EXPECT_NEAR(vp.y, 90.0, 1e-9);
         MotionEvalContext pillar = ctx;
         pillar.canvasWidth = 400;
         pillar.letterbox = FittedRect{40, 0, 360, 180};
@@ -16132,35 +16175,35 @@ void TestV09ZoomEval() {
         // The viewport has the canvas aspect (400 x 180 / zoom) and is clamped
         // inside the 320 x 180 letterbox while it fits there.
         vp = ComputeMotionViewport(s, pillar);
-        NEAR(vp.x, 40.0, 1e-9); NEAR(vp.y, 0.0, 1e-9); NEAR(vp.width, 200.0, 1e-9); NEAR(vp.height, 90.0, 1e-9);
+        EXPECT_NEAR(vp.x, 40.0, 1e-9); EXPECT_NEAR(vp.y, 0.0, 1e-9); EXPECT_NEAR(vp.width, 200.0, 1e-9); EXPECT_NEAR(vp.height, 90.0, 1e-9);
         s.centerX = 1.0; s.centerY = 1.0;
         vp = ComputeMotionViewport(s, pillar);
-        NEAR(vp.x, 160.0, 1e-9); NEAR(vp.y, 90.0, 1e-9);
+        EXPECT_NEAR(vp.x, 160.0, 1e-9); EXPECT_NEAR(vp.y, 90.0, 1e-9);
         // Below the bar ratio the viewport is wider than the letterbox: it is
         // clamped inside the canvas and centred so the bars show on both sides.
         s.zoom = 1.1;
         s.centerX = 0.5; s.centerY = 0.5;
         vp = ComputeMotionViewport(s, pillar);
-        NEAR(vp.width, 400.0 / 1.1, 1e-9); NEAR(vp.height, 180.0 / 1.1, 1e-9);
-        NEAR(vp.x, 200.0 - 200.0 / 1.1, 1e-9); NEAR(vp.y, 90.0 - 90.0 / 1.1, 1e-9);
+        EXPECT_NEAR(vp.width, 400.0 / 1.1, 1e-9); EXPECT_NEAR(vp.height, 180.0 / 1.1, 1e-9);
+        EXPECT_NEAR(vp.x, 200.0 - 200.0 / 1.1, 1e-9); EXPECT_NEAR(vp.y, 90.0 - 90.0 / 1.1, 1e-9);
         s.centerX = 0.0; s.centerY = 0.0;
         vp = ComputeMotionViewport(s, pillar);
-        NEAR(vp.x, 0.0, 1e-9); NEAR(vp.y, 0.0, 1e-9);
+        EXPECT_NEAR(vp.x, 0.0, 1e-9); EXPECT_NEAR(vp.y, 0.0, 1e-9);
         s.zoom = 2.0;
         s.centerX = 0.5; s.centerY = 0.0;
         vp = ComputeMotionViewport(s, ctx);
-        NEAR(vp.x, 80.0, 1e-9); NEAR(vp.y, 0.0, 1e-9);
+        EXPECT_NEAR(vp.x, 80.0, 1e-9); EXPECT_NEAR(vp.y, 0.0, 1e-9);
         MotionViewState one;
         vp = ComputeMotionViewport(one, ctx);
-        NEAR(vp.width, 320.0, 1e-9); NEAR(vp.height, 180.0, 1e-9);
+        EXPECT_NEAR(vp.width, 320.0, 1e-9); EXPECT_NEAR(vp.height, 180.0, 1e-9);
         MotionViewState half = one;
         half.zoom = 0.5;
         vp = ComputeMotionViewport(half, ctx);   // zoom below 1 is treated as 1
-        NEAR(vp.width, 320.0, 1e-9);
+        EXPECT_NEAR(vp.width, 320.0, 1e-9);
         MotionEvalContext degenerate = ctx;
         degenerate.letterbox = FittedRect{0, 0, 0, 0};
         vp = ComputeMotionViewport(s, degenerate);
-        NEAR(vp.width, 0.0, 1e-9);
+        EXPECT_NEAR(vp.width, 0.0, 1e-9);
     }
 }
 
@@ -16183,33 +16226,33 @@ void TestV09Opening() {
 
     OpeningState s0 = EvaluateOpeningState(o, 0, ctx);
     EXPECT_TRUE(s0.active);
-    NEAR(s0.screenAlpha, 0.0, 1e-12);
-    NEAR(s0.screenScale, 0.86, 1e-12);
-    NEAR(s0.screenOffsetY, 0.06, 1e-12);
-    NEAR(s0.screenOffsetX, 0.0, 1e-12);
+    EXPECT_NEAR(s0.screenAlpha, 0.0, 1e-12);
+    EXPECT_NEAR(s0.screenScale, 0.86, 1e-12);
+    EXPECT_NEAR(s0.screenOffsetY, 0.06, 1e-12);
+    EXPECT_NEAR(s0.screenOffsetX, 0.0, 1e-12);
     EXPECT_TRUE(s0.camera.enabled);
-    NEAR(s0.camera.scale, 0.4, 1e-12);
-    NEAR(s0.camera.offsetX, 0.4, 1e-12);   // from the PiP centre towards the canvas centre
-    NEAR(s0.camera.offsetY, 0.4, 1e-12);
-    NEAR(s0.camera.alpha, 1.0, 1e-12);
+    EXPECT_NEAR(s0.camera.scale, 0.4, 1e-12);
+    EXPECT_NEAR(s0.camera.offsetX, 0.4, 1e-12);   // from the PiP centre towards the canvas centre
+    EXPECT_NEAR(s0.camera.offsetY, 0.4, 1e-12);
+    EXPECT_NEAR(s0.camera.alpha, 1.0, 1e-12);
     EXPECT_FALSE(s0.poster.enabled);
 
     OpeningState s1 = EvaluateOpeningState(o, S(1.0), ctx);
     EXPECT_TRUE(s1.active);
-    NEAR(s1.screenAlpha, 1.0, 1e-12);       // fully visible after 40 % of the duration
-    NEAR(s1.screenScale, 0.93, 1e-12);
-    NEAR(s1.screenOffsetY, 0.03, 1e-12);
+    EXPECT_NEAR(s1.screenAlpha, 1.0, 1e-12);       // fully visible after 40 % of the duration
+    EXPECT_NEAR(s1.screenScale, 0.93, 1e-12);
+    EXPECT_NEAR(s1.screenOffsetY, 0.03, 1e-12);
     EXPECT_TRUE(s1.camera.enabled);
-    NEAR(s1.camera.scale, 0.475, 1e-12);
-    NEAR(s1.camera.offsetX, 0.35, 1e-12);
+    EXPECT_NEAR(s1.camera.scale, 0.475, 1e-12);
+    EXPECT_NEAR(s1.camera.offsetX, 0.35, 1e-12);
 
     OpeningState s2 = EvaluateOpeningState(o, S(2.0), ctx);
     EXPECT_TRUE(s2.active);                  // the camera is still animating
-    NEAR(s2.screenAlpha, 1.0, 1e-12);
-    NEAR(s2.screenScale, 1.0, 1e-12);
-    NEAR(s2.screenOffsetY, 0.0, 1e-12);
-    NEAR(s2.camera.scale, 0.925, 1e-12);
-    NEAR(s2.camera.offsetX, 0.05, 1e-12);
+    EXPECT_NEAR(s2.screenAlpha, 1.0, 1e-12);
+    EXPECT_NEAR(s2.screenScale, 1.0, 1e-12);
+    EXPECT_NEAR(s2.screenOffsetY, 0.0, 1e-12);
+    EXPECT_NEAR(s2.camera.scale, 0.925, 1e-12);
+    EXPECT_NEAR(s2.camera.offsetX, 0.05, 1e-12);
 
     EXPECT_FALSE(EvaluateOpeningState(o, S(2.5), ctx).active);
     EXPECT_FALSE(EvaluateOpeningState(o, S(3.0), ctx).active);
@@ -16220,10 +16263,10 @@ void TestV09Opening() {
 
     // EvaluateMotionState carries the opening pose and is identity afterwards.
     MotionViewState v = StateAt(tl, 0.0, ctx);
-    NEAR(v.screenAlpha, 0.0, 1e-12);
-    NEAR(v.screenScale, 0.86, 1e-12);
-    NEAR(v.screenOffsetY, 0.06, 1e-12);
-    NEAR(v.zoom, 1.0, 1e-12);
+    EXPECT_NEAR(v.screenAlpha, 0.0, 1e-12);
+    EXPECT_NEAR(v.screenScale, 0.86, 1e-12);
+    EXPECT_NEAR(v.screenOffsetY, 0.06, 1e-12);
+    EXPECT_NEAR(v.zoom, 1.0, 1e-12);
     EXPECT_FALSE(v.IsIdentity());
     EXPECT_TRUE(StateAt(tl, 3.0, ctx).IsIdentity());
 
@@ -16233,8 +16276,8 @@ void TestV09Opening() {
         off.animateScreen = false;
         OpeningState t0 = EvaluateOpeningState(off, 0, ctx);
         EXPECT_TRUE(t0.active);
-        NEAR(t0.screenAlpha, 1.0, 1e-12);
-        NEAR(t0.screenScale, 1.0, 1e-12);
+        EXPECT_NEAR(t0.screenAlpha, 1.0, 1e-12);
+        EXPECT_NEAR(t0.screenScale, 1.0, 1e-12);
         EXPECT_TRUE(t0.camera.enabled);
         off = o;
         off.animateCamera = false;
@@ -16246,9 +16289,9 @@ void TestV09Opening() {
         MotionEvalContext noPip = ctx;
         noPip.hasCameraPip = false;
         OpeningElementState c = EvaluateOpeningState(o, 0, noPip).camera;
-        NEAR(c.offsetX, 0.0, 1e-12);
-        NEAR(c.offsetY, 0.0, 1e-12);
-        NEAR(c.scale, 0.4, 1e-12);
+        EXPECT_NEAR(c.offsetX, 0.0, 1e-12);
+        EXPECT_NEAR(c.offsetY, 0.0, 1e-12);
+        EXPECT_NEAR(c.scale, 0.4, 1e-12);
     }
     // Slide: screen slides in from the right, camera from the left (Cubic).
     {
@@ -16257,12 +16300,12 @@ void TestV09Opening() {
         sl.duration100ns = S(2.0);
         sl.stagger100ns = S(0.5);
         OpeningState t0 = EvaluateOpeningState(sl, 0, ctx);
-        NEAR(t0.screenOffsetX, 0.12, 1e-12);
-        NEAR(t0.camera.offsetX, -0.15, 1e-12);
-        NEAR(t0.camera.scale, 1.0, 1e-12);
+        EXPECT_NEAR(t0.screenOffsetX, 0.12, 1e-12);
+        EXPECT_NEAR(t0.camera.offsetX, -0.15, 1e-12);
+        EXPECT_NEAR(t0.camera.scale, 1.0, 1e-12);
         OpeningState t1 = EvaluateOpeningState(sl, S(1.0), ctx);
-        NEAR(t1.screenOffsetX, 0.06, 1e-12);
-        NEAR(t1.camera.offsetX, -0.15 * (1.0 - 0.0625), 1e-12);
+        EXPECT_NEAR(t1.screenOffsetX, 0.06, 1e-12);
+        EXPECT_NEAR(t1.camera.offsetX, -0.15 * (1.0 - 0.0625), 1e-12);
         EXPECT_TRUE(t1.active);
     }
     // Light 3D: yaw / pitch / perspective settle with Quint easing.
@@ -16272,15 +16315,15 @@ void TestV09Opening() {
         l3.duration100ns = S(2.0);
         l3.stagger100ns = S(0.5);
         OpeningState t1 = EvaluateOpeningState(l3, S(1.0), ctx);
-        NEAR(t1.screenYawDeg, -8.0, 1e-12);
-        NEAR(t1.screenPitchDeg, 3.5, 1e-12);
-        NEAR(t1.screenPerspective, 0.275, 1e-12);
-        NEAR(t1.screenScale, 0.96, 1e-12);
-        NEAR(t1.camera.scale, 0.6 + 0.4 * 0.015625, 1e-12);
-        NEAR(t1.camera.offsetX, 0.08 * (1.0 - 0.015625), 1e-12);
+        EXPECT_NEAR(t1.screenYawDeg, -8.0, 1e-12);
+        EXPECT_NEAR(t1.screenPitchDeg, 3.5, 1e-12);
+        EXPECT_NEAR(t1.screenPerspective, 0.275, 1e-12);
+        EXPECT_NEAR(t1.screenScale, 0.96, 1e-12);
+        EXPECT_NEAR(t1.camera.scale, 0.6 + 0.4 * 0.015625, 1e-12);
+        EXPECT_NEAR(t1.camera.offsetX, 0.08 * (1.0 - 0.015625), 1e-12);
         OpeningState t0 = EvaluateOpeningState(l3, 0, ctx);
-        NEAR(t0.screenYawDeg, -16.0, 1e-12);
-        NEAR(t0.screenAlpha, 0.0, 1e-12);
+        EXPECT_NEAR(t0.screenYawDeg, -16.0, 1e-12);
+        EXPECT_NEAR(t0.screenAlpha, 0.0, 1e-12);
     }
     // Poster: fades in over the first 30 %, holds, fades out over the last 40 %.
     {
@@ -16291,14 +16334,14 @@ void TestV09Opening() {
         auto poster = [&](double sec) { return EvaluateOpeningState(po, S(sec), ctx).poster; };
         PosterElementState p = poster(0.3);
         EXPECT_TRUE(p.enabled);
-        NEAR(p.alpha, 0.5, 1e-12);
-        NEAR(p.scale, 1.0 + 0.10 * (1.0 - 2.0 * 0.15 * 0.15), 1e-12);
-        NEAR(poster(0.6).alpha, 1.0, 1e-12);
-        NEAR(poster(0.9).alpha, 1.0, 1e-12);
-        NEAR(poster(1.2).alpha, 1.0, 1e-12);
-        NEAR(poster(1.5).alpha, 0.625, 1e-12);
-        NEAR(poster(1.98).alpha, 0.025, 1e-12);
-        NEAR(poster(1.0).scale, 1.05, 1e-12);
+        EXPECT_NEAR(p.alpha, 0.5, 1e-12);
+        EXPECT_NEAR(p.scale, 1.0 + 0.10 * (1.0 - 2.0 * 0.15 * 0.15), 1e-12);
+        EXPECT_NEAR(poster(0.6).alpha, 1.0, 1e-12);
+        EXPECT_NEAR(poster(0.9).alpha, 1.0, 1e-12);
+        EXPECT_NEAR(poster(1.2).alpha, 1.0, 1e-12);
+        EXPECT_NEAR(poster(1.5).alpha, 0.625, 1e-12);
+        EXPECT_NEAR(poster(1.98).alpha, 0.025, 1e-12);
+        EXPECT_NEAR(poster(1.0).scale, 1.05, 1e-12);
         EXPECT_FALSE(poster(2.0).enabled);
         EXPECT_FALSE(poster(3.0).enabled);
         // Slide / light3d poster motion
@@ -16306,14 +16349,14 @@ void TestV09Opening() {
         sp.preset = OpeningPreset::Slide;
         sp.duration100ns = S(2.0);
         sp.showPoster = true;
-        NEAR(EvaluateOpeningState(sp, S(1.0), ctx).poster.offsetX, -0.04, 1e-12);
+        EXPECT_NEAR(EvaluateOpeningState(sp, S(1.0), ctx).poster.offsetX, -0.04, 1e-12);
         OpeningSettings lp;
         lp.preset = OpeningPreset::Light3d;
         lp.duration100ns = S(2.0);
         lp.showPoster = true;
         PosterElementState l = EvaluateOpeningState(lp, S(1.0), ctx).poster;
-        NEAR(l.yawDeg, 6.0, 1e-12);
-        NEAR(l.scale, 1.02, 1e-12);
+        EXPECT_NEAR(l.yawDeg, 6.0, 1e-12);
+        EXPECT_NEAR(l.scale, 1.02, 1e-12);
     }
     // None / duration 0 = no opening (identity track).
     {
@@ -16369,7 +16412,7 @@ void TestV09Opening() {
             if (k > 0) EXPECT_TRUE(f.subframes[k].screenScale > f.subframes[k - 1].screenScale);
         }
         EXPECT_TRUE(f.poster.enabled);
-        NEAR(f.poster.alpha, 0.25 / 0.3, 1e-12);   // fade-in over the first 30 % (pS = 0.25 at the frame start)
+        EXPECT_NEAR(f.poster.alpha, 0.25 / 0.3, 1e-12);   // fade-in over the first 30 % (pS = 0.25 at the frame start)
         MotionFrameState still = EvaluateMotionFrame(t, S(5.0), frame, ctx, 8);
         EXPECT_EQ(still.subframes.size(), 1u);     // static: collapses to one sample
         EXPECT_FALSE(still.poster.enabled);
@@ -16381,7 +16424,7 @@ void TestV09Opening() {
         f = EvaluateMotionFrame(t, S(1.0), frame, ctx, 8);
         EXPECT_TRUE(f.camera.enabled);
         const OpeningState o1 = EvaluateOpeningState(t.motion.opening, S(1.0), ctx);
-        NEAR(f.camera.scale, o1.camera.scale, 0.0);
+        EXPECT_NEAR(f.camera.scale, o1.camera.scale, 0.0);
     }
 }
 
@@ -16643,9 +16686,9 @@ void TestV09ThreeD() {
         double osc = 0.0;
         const MotionHomography h = ComputeMotionHomography(in, &osc);
         EXPECT_TRUE(h.Apply(10.0, 20.0, x, y));
-        NEAR(x, 10.0, 1e-9);
-        NEAR(y, 20.0, 1e-9);
-        NEAR(osc, 1.0, 1e-12);
+        EXPECT_NEAR(x, 10.0, 1e-9);
+        EXPECT_NEAR(y, 20.0, 1e-9);
+        EXPECT_NEAR(osc, 1.0, 1e-12);
         MotionHomography id;
         EXPECT_TRUE(h.m[0] == id.m[0] && h.m[8] == id.m[8]);
     }
@@ -16657,17 +16700,17 @@ void TestV09ThreeD() {
         in.viewport = MotionRectD{80.0, 45.0, 160.0, 90.0};
         const MotionHomography h = ComputeMotionHomography(in);
         EXPECT_TRUE(h.Apply(0.0, 0.0, x, y));
-        NEAR(x, 80.0, 1e-9); NEAR(y, 45.0, 1e-9);
+        EXPECT_NEAR(x, 80.0, 1e-9); EXPECT_NEAR(y, 45.0, 1e-9);
         EXPECT_TRUE(h.Apply(160.0, 90.0, x, y));
-        NEAR(x, 160.0, 1e-9); NEAR(y, 90.0, 1e-9);
+        EXPECT_NEAR(x, 160.0, 1e-9); EXPECT_NEAR(y, 90.0, 1e-9);
         EXPECT_TRUE(h.Apply(320.0, 180.0, x, y));
-        NEAR(x, 240.0, 1e-9); NEAR(y, 135.0, 1e-9);
+        EXPECT_NEAR(x, 240.0, 1e-9); EXPECT_NEAR(y, 135.0, 1e-9);
         // Inverse round trip
         const MotionHomography inv = h.Inverse();
         EXPECT_TRUE(h.Apply(77.0, 123.0, x, y));
         EXPECT_TRUE(inv.Apply(x, y, x2, y2));
-        NEAR(x2, 77.0, 1e-6);
-        NEAR(y2, 123.0, 1e-6);
+        EXPECT_NEAR(x2, 77.0, 1e-6);
+        EXPECT_NEAR(y2, 123.0, 1e-6);
     }
     // Opening pose without overscan: a 0.86 scale exposes the canvas around the quad.
     {
@@ -16679,17 +16722,17 @@ void TestV09ThreeD() {
         double osc = 0.0;
         const MotionHomography h = ComputeMotionHomography(in, &osc);
         EXPECT_TRUE(h.Apply(0.0, 0.0, x, y));
-        NEAR(x, 160.0 - 160.0 / 0.86, 1e-6);
-        NEAR(y, 90.0 - 90.0 / 0.86, 1e-6);
-        NEAR(osc, 1.0, 1e-12);
+        EXPECT_NEAR(x, 160.0 - 160.0 / 0.86, 1e-6);
+        EXPECT_NEAR(y, 90.0 - 90.0 / 0.86, 1e-6);
+        EXPECT_NEAR(osc, 1.0, 1e-12);
         EXPECT_TRUE(h.Apply(160.0, 90.0, x, y));
-        NEAR(x, 160.0, 1e-9);
-        NEAR(y, 90.0, 1e-9);
+        EXPECT_NEAR(x, 160.0, 1e-9);
+        EXPECT_NEAR(y, 90.0, 1e-9);
         in.screenScale = 1.0;
         in.screenOffsetX = 0.12;
         const MotionHomography hs = ComputeMotionHomography(in);
         EXPECT_TRUE(hs.Apply(0.0, 0.0, x, y));
-        NEAR(x, -0.12 * 320.0, 1e-6);
+        EXPECT_NEAR(x, -0.12 * 320.0, 1e-6);
     }
     // 3D pose: overscan covers the canvas; directions of the rotations.
     {
@@ -16702,16 +16745,16 @@ void TestV09ThreeD() {
         MotionHomography h = ComputeMotionHomography(in, &osc);
         EXPECT_TRUE(osc > 1.28 && osc < 1.31);
         EXPECT_TRUE(h.Apply(160.0, 90.0, x, y));
-        NEAR(x, 160.0, 1e-6);
-        NEAR(y, 90.0, 1e-6);
+        EXPECT_NEAR(x, 160.0, 1e-6);
+        EXPECT_NEAR(y, 90.0, 1e-6);
         EXPECT_TRUE(h.Apply(320.0, 90.0, x, y));
         EXPECT_TRUE(y < 90.0);      // clockwise roll: the right edge shows content from above the centre
         EXPECT_TRUE(x > 160.0);
         EXPECT_TRUE(h.Apply(160.0, 0.0, x, y));
         EXPECT_TRUE(x < 160.0);     // top edge shows content from the left (clockwise roll)
         EXPECT_TRUE(h.Inverse().Apply(x, y, x2, y2));
-        NEAR(x2, 160.0, 1e-5);
-        NEAR(y2, 0.0, 1e-5);
+        EXPECT_NEAR(x2, 160.0, 1e-5);
+        EXPECT_NEAR(y2, 0.0, 1e-5);
         in.rollDeg = -10.0;
         h = ComputeMotionHomography(in, &osc);
         EXPECT_TRUE(osc > 1.28 && osc < 1.31);
@@ -16726,7 +16769,7 @@ void TestV09ThreeD() {
         h = ComputeMotionHomography(in, &osc);
         EXPECT_TRUE(osc > 1.05 && osc < 1.12);
         EXPECT_TRUE(h.Apply(160.0, 20.0, x, y));
-        NEAR(x, 160.0, 1e-6);
+        EXPECT_NEAR(x, 160.0, 1e-6);
         const double yIn20 = y;
         EXPECT_TRUE(h.Apply(160.0, 0.0, x, y));
         const double yIn0 = y;
@@ -16739,8 +16782,8 @@ void TestV09ThreeD() {
         EXPECT_TRUE(topSpan > 20.0);
         EXPECT_TRUE(botSpan < 20.0);
         EXPECT_TRUE(topSpan - botSpan > 2.0);
-        NEAR(topSpan, 20.70, 0.02);
-        NEAR(botSpan, 17.73, 0.02);
+        EXPECT_NEAR(topSpan, 20.70, 0.02);
+        EXPECT_NEAR(botSpan, 17.73, 0.02);
         // Positive yaw: the right edge tilts away, so the right output columns
         // cover more input columns than the left ones.
         in.pitchDeg = 0.0;
@@ -16751,12 +16794,12 @@ void TestV09ThreeD() {
         const double xRight = x;
         EXPECT_TRUE(h.Apply(300.0, 90.0, x, y));
         EXPECT_TRUE(xRight - x > 20.0);
-        NEAR(xRight - x, 21.40, 0.02);
+        EXPECT_NEAR(xRight - x, 21.40, 0.02);
         EXPECT_TRUE(h.Apply(0.0, 90.0, x, y));
         const double xLeft = x;
         EXPECT_TRUE(h.Apply(20.0, 90.0, x, y));
         EXPECT_TRUE(x - xLeft < 20.0);
-        NEAR(x - xLeft, 16.16, 0.02);
+        EXPECT_NEAR(x - xLeft, 16.16, 0.02);
         // Combined with the zoom viewport and perspective: still a valid homography whose
         // canvas centre maps to the viewport centre.
         in.pitchDeg = 8.0;
@@ -16764,13 +16807,13 @@ void TestV09ThreeD() {
         in.viewport = MotionRectD{80.0, 45.0, 160.0, 90.0};
         h = ComputeMotionHomography(in, &osc);
         EXPECT_TRUE(h.Apply(160.0, 90.0, x, y));
-        NEAR(x, 160.0, 1e-6);
-        NEAR(y, 90.0, 1e-6);
+        EXPECT_NEAR(x, 160.0, 1e-6);
+        EXPECT_NEAR(y, 90.0, 1e-6);
         const MotionHomography inv = h.Inverse();
         EXPECT_TRUE(h.Apply(33.0, 150.0, x, y));
         EXPECT_TRUE(inv.Apply(x, y, x2, y2));
-        NEAR(x2, 33.0, 1e-5);
-        NEAR(y2, 150.0, 1e-5);
+        EXPECT_NEAR(x2, 33.0, 1e-5);
+        EXPECT_NEAR(y2, 150.0, 1e-5);
         // The four canvas corners stay inside the overscanned picture.
         const double corners[][2] = {{0.0, 0.0}, {320.0, 0.0}, {0.0, 180.0}, {320.0, 180.0}};
         for (const auto& c : corners) {
@@ -16788,14 +16831,14 @@ void TestV09ThreeD() {
         in.viewport = MotionRectD{40.0, 0.0, 200.0, 90.0};
         const MotionHomography h = ComputeMotionHomography(in);
         EXPECT_TRUE(h.Apply(0.0, 0.0, x, y));
-        NEAR(x, 40.0, 1e-9); NEAR(y, 0.0, 1e-9);
+        EXPECT_NEAR(x, 40.0, 1e-9); EXPECT_NEAR(y, 0.0, 1e-9);
         EXPECT_TRUE(h.Apply(400.0, 180.0, x, y));
-        NEAR(x, 240.0, 1e-9); NEAR(y, 90.0, 1e-9);
+        EXPECT_NEAR(x, 240.0, 1e-9); EXPECT_NEAR(y, 90.0, 1e-9);
         EXPECT_TRUE(h.Apply(200.0, 90.0, x, y));
-        NEAR(x, 140.0, 1e-9); NEAR(y, 45.0, 1e-9);
+        EXPECT_NEAR(x, 140.0, 1e-9); EXPECT_NEAR(y, 45.0, 1e-9);
         const MotionHomography p = ComputePosterHomography(320, 180, PosterElementState{});
         EXPECT_TRUE(p.Apply(5.0, 6.0, x, y));
-        NEAR(x, 5.0, 1e-9); NEAR(y, 6.0, 1e-9);
+        EXPECT_NEAR(x, 5.0, 1e-9); EXPECT_NEAR(y, 6.0, 1e-9);
     }
     // Poster decal homography.
     {
@@ -16804,23 +16847,23 @@ void TestV09ThreeD() {
         pe.scale = 1.1;
         const MotionHomography p = ComputePosterHomography(320, 180, pe);
         EXPECT_TRUE(p.Apply(0.0, 0.0, x, y));
-        NEAR(x, 160.0 - 160.0 / 1.1, 1e-6);
-        NEAR(y, 90.0 - 90.0 / 1.1, 1e-6);
+        EXPECT_NEAR(x, 160.0 - 160.0 / 1.1, 1e-6);
+        EXPECT_NEAR(y, 90.0 - 90.0 / 1.1, 1e-6);
         pe.scale = 1.0;
         pe.offsetX = 0.08;
         const MotionHomography po = ComputePosterHomography(320, 180, pe);
         EXPECT_TRUE(po.Apply(0.0, 0.0, x, y));
-        NEAR(x, -0.08 * 320.0, 1e-6);
+        EXPECT_NEAR(x, -0.08 * 320.0, 1e-6);
         pe.offsetX = 0.0;
         pe.yawDeg = 12.0;
         const MotionHomography py = ComputePosterHomography(320, 180, pe);
         EXPECT_TRUE(py.Apply(160.0, 90.0, x, y));
-        NEAR(x, 160.0, 1e-6);
-        NEAR(y, 90.0, 1e-6);
+        EXPECT_NEAR(x, 160.0, 1e-6);
+        EXPECT_NEAR(y, 90.0, 1e-6);
         EXPECT_TRUE(py.Apply(0.0, 0.0, x, y));
         // Affine yaw: the picture is squashed by cos(yaw), so the left output
         // column samples outside the poster (the decal shader fades it out).
-        NEAR(x, 160.0 - 160.0 / std::cos(12.0 * 3.141592653589793 / 180.0), 1e-6);
+        EXPECT_NEAR(x, 160.0 - 160.0 / std::cos(12.0 * 3.141592653589793 / 180.0), 1e-6);
         EXPECT_TRUE(std::fabs(x - 160.0) > 100.0);
     }
     // Quality tiers (explicit degradation rules).
@@ -16873,15 +16916,15 @@ void TestV09ThreeD() {
         const double span = static_cast<double>(frame30) * 0.5;
         for (size_t k = 0; k < f.subframes.size(); ++k) {
             const int64_t offset = static_cast<int64_t>(std::llround(span * static_cast<double>(k) / 4.0));
-            NEAR(f.subframes[k].zoom, zoomAtSec(0.5 + static_cast<double>(offset) / 1e7), 1e-9);
+            EXPECT_NEAR(f.subframes[k].zoom, zoomAtSec(0.5 + static_cast<double>(offset) / 1e7), 1e-9);
             EXPECT_TRUE(f.subframes[k].centerX == 0.5);
         }
         MotionFrameState f3 = EvaluateMotionFrame(tl, S(0.5), frame30, ctx, 3);
         EXPECT_EQ(f3.subframes.size(), 3u);
-        NEAR(f3.subframes[1].zoom, zoomAtSec(0.5 + static_cast<double>(static_cast<int64_t>(std::llround(span / 3.0))) / 1e7), 1e-9);
+        EXPECT_NEAR(f3.subframes[1].zoom, zoomAtSec(0.5 + static_cast<double>(static_cast<int64_t>(std::llround(span / 3.0))) / 1e7), 1e-9);
         MotionFrameState f1 = EvaluateMotionFrame(tl, S(0.5), frame30, ctx, 1);
         EXPECT_EQ(f1.subframes.size(), 1u);
-        NEAR(f1.subframes[0].zoom, zoomAtSec(0.5), 1e-9);
+        EXPECT_NEAR(f1.subframes[0].zoom, zoomAtSec(0.5), 1e-9);
         // Shutter 1.0 spans the whole frame interval.
         tl.motion.motionBlur.shutter = 1.0;
         f = EvaluateMotionFrame(tl, S(0.5), frame30, ctx, 8);
@@ -16889,7 +16932,7 @@ void TestV09ThreeD() {
         const int64_t spanFull = frame30;
         for (size_t k = 0; k < f.subframes.size(); ++k) {
             const int64_t offset = static_cast<int64_t>(std::llround(static_cast<double>(spanFull) * static_cast<double>(k) / 4.0));
-            NEAR(f.subframes[k].zoom, zoomAtSec(0.5 + static_cast<double>(offset) / 1e7), 1e-9);
+            EXPECT_NEAR(f.subframes[k].zoom, zoomAtSec(0.5 + static_cast<double>(offset) / 1e7), 1e-9);
         }
         // 60 fps: half the interval.
         tl.motion.motionBlur.shutter = 0.5;
@@ -16897,11 +16940,11 @@ void TestV09ThreeD() {
         f = EvaluateMotionFrame(tl, S(0.5), frame60, ctx, 8);
         EXPECT_EQ(f.subframes.size(), 4u);
         const int64_t span60 = static_cast<int64_t>(std::llround(static_cast<double>(frame60) * 0.5));
-        NEAR(f.subframes[3].zoom, zoomAtSec(0.5 + static_cast<double>(static_cast<int64_t>(std::llround(static_cast<double>(span60) * 3.0 / 4.0))) / 1e7), 1e-9);
+        EXPECT_NEAR(f.subframes[3].zoom, zoomAtSec(0.5 + static_cast<double>(static_cast<int64_t>(std::llround(static_cast<double>(span60) * 3.0 / 4.0))) / 1e7), 1e-9);
         // Static view (zoom held) collapses to a single sample; deterministic.
         MotionFrameState still = EvaluateMotionFrame(tl, S(3.0), frame30, ctx, 8);
         EXPECT_EQ(still.subframes.size(), 1u);
-        NEAR(still.subframes[0].zoom, 6.0, 1e-9);
+        EXPECT_NEAR(still.subframes[0].zoom, 6.0, 1e-9);
         MotionFrameState a = EvaluateMotionFrame(tl, S(1.0), frame30, ctx, 8);
         MotionFrameState b = EvaluateMotionFrame(tl, S(1.0), frame30, ctx, 8);
         EXPECT_EQ(a.subframes.size(), b.subframes.size());
@@ -16949,12 +16992,12 @@ void TestV09CopyPaste() {
         if (p) {
             EXPECT_EQ(p->start100ns, S(5.0));
             EXPECT_EQ(p->duration100ns, S(2.0));
-            NEAR(p->zoom, 3.0, 0.0);
-            NEAR(p->focusX, 0.25, 0.0);
-            NEAR(p->focusY, 0.75, 0.0);
+            EXPECT_NEAR(p->zoom, 3.0, 0.0);
+            EXPECT_NEAR(p->focusX, 0.25, 0.0);
+            EXPECT_NEAR(p->focusY, 0.75, 0.0);
             EXPECT_TRUE(p->easing == MotionEasing::Quad);
             EXPECT_TRUE(p->holdMode == ZoomHoldMode::SlowPush);
-            NEAR(p->pushZoom, 1.3, 0.0);
+            EXPECT_NEAR(p->pushZoom, 1.3, 0.0);
             EXPECT_EQ(p->transitionIn100ns, S(0.3));
             EXPECT_EQ(p->transitionOut100ns, S(0.2));
             EXPECT_FALSE(p->automatic);
@@ -17017,7 +17060,7 @@ void TestV09CopyPaste() {
             EXPECT_EQ(pc->duration100ns, S(2.0));
             EXPECT_EQ(pc->keyframes.size(), 3u);
             EXPECT_EQ(pc->keyframes[2].time100ns, S(2.0));
-            NEAR(pc->keyframes[2].values.rollDeg, 8.0, 0.0);
+            EXPECT_NEAR(pc->keyframes[2].values.rollDeg, 8.0, 0.0);
             EXPECT_EQ(pc->transitionIn100ns, S(0.25));
             EXPECT_EQ(pc->transitionOut100ns, S(0.3));
             EXPECT_EQ(pc->label, std::string("tilt"));
@@ -17050,12 +17093,12 @@ void TestV09CopyPaste() {
             EXPECT_EQ(p->duration100ns, kSec);
             EXPECT_EQ(p->label, std::string("keep"));
             EXPECT_TRUE(p->automatic);
-            NEAR(p->zoom, 3.0, 0.0);
-            NEAR(p->focusX, 0.25, 0.0);
-            NEAR(p->focusY, 0.75, 0.0);
+            EXPECT_NEAR(p->zoom, 3.0, 0.0);
+            EXPECT_NEAR(p->focusX, 0.25, 0.0);
+            EXPECT_NEAR(p->focusY, 0.75, 0.0);
             EXPECT_TRUE(p->easing == MotionEasing::Quad);
             EXPECT_TRUE(p->holdMode == ZoomHoldMode::SlowPush);
-            NEAR(p->pushZoom, 1.3, 0.0);
+            EXPECT_NEAR(p->pushZoom, 1.3, 0.0);
             EXPECT_EQ(p->transitionIn100ns, S(0.3));
             EXPECT_EQ(p->transitionOut100ns, S(0.2));
         }
@@ -17078,8 +17121,8 @@ void TestV09CopyPaste() {
             EXPECT_EQ(p3->keyframes[0].time100ns, 0);
             EXPECT_EQ(p3->keyframes[1].time100ns, S(0.5));
             EXPECT_EQ(p3->keyframes[2].time100ns, kSec);
-            NEAR(p3->keyframes[1].values.pitchDeg, 10.0, 0.0);
-            NEAR(p3->keyframes[2].values.rollDeg, 8.0, 0.0);
+            EXPECT_NEAR(p3->keyframes[1].values.pitchDeg, 10.0, 0.0);
+            EXPECT_NEAR(p3->keyframes[2].values.rollDeg, 8.0, 0.0);
             EXPECT_TRUE(p3->label.empty());
         }
         // Into a shorter clip the keyframes are rescaled; one landing exactly
@@ -17213,15 +17256,15 @@ void TestV09Schema() {
         EXPECT_EQ(p.motion.zooms.size(), 2u);
         EXPECT_EQ(p.motion.clips3d.size(), 1u);
         EXPECT_TRUE(p.motion.parallax.enabled);
-        NEAR(p.motion.parallax.strengthDeg, 8.0, 0.0);
+        EXPECT_NEAR(p.motion.parallax.strengthDeg, 8.0, 0.0);
         EXPECT_TRUE(p.motion.vignette.enabled);
-        NEAR(p.motion.vignette.strength, 0.5, 0.0);
+        EXPECT_NEAR(p.motion.vignette.strength, 0.5, 0.0);
         EXPECT_TRUE(p.motion.motionBlur.enabled);
         EXPECT_EQ(p.motion.motionBlur.subframes, 6);
-        NEAR(p.motion.motionBlur.shutter, 0.8, 0.0);
+        EXPECT_NEAR(p.motion.motionBlur.shutter, 0.8, 0.0);
         EXPECT_TRUE(p.motion.dof.enabled);
-        NEAR(p.motion.dof.strength, 0.3, 0.0);
-        NEAR(p.motion.edgeSafeInset, 0.05, 0.0);
+        EXPECT_NEAR(p.motion.dof.strength, 0.3, 0.0);
+        EXPECT_NEAR(p.motion.edgeSafeInset, 0.05, 0.0);
         EXPECT_TRUE(p.motion.opening.preset == OpeningPreset::Gather);
         EXPECT_EQ(p.motion.opening.duration100ns, S(1.2));
         EXPECT_EQ(p.motion.opening.stagger100ns, S(0.3));
@@ -17233,24 +17276,24 @@ void TestV09Schema() {
         EXPECT_EQ(a.id, std::string("zoom-1"));
         EXPECT_EQ(a.start100ns, S(1.0));
         EXPECT_EQ(a.duration100ns, S(2.0));
-        NEAR(a.zoom, 3.5, 0.0);
-        NEAR(a.focusX, 0.25, 0.0);
-        NEAR(a.focusY, 0.75, 0.0);
+        EXPECT_NEAR(a.zoom, 3.5, 0.0);
+        EXPECT_NEAR(a.focusX, 0.25, 0.0);
+        EXPECT_NEAR(a.focusY, 0.75, 0.0);
         EXPECT_TRUE(a.easing == MotionEasing::Bezier);
-        NEAR(a.easingParams.bezierX1, 0.1, 0.0);
-        NEAR(a.easingParams.bezierY1, 1.5, 0.0);
-        NEAR(a.easingParams.bezierX2, 0.9, 0.0);
-        NEAR(a.easingParams.bezierY2, 0.5, 0.0);
+        EXPECT_NEAR(a.easingParams.bezierX1, 0.1, 0.0);
+        EXPECT_NEAR(a.easingParams.bezierY1, 1.5, 0.0);
+        EXPECT_NEAR(a.easingParams.bezierX2, 0.9, 0.0);
+        EXPECT_NEAR(a.easingParams.bezierY2, 0.5, 0.0);
         EXPECT_TRUE(a.holdMode == ZoomHoldMode::SlowPush);
-        NEAR(a.pushZoom, 1.4, 0.0);
+        EXPECT_NEAR(a.pushZoom, 1.4, 0.0);
         EXPECT_EQ(a.transitionIn100ns, S(0.3));
         EXPECT_EQ(a.transitionOut100ns, S(0.2));
         EXPECT_FALSE(a.automatic);
         EXPECT_EQ(a.label, std::string("hero"));
         const ZoomClip& b = p.motion.zooms[1];
         EXPECT_TRUE(b.easing == MotionEasing::Spring);
-        NEAR(b.easingParams.springDampingRatio, 1.2, 0.0);
-        NEAR(b.easingParams.bezierX1, 0.25, 0.0);   // defaults restored for the inactive params
+        EXPECT_NEAR(b.easingParams.springDampingRatio, 1.2, 0.0);
+        EXPECT_NEAR(b.easingParams.bezierX1, 0.25, 0.0);   // defaults restored for the inactive params
         EXPECT_EQ(b.transitionIn100ns, 0);
         EXPECT_EQ(b.transitionOut100ns, 0);
         EXPECT_TRUE(b.automatic);
@@ -17264,17 +17307,17 @@ void TestV09Schema() {
         EXPECT_EQ(c.label, std::string("tilt"));
         EXPECT_EQ(c.keyframes.size(), 3u);
         EXPECT_EQ(c.keyframes[1].time100ns, kSec);
-        NEAR(c.keyframes[1].values.pitchDeg, 10.0, 0.0);
-        NEAR(c.keyframes[1].values.yawDeg, -5.0, 0.0);
-        NEAR(c.keyframes[1].values.rollDeg, 3.0, 0.0);
-        NEAR(c.keyframes[1].values.perspective, 0.6, 0.0);
-        NEAR(c.keyframes[1].values.zoom, 1.5, 0.0);
-        NEAR(c.keyframes[1].values.offsetX, 0.25, 0.0);
-        NEAR(c.keyframes[2].values.offsetY, -0.5, 0.0);
+        EXPECT_NEAR(c.keyframes[1].values.pitchDeg, 10.0, 0.0);
+        EXPECT_NEAR(c.keyframes[1].values.yawDeg, -5.0, 0.0);
+        EXPECT_NEAR(c.keyframes[1].values.rollDeg, 3.0, 0.0);
+        EXPECT_NEAR(c.keyframes[1].values.perspective, 0.6, 0.0);
+        EXPECT_NEAR(c.keyframes[1].values.zoom, 1.5, 0.0);
+        EXPECT_NEAR(c.keyframes[1].values.offsetX, 0.25, 0.0);
+        EXPECT_NEAR(c.keyframes[2].values.offsetY, -0.5, 0.0);
         EXPECT_TRUE(c.keyframes[0].easing == MotionEasing::Linear);
         EXPECT_TRUE(c.keyframes[1].easing == MotionEasing::Quint);
         EXPECT_TRUE(c.keyframes[2].easing == MotionEasing::Spring);
-        NEAR(c.keyframes[2].easingParams.springDampingRatio, 0.9, 0.0);
+        EXPECT_NEAR(c.keyframes[2].easingParams.springDampingRatio, 0.9, 0.0);
     }
     // Default-valued fields are omitted; the v0.8 layout stays untouched.
     {
@@ -17393,7 +17436,7 @@ void TestV09Schema() {
             EXPECT_TRUE(ok.value.motion.zooms[0].easing == MotionEasing::Quad);
             EXPECT_TRUE(ok.value.motion.zooms[0].holdMode == ZoomHoldMode::SlowPush);
             EXPECT_EQ(ok.value.motion.clips3d[0].keyframes[1].time100ns, 1000000);
-            NEAR(ok.value.motion.clips3d[0].keyframes[1].values.rollDeg, 3.0, 0.0);
+            EXPECT_NEAR(ok.value.motion.clips3d[0].keyframes[1].values.rollDeg, 3.0, 0.0);
             EXPECT_TRUE(ok.value.motion.clips3d[0].keyframes[1].easing == MotionEasing::Quint);
             EXPECT_TRUE(ok.value.motion.clips3d[0].keyframes[0].easing == MotionEasing::Cubic);
             EXPECT_FALSE(ok.value.motion.opening.animateScreen);
@@ -17900,7 +17943,7 @@ void TestV09Compositor() {
         MotionFrameState f = EvaluateMotionFrame(b, kSec / 30, kSec / 30, ctx, 8);
         EXPECT_EQ(f.subframes.size(), 4u);
         EXPECT_TRUE(f.subframes[3].zoom > f.subframes[0].zoom);
-        NEAR(f.subframes[0].zoom, std::pow(6.0, 1.0 / 3.0), 1e-5);   // p = (kSec / 30) / S(0.1)
+        EXPECT_NEAR(f.subframes[0].zoom, std::pow(6.0, 1.0 / 3.0), 1e-5);   // p = (kSec / 30) / S(0.1)
     }
     // Vignette at full strength darkens the corners.
     {
@@ -18501,7 +18544,7 @@ void TestV09Cli() {
     EXPECT_TRUE(runOk({"--timeline-auto-zoom", pkg, "--auto-zoom-hold", "500", "--auto-zoom-zoom", "3", "--auto-zoom-easing", "quad", "--auto-zoom-hold-mode", "slowpush"}));
     if (!loadSaved()) return;
     EXPECT_EQ(saved.value.motion.zooms.size(), 2u);
-    NEAR(saved.value.motion.zooms[0].zoom, 3.0, 0.0);
+    EXPECT_NEAR(saved.value.motion.zooms[0].zoom, 3.0, 0.0);
     EXPECT_TRUE(saved.value.motion.zooms[0].easing == MotionEasing::Quad);
     EXPECT_TRUE(saved.value.motion.zooms[0].holdMode == ZoomHoldMode::SlowPush);
     // Dry run: applied in memory, nothing written.
@@ -18533,9 +18576,9 @@ void TestV09Cli() {
         EXPECT_EQ(z1.start100ns, S(2.1));
         EXPECT_EQ(z1.duration100ns, S(0.8));
         EXPECT_FALSE(z1.automatic);
-        NEAR(z1.zoom, 3.0, 0.0);
-        NEAR(z1.focusX, 0.25, 0.0);
-        NEAR(z1.focusY, 0.75, 0.0);
+        EXPECT_NEAR(z1.zoom, 3.0, 0.0);
+        EXPECT_NEAR(z1.focusX, 0.25, 0.0);
+        EXPECT_NEAR(z1.focusY, 0.75, 0.0);
         EXPECT_TRUE(z1.easing == MotionEasing::Quad);
     }
     before = fileBytes();
@@ -18564,7 +18607,7 @@ void TestV09Cli() {
         const ZoomClip& z2 = *saved.value.motion.FindZoom("zoom-2");
         EXPECT_EQ(z2.start100ns, S(3.0));
         EXPECT_EQ(z2.duration100ns, S(0.8));             // copies zoom-1's length
-        NEAR(z2.zoom, 3.0, 0.0);                         // ... and look
+        EXPECT_NEAR(z2.zoom, 3.0, 0.0);                         // ... and look
     }
     before = fileBytes();
     // Paste attributes only (dry run).
@@ -18588,7 +18631,7 @@ void TestV09Cli() {
     expectLine("op=settings ok=1 saved=1 parallax=1 parallaxStrength=4 vignette=1 blur=1 dof=1", "settings saved");
     if (!loadSaved()) return;
     EXPECT_TRUE(saved.value.motion.parallax.enabled);
-    NEAR(saved.value.motion.parallax.strengthDeg, 4.0, 0.0);
+    EXPECT_NEAR(saved.value.motion.parallax.strengthDeg, 4.0, 0.0);
     EXPECT_TRUE(saved.value.motion.motionBlur.enabled);
     EXPECT_EQ(saved.value.motion.motionBlur.subframes, 4);
     EXPECT_TRUE(saved.value.motion.dof.enabled);
