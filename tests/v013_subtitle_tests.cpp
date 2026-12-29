@@ -540,7 +540,7 @@ void TestFillerFilteringAndSpeechRecognition() {
 // 5. Schema 6 Persistence, Backward Compatibility (1/2/3/4/5), Future Schema 7 Rejection,
 //    Preservation of v0.11 audio & v0.12 visual blocks, and Ripple Remapping of Subtitle Cues
 // ---------------------------------------------------------------------------
-void TestSchema4PersistenceAndRippleRemap() {
+void TestTimelineSchemaPersistenceAndRippleRemap() {
     ++g_cases;
 
     EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 6);
@@ -1546,6 +1546,49 @@ void TestV011AudioMixAndCrossVersionIntegration() {
     br.rect = NormalizedRect2D{0.1, 0.1, 0.3, 0.3};
     tl.visual.blurRegions.push_back(br);
 
+    // Also create a real v0.12 B-Roll MP4 (880 Hz stereo AAC tone, 2 s) routed through
+    // PackageAudioBusSource's system bus so scope isolation (mic vs system vs mixed)
+    // and system.muted pre-flight checks are verified end-to-end.
+    const std::filesystem::path brollMp4 = root / L"broll_880.mp4";
+    {
+        mortalsc_test::SynthMp4Spec bspec{};
+        bspec.width = 160;
+        bspec.height = 90;
+        bspec.fps = 30;
+        bspec.frameCount = 60;
+        bspec.lumaCoded = false;
+        bspec.flatLuma = 100;
+        bspec.toneHz = 880.0;
+        bspec.toneAmplitude = 0.35;
+        EXPECT_TRUE(mortalsc_test::CreateSynthMp4(brollMp4, bspec));
+    }
+
+    EditMediaSource brollSrc{};
+    brollSrc.id = "src-broll";
+    brollSrc.kind = EditSourceKind::External;
+    brollSrc.path = PathToUtf8(brollMp4);
+    brollSrc.external = true;
+    brollSrc.displayName = "B-Roll";
+    brollSrc.width = 160;
+    brollSrc.height = 90;
+    brollSrc.fps = 30.0;
+    brollSrc.duration100ns = 2 * kSec;
+    brollSrc.hasAudio = true;
+    brollSrc.videoCodec = "h264";
+    brollSrc.audioCodec = "aac";
+    tl.sources.push_back(brollSrc);
+
+    OverlayVideoClip brollOv{};
+    brollOv.id = "ovl-broll";
+    brollOv.sourceId = "src-broll";
+    brollOv.start100ns = 0;
+    brollOv.duration100ns = 2 * kSec;
+    brollOv.sourceIn100ns = 0;
+    brollOv.speed = 1.0;
+    brollOv.volume = 0.8;
+    brollOv.rect = NormalizedRect2D{0.55, 0.55, 0.3, 0.3};
+    tl.visual.overlays.push_back(brollOv);
+
     SubtitleCue cue{};
     cue.id = "sub-1";
     cue.start100ns = 100 * kMs;
@@ -1560,11 +1603,22 @@ void TestV011AudioMixAndCrossVersionIntegration() {
     EXPECT_EQ(tl.schemaVersion, 6);
     EXPECT_TRUE(SaveEditTimeline(PathToUtf8(pkg), tl).Ok());
 
-    // Pre-flight audio availability check accepts a package whose speech lives in a v0.11 voiceover clip
+    auto windowRms = [](const ExtractedMonoAudio& a, double startSec, double endSec) -> double {
+        const size_t i0 = std::min<size_t>(a.samples.size(), static_cast<size_t>(std::max(0.0, startSec) * a.sampleRate));
+        const size_t i1 = std::min<size_t>(a.samples.size(), static_cast<size_t>(std::max(0.0, endSec) * a.sampleRate));
+        if (i1 <= i0) return 0.0;
+        double sumSq = 0.0;
+        for (size_t i = i0; i < i1; ++i) sumSq += static_cast<double>(a.samples[i]) * static_cast<double>(a.samples[i]);
+        return std::sqrt(sumSq / static_cast<double>(i1 - i0));
+    };
+
+    // Pre-flight audio availability check accepts voiceover (mic) and B-Roll (system) scopes
     EXPECT_TRUE(CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), tl, AudioExtractTrackScope::AutoPreferMic).Ok());
     EXPECT_TRUE(CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), tl, AudioExtractTrackScope::MicrophoneOnly).Ok());
+    EXPECT_TRUE(CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), tl, AudioExtractTrackScope::SystemAudioOnly).Ok());
+    EXPECT_TRUE(CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), tl, AudioExtractTrackScope::MixedTimeline).Ok());
 
-    // Extract through default V011MixTimelineAudioSource (AudioMixEngine + loudness)
+    // Extract through default V011MixTimelineAudioSource: AutoPreferMic prefers voiceover and mutes B-Roll
     AudioExtractRequest req{};
     req.packageDirUtf8 = PathToUtf8(pkg);
     req.timeline = &tl;
@@ -1576,6 +1630,95 @@ void TestV011AudioMixAndCrossVersionIntegration() {
         EXPECT_TRUE(extracted.value.usedV011MixOutput);
         EXPECT_EQ(extracted.value.sampleRate, 16000u);
         EXPECT_TRUE(extracted.value.samples.size() >= 31000u);
+        EXPECT_TRUE(windowRms(extracted.value, 0.05, 0.45) > 0.05);
+        EXPECT_TRUE(windowRms(extracted.value, 0.65, 1.15) < 0.01); // B-Roll excluded in AutoPreferMic
+    }
+
+    // MicrophoneOnly scope isolates voiceover (keeps the [0.55..1.25) gap silent)
+    req.scope = AudioExtractTrackScope::MicrophoneOnly;
+    auto micOnly = ExtractTimelineAudioForAnalysis(req);
+    EXPECT_TRUE(micOnly.Ok());
+    if (micOnly.Ok()) {
+        EXPECT_TRUE(micOnly.value.usedV011MixOutput);
+        EXPECT_TRUE(windowRms(micOnly.value, 0.05, 0.45) > 0.05);
+        EXPECT_TRUE(windowRms(micOnly.value, 0.65, 1.15) < 0.01);
+    }
+
+    // SystemAudioOnly scope routes v0.12 B-Roll 880 Hz audio through PackageAudioBusSource system bus
+    req.scope = AudioExtractTrackScope::SystemAudioOnly;
+    auto sysOnly = ExtractTimelineAudioForAnalysis(req);
+    EXPECT_TRUE(sysOnly.Ok());
+    if (sysOnly.Ok()) {
+        EXPECT_TRUE(sysOnly.value.usedV011MixOutput);
+        EXPECT_TRUE(windowRms(sysOnly.value, 0.65, 1.15) > 0.03); // B-Roll present during voiceover gap
+    }
+
+    // MixedTimeline scope combines both voiceover and B-Roll
+    req.scope = AudioExtractTrackScope::MixedTimeline;
+    auto mixedRes = ExtractTimelineAudioForAnalysis(req);
+    EXPECT_TRUE(mixedRes.Ok());
+    if (mixedRes.Ok()) {
+        EXPECT_TRUE(mixedRes.value.usedV011MixOutput);
+        EXPECT_TRUE(windowRms(mixedRes.value, 0.05, 0.45) > 0.05);
+        EXPECT_TRUE(windowRms(mixedRes.value, 0.65, 1.15) > 0.03);
+    }
+
+    // Muted bus pre-flight check (P3-3): muting system bus rejects SystemAudioOnly pre-flight & renders silence
+    {
+        EditTimeline mutedSys = tl;
+        mutedSys.audio.system.muted = true;
+        auto chk = CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), mutedSys, AudioExtractTrackScope::SystemAudioOnly);
+        EXPECT_TRUE(!chk.Ok());
+        EXPECT_TRUE(chk.message.find("静音") != std::string::npos);
+
+        AudioExtractRequest mreq = req;
+        mreq.timeline = &mutedSys;
+        mreq.scope = AudioExtractTrackScope::SystemAudioOnly;
+        auto mext = ExtractTimelineAudioForAnalysis(mreq);
+        EXPECT_TRUE(mext.Ok());
+        if (mext.Ok()) {
+            EXPECT_TRUE(windowRms(mext.value, 0.65, 1.15) < 0.005);
+        }
+    }
+    // Muted recorded microphone bus pre-flight check (P3-3)
+    {
+        const std::filesystem::path micWav = pkg / L"audio" / L"mic_rec.wav";
+        ExtractedMonoAudio tone{};
+        tone.sampleRate = 16000;
+        tone.samples.assign(16000, 0.25f);
+        tone.duration100ns = kSec;
+        EXPECT_TRUE(WriteMonoFloatToPcm16Wav(tone, PathToUtf8(micWav)).Ok());
+
+        ProjectManifest mfMic = mf;
+        ProjectTrack mt{};
+        mt.id = "mic";
+        mt.type = ProjectTrackType::Microphone;
+        mt.path = "audio/mic_rec.wav";
+        mt.enabled = true;
+        mfMic.tracks.push_back(mt);
+        EXPECT_TRUE(SaveProjectManifest(PathToUtf8(pkg), mfMic, true).Ok());
+
+        EditTimeline tlNoVo = tl;
+        tlNoVo.audio.clips.clear();
+        tlNoVo.audio.microphone.muted = false;
+        EXPECT_TRUE(CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), tlNoVo, AudioExtractTrackScope::MicrophoneOnly).Ok());
+        tlNoVo.audio.microphone.muted = true;
+        auto chkMic = CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), tlNoVo, AudioExtractTrackScope::MicrophoneOnly);
+        EXPECT_TRUE(!chkMic.Ok());
+        EXPECT_TRUE(chkMic.message.find("静音") != std::string::npos);
+
+        // Restore original manifest without mic track for subsequent assertions
+        EXPECT_TRUE(SaveProjectManifest(PathToUtf8(pkg), mf, true).Ok());
+    }
+
+    // Cancellation during chunked V011MixTimelineAudioSource extraction
+    {
+        std::atomic<bool> cancelFlag{ true };
+        AudioExtractRequest creq = req;
+        creq.cancelFlag = &cancelFlag;
+        auto cres = ExtractTimelineAudioForAnalysis(creq);
+        EXPECT_TRUE(!cres.Ok());
+        EXPECT_EQ(cres.error.code, ErrorCode::Cancelled);
     }
 
     // Acoustic pause analysis over the v0.11 voiceover mix detects the 700 ms silent gap
@@ -1649,7 +1792,7 @@ int main() {
     TestSrtRoundTripAndValidation();
     TestSubtitleDiagnosticsAnimationsAndSnapping();
     TestFillerFilteringAndSpeechRecognition();
-    TestSchema4PersistenceAndRippleRemap();
+    TestTimelineSchemaPersistenceAndRippleRemap();
     TestCompositorRenderingAndPreviewExportParity();
     TestSecurityDpapiUrlAndRedaction();
     TestReviewRegressionsSrtSplitPauseClampLocked();

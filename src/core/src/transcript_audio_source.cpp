@@ -522,20 +522,16 @@ Result<ExtractedMonoAudio> V011MixTimelineAudioSource::ExtractTimelineAudioForAn
         }
     }
 
+    // Render in bounded 1-second (48 kHz) chunks and stream-resample directly
+    // into out.samples so long timelines never materialize full-length 48 kHz
+    // stereo + mono intermediate buffers in RAM, while honoring cancellation
+    // between every chunk.
     const int64_t totalFrames48k = engine.TotalFrames();
-    std::vector<int16_t> stereo48k;
-    ErrorInfo renderErr = engine.RenderRange(0, totalFrames48k, stereo48k, buses, request.cancelFlag);
-    if (!renderErr.Ok()) {
-        return Result<ExtractedMonoAudio>::Failure(renderErr);
-    }
-
-    const size_t framesRendered = stereo48k.size() / 2u;
-    std::vector<float> mono48k(framesRendered, 0.0f);
-    for (size_t i = 0; i < framesRendered; ++i) {
-        const double l = static_cast<double>(stereo48k[i * 2u]);
-        const double r = static_cast<double>(stereo48k[i * 2u + 1u]);
-        mono48k[i] = static_cast<float>(std::clamp(((l + r) * 0.5) / 32768.0, -1.0, 1.0));
-    }
+    const size_t expectedSamples = static_cast<size_t>(std::max<uint64_t>(
+        1u,
+        static_cast<uint64_t>(
+            (static_cast<double>(totalDur100ns) / static_cast<double>(kHnsPerSec)) *
+            static_cast<double>(request.targetSampleRate) + 0.5)));
 
     ExtractedMonoAudio out;
     out.sampleRate = request.targetSampleRate;
@@ -543,15 +539,55 @@ Result<ExtractedMonoAudio> V011MixTimelineAudioSource::ExtractTimelineAudioForAn
     out.usedV011MixOutput = true;
     out.sourceLabel = std::move(sourceLabel);
     out.warnings = std::move(warnings);
-    out.samples = ResampleMonoLinear(mono48k, AudioMixEngine::kSampleRate, request.targetSampleRate);
+    out.samples.assign(expectedSamples, 0.0f);
 
-    const size_t expectedSamples = static_cast<size_t>(std::max<uint64_t>(
-        1u,
-        static_cast<uint64_t>(
-            (static_cast<double>(totalDur100ns) / static_cast<double>(kHnsPerSec)) *
-            static_cast<double>(request.targetSampleRate) + 0.5)));
-    if (out.samples.size() != expectedSamples) {
-        out.samples.resize(expectedSamples, 0.0f);
+    if (totalFrames48k > 0) {
+        constexpr int64_t kChunkFrames = AudioMixEngine::kSampleRate; // 1 s @ 48 kHz (~192 KB stereo)
+        std::vector<int16_t> chunkStereo(static_cast<size_t>(kChunkFrames) * 2u, 0);
+        std::vector<float> chunkMono(static_cast<size_t>(kChunkFrames), 0.0f);
+        const double ratio = static_cast<double>(AudioMixEngine::kSampleRate) /
+                             static_cast<double>(request.targetSampleRate);
+        int64_t chunkStart = 0;
+        size_t outIdx = 0;
+        float prevLastSample = 0.0f;
+
+        while (chunkStart < totalFrames48k) {
+            if (request.cancelFlag && request.cancelFlag->load()) {
+                return Result<ExtractedMonoAudio>::Failure(ErrorCode::Cancelled, "时间线音频提取已取消。");
+            }
+            const uint32_t n = static_cast<uint32_t>(std::min<int64_t>(kChunkFrames, totalFrames48k - chunkStart));
+            if (!engine.Render(chunkStart, n, chunkStereo.data(), buses, request.cancelFlag)) {
+                return Result<ExtractedMonoAudio>::Failure(ErrorCode::Cancelled, "时间线音频提取已取消。");
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                const double l = static_cast<double>(chunkStereo[static_cast<size_t>(i) * 2u]);
+                const double r = static_cast<double>(chunkStereo[static_cast<size_t>(i) * 2u + 1u]);
+                chunkMono[i] = static_cast<float>(std::clamp(((l + r) * 0.5) / 32768.0, -1.0, 1.0));
+            }
+
+            const int64_t chunkEnd = chunkStart + static_cast<int64_t>(n);
+            const bool isLastChunk = (chunkEnd >= totalFrames48k);
+            auto sampleAt = [&](int64_t frameIdx) -> float {
+                if (frameIdx < chunkStart) return prevLastSample;
+                const int64_t rel = std::clamp<int64_t>(frameIdx - chunkStart, 0, static_cast<int64_t>(n) - 1);
+                return chunkMono[static_cast<size_t>(rel)];
+            };
+
+            while (outIdx < expectedSamples) {
+                const double srcPos = static_cast<double>(outIdx) * ratio;
+                const int64_t i0 = static_cast<int64_t>(std::floor(srcPos));
+                const int64_t i1 = std::min<int64_t>(i0 + 1, totalFrames48k - 1);
+                if (!isLastChunk && i1 >= chunkEnd) break;
+                const double frac = srcPos - static_cast<double>(i0);
+                const float s0 = sampleAt(std::min<int64_t>(i0, totalFrames48k - 1));
+                const float s1 = sampleAt(i1);
+                out.samples[outIdx] = static_cast<float>(s0 + (s1 - s0) * frac);
+                ++outIdx;
+            }
+
+            prevLastSample = chunkMono[n - 1];
+            chunkStart = chunkEnd;
+        }
     }
     return Result<ExtractedMonoAudio>::Success(std::move(out));
 }
@@ -778,14 +814,18 @@ ErrorInfo CheckTimelineAudioAvailableForAnalysis(
         return !ec && sz > 44u;
     };
 
+    const bool micTrackPresent = hasNonEmptyProjectTrack(ProjectTrackType::Microphone);
+    const bool sysTrackPresent = hasNonEmptyProjectTrack(ProjectTrackType::SystemAudio);
+    const bool micBusActive = micTrackPresent && !timeline.audio.microphone.muted;
+    const bool sysBusActive = sysTrackPresent && !timeline.audio.system.muted;
+
     bool foundPrimary = false;
     if (scope == AudioExtractTrackScope::MicrophoneOnly) {
-        foundPrimary = hasNonEmptyProjectTrack(ProjectTrackType::Microphone);
+        foundPrimary = micBusActive;
     } else if (scope == AudioExtractTrackScope::SystemAudioOnly) {
-        foundPrimary = hasNonEmptyProjectTrack(ProjectTrackType::SystemAudio);
+        foundPrimary = sysBusActive;
     } else {
-        foundPrimary = hasNonEmptyProjectTrack(ProjectTrackType::Microphone) ||
-                       hasNonEmptyProjectTrack(ProjectTrackType::SystemAudio);
+        foundPrimary = micBusActive || sysBusActive;
     }
     if (foundPrimary) return ErrorInfo::Success();
 
@@ -810,18 +850,21 @@ ErrorInfo CheckTimelineAudioAvailableForAnalysis(
         }
     }
 
+    bool mutedSystemHasBroll = false;
     if (scope == AudioExtractTrackScope::AutoPreferMic ||
         scope == AudioExtractTrackScope::MixedTimeline ||
         scope == AudioExtractTrackScope::SystemAudioOnly) {
         std::error_code ec;
-        for (const auto& c : timeline.clips) {
-            if (c.kind != EditClipKind::Media) continue;
-            const EditMediaSource* src = timeline.FindSource(c.sourceId);
-            if (!src || src->kind == EditSourceKind::Screen || src->path.empty()) continue;
-            std::filesystem::path p = PathFromUtf8(src->path);
-            if (p.is_relative()) p = (pkgDir / p).lexically_normal();
-            if (std::filesystem::is_regular_file(p, ec)) {
-                return ErrorInfo::Success();
+        if (!timeline.audio.system.muted) {
+            for (const auto& c : timeline.clips) {
+                if (c.kind != EditClipKind::Media) continue;
+                const EditMediaSource* src = timeline.FindSource(c.sourceId);
+                if (!src || src->kind == EditSourceKind::Screen || src->path.empty()) continue;
+                std::filesystem::path p = PathFromUtf8(src->path);
+                if (p.is_relative()) p = (pkgDir / p).lexically_normal();
+                if (std::filesystem::is_regular_file(p, ec)) {
+                    return ErrorInfo::Success();
+                }
             }
         }
         // v0.12 B-Roll overlay video audio (routed through PackageAudioBusSource system bus).
@@ -832,9 +875,24 @@ ErrorInfo CheckTimelineAudioAvailableForAnalysis(
             std::filesystem::path p = PathFromUtf8(src->path);
             if (p.is_relative()) p = (pkgDir / p).lexically_normal();
             if (std::filesystem::is_regular_file(p, ec)) {
-                return ErrorInfo::Success();
+                if (!timeline.audio.system.muted) {
+                    return ErrorInfo::Success();
+                }
+                mutedSystemHasBroll = true;
             }
         }
+    }
+
+    const bool mutedOnly =
+        (scope == AudioExtractTrackScope::MicrophoneOnly && micTrackPresent && timeline.audio.microphone.muted) ||
+        (scope == AudioExtractTrackScope::SystemAudioOnly && (sysTrackPresent || mutedSystemHasBroll) && timeline.audio.system.muted) ||
+        ((scope == AudioExtractTrackScope::AutoPreferMic || scope == AudioExtractTrackScope::MixedTimeline) &&
+         ((micTrackPresent && timeline.audio.microphone.muted) ||
+          ((sysTrackPresent || mutedSystemHasBroll) && timeline.audio.system.muted)));
+    if (mutedOnly) {
+        return ErrorInfo::Make(
+            ErrorCode::InvalidArgument,
+            std::string("当前工程在音轨范围 (") + ToString(scope) + ") 下对应的音轨总线已被静音，无法执行语音识别或停顿分析。");
     }
 
     return ErrorInfo::Make(

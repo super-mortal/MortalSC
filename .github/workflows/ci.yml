@@ -135,24 +135,48 @@ jobs:
             throw "mortal_core_tests failed with exit code $LASTEXITCODE"
           }
 
-      - name: Run v0.10, v0.12 & v0.13 standalone unit tests
+      - name: Run v0.10 foundation unit tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-profile"
           New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
           $env:MORTALSC_PROFILE_ROOT = $profileRoot
-
           $v10Exe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortal_v010_foundation_tests.exe"
           if (-not (Test-Path $v10Exe)) { throw "v0.10 foundation test binary not found: $v10Exe" }
           & $v10Exe
           if ($LASTEXITCODE -ne 0) { throw "mortal_v010_foundation_tests failed with exit code $LASTEXITCODE" }
 
+      - name: Run v0.12 visual overlay unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
           $v12Exe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortal_v012_visual_tests.exe"
           if (-not (Test-Path $v12Exe)) { throw "v0.12 visual test binary not found: $v12Exe" }
-          & $v12Exe
-          if ($LASTEXITCODE -ne 0) { throw "mortal_v012_visual_tests failed with exit code $LASTEXITCODE" }
+          $v12Out = (& $v12Exe 2>&1)
+          $v12Exit = $LASTEXITCODE
+          $v12Out | ForEach-Object { Write-Host $_ }
+          if ($v12Exit -ne 0) { throw "mortal_v012_visual_tests failed with exit code $v12Exit" }
+          $v12Text = ($v12Out | Out-String)
+          if ($v12Text -notmatch 'Cases:\s+(\d+),\s*Passed:\s+(\d+)\s*\|\s*Failed:\s*0') {
+            throw "Could not parse v0.12 visual unit test totals or failures detected."
+          }
+          $v12Passed = [int]$Matches[2]
+          if ($v12Passed -lt 1520) {
+            throw "v0.12 visual unit assertion count regressed: $v12Passed < 1520."
+          }
+          Write-Host "v0.12 visual unit assertions PASSED: $v12Passed (CI lower bound 1520)"
 
+      - name: Run v0.13 subtitle & acoustic unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
           $v13Exe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortal_v013_subtitle_tests.exe"
           if (-not (Test-Path $v13Exe)) { throw "v0.13 subtitle test binary not found: $v13Exe" }
           $v13Out = (& $v13Exe 2>&1)
@@ -164,10 +188,10 @@ jobs:
             throw "Could not parse v0.13 subtitle unit test totals or failures detected."
           }
           $v13Passed = [int]$Matches[1]
-          if ($v13Passed -lt 490) {
-            throw "v0.13 subtitle unit assertion count regressed: $v13Passed < 490."
+          if ($v13Passed -lt 520) {
+            throw "v0.13 subtitle unit assertion count regressed: $v13Passed < 520."
           }
-          Write-Host "v0.13 subtitle unit assertions PASSED: $v13Passed (CI lower bound 490)"
+          Write-Host "v0.13 subtitle unit assertions PASSED: $v13Passed (CI lower bound 520)"
 
       - name: CLI help self-check
         shell: pwsh

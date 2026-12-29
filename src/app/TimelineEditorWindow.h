@@ -1193,6 +1193,9 @@ namespace mortalsc::ui
         void UpdateSubtitleWorkbench();
         void BuildSubtitleInspector(te::ctl::StackPanel const& body);
         void UpdateSubtitleInspector();
+        void SelectSubtitleCue(const std::string& id, bool seekPlayhead = true);
+        void ClearSubtitleSelection();
+        bool RemoveSubtitleCueSelected();
         void ApplySubtitleLive(EditTimeline next, const char* status);
         void CommitSubtitleLive();
         void CommitTimelineEdit(EditTimeline next, const char* status)
@@ -3364,19 +3367,7 @@ namespace mortalsc::ui
         cb.onSubtitleClicked = [this](const std::string& id, bool ctrl)
         {
             (void)ctrl;
-            m_subSelId = id;
-            m_motionSel.Clear();
-            m_camMotionSelId.clear();
-            ClearAudioSelection();
-            if (m_timeline)
-            {
-                if (const SubtitleCue* cue = m_timeline->subtitles.FindCue(id))
-                {
-                    SetPlayhead100ns(cue->start100ns);
-                }
-            }
-            UpdateSubtitleWorkbench();
-            UpdateSubtitleInspector();
+            SelectSubtitleCue(id, true);
         };
         cb.onSubtitleLaneCreate = [this](int64_t start, int64_t dur)
         {
@@ -3392,11 +3383,13 @@ namespace mortalsc::ui
             auto r = AddTimelineSubtitleCue(*m_timeline, std::move(cue));
             if (r.Ok())
             {
+                std::string createdId;
                 for (const auto& c : r.value.subtitles.cues)
                 {
-                    if (c.start100ns == start) { m_subSelId = c.id; break; }
+                    if (c.start100ns == start) { createdId = c.id; break; }
                 }
                 CommitTimelineEdit(std::move(r.value), "已新建字幕块");
+                if (!createdId.empty()) SelectSubtitleCue(createdId, false);
             }
         };
         cb.onSubtitleDrag = [this](const std::string& id, int64_t start, int64_t dur, bool final)
@@ -4431,6 +4424,11 @@ namespace mortalsc::ui
         {
             m_visualSelId.clear();
             m_timelineCtl.SetVisualSelection(std::string());
+        }
+        // v0.13: a main-track selection also replaces the subtitle cue selection.
+        if (!ids.empty() && !m_subSelId.empty())
+        {
+            ClearSubtitleSelection();
         }
         UpdateSelectionUi();
         UpdateSceneOverlays();
@@ -7075,11 +7073,12 @@ namespace mortalsc::ui
             return true;
         case 'D':
         case VK_DELETE:
-            // A selected motion, camera motion or visual clip takes precedence over the main-track clip.
+            // A selected motion, camera motion, visual, audio or subtitle item takes precedence over the main-track clip.
             if (!m_motionSel.Empty()) RemoveMotionClipSelected();
             else if (!m_camMotionSelId.empty()) RemoveCameraMotionClipSelected();
             else if (!m_visualSelId.empty()) RemoveVisualClipSelected();
             else if (!m_audioSelId.empty()) RemoveAudioClipSelected();
+            else if (!m_subSelId.empty()) RemoveSubtitleCueSelected();
             else DeleteSelected();
             return true;
         case 'Q':
@@ -7302,6 +7301,11 @@ namespace mortalsc::ui
         {
             m_visualSelId.clear();
             m_timelineCtl.SetVisualSelection(std::string());
+        }
+        // v0.13: exclusive with the subtitle cue selection as well.
+        if (!m_subSelId.empty())
+        {
+            ClearSubtitleSelection();
         }
         int64_t start = 0;
         int64_t end = 0;

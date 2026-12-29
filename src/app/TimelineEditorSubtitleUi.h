@@ -419,14 +419,16 @@ namespace mortalsc::ui
             cue.primaryText = "新字幕内容";
             auto res = AddTimelineSubtitleCue(*self->m_timeline, std::move(cue));
             if (!res.Ok()) { self->SetStatus("新增字幕失败：" + res.error.message); return; }
+            std::string createdId;
             if (!res.value.subtitles.cues.empty())
             {
                 for (const auto& c : res.value.subtitles.cues)
                 {
-                    if (c.start100ns == start) { self->m_subSelId = c.id; break; }
+                    if (c.start100ns == start) { createdId = c.id; break; }
                 }
             }
             self->CommitTimelineEdit(std::move(res.value), "已新增字幕");
+            if (!createdId.empty()) self->SelectSubtitleCue(createdId, false);
         });
     }
 
@@ -929,14 +931,10 @@ namespace mortalsc::ui
             stack.Children().Append(topRow);
 
             std::string cidClick = cue.id;
-            int64_t seekTarget = cue.start100ns;
-            timeBtn.Click([weak, alive, cidClick, seekTarget](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
+            timeBtn.Click([weak, alive, cidClick](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
                 auto self = weak.lock();
                 if (!self || !alive->alive.load()) return;
-                self->m_subSelId = cidClick;
-                self->m_timelineCtl.SetSubtitleSelection(cidClick);
-                self->SetPlayhead100ns(seekTarget);
-                self->UpdateSubtitleInspector();
+                self->SelectSubtitleCue(cidClick, true);
             });
 
             if (diag.overlongPrimary || diag.overlongSecondary || diag.abnormalPunctuation)
@@ -1248,6 +1246,7 @@ namespace mortalsc::ui
 
         const SubtitleCue* sel = !m_subSelId.empty() ? st.FindCue(m_subSelId) : nullptr;
         const bool hasSel = (sel != nullptr);
+        if (!hasSel && !m_subSelId.empty()) m_subSelId.clear();
         if (m_subUi.lockCueCheck)
         {
             m_subUi.lockCueCheck.IsEnabled(hasSel);
@@ -1268,6 +1267,77 @@ namespace mortalsc::ui
         }
         m_timelineCtl.SetSubtitleSelection(hasSel ? m_subSelId : std::string());
         m_updatingUi = prevUpdating;
+    }
+
+    inline void TimelineEditorWindow::ClearSubtitleSelection()
+    {
+        if (m_subSelId.empty()) return;
+        m_subSelId.clear();
+        m_timelineCtl.SetSubtitleSelection(std::string());
+        UpdateSubtitleWorkbench();
+        UpdateSubtitleInspector();
+    }
+
+    inline void TimelineEditorWindow::SelectSubtitleCue(const std::string& id, bool seekPlayhead)
+    {
+        if (id.empty())
+        {
+            ClearSubtitleSelection();
+            return;
+        }
+        m_subSelId = id;
+        // Exclusive with main-track, motion, camera-motion, visual and audio selections
+        // so Delete/D never mis-routes and lanes never show stale double highlights.
+        m_pendingSelection.clear();
+        if (!m_selection.empty())
+        {
+            m_selection.clear();
+            m_timelineCtl.SetSelection({});
+        }
+        if (!m_motionSel.Empty())
+        {
+            m_motionSel.Clear();
+            m_3dKeyframeIndex = 0;
+            m_timelineCtl.SetMotionSelection(MotionClipKind::Zoom, std::string());
+        }
+        if (!m_camMotionSelId.empty())
+        {
+            m_camMotionSelId.clear();
+            m_timelineCtl.SetCameraMotionSelection(std::string());
+        }
+        if (!m_visualSelId.empty()) ClearVisualSelection();
+        if (!m_audioSelId.empty()) ClearAudioSelection();
+        m_timelineCtl.SetSubtitleSelection(id);
+        if (seekPlayhead && m_timeline)
+        {
+            if (const SubtitleCue* cue = m_timeline->subtitles.FindCue(id))
+            {
+                SetPlayhead100ns(cue->start100ns);
+            }
+        }
+        UpdateSelectionUi();
+        UpdateSubtitleWorkbench();
+        UpdateSubtitleInspector();
+        UpdateInspector();
+        UpdateToolbarState();
+        UpdateSceneOverlays();
+        UpdateFocusBoard();
+    }
+
+    inline bool TimelineEditorWindow::RemoveSubtitleCueSelected()
+    {
+        if (!m_timeline || m_subSelId.empty()) return false;
+        const std::string cid = m_subSelId;
+        auto r = RemoveTimelineSubtitleCue(*m_timeline, cid);
+        if (!r.Ok())
+        {
+            SetStatus("删除字幕失败：" + r.error.message);
+            return false;
+        }
+        m_subSelId.clear();
+        m_timelineCtl.SetSubtitleSelection(std::string());
+        CommitTimelineEdit(std::move(r.value), "已删除字幕");
+        return true;
     }
 
     inline void TimelineEditorWindow::HandleSubtitleTimelineDrag(

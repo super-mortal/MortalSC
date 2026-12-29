@@ -356,6 +356,8 @@ namespace mortalsc::ui
         // v0.12: exclusive with the visual clip selection as well.
         m_pendingVisualSelId.clear();
         if (!m_visualSelId.empty()) ClearVisualSelection();
+        // v0.13: exclusive with the subtitle cue selection as well.
+        if (!m_subSelId.empty()) ClearSubtitleSelection();
         m_timelineCtl.SetAudioSelection(id);
         if (const AudioClip* clip = m_timeline->audio.FindClip(id))
         {

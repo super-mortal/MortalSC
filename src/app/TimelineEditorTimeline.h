@@ -914,10 +914,16 @@ namespace mortalsc::ui
 
     inline void TimelineEditorTimelineControl::SetMotionSelection(MotionClipKind kind, std::string id)
     {
-        if (m_motionSelId == id && (id.empty() || (m_motionSelKind == kind && m_camMotionSelId.empty()))) return;
+        if (m_motionSelId == id && (id.empty() || (m_motionSelKind == kind && m_camMotionSelId.empty() && m_subSelId.empty()))) return;
         m_motionSelKind = kind;
         m_motionSelId = std::move(id);
-        if (!m_motionSelId.empty()) m_camMotionSelId.clear();
+        if (!m_motionSelId.empty())
+        {
+            m_camMotionSelId.clear();
+            m_visualSelId.clear();
+            m_audioSelId.clear();
+            m_subSelId.clear();
+        }
         Rebuild();
     }
 
@@ -1130,6 +1136,7 @@ namespace mortalsc::ui
             m_camMotionSelId.clear();
             m_visualSelId.clear();
             m_audioSelId.clear();
+            m_selection.clear();
         }
         Rebuild();
     }
@@ -1204,6 +1211,8 @@ namespace mortalsc::ui
         {
             m_motionSelId.clear();
             m_camMotionSelId.clear();
+            m_audioSelId.clear();
+            m_subSelId.clear();
         }
         Rebuild();
     }
