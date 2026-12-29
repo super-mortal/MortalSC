@@ -214,6 +214,11 @@ public:
     // timeout.
     static void SetReadStallTimeoutMsForTest(uint32_t timeoutMs) noexcept;
     static void StallNextReadsForTest(uint32_t count) noexcept;
+    // Number of upcoming thumbnail seeks the reader refuses with
+    // MF_E_INVALIDREQUEST (emulates the asynchronous reader rejecting
+    // SetCurrentPosition although no read is in flight, so the rebuild and
+    // re-seek path is covered deterministically).
+    static void FailNextSeeksForTest(uint32_t count) noexcept;
 
     // --- disk cache maintenance ---
     // Removes cache files (waveform / thumbnails) under cacheDirUtf8.
