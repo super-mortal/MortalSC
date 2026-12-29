@@ -22972,7 +22972,36 @@ void TestV11Cli() {
         EXPECT_TRUE(has("已锁定"));
         EXPECT_TRUE(ReadFileBytes(tlPath, after));
         EXPECT_TRUE(saved == after);
+        // Combined options with an earlier step failing: the chain stops at the
+        // first error and the later steps never run. The fade / move steps used
+        // to look the clip up on the failed (empty) result outside the chain
+        // and dereferenced null, so the process crashed with an access
+        // violation instead of reporting the error with exit code 1.
+        runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-gain", "-3", "--audio-clip-fade-in", "0.2"});
+        EXPECT_TRUE(has("已锁定"));
+        runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-gain", "-3", "--audio-clip-start", "1"});
+        EXPECT_TRUE(has("已锁定"));
+        runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-speed", "2", "--audio-clip-fade-in", "0.2",
+                 "--audio-clip-start", "1", "--audio-clip-lane", "1"});
+        EXPECT_TRUE(has("已锁定"));
+        EXPECT_FALSE(has("TIMELINE_AUDIO op=clip ok=1"));
+        EXPECT_TRUE(ReadFileBytes(tlPath, after));
+        EXPECT_TRUE(saved == after);
         EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-lock", "0"}));
+        // Unlocked: a rejected fade (99 s > clip duration) stops the chain
+        // before the move step; nothing is applied and the file is unchanged.
+        std::vector<uint8_t> unlocked;
+        EXPECT_TRUE(ReadFileBytes(tlPath, unlocked));
+        runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-fade-in", "99", "--audio-clip-start", "1"});
+        EXPECT_TRUE(has("淡入淡出时长无效"));
+        EXPECT_FALSE(has("TIMELINE_AUDIO op=clip ok=1"));
+        EXPECT_TRUE(ReadFileBytes(tlPath, after));
+        EXPECT_TRUE(unlocked == after);
+        {
+            const auto tl = LoadEditTimeline(pkg);
+            const AudioClip* c = tl.Ok() ? tl.value.audio.FindClip(clipId) : nullptr;
+            EXPECT_TRUE(c && c->start100ns == S(0.5) && c->lane == 0 && c->gainDb == 0.0 && c->fadeIn100ns == S(0.5));
+        }
         // Slowing down (2.0 / 1.5 = 1.33 s -> 2.0 s) and lengthening the fade
         // in one call: the fade is validated against the duration after the
         // speed change, not before it.

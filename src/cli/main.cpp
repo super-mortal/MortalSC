@@ -3502,21 +3502,31 @@ int RunTimelineAudioCommand(const AudioArgs& aa) {
             // and lengthening its fade in one call must not fail on the old
             // duration). An unspecified fade keeps the value after the resize.
             if (aa.clipSpeed) apply([&](const EditTimeline& t) { return SetAudioClipSpeed(t, id, *aa.clipSpeed); });
+            // The clip is looked up inside each step: `apply` runs a step only
+            // while the chain is Ok(), so an earlier failure (locked clip,
+            // rejected speed, ...) never reaches a lookup on the failure value
+            // (an empty timeline -> null dereference).
             if (aa.clipFadeIn100ns || aa.clipFadeOut100ns) {
-                const AudioClip& cur = *next.value.audio.FindClip(id);
-                const int64_t fadeIn = aa.clipFadeIn100ns ? *aa.clipFadeIn100ns : cur.fadeIn100ns;
-                const int64_t fadeOut = aa.clipFadeOut100ns ? *aa.clipFadeOut100ns : cur.fadeOut100ns;
-                apply([&](const EditTimeline& t) { return SetAudioClipFades(t, id, fadeIn, fadeOut); });
+                apply([&](const EditTimeline& t) {
+                    const AudioClip* cur = t.audio.FindClip(id);
+                    if (!cur) return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "音频片段不存在：" + id);
+                    const int64_t fadeIn = aa.clipFadeIn100ns ? *aa.clipFadeIn100ns : cur->fadeIn100ns;
+                    const int64_t fadeOut = aa.clipFadeOut100ns ? *aa.clipFadeOut100ns : cur->fadeOut100ns;
+                    return SetAudioClipFades(t, id, fadeIn, fadeOut);
+                });
             }
             if (aa.clipMuted) apply([&](const EditTimeline& t) { return SetAudioClipMuted(t, id, *aa.clipMuted); });
             if (aa.clipKind) apply([&](const EditTimeline& t) { return SetAudioClipKind(t, id, *aa.clipKind); });
             // start + lane in one move: the clip is only checked for a free
             // range at its destination, not at the old start on the new lane.
             if (aa.clipStart100ns || aa.clipLane) {
-                const AudioClip& cur = *next.value.audio.FindClip(id);
-                const int64_t start = aa.clipStart100ns ? *aa.clipStart100ns : cur.start100ns;
-                const int lane = aa.clipLane ? *aa.clipLane : cur.lane;
-                apply([&](const EditTimeline& t) { return MoveAudioClip(t, id, start, lane); });
+                apply([&](const EditTimeline& t) {
+                    const AudioClip* cur = t.audio.FindClip(id);
+                    if (!cur) return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "音频片段不存在：" + id);
+                    const int64_t start = aa.clipStart100ns ? *aa.clipStart100ns : cur->start100ns;
+                    const int lane = aa.clipLane ? *aa.clipLane : cur->lane;
+                    return MoveAudioClip(t, id, start, lane);
+                });
             }
             if (aa.clipLocked && *aa.clipLocked) apply([&](const EditTimeline& t) { return SetAudioClipLocked(t, id, true); });
             detail = " edited=" + id;
