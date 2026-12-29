@@ -345,11 +345,12 @@ namespace winrt::MortalSC::implementation
         m_smokeV10Mode = (cmdLine.find(L"--smoke-v10") != std::wstring::npos);
         m_smokeV11Mode = (cmdLine.find(L"--smoke-v11") != std::wstring::npos);
         m_smokeV12Mode = (cmdLine.find(L"--smoke-v12") != std::wstring::npos);
+        m_smokeV13Mode = (cmdLine.find(L"--smoke-v13") != std::wstring::npos);
 
         // Load persistent config & ensure default folders exist (avoid mutating user files during smoke runs)
         auto cfgRes = mortalsc::LoadAppConfig();
         m_config = cfgRes.value;
-        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode)
+        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode && !m_smokeV13Mode)
         {
             mortalsc::EnsureDirectoryExists(mortalsc::GetConfigDirUtf8());
             mortalsc::EnsureDirectoryExists(mortalsc::GetLogsDirUtf8());
@@ -362,7 +363,7 @@ namespace winrt::MortalSC::implementation
         }
 
         // Crash recovery for the anti-distraction desktop guard (skipped in automated smoke runs).
-        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode)
+        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode && !m_smokeV13Mode)
         {
             if (m_desktopGuard.RecoverIfNeeded())
             {
@@ -673,6 +674,10 @@ namespace winrt::MortalSC::implementation
         else if (m_smokeV12Mode)
         {
             StartSmokeV12Mode(cmdLine);
+        }
+        else if (m_smokeV13Mode)
+        {
+            StartSmokeV13Mode(cmdLine);
         }
         else
         {
@@ -11612,7 +11617,7 @@ namespace winrt::MortalSC::implementation
                 if (parsed.Ok())
                 {
                     const auto& pa = parsed.value.audio;
-                    blockOk = parsed.value.schemaVersion == 5 && pa.clips.size() == 2u && pa.sources.size() == 2u &&
+                    blockOk = parsed.value.schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion && pa.clips.size() == 2u && pa.sources.size() == 2u &&
                         pa.system.gainDb == -3.0 && pa.ducking.enabled && pa.loudness.enabled && pa.limiter.enabled && pa.synth.enabled;
                 }
                 const bool fileSchema4 = saved && fileText.Ok() && parsed.Ok() && blockOk &&
@@ -11646,7 +11651,7 @@ namespace winrt::MortalSC::implementation
                         a.ducking.enabled && a.ducking.depthDb == 9.0 && a.loudness.enabled && a.limiter.enabled &&
                         a.synth.enabled && a.synth.whooshEnabled;
                 }
-                st->saveReopenOk = tl && tl->schemaVersion == 5 && !reopenedJson.empty() &&
+                st->saveReopenOk = tl && tl->schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion && !reopenedJson.empty() &&
                     reopenedJson == st->savedJsonBeforeClose && audioKept;
                 logLine(std::string("SMOKE_V11_SAVE_REOPEN ok=") + tf(st->saveReopenOk) +
                     " schema=" + (tl ? std::to_string(tl->schemaVersion) : "0") +
@@ -12156,6 +12161,312 @@ namespace winrt::MortalSC::implementation
                     " close=" + tf(st->closeOk) +
                     " all=" + tf(allOk));
                 finish(allOk, allOk ? "" : "v12_smoke_check_failed");
+                return;
+            }
+            default:
+                failNow("unknown_step");
+                return;
+            }
+        });
+        m_smokeTimer.Start();
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.13 subtitle workbench & acoustic pause automation smoke (--smoke-v13)
+    // -----------------------------------------------------------------------
+    namespace
+    {
+        struct SmokeV13State
+        {
+            int step = 0;
+            int wait = 0;
+            std::filesystem::path workDir;
+            std::string projPath;
+            std::string exportDirUtf8;
+            std::string srtPathUtf8;
+            std::shared_ptr<mortalsc::ScreenRecorder> recorder;
+            std::chrono::steady_clock::time_point recStart{};
+            bool openOk = false;
+            bool workbenchOk = false;
+            bool srtOk = false;
+            bool saveReopenOk = false;
+            bool exportOk = false;
+            bool closeOk = false;
+        };
+    }
+
+    void MainWindow::StartSmokeV13Mode(const std::wstring&)
+    {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        const auto logPath = std::filesystem::path(exePath).parent_path() / L"mortalsc_smoke_v13.log";
+        {
+            std::ofstream log(logPath, std::ios::trunc);
+            log << "SMOKE_V13_START\n";
+        }
+        auto logLine = [logPath](const std::string& line)
+        {
+            std::ofstream log(logPath, std::ios::app);
+            log << line << "\n";
+            log.flush();
+        };
+        const auto tf = [](bool v) { return v ? "true" : "false"; };
+
+        auto st = std::make_shared<SmokeV13State>();
+        st->workDir = mortalsc::PathFromUtf8(mortalsc::GetConfigDirUtf8()) / L"smoke_v13_work";
+        st->exportDirUtf8 = mortalsc::PathToUtf8(st->workDir / L"export");
+        st->srtPathUtf8 = mortalsc::PathToUtf8(st->workDir / L"bilingual.srt");
+        m_editorExportDirOverrideUtf8 = st->exportDirUtf8;
+
+        auto finish = [this, logLine, st](bool ok, const std::string& reason)
+        {
+            if (m_smokeTimer) m_smokeTimer.Stop();
+            if (m_timelineEditor)
+            {
+                m_timelineEditor->Close(true);
+                m_timelineEditor.reset();
+            }
+            if (!ok)
+            {
+                logLine("SMOKE_V13_FAILED reason=" + reason);
+                App::SetExitCode(1);
+            }
+            else
+            {
+                logLine("SMOKE_V13_DONE");
+                App::SetExitCode(0);
+            }
+            std::error_code ec;
+            std::filesystem::remove_all(st->workDir, ec);
+            m_editorExportDirOverrideUtf8.clear();
+            m_allowTrueClose = true;
+            Close();
+        };
+
+        m_smokeTimer = DispatcherQueue().CreateTimer();
+        m_smokeTimer.Interval(std::chrono::milliseconds(200));
+        m_smokeTimer.IsRepeating(true);
+        m_smokeTimer.Tick([this, logLine, st, finish, tf](auto&&, auto&&)
+        {
+            using Editor = mortalsc::ui::TimelineEditorWindow;
+            const std::shared_ptr<Editor> ed = m_timelineEditor;
+            const bool alive = ed && !ed->IsClosed();
+            auto failNow = [&](const std::string& reason)
+            {
+                finish(false, reason + " step=" + std::to_string(st->step));
+            };
+            std::error_code ec;
+            switch (st->step)
+            {
+            case 0:
+            {
+                if (!st->recorder)
+                {
+                    std::filesystem::remove_all(st->workDir, ec);
+                    std::filesystem::create_directories(st->workDir, ec);
+                    std::filesystem::create_directories(mortalsc::PathFromUtf8(st->exportDirUtf8), ec);
+                    st->projPath = mortalsc::PathToUtf8(st->workDir / L"demo_v13.mortalsc");
+
+                    mortalsc::RecordingConfig recCfg{};
+                    recCfg.mode = mortalsc::CaptureMode::Region;
+                    recCfg.region = mortalsc::RegionRect{ 100, 100, 640, 360 };
+                    recCfg.fps = 30;
+                    recCfg.resolutionPreset = mortalsc::ResolutionPreset::Original;
+                    recCfg.codec = mortalsc::VideoCodec::H264;
+                    recCfg.quality = mortalsc::QualityPreset::Medium;
+                    recCfg.enableSystemAudio = false;
+                    recCfg.enableMicrophone = false;
+                    recCfg.projectMode = true;
+                    recCfg.minimalMode = false;
+                    recCfg.recordMouseEvents = false;
+                    recCfg.recordKeysAndHints = false;
+                    recCfg.outputPath = st->projPath;
+
+                    st->recorder = std::make_shared<mortalsc::ScreenRecorder>();
+                    auto startErr = st->recorder->Start(recCfg);
+                    if (!startErr.Ok()) { st->recorder.reset(); failNow("recorder_start_failed:" + startErr.message); return; }
+                    st->recStart = std::chrono::steady_clock::now();
+                    st->wait = 0;
+                    return;
+                }
+                if (std::chrono::steady_clock::now() - st->recStart < std::chrono::milliseconds(2200))
+                {
+                    if (++st->wait > 60) { (void)st->recorder->Stop(); st->recorder.reset(); failNow("recorder_timeout"); return; }
+                    return;
+                }
+                auto recRes = st->recorder->Stop();
+                st->recorder.reset();
+                if (!recRes.success) { failNow("recorder_stop_failed:" + recRes.error.message); return; }
+
+                OpenTimelineEditorForProject(st->projPath);
+                if (!m_timelineEditor) { failNow("editor_create_failed"); return; }
+                st->step = 1;
+                st->wait = 0;
+                return;
+            }
+            case 1:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() == 0)
+                {
+                    if (++st->wait > 60) { failNow("preview_timeout"); return; }
+                    return;
+                }
+                auto tl = ed->Timeline();
+                st->openOk = tl && tl->schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion;
+                logLine(std::string("SMOKE_V13_OPEN ok=") + tf(st->openOk) +
+                    " schema=" + (tl ? std::to_string(tl->schemaVersion) : "0"));
+                if (!st->openOk) { failNow("open_failed"); return; }
+
+                // Switch to left subtitle workbench, add overlong bilingual cue, split, style, undo/redo.
+                ed->SwitchLeftPaneTab(1);
+                mortalsc::SubtitleCue cue{};
+                cue.start100ns = 1'000'000LL;
+                cue.end100ns = std::min<int64_t>(tl->Duration100ns(), 18'000'000LL);
+                cue.primaryText = "欢迎体验 MortalSC v0.13.0 双语字幕工作台，一键收紧气口停顿。";
+                cue.secondaryText = "Welcome to MortalSC v0.13.0 bilingual subtitle workbench, one-click pause tightening.";
+                auto rAdd = mortalsc::AddTimelineSubtitleCue(*tl, cue);
+                if (!rAdd.Ok()) { failNow("add_cue_failed:" + rAdd.error.message); return; }
+                ed->ApplySubtitleEditForTest(rAdd.value, "add");
+                const std::string cid = ed->Timeline()->subtitles.cues.front().id;
+                auto rSplit = mortalsc::SplitTimelineSubtitleCue(*ed->Timeline(), cid);
+                if (!rSplit.Ok()) { failNow("split_cue_failed:" + rSplit.error.message); return; }
+                ed->ApplySubtitleEditForTest(rSplit.value, "split");
+
+                mortalsc::SubtitleStyle style = ed->Timeline()->subtitles.style;
+                style.fontSizeScale = 1.15;
+                style.bottomMarginRatio = 0.08;
+                style.bold = true;
+                style.animation = mortalsc::SubtitleAnimationStyle::SlideUp;
+                style.holdToNext = true;
+                auto rStyle = mortalsc::SetTimelineSubtitleStyle(*ed->Timeline(), style);
+                if (!rStyle.Ok()) { failNow("style_failed:" + rStyle.error.message); return; }
+                ed->ApplySubtitleEditForTest(rStyle.value, "style");
+
+                // Verify live debounce edit committed cleanly before immediate Undo/Redo (P2-2)
+                {
+                    mortalsc::SubtitleStyle liveSt = ed->Timeline()->subtitles.style;
+                    liveSt.fontSizeScale = 1.45;
+                    auto rLive = mortalsc::SetTimelineSubtitleStyle(*ed->Timeline(), liveSt);
+                    if (!rLive.Ok()) { failNow("live_style_failed"); return; }
+                    ed->ApplySubtitleLiveForTest(rLive.value, "live_style");
+                    // Undo immediately while 700ms debounce timer is still pending!
+                    ed->Undo();
+                    const bool liveUndoOk = !ed->IsSubtitleLivePending() &&
+                        std::abs(ed->Timeline()->subtitles.style.fontSizeScale - 1.15) < 1e-3;
+                    ed->Redo();
+                    const bool liveRedoOk = std::abs(ed->Timeline()->subtitles.style.fontSizeScale - 1.45) < 1e-3;
+                    ed->Undo(); // restore 1.15
+                    if (!liveUndoOk || !liveRedoOk) { failNow("live_debounce_undo_failed"); return; }
+                }
+
+                // Verify undo/redo restores & reapplies
+                ed->Undo();
+                const bool undoOk = ed->Timeline()->subtitles.style.animation == mortalsc::SubtitleAnimationStyle::FadeIn;
+                ed->Redo();
+                const bool redoOk = ed->Timeline()->subtitles.style.animation == mortalsc::SubtitleAnimationStyle::SlideUp;
+
+                st->workbenchOk = (ed->LeftPaneTab() == 1) && (ed->SubtitleCueCount() == 2) && undoOk && redoOk;
+                logLine(std::string("SMOKE_V13_WORKBENCH ok=") + tf(st->workbenchOk) +
+                    " tab=" + std::to_string(ed->LeftPaneTab()) +
+                    " cues=" + std::to_string(ed->SubtitleCueCount()) +
+                    " undo_redo=" + tf(undoOk && redoOk));
+                if (!st->workbenchOk) { failNow("workbench_failed"); return; }
+
+                // Export SRT (BOM + CRLF + bilingual) and re-import
+                mortalsc::SrtSerializeOptions sopt{};
+                sopt.slot = mortalsc::SrtLanguageSlot::Bilingual;
+                sopt.includeUtf8Bom = true;
+                sopt.useCrlf = true;
+                auto expErr = mortalsc::ExportSrtFile(ed->Timeline()->subtitles.cues, st->srtPathUtf8, sopt);
+                auto rImp = mortalsc::ImportSrtIntoTimeline(*ed->Timeline(), st->srtPathUtf8, mortalsc::SrtLanguageSlot::Bilingual);
+                st->srtOk = expErr.Ok() && rImp.Ok() && rImp.value.subtitles.cues.size() == 2 &&
+                    !rImp.value.subtitles.cues[0].secondaryText.empty();
+                logLine(std::string("SMOKE_V13_SRT ok=") + tf(st->srtOk) +
+                    " cues=" + std::to_string(rImp.Ok() ? rImp.value.subtitles.cues.size() : 0u));
+                if (!st->srtOk) { failNow("srt_roundtrip_failed"); return; }
+                ed->ApplySubtitleEditForTest(rImp.value, "srt");
+
+                ed->SaveNow();
+                ed->Close(true);
+                st->step = 2;
+                st->wait = 0;
+                return;
+            }
+            case 2:
+            {
+                if (m_timelineEditor)
+                {
+                    if (++st->wait > 40) { failNow("close_before_reopen_timeout"); return; }
+                    return;
+                }
+                OpenTimelineEditorForProject(st->projPath);
+                if (!m_timelineEditor) { failNow("reopen_failed"); return; }
+                st->step = 3;
+                st->wait = 0;
+                return;
+            }
+            case 3:
+            {
+                if (!alive) { failNow("editor_lost_reopen"); return; }
+                if (ed->FramesRendered() == 0)
+                {
+                    if (++st->wait > 60) { failNow("reopen_preview_timeout"); return; }
+                    return;
+                }
+                auto tl = ed->Timeline();
+                st->saveReopenOk = tl && tl->schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion && tl->subtitles.cues.size() == 2 &&
+                    tl->subtitles.style.animation == mortalsc::SubtitleAnimationStyle::SlideUp &&
+                    tl->subtitles.style.holdToNext;
+                logLine(std::string("SMOKE_V13_SAVE_REOPEN ok=") + tf(st->saveReopenOk) +
+                    " schema=" + (tl ? std::to_string(tl->schemaVersion) : "0") +
+                    " cues=" + std::to_string(tl ? tl->subtitles.cues.size() : 0u));
+                if (!st->saveReopenOk) { failNow("save_reopen_failed"); return; }
+
+                if (!ed->StartExport(false)) { failNow("export_start_failed:" + ed->ExportErrorUtf8()); return; }
+                st->step = 4;
+                st->wait = 0;
+                return;
+            }
+            case 4:
+            {
+                if (!alive) { failNow("editor_lost_export"); return; }
+                if (ed->GetExportState() == Editor::ExportState::Running)
+                {
+                    if (++st->wait > 400) { ed->CancelExport(); failNow("export_timeout"); return; }
+                    return;
+                }
+                const std::string outPath = ed->ExportOutputPathUtf8();
+                const bool exists = !outPath.empty() && std::filesystem::exists(mortalsc::PathFromUtf8(outPath), ec);
+                const uint64_t sz = exists ? std::filesystem::file_size(mortalsc::PathFromUtf8(outPath), ec) : 0;
+                auto ver = exists ? mortalsc::VerifyMp4File(outPath) : mortalsc::MediaVerificationResult{};
+                st->exportOk = (ed->GetExportState() == Editor::ExportState::Completed) && ver.valid && sz > 0;
+                logLine(std::string("SMOKE_V13_EXPORT ok=") + tf(st->exportOk) +
+                    " valid=" + tf(ver.valid) + " size=" + std::to_string(sz));
+                if (!st->exportOk) { failNow("export_failed"); return; }
+                ed->Close(true);
+                st->step = 5;
+                st->wait = 0;
+                return;
+            }
+            case 5:
+            {
+                if (m_timelineEditor)
+                {
+                    if (++st->wait > 40) { failNow("final_close_timeout"); return; }
+                    return;
+                }
+                st->closeOk = !m_timelineEditor && !(ed && ed->ExportThreadRunning());
+                logLine(std::string("SMOKE_V13_FINAL_CLOSE ok=") + tf(st->closeOk));
+                const bool allOk = st->openOk && st->workbenchOk && st->srtOk && st->saveReopenOk && st->exportOk && st->closeOk;
+                logLine(std::string("SMOKE_V13_SUMMARY open=") + tf(st->openOk) +
+                    " workbench=" + tf(st->workbenchOk) +
+                    " srt=" + tf(st->srtOk) +
+                    " save_reopen=" + tf(st->saveReopenOk) +
+                    " export=" + tf(st->exportOk) +
+                    " close=" + tf(st->closeOk) +
+                    " all=" + tf(allOk));
+                finish(allOk, allOk ? "" : "v13_smoke_failed");
                 return;
             }
             default:

@@ -555,7 +555,106 @@ bool StoreNv12PlanesFromSample(
     return true;
 }
 
+bool StoreNv12PlanesFromApertureSample(
+    const uint8_t* data,
+    size_t len,
+    uint32_t visW,
+    uint32_t visH,
+    uint32_t codedW,
+    uint32_t codedH,
+    int32_t stride,
+    uint32_t cropX,
+    uint32_t cropY,
+    CameraFrameStore& out,
+    std::vector<uint8_t>* scratchNv12)
+{
+    if (!data || visW < 2 || visH < 2) return false;
+    if ((visW & 1u) != 0 || (visH & 1u) != 0) return false;
+    const uint32_t evenCropX = cropX & ~1u;
+    const uint32_t evenCropY = cropY & ~1u;
+    const uint32_t effCodedW = std::max<uint32_t>(codedW, evenCropX + visW);
+    uint32_t effCodedH = std::max<uint32_t>(codedH, evenCropY + visH);
+    const int64_t absStrideI = stride != 0
+        ? (stride < 0 ? -static_cast<int64_t>(stride) : static_cast<int64_t>(stride))
+        : static_cast<int64_t>(effCodedW);
+    if (absStrideI < static_cast<int64_t>(evenCropX) + static_cast<int64_t>(visW)) return false;
+    const uint64_t absStride = static_cast<uint64_t>(absStrideI);
+
+    // If a decoder emits a macroblock-padded buffer before signaling
+    // MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, infer the padded Y-plane
+    // height when the sample length matches the exact 16-row macroblock size.
+    if (effCodedH == visH && evenCropY == 0 && (visH % 16u) != 0 &&
+        (static_cast<uint64_t>(len) * 2u) % (absStride * 3u) == 0) {
+        const uint64_t storageH = (static_cast<uint64_t>(len) * 2u) / (absStride * 3u);
+        const uint64_t mbAlignedH = (static_cast<uint64_t>(visH) + 15u) & ~15u;
+        if (storageH == mbAlignedH) {
+            effCodedH = static_cast<uint32_t>(storageH);
+        }
+    }
+
+    const bool bottomUp = stride < 0;
+    const uint64_t srcUvH = static_cast<uint64_t>(effCodedH) / 2u;
+    const uint64_t uvCropY = static_cast<uint64_t>(evenCropY) / 2u;
+    const uint64_t neededUvRows = bottomUp ? (srcUvH - uvCropY) : (uvCropY + static_cast<uint64_t>(visH) / 2u);
+    const uint64_t yTotal = absStride * static_cast<uint64_t>(effCodedH);
+    const uint64_t uvTotal = absStride * neededUvRows;
+    if (yTotal > static_cast<uint64_t>(len) || uvTotal > static_cast<uint64_t>(len) - yTotal) {
+        return false;
+    }
+
+    const size_t yBytes = static_cast<size_t>(visW) * visH;
+    const size_t uvBytes = static_cast<size_t>(visW) * (visH / 2u);
+    const size_t totalBytes = yBytes + uvBytes;
+    std::vector<uint8_t> localScratch;
+    std::vector<uint8_t>& tight = scratchNv12 ? *scratchNv12 : localScratch;
+    tight.resize(totalBytes);
+    if (!NormalizeNv12Buffer(
+            data, len, visW, visH, effCodedW, effCodedH, static_cast<LONG>(stride),
+            evenCropX, evenCropY, tight.data(), totalBytes)) {
+        return false;
+    }
+
+    out.y.resize(yBytes);
+    out.uv.resize(uvBytes);
+    std::memcpy(out.y.data(), tight.data(), yBytes);
+    std::memcpy(out.uv.data(), tight.data() + yBytes, uvBytes);
+    out.width = visW;
+    out.height = visH;
+    out.valid = true;
+    return true;
+}
+
+void CameraFrameReader::InspectCurrentType() {
+    if (!reader) return;
+    ComPtr<IMFMediaType> cur;
+    if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) && cur) {
+        UINT32 visW = width;
+        UINT32 visH = height;
+        InspectMfVideoType(cur.Get(), codedW, codedH, stride, cropX, cropY, visW, visH);
+        const UINT32 alignedW = visW & ~1u;
+        const UINT32 alignedH = visH & ~1u;
+        if (alignedW >= 2 && alignedH >= 2) {
+            width = alignedW;
+            height = alignedH;
+        }
+        UINT32 fpsNum = 0, fpsDen = 1;
+        if (SUCCEEDED(MFGetAttributeRatio(cur.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen)) &&
+            fpsNum > 0 && fpsDen > 0) {
+            nominalFrameDur = static_cast<LONGLONG>(
+                static_cast<double>(kHnsPerSecond) * fpsDen / fpsNum);
+        }
+    }
+}
+
 bool CameraFrameReader::Open(const std::filesystem::path& p, std::string& error) {
+    reader.Reset();
+    pending.Reset();
+    latest = CameraFrameStore{};
+    width = height = codedW = codedH = cropX = cropY = 0;
+    stride = 0;
+    nominalFrameDur = 0;
+    eos = false;
+
     ComPtr<IMFAttributes> attrs;
     MFCreateAttributes(&attrs, 2);
     attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
@@ -569,6 +668,26 @@ bool CameraFrameReader::Open(const std::filesystem::path& p, std::string& error)
         error = "摄像头轨缺少可解码视频流";
         return false;
     }
+    MFGetAttributeSize(nativeVid.Get(), MF_MT_FRAME_SIZE, &width, &height);
+    MFVideoArea natArea{};
+    UINT32 natAreaSize = 0;
+    if (SUCCEEDED(nativeVid->GetBlob(
+            MF_MT_MINIMUM_DISPLAY_APERTURE,
+            reinterpret_cast<UINT8*>(&natArea), sizeof(natArea), &natAreaSize)) &&
+        natAreaSize == sizeof(natArea) && natArea.Area.cx >= 2 && natArea.Area.cy >= 2) {
+        cropX = static_cast<UINT32>(std::max<INT32>(0, natArea.OffsetX.value)) & ~1u;
+        cropY = static_cast<UINT32>(std::max<INT32>(0, natArea.OffsetY.value)) & ~1u;
+        width = static_cast<UINT32>(natArea.Area.cx);
+        height = static_cast<UINT32>(natArea.Area.cy);
+    }
+    UINT32 natFpsNum = 0, natFpsDen = 1;
+    if (SUCCEEDED(MFGetAttributeRatio(nativeVid.Get(), MF_MT_FRAME_RATE, &natFpsNum, &natFpsDen)) &&
+        natFpsNum > 0 && natFpsDen > 0) {
+        nominalFrameDur = static_cast<LONGLONG>(
+            static_cast<double>(kHnsPerSecond) * natFpsDen / natFpsNum);
+    }
+    nativeVid.Reset();
+
     reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
     reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
     ComPtr<IMFMediaType> decType;
@@ -580,20 +699,9 @@ bool CameraFrameReader::Open(const std::filesystem::path& p, std::string& error)
         error = "无法将摄像头轨解码为 NV12：" + FormatHResult(hr);
         return false;
     }
-    ComPtr<IMFMediaType> cur;
-    if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) && cur) {
-        MFGetAttributeSize(cur.Get(), MF_MT_FRAME_SIZE, &width, &height);
-        UINT32 rawStride = 0;
-        if (SUCCEEDED(cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride))) {
-            stride = static_cast<LONG>(rawStride);
-        }
-        UINT32 fpsNum = 30, fpsDen = 1;
-        if (SUCCEEDED(MFGetAttributeRatio(cur.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen)) &&
-            fpsNum > 0 && fpsDen > 0) {
-            nominalFrameDur = static_cast<LONGLONG>(
-                static_cast<double>(kHnsPerSecond) * fpsDen / fpsNum);
-        }
-    }
+    InspectCurrentType();
+    width &= ~1u;
+    height &= ~1u;
     if (width < 2 || height < 2) {
         error = "摄像头轨分辨率无效";
         return false;
@@ -622,19 +730,7 @@ bool CameraFrameReader::ReadNext() {
             return false;
         }
         if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-            ComPtr<IMFMediaType> cur;
-            if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) && cur) {
-                UINT32 nw = 0, nh = 0;
-                MFGetAttributeSize(cur.Get(), MF_MT_FRAME_SIZE, &nw, &nh);
-                if (nw >= 2 && nh >= 2) {
-                    width = nw;
-                    height = nh;
-                }
-                UINT32 rawStride = 0;
-                if (SUCCEEDED(cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride))) {
-                    stride = static_cast<LONG>(rawStride);
-                }
-            }
+            InspectCurrentType();
         }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
             eos = true;
@@ -655,8 +751,10 @@ bool CameraFrameReader::StoreSample(IMFSample* sample) {
     BYTE* data = nullptr;
     DWORD len = 0;
     if (FAILED(buf->Lock(&data, nullptr, &len)) || !data) return false;
-    const bool ok = StoreNv12PlanesFromSample(
-        data, static_cast<size_t>(len), width, height, static_cast<int32_t>(stride), latest);
+    const bool ok = StoreNv12PlanesFromApertureSample(
+        data, static_cast<size_t>(len),
+        width, height, codedW, codedH, static_cast<int32_t>(stride), cropX, cropY,
+        latest, &scratchNv12);
     buf->Unlock();
     return ok;
 }

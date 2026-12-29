@@ -137,6 +137,8 @@ public:
     bool HasScene() const noexcept;
     // v0.12: the bound timeline carries privacy / overlay / sticker clips.
     bool HasVisual() const noexcept;
+    // v0.13: the bound timeline carries enabled subtitle cues.
+    bool HasSubtitles() const noexcept;
     bool LegacyCaptureMetadataMissing() const noexcept;
     std::string ProjectName() const;
     const std::vector<std::string>& Warnings() const noexcept;

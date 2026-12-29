@@ -1,3 +1,5 @@
+#include "mortalsc/acoustic_pause.h"
+#include "mortalsc/app_config.h"
 #include "mortalsc/app_paths.h"
 #include "mortalsc/audio_loudness_cache.h"
 #include "mortalsc/audio_mix_engine.h"
@@ -18,7 +20,10 @@
 #include "mortalsc/scene_timeline.h"
 #include "mortalsc/space_estimate.h"
 #include "mortalsc/sound_synth.h"
+#include "mortalsc/speech_transcriber.h"
+#include "mortalsc/subtitle_track.h"
 #include "mortalsc/timeline_export.h"
+#include "mortalsc/transcript_audio_source.h"
 #include "mortalsc/types.h"
 #include "mortalsc/wav_writer.h"
 #include "mortalsc/visual_timeline.h"
@@ -323,6 +328,42 @@ void PrintUsage() {
         << "  --visual-fade-out <0-5>         Fade-out length in seconds (default: 0.3)\n"
         << "  --visual-label <text>           Clip label\n"
         << "  --visual-image <path>           PNG / JPG / WebP / GIF (first frame); copied into <package>/stickers\n\n"
+        << "v0.13 Acoustic Pause Tightening, Bilingual Subtitles, SRT & Speech Recognition (edits edit_timeline.json; --dry-run applies):\n"
+        << "  mortalsc-cli --timeline-analyze-pauses <project.mortalsc> [pause options]\n"
+        << "  mortalsc-cli --timeline-tighten-pauses <project.mortalsc> [pause options] [--dry-run]\n"
+        << "  --pause-min-ms <150-10000>      Minimum silent pause duration in ms (default: 350)\n"
+        << "  --pause-noise-ms <0-100>        Bridge transient noise spikes up to ms (default: 20)\n"
+        << "  --pause-margin-db <0-30>        Adaptive noise floor margin in dB (default: 8)\n"
+        << "  --pause-threshold-db <-90..-5>  Fixed dBFS silence threshold (disables adaptive mode)\n"
+        << "  --pause-pad-frames <2-4>        Symmetric breath padding kept on each side in frames (default: 3)\n"
+        << "  --pause-fps <1-240>             Reference FPS for breath padding (default: 30)\n"
+        << "  --audio-scope <scope>           auto|mic|system|mixed (uses v0.11 AudioMixEngine bus/mix pipeline)\n"
+        << "  mortalsc-cli --timeline-subtitles <project.mortalsc> [subtitle options] [--dry-run]\n"
+        << "  --sub-enable <0|1>              Show/hide subtitle track\n"
+        << "  --sub-font <family>             Local Windows font family name\n"
+        << "  --sub-font-scale <0.5-2.5>      Proportional font size scale (default: 1.0)\n"
+        << "  --sub-bottom-margin <0.01-0.45> Bottom margin ratio of canvas height (default: 0.06)\n"
+        << "  --sub-primary-color <hex>       Primary subtitle color (#RRGGBB or #RRGGBBAA)\n"
+        << "  --sub-secondary-color <hex>     Secondary subtitle color (#RRGGBB or #RRGGBBAA)\n"
+        << "  --sub-backdrop-opacity <0-1>    Subtitle backdrop pill opacity (default: 0.68)\n"
+        << "  --sub-bold <0|1>                Bold subtitle weight\n"
+        << "  --sub-show-primary <0|1>        Show primary language line\n"
+        << "  --sub-show-secondary <0|1>      Show secondary language line\n"
+        << "  --sub-bilingual <mode>          primary|secondary|bilingual\n"
+        << "  --sub-animation <style>         none|fade|slide-up|pop|typewriter\n"
+        << "  --sub-anim-ms <0-1500>          Entrance animation duration in ms (default: 180)\n"
+        << "  --sub-hold-to-next <0|1>        Hold cue visible until next cue starts\n"
+        << "  --sub-add <start>-<end>         Add cue at output range (with --sub-primary / --sub-secondary)\n"
+        << "  --sub-primary <text>            Primary text for --sub-add\n"
+        << "  --sub-secondary <text>          Secondary text for --sub-add\n"
+        << "  --sub-split <cueId>             Semantically split a subtitle cue\n"
+        << "  --sub-snap <cueId>              Snap cue edges to nearest detected silence boundaries\n"
+        << "  --sub-remove <cueId>            Remove a subtitle cue\n"
+        << "  --sub-clear                     Remove all subtitle cues\n"
+        << "  mortalsc-cli --timeline-import-srt <project.mortalsc> <in.srt> [--srt-slot primary|secondary|bilingual] [--dry-run]\n"
+        << "  mortalsc-cli --timeline-export-srt <project.mortalsc> <out.srt> [--srt-slot primary|secondary|bilingual] [--srt-bom 0|1] [--srt-crlf 0|1]\n"
+        << "  mortalsc-cli --speech-check-packs\n"
+        << "  mortalsc-cli --timeline-transcribe <project.mortalsc> [--speech-channel windows|api] [--speech-lang <tag>] [--speech-filter-fillers 0|1] [--dry-run]\n\n"
 
         << "v0.8 Timeline Export (--timeline-export <project.mortalsc> <output.mp4> [options]; compositor options apply):\n"
         << "  --export-resolution <preset>    original | 1080p | 1440p | 4k (default: original)\n"
@@ -885,7 +926,11 @@ std::string TimelineInfoLine(const EditTimeline& tl, const std::vector<ErrorInfo
        << " visualSpotlight=" << tl.visual.spotlights.size()
        << " visualOverlays=" << tl.visual.overlays.size()
        << " visualStickers=" << tl.visual.stickers.size()
-       << " visualActive=" << (IsVisualIdentity(tl.visual) ? 0 : 1);
+       << " visualActive=" << (IsVisualIdentity(tl.visual) ? 0 : 1)
+       // v0.13 bilingual subtitle track (appended; earlier fields keep their positions)
+       << " subtitleCues=" << tl.subtitles.cues.size()
+       << " subtitleEnabled=" << (tl.subtitles.enabled ? 1 : 0)
+       << " subtitleActive=" << ((tl.subtitles.enabled && !tl.subtitles.cues.empty()) ? 1 : 0);
     return os.str();
 }
 
@@ -1109,6 +1154,13 @@ bool PrintTimelineInfo(const std::string& packageDirUtf8, const EditTimeline& tl
                 printTail(s.label);
             }
         }
+    }
+    if (!IsSubtitleTrackIdentity(tl.subtitles)) {
+        std::cout << "Subtitles:      " << tl.subtitles.cues.size() << " cue(s)"
+                  << " | enabled=" << (tl.subtitles.enabled ? 1 : 0)
+                  << " | mode=" << ToString(tl.subtitles.style.bilingualMode)
+                  << " | anim=" << ToString(tl.subtitles.style.animation)
+                  << (tl.subtitles.style.holdToNext ? " | holdToNext" : "") << "\n";
     }
     if (!fileProblems.empty()) {
         std::cout << "Source Files:\n";
@@ -3582,7 +3634,628 @@ int RunTimelineExportCommand(
               << " audioLoudness=" << (r.audioLoudnessApplied ? 1 : 0)
               << " audioLoudnessGainDb=" << r.audioLoudnessGainDb
               << " audioIntegratedLufs=" << r.audioIntegratedLufs
-              << " audioLoudnessFromCache=" << (r.audioLoudnessFromCache ? 1 : 0) << "\n";
+              << " audioLoudnessFromCache=" << (r.audioLoudnessFromCache ? 1 : 0)
+              // v0.13 subtitles (appended)
+              << " subtitles=" << (r.subtitlesApplied ? 1 : 0)
+              << " subtitleFrames=" << r.subtitleFrames << "\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// v0.13 CLI handlers: acoustic pause analysis/tightening, bilingual subtitles,
+// SRT import/export, and compliant tiered speech recognition.
+// ---------------------------------------------------------------------------
+
+struct PauseCliArgs {
+    std::string analyzePackage;
+    std::string tightenPackage;
+    AcousticPauseConfig config{};
+    AudioExtractTrackScope scope = AudioExtractTrackScope::AutoPreferMic;
+    bool dryRun = false;
+};
+
+struct SubtitleCliArgs {
+    std::string packagePath;
+    std::string importSrtPackage;
+    std::string importSrtPath;
+    std::string exportSrtPackage;
+    std::string exportSrtPath;
+    SrtLanguageSlot srtSlot = SrtLanguageSlot::Bilingual;
+    bool srtBom = true;
+    bool srtCrlf = true;
+    bool dryRun = false;
+
+    std::optional<bool> enabled;
+    std::optional<std::string> fontFamily;
+    std::optional<double> fontScale;
+    std::optional<double> bottomMargin;
+    std::optional<std::string> primaryColor;
+    std::optional<std::string> secondaryColor;
+    std::optional<double> backdropOpacity;
+    std::optional<bool> bold;
+    std::optional<bool> showPrimary;
+    std::optional<bool> showSecondary;
+    std::optional<SubtitleBilingualMode> bilingualMode;
+    std::optional<SubtitleAnimationStyle> animation;
+    std::optional<int64_t> animMs;
+    std::optional<bool> holdToNext;
+
+    bool hasAdd = false;
+    bool hasAddPrimary = false;
+    bool hasAddSecondary = false;
+    double addStartSec = 0.0;
+    double addEndSec = 0.0;
+    std::string addPrimary;
+    std::string addSecondary;
+    std::string splitCueId;
+    std::string snapCueId;
+    std::string removeCueId;
+    bool clearCues = false;
+};
+
+struct TranscribeCliArgs {
+    bool checkPacks = false;
+    std::string packagePath;
+    SpeechRecognitionChannel channel = SpeechRecognitionChannel::WindowsOffline;
+    std::string languageTag = "zh-CN";
+    bool filterFillers = true;
+    AudioExtractTrackScope audioScope = AudioExtractTrackScope::AutoPreferMic;
+    std::string apiUrlOverride;
+    std::string apiModelOverride;
+    bool dryRun = false;
+};
+
+int RunPauseAnalysisOrTightenCommand(const PauseCliArgs& pa) {
+    const bool tighten = !pa.tightenPackage.empty();
+    const std::string dir = ResolvePackageDirUtf8(tighten ? pa.tightenPackage : pa.analyzePackage);
+    ErrorInfo cfgErr = ValidateAcousticPauseConfig(pa.config);
+    if (!cfgErr.Ok()) {
+        std::cerr << "Invalid pause configuration: " << cfgErr.message << "\n";
+        return 1;
+    }
+    auto loaded = LoadEditTimeline(dir);
+    if (!loaded.Ok()) {
+        std::cerr << "Timeline load failed: " << loaded.error.message << "\n";
+        return 1;
+    }
+    auto repRes = AnalyzeTimelineAcousticPauses(dir, loaded.value, pa.scope, pa.config, nullptr, &g_stopRequested);
+    if (!repRes.Ok()) {
+        std::cerr << "Pause analysis failed [" << ToString(repRes.error.code) << "]: " << repRes.error.message << "\n";
+        return repRes.error.code == ErrorCode::Cancelled ? 4 : 1;
+    }
+    const AcousticPauseReport& rep = repRes.value;
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "PAUSE_ANALYSIS count=" << rep.pauses.size()
+              << " totalPauseSec=" << (static_cast<double>(rep.totalPauseDuration100ns) / 1e7)
+              << " reducibleSec=" << (static_cast<double>(rep.totalReducibleDuration100ns) / 1e7)
+              << " noiseFloorDb=" << std::setprecision(1) << rep.noiseFloorDbfs
+              << " thresholdDb=" << rep.effectiveThresholdDbfs
+              << " padFrames=" << pa.config.keepFramesPerSide
+              << " audioScope=" << ToString(pa.scope) << "\n";
+    for (const auto& s : rep.perSource) {
+        std::cout << "PAUSE_SOURCE id=" << s.sourceId
+                  << " pauses=" << s.pauseCount
+                  << " totalSec=" << std::setprecision(3) << (static_cast<double>(s.totalPauseDuration100ns) / 1e7)
+                  << " reducibleSec=" << (static_cast<double>(s.reducibleDuration100ns) / 1e7) << "\n";
+    }
+
+    if (!tighten) return 0;
+
+    auto planRes = PlanPauseTightenCuts(rep, pa.config);
+    if (!planRes.Ok()) {
+        std::cerr << "Plan pause tighten failed: " << planRes.error.message << "\n";
+        return 1;
+    }
+    auto applied = ApplyPauseTightenToTimelineDetailed(loaded.value, planRes.value);
+    if (!applied.Ok()) {
+        std::cerr << "Apply pause tighten failed: " << applied.error.message << "\n";
+        return 1;
+    }
+    bool saved = false;
+    if (!pa.dryRun && applied.value.appliedCuts > 0) {
+        ErrorInfo saveErr = SaveEditTimeline(dir, applied.value.timeline, true);
+        if (!saveErr.Ok()) {
+            std::cerr << "Save edit_timeline.json failed: " << saveErr.message << "\n";
+            return 1;
+        }
+        saved = true;
+    }
+    std::cout << "TIMELINE_TIGHTEN_PAUSES ok=1 saved=" << (saved ? 1 : 0)
+              << " cuts=" << applied.value.appliedCuts
+              << " skipped=" << (applied.value.skippedCuts + planRes.value.skippedFullSpanCount)
+              << " savedSec=" << std::setprecision(3) << (static_cast<double>(applied.value.actualRemoved100ns) / 1e7)
+              << " newDurationSec=" << (static_cast<double>(applied.value.timeline.Duration100ns()) / 1e7) << "\n";
+    return 0;
+}
+
+int RunSubtitleCommand(const SubtitleCliArgs& sa, const PauseCliArgs& pauseRef) {
+    if (!sa.importSrtPackage.empty()) {
+        const std::string dir = ResolvePackageDirUtf8(sa.importSrtPackage);
+        auto loaded = LoadEditTimeline(dir);
+        if (!loaded.Ok()) {
+            std::cerr << "Timeline load failed: " << loaded.error.message << "\n";
+            return 1;
+        }
+        auto imported = ImportSrtIntoTimeline(loaded.value, sa.importSrtPath, sa.srtSlot);
+        if (!imported.Ok()) {
+            std::cerr << "Import SRT failed: " << imported.error.message << "\n";
+            return 1;
+        }
+        bool saved = false;
+        if (!sa.dryRun) {
+            ErrorInfo err = SaveEditTimeline(dir, imported.value, true);
+            if (!err.Ok()) {
+                std::cerr << "Save edit_timeline.json failed: " << err.message << "\n";
+                return 1;
+            }
+            saved = true;
+        }
+        std::cout << "TIMELINE_IMPORT_SRT ok=1 saved=" << (saved ? 1 : 0)
+                  << " cues=" << imported.value.subtitles.cues.size()
+                  << " slot=" << ToString(sa.srtSlot) << "\n";
+        return 0;
+    }
+
+    if (!sa.exportSrtPackage.empty()) {
+        const std::string dir = ResolvePackageDirUtf8(sa.exportSrtPackage);
+        auto loaded = LoadEditTimeline(dir);
+        if (!loaded.Ok()) {
+            std::cerr << "Timeline load failed: " << loaded.error.message << "\n";
+            return 1;
+        }
+        SrtSerializeOptions opts{};
+        opts.slot = sa.srtSlot;
+        opts.includeUtf8Bom = sa.srtBom;
+        opts.useCrlf = sa.srtCrlf;
+        ErrorInfo err = ExportSrtFile(loaded.value.subtitles.cues, sa.exportSrtPath, opts);
+        if (!err.Ok()) {
+            std::cerr << "Export SRT failed: " << err.message << "\n";
+            return 1;
+        }
+        std::cout << "TIMELINE_EXPORT_SRT ok=1 path=" << sa.exportSrtPath
+                  << " cues=" << loaded.value.subtitles.cues.size()
+                  << " slot=" << ToString(sa.srtSlot)
+                  << " bom=" << (sa.srtBom ? 1 : 0)
+                  << " crlf=" << (sa.srtCrlf ? 1 : 0) << "\n";
+        return 0;
+    }
+
+    const std::string dir = ResolvePackageDirUtf8(sa.packagePath);
+    auto loaded = LoadEditTimeline(dir);
+    if (!loaded.Ok()) {
+        std::cerr << "Timeline load failed: " << loaded.error.message << "\n";
+        return 1;
+    }
+    EditTimeline cur = std::move(loaded.value);
+    bool mutated = false;
+
+    if (sa.enabled) {
+        auto r = SetTimelineSubtitleEnabled(cur, *sa.enabled);
+        if (!r.Ok()) { std::cerr << "Subtitle edit failed: " << r.error.message << "\n"; return 1; }
+        cur = std::move(r.value);
+        mutated = true;
+    }
+    if (sa.fontFamily || sa.fontScale || sa.bottomMargin || sa.primaryColor || sa.secondaryColor ||
+        sa.backdropOpacity || sa.bold || sa.showPrimary || sa.showSecondary || sa.bilingualMode ||
+        sa.animation || sa.animMs || sa.holdToNext) {
+        SubtitleStyle st = cur.subtitles.style;
+        if (sa.fontFamily) st.fontFamily = *sa.fontFamily;
+        if (sa.fontScale) st.fontSizeScale = *sa.fontScale;
+        if (sa.bottomMargin) st.bottomMarginRatio = *sa.bottomMargin;
+        if (sa.primaryColor) st.primaryColorHex = *sa.primaryColor;
+        if (sa.secondaryColor) st.secondaryColorHex = *sa.secondaryColor;
+        if (sa.backdropOpacity) st.backdropOpacity = *sa.backdropOpacity;
+        if (sa.bold) st.bold = *sa.bold;
+        if (sa.showPrimary) st.showPrimary = *sa.showPrimary;
+        if (sa.showSecondary) st.showSecondary = *sa.showSecondary;
+        if (sa.bilingualMode) st.bilingualMode = *sa.bilingualMode;
+        if (sa.animation) st.animation = *sa.animation;
+        if (sa.animMs) st.animationIn100ns = (*sa.animMs) * 10'000LL;
+        if (sa.holdToNext) st.holdToNext = *sa.holdToNext;
+        auto r = SetTimelineSubtitleStyle(cur, st);
+        if (!r.Ok()) { std::cerr << "Invalid subtitle style: " << r.error.message << "\n"; return 1; }
+        cur = std::move(r.value);
+        mutated = true;
+    }
+    if (sa.clearCues) {
+        auto r = ReplaceTimelineSubtitleCues(cur, {});
+        if (!r.Ok()) { std::cerr << "Clear subtitles failed: " << r.error.message << "\n"; return 1; }
+        cur = std::move(r.value);
+        mutated = true;
+    }
+    if (sa.hasAdd) {
+        SubtitleCue cue{};
+        cue.start100ns = SecTo100ns(sa.addStartSec);
+        cue.end100ns = SecTo100ns(sa.addEndSec);
+        cue.primaryText = sa.addPrimary;
+        cue.secondaryText = sa.addSecondary;
+        auto r = AddTimelineSubtitleCue(cur, std::move(cue));
+        if (!r.Ok()) { std::cerr << "Add subtitle cue failed: " << r.error.message << "\n"; return 1; }
+        cur = std::move(r.value);
+        mutated = true;
+    }
+    if (!sa.splitCueId.empty()) {
+        auto r = SplitTimelineSubtitleCue(cur, sa.splitCueId);
+        if (!r.Ok()) { std::cerr << "Split subtitle cue failed: " << r.error.message << "\n"; return 1; }
+        cur = std::move(r.value);
+        mutated = true;
+    }
+    if (!sa.snapCueId.empty()) {
+        auto repRes = AnalyzeTimelineAcousticPauses(dir, cur, pauseRef.scope, pauseRef.config, nullptr, &g_stopRequested);
+        if (!repRes.Ok()) { std::cerr << "Pause analysis for snap failed: " << repRes.error.message << "\n"; return 1; }
+        auto r = SnapTimelineSubtitleCueToSilence(cur, sa.snapCueId, repRes.value.pauses, repRes.value.padEachSide100ns);
+        if (!r.Ok()) { std::cerr << "Snap subtitle cue failed: " << r.error.message << "\n"; return 1; }
+        cur = std::move(r.value);
+        mutated = true;
+    }
+    if (!sa.removeCueId.empty()) {
+        auto r = RemoveTimelineSubtitleCue(cur, sa.removeCueId);
+        if (!r.Ok()) { std::cerr << "Remove subtitle cue failed: " << r.error.message << "\n"; return 1; }
+        cur = std::move(r.value);
+        mutated = true;
+    }
+
+    bool saved = false;
+    if (mutated && !sa.dryRun) {
+        ErrorInfo saveErr = SaveEditTimeline(dir, cur, true);
+        if (!saveErr.Ok()) {
+            std::cerr << "Save edit_timeline.json failed: " << saveErr.message << "\n";
+            return 1;
+        }
+        saved = true;
+    }
+
+    const auto diags = AnalyzeSubtitleTrackDiagnostics(cur.subtitles);
+    size_t warnCount = 0;
+    for (const auto& d : diags) {
+        if (d.overlongPrimary || d.overlongSecondary || d.abnormalPunctuation) ++warnCount;
+    }
+    std::cout << "TIMELINE_SUBTITLES ok=1 saved=" << (saved ? 1 : 0)
+              << " enabled=" << (cur.subtitles.enabled ? 1 : 0)
+              << " cues=" << cur.subtitles.cues.size()
+              << " warnings=" << warnCount
+              << " mode=" << ToString(cur.subtitles.style.bilingualMode)
+              << " animation=" << ToString(cur.subtitles.style.animation)
+              << " holdToNext=" << (cur.subtitles.style.holdToNext ? 1 : 0)
+              << " font=\"" << cur.subtitles.style.fontFamily << "\"\n";
+    return 0;
+}
+
+int RunSpeechCommand(const TranscribeCliArgs& ta) {
+    if (ta.checkPacks) {
+        const WindowsSpeechPackReport rep = ProbeWindowsSpeechLanguagePacks();
+        std::cout << "SPEECH_PACKS winRt=" << (rep.winRtRuntimeAvailable ? 1 : 0)
+                  << " sapi=" << (rep.sapiRuntimeAvailable ? 1 : 0)
+                  << " systemLang=" << (rep.systemLanguageTag.empty() ? "unknown" : rep.systemLanguageTag)
+                  << " count=" << rep.installedPacks.size()
+                  << " settingsUri=" << rep.settingsUri << "\n";
+        for (const auto& p : rep.installedPacks) {
+            std::cout << "SPEECH_PACK lang=" << p.languageTag
+                      << " winRt=" << (p.winRtAvailable ? 1 : 0)
+                      << " sapi=" << (p.sapiOfflineAvailable ? 1 : 0)
+                      << " name=\"" << p.displayName << "\"\n";
+        }
+        return 0;
+    }
+
+    const std::string dir = ResolvePackageDirUtf8(ta.packagePath);
+    auto loaded = LoadEditTimeline(dir);
+    if (!loaded.Ok()) {
+        std::cerr << "Timeline load failed: " << loaded.error.message << "\n";
+        return 1;
+    }
+
+    SpeechTranscribeOptions opts{};
+    opts.channel = ta.channel;
+    opts.languageTag = ta.languageTag;
+    opts.filterFillers = ta.filterFillers;
+    opts.audioScope = ta.audioScope;
+
+    if (ta.channel == SpeechRecognitionChannel::ExternalCompatibleApi) {
+        // Never mutate/migrate user config.json on disk during --dry-run (P3-3).
+        auto cfgRes = LoadAppConfig({}, !ta.dryRun);
+        if (cfgRes.Ok()) {
+            opts.apiConfig.enabled = cfgRes.value.speechApiEnabled;
+            opts.apiConfig.endpointUrl = cfgRes.value.speechApiEndpoint;
+            opts.apiConfig.apiKey = cfgRes.value.speechApiKey;
+            opts.apiConfig.model = cfgRes.value.speechApiModel;
+        }
+        if (!ta.apiUrlOverride.empty()) opts.apiConfig.endpointUrl = ta.apiUrlOverride;
+        if (!ta.apiModelOverride.empty()) opts.apiConfig.model = ta.apiModelOverride;
+        if (opts.apiConfig.apiKey.empty()) {
+            wchar_t envBuf[512]{};
+            if (GetEnvironmentVariableW(L"MORTALSC_SPEECH_API_KEY", envBuf, static_cast<DWORD>(std::size(envBuf))) > 0) {
+                opts.apiConfig.apiKey = WideToUtf8(envBuf);
+            }
+        }
+        ErrorInfo apiErr = ValidateSpeechApiConfig(opts.apiConfig);
+        if (!apiErr.Ok()) {
+            std::cerr << "Invalid speech API configuration: "
+                      << RedactSecretsInText(apiErr.message, opts.apiConfig.apiKey) << "\n";
+            return 1;
+        }
+    }
+
+    if (ta.dryRun) {
+        // Dry-run validates project, usable audio track availability (P3-7), channel/API config,
+        // and local Windows speech packs without decoding/uploading audio or mutating disk state.
+        ErrorInfo audioAvailErr = CheckTimelineAudioAvailableForAnalysis(dir, loaded.value, opts.audioScope);
+        if (!audioAvailErr.Ok()) {
+            std::cerr << "Speech dry-run failed: " << audioAvailErr.message << "\n";
+            return 1;
+        }
+        if (ta.channel == SpeechRecognitionChannel::WindowsOffline) {
+            const WindowsSpeechPackReport packRep = ProbeWindowsSpeechLanguagePacks();
+            if (!HasWindowsSpeechLanguagePack(packRep, opts.languageTag, true)) {
+                std::cerr << "Speech dry-run failed: missing Windows offline speech language pack for "
+                          << opts.languageTag << " (open " << packRep.settingsUri << ").\n";
+                std::cout << "SPEECH_MISSING_PACK lang=" << opts.languageTag << " settingsUri=" << packRep.settingsUri << "\n";
+                return 1;
+            }
+        }
+        std::cout << "TIMELINE_TRANSCRIBE ok=1 saved=0 dryRun=1"
+                  << " channel=" << ToString(opts.channel)
+                  << " lang=" << opts.languageTag
+                  << " audioScope=" << ToString(opts.audioScope)
+                  << " cues=" << loaded.value.subtitles.cues.size()
+                  << " fillersRemoved=0"
+                  << " usedV011Mix=0";
+        if (ta.channel == SpeechRecognitionChannel::ExternalCompatibleApi) {
+            std::cout << " endpoint=" << SanitizeEndpointForDisplay(opts.apiConfig.endpointUrl);
+        }
+        std::cout << "\n";
+        return 0;
+    }
+
+    SpeechTranscribeResult tr = TranscribeTimelineToSubtitles(dir, loaded.value, opts, nullptr, nullptr, &g_stopRequested);
+    if (!tr.success) {
+        std::cerr << "Speech transcription failed [" << ToString(tr.error.code) << "]: "
+                  << RedactSecretsInText(tr.error.message, opts.apiConfig.apiKey) << "\n";
+        if (tr.missingLanguagePack) {
+            std::cout << "SPEECH_MISSING_PACK lang=" << tr.languageTag << " settingsUri=" << tr.settingsUri << "\n";
+        }
+        return tr.error.code == ErrorCode::Cancelled ? 4 : 1;
+    }
+
+    auto updated = ReplaceTimelineSubtitleCues(loaded.value, tr.cues);
+    if (!updated.Ok()) {
+        std::cerr << "Apply transcribed subtitles failed: " << updated.error.message << "\n";
+        return 1;
+    }
+    bool saved = false;
+    if (!ta.dryRun) {
+        ErrorInfo saveErr = SaveEditTimeline(dir, updated.value, true);
+        if (!saveErr.Ok()) {
+            std::cerr << "Save edit_timeline.json failed: " << saveErr.message << "\n";
+            return 1;
+        }
+        saved = true;
+    }
+    std::cout << "TIMELINE_TRANSCRIBE ok=1 saved=" << (saved ? 1 : 0)
+              << " channel=" << ToString(tr.channelUsed)
+              << " lang=" << tr.languageTag
+              << " cues=" << updated.value.subtitles.cues.size()
+              << " fillersRemoved=" << tr.removedFillerCount
+              << " usedV011Mix=" << (tr.usedV011AudioMix ? 1 : 0) << "\n";
+    return 0;
+}
+
+// Returns: 0 = not a v0.13 flag, 1 = handled ok, -1 = invalid argument (exit 1).
+int TryParseV13CliArg(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    size_t& i,
+    PauseCliArgs& pauseArgs,
+    SubtitleCliArgs& subtitleArgs,
+    TranscribeCliArgs& transcribeArgs,
+    std::vector<std::string>& pauseOnlyOptions,
+    std::vector<std::string>& audioScopeOptions,
+    std::vector<std::string>& subtitleOnlyOptions,
+    std::vector<std::string>& srtOnlyOptions,
+    std::vector<std::string>& speechOnlyOptions)
+{
+    auto needVal = [&](std::string& out) -> bool {
+        if (i + 1 >= args.size()) {
+            std::cerr << "Missing value for option: " << a << "\n";
+            return false;
+        }
+        out = args[++i];
+        return true;
+    };
+    std::string val;
+    if (a == "--timeline-analyze-pauses") { return needVal(pauseArgs.analyzePackage) ? 1 : -1; }
+    if (a == "--timeline-tighten-pauses") { return needVal(pauseArgs.tightenPackage) ? 1 : -1; }
+    if (a == "--pause-min-ms") {
+        uint32_t v = 0;
+        if (!needVal(val) || !ParseUInt32Strict(val, v) || v < 150 || v > 10000) {
+            std::cerr << "Invalid --pause-min-ms (expected 150-10000): " << val << "\n"; return -1;
+        }
+        pauseArgs.config.minPauseDurationMs = v; pauseOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--pause-noise-ms") {
+        uint32_t v = 0;
+        if (!needVal(val) || !ParseUInt32Strict(val, v) || v > 100) {
+            std::cerr << "Invalid --pause-noise-ms (expected 0-100): " << val << "\n"; return -1;
+        }
+        pauseArgs.config.maxTransientNoiseMs = v; pauseOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--pause-margin-db") {
+        double v = 0.0;
+        if (!needVal(val) || !ParseDoubleStrict(val, v) || v < 0.0 || v > 30.0) {
+            std::cerr << "Invalid --pause-margin-db (expected 0-30): " << val << "\n"; return -1;
+        }
+        pauseArgs.config.adaptiveThreshold = true; pauseArgs.config.noiseFloorMarginDb = v;
+        pauseOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--pause-threshold-db") {
+        double v = 0.0;
+        if (!needVal(val) || !ParseDoubleStrict(val, v) || v < -90.0 || v > -5.0) {
+            std::cerr << "Invalid --pause-threshold-db (expected -90 to -5): " << val << "\n"; return -1;
+        }
+        pauseArgs.config.adaptiveThreshold = false; pauseArgs.config.fixedThresholdDbfs = v;
+        pauseOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--pause-pad-frames") {
+        uint32_t v = 0;
+        if (!needVal(val) || !ParseUInt32Strict(val, v) || v < 2 || v > 4) {
+            std::cerr << "Invalid --pause-pad-frames (expected 2-4): " << val << "\n"; return -1;
+        }
+        pauseArgs.config.keepFramesPerSide = v; pauseOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--pause-fps") {
+        double v = 0.0;
+        if (!needVal(val) || !ParseDoubleStrict(val, v) || v < 1.0 || v > 240.0) {
+            std::cerr << "Invalid --pause-fps (expected 1-240): " << val << "\n"; return -1;
+        }
+        pauseArgs.config.referenceFps = v; pauseOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--audio-scope") {
+        AudioExtractTrackScope sc{};
+        if (!needVal(val) || !ParseAudioExtractTrackScope(val, sc)) {
+            std::cerr << "Invalid --audio-scope (expected auto|mic|system|mixed): " << val << "\n"; return -1;
+        }
+        pauseArgs.scope = sc; transcribeArgs.audioScope = sc; audioScopeOptions.push_back(a); return 1;
+    }
+    if (a == "--timeline-subtitles") { return needVal(subtitleArgs.packagePath) ? 1 : -1; }
+    if (a == "--timeline-import-srt") { return (needVal(subtitleArgs.importSrtPackage) && needVal(subtitleArgs.importSrtPath)) ? 1 : -1; }
+    if (a == "--timeline-export-srt") { return (needVal(subtitleArgs.exportSrtPackage) && needVal(subtitleArgs.exportSrtPath)) ? 1 : -1; }
+    if (a == "--srt-slot") {
+        SrtLanguageSlot sl{};
+        if (!needVal(val) || !ParseSrtLanguageSlot(val, sl)) {
+            std::cerr << "Invalid --srt-slot (expected primary|secondary|bilingual): " << val << "\n"; return -1;
+        }
+        subtitleArgs.srtSlot = sl; srtOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--srt-bom") {
+        bool b = true;
+        if (!needVal(val) || !ParseBoolFlag(val, b)) { std::cerr << "Invalid --srt-bom (expected 0|1)\n"; return -1; }
+        subtitleArgs.srtBom = b; srtOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--srt-crlf") {
+        bool b = true;
+        if (!needVal(val) || !ParseBoolFlag(val, b)) { std::cerr << "Invalid --srt-crlf (expected 0|1)\n"; return -1; }
+        subtitleArgs.srtCrlf = b; srtOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-enable") {
+        bool b = true;
+        if (!needVal(val) || !ParseBoolFlag(val, b)) { std::cerr << "Invalid --sub-enable (expected 0|1)\n"; return -1; }
+        subtitleArgs.enabled = b; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-font") {
+        if (!needVal(val) || val.empty() || val.size() > 128) { std::cerr << "Invalid --sub-font\n"; return -1; }
+        subtitleArgs.fontFamily = val; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-font-scale") {
+        double v = 0.0;
+        if (!needVal(val) || !ParseDoubleStrict(val, v) || v < 0.5 || v > 2.5) {
+            std::cerr << "Invalid --sub-font-scale (expected 0.5-2.5): " << val << "\n"; return -1;
+        }
+        subtitleArgs.fontScale = v; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-bottom-margin") {
+        double v = 0.0;
+        if (!needVal(val) || !ParseDoubleStrict(val, v) || v < 0.01 || v > 0.45) {
+            std::cerr << "Invalid --sub-bottom-margin (expected 0.01-0.45): " << val << "\n"; return -1;
+        }
+        subtitleArgs.bottomMargin = v; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-primary-color") {
+        if (!needVal(val) || !IsValidHexColor(val)) {
+            std::cerr << "Invalid --sub-primary-color (expected #RRGGBB or #RRGGBBAA): " << val << "\n"; return -1;
+        }
+        subtitleArgs.primaryColor = val; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-secondary-color") {
+        if (!needVal(val) || !IsValidHexColor(val)) {
+            std::cerr << "Invalid --sub-secondary-color (expected #RRGGBB or #RRGGBBAA): " << val << "\n"; return -1;
+        }
+        subtitleArgs.secondaryColor = val; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-backdrop-opacity") {
+        double v = 0.0;
+        if (!needVal(val) || !ParseDoubleStrict(val, v) || v < 0.0 || v > 1.0) {
+            std::cerr << "Invalid --sub-backdrop-opacity (expected 0-1): " << val << "\n"; return -1;
+        }
+        subtitleArgs.backdropOpacity = v; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-bold") {
+        bool b = false;
+        if (!needVal(val) || !ParseBoolFlag(val, b)) { std::cerr << "Invalid --sub-bold (expected 0|1)\n"; return -1; }
+        subtitleArgs.bold = b; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-show-primary") {
+        bool b = true;
+        if (!needVal(val) || !ParseBoolFlag(val, b)) { std::cerr << "Invalid --sub-show-primary (expected 0|1)\n"; return -1; }
+        subtitleArgs.showPrimary = b; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-show-secondary") {
+        bool b = true;
+        if (!needVal(val) || !ParseBoolFlag(val, b)) { std::cerr << "Invalid --sub-show-secondary (expected 0|1)\n"; return -1; }
+        subtitleArgs.showSecondary = b; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-bilingual") {
+        SubtitleBilingualMode bm{};
+        if (!needVal(val) || !ParseSubtitleBilingualMode(val, bm)) {
+            std::cerr << "Invalid --sub-bilingual (expected primary|secondary|bilingual): " << val << "\n"; return -1;
+        }
+        subtitleArgs.bilingualMode = bm; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-animation") {
+        SubtitleAnimationStyle an{};
+        if (!needVal(val) || !ParseSubtitleAnimationStyle(val, an)) {
+            std::cerr << "Invalid --sub-animation (expected none|fade|slide-up|pop|typewriter): " << val << "\n"; return -1;
+        }
+        subtitleArgs.animation = an; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-anim-ms") {
+        uint32_t v = 0;
+        if (!needVal(val) || !ParseUInt32Strict(val, v) || v > 1500) {
+            std::cerr << "Invalid --sub-anim-ms (expected 0-1500): " << val << "\n"; return -1;
+        }
+        subtitleArgs.animMs = static_cast<int64_t>(v); subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-hold-to-next") {
+        bool b = false;
+        if (!needVal(val) || !ParseBoolFlag(val, b)) { std::cerr << "Invalid --sub-hold-to-next (expected 0|1)\n"; return -1; }
+        subtitleArgs.holdToNext = b; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-add") {
+        if (!needVal(val)) return -1;
+        const size_t dash = val.find('-');
+        if (dash == std::string::npos ||
+            !ParseTimestampSec(val.substr(0, dash), subtitleArgs.addStartSec) ||
+            !ParseTimestampSec(val.substr(dash + 1), subtitleArgs.addEndSec) ||
+            subtitleArgs.addEndSec <= subtitleArgs.addStartSec) {
+            std::cerr << "Invalid --sub-add range (expected <start>-<end> with end > start): " << val << "\n"; return -1;
+        }
+        subtitleArgs.hasAdd = true; subtitleOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--sub-primary") { if (!needVal(subtitleArgs.addPrimary)) return -1; subtitleArgs.hasAddPrimary = true; subtitleOnlyOptions.push_back(a); return 1; }
+    if (a == "--sub-secondary") { if (!needVal(subtitleArgs.addSecondary)) return -1; subtitleArgs.hasAddSecondary = true; subtitleOnlyOptions.push_back(a); return 1; }
+    if (a == "--sub-split") { if (!needVal(subtitleArgs.splitCueId)) return -1; subtitleOnlyOptions.push_back(a); return 1; }
+    if (a == "--sub-snap") { if (!needVal(subtitleArgs.snapCueId)) return -1; subtitleOnlyOptions.push_back(a); return 1; }
+    if (a == "--sub-remove") { if (!needVal(subtitleArgs.removeCueId)) return -1; subtitleOnlyOptions.push_back(a); return 1; }
+    if (a == "--sub-clear") { subtitleArgs.clearCues = true; subtitleOnlyOptions.push_back(a); return 1; }
+    if (a == "--speech-check-packs") { transcribeArgs.checkPacks = true; return 1; }
+    if (a == "--timeline-transcribe") { return needVal(transcribeArgs.packagePath) ? 1 : -1; }
+    if (a == "--speech-channel") {
+        SpeechRecognitionChannel ch{};
+        if (!needVal(val) || !ParseSpeechRecognitionChannel(val, ch)) {
+            std::cerr << "Invalid --speech-channel (expected windows|api): " << val << "\n"; return -1;
+        }
+        transcribeArgs.channel = ch; speechOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--speech-lang") {
+        if (!needVal(val) || val.empty() || val.size() > 32) { std::cerr << "Invalid --speech-lang\n"; return -1; }
+        transcribeArgs.languageTag = val; speechOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--speech-filter-fillers") {
+        bool b = true;
+        if (!needVal(val) || !ParseBoolFlag(val, b)) { std::cerr << "Invalid --speech-filter-fillers (expected 0|1)\n"; return -1; }
+        transcribeArgs.filterFillers = b; speechOnlyOptions.push_back(a); return 1;
+    }
+    if (a == "--speech-api-url") { if (!needVal(transcribeArgs.apiUrlOverride)) return -1; speechOnlyOptions.push_back(a); return 1; }
+    if (a == "--speech-api-model") { if (!needVal(transcribeArgs.apiModelOverride)) return -1; speechOnlyOptions.push_back(a); return 1; }
     return 0;
 }
 
@@ -4497,6 +5170,15 @@ int wmain(int argc, wchar_t* argv[]) {
     // v0.12 visual track (privacy / B-Roll overlays / stickers) arguments
     VisualCliArgs visualArgs;
     std::vector<std::string> visualOnlyOptions;
+    // v0.13 acoustic pause / subtitle / speech arguments
+    PauseCliArgs pauseArgs;
+    SubtitleCliArgs subtitleArgs;
+    TranscribeCliArgs transcribeArgs;
+    std::vector<std::string> pauseOnlyOptions;
+    std::vector<std::string> audioScopeOptions;
+    std::vector<std::string> subtitleOnlyOptions;
+    std::vector<std::string> srtOnlyOptions;
+    std::vector<std::string> speechOnlyOptions;
     bool dryRunSeen = false;
     std::string timelineExportPath;
     std::string timelineExportMp4;
@@ -4546,6 +5228,13 @@ int wmain(int argc, wchar_t* argv[]) {
         };
 
         std::string val;
+        {
+            const int v13rc = TryParseV13CliArg(
+                a, args, i, pauseArgs, subtitleArgs, transcribeArgs,
+                pauseOnlyOptions, audioScopeOptions, subtitleOnlyOptions, srtOnlyOptions, speechOnlyOptions);
+            if (v13rc < 0) return 1;
+            if (v13rc > 0) continue;
+        }
         if (a == "--help" || a == "-h") {
             PrintUsage();
             return 0;
@@ -5199,13 +5888,32 @@ int wmain(int argc, wchar_t* argv[]) {
         std::cerr << "Error: " << opts[0] << " requires " << command << ".\n";
         return true;
     };
-    // v0.11 commands are exclusive with the other timeline edit / export commands.
+    // v0.13 command classification (checked together with v0.11/v0.12 mutual exclusion).
+    const bool hasAnalyzePauses = !pauseArgs.analyzePackage.empty();
+    const bool hasTightenPauses = !pauseArgs.tightenPackage.empty();
+    const bool hasSubEdit = !subtitleArgs.packagePath.empty();
+    const bool hasImportSrt = !subtitleArgs.importSrtPackage.empty();
+    const bool hasExportSrt = !subtitleArgs.exportSrtPackage.empty();
+    const bool hasCheckPacks = transcribeArgs.checkPacks;
+    const bool hasTranscribe = !transcribeArgs.packagePath.empty();
+    const int v13CommandCount =
+        (hasAnalyzePauses ? 1 : 0) + (hasTightenPauses ? 1 : 0) +
+        (hasSubEdit ? 1 : 0) + (hasImportSrt ? 1 : 0) + (hasExportSrt ? 1 : 0) +
+        (hasCheckPacks ? 1 : 0) + (hasTranscribe ? 1 : 0);
+    if (v13CommandCount > 1) {
+        std::cerr << "Error: conflicting v0.13 commands cannot be combined in one invocation.\n";
+        return 1;
+    }
+    const bool v13Command = (v13CommandCount > 0);
+
+    // v0.11/v0.12/v0.13 commands are mutually exclusive with other timeline edit / export commands.
     const bool v011AudioCommand = !audioArgs.op.empty();
     const bool v011AudioEdit = v011AudioCommand && audioArgs.op != "loudness";
-    const bool otherTimelineEdit = !editArgs.op.empty() || !autoZoomArgs.packagePath.empty() ||
-                                   !motionArgs.packagePath.empty() || !openingArgs.packagePath.empty() ||
-                                   !canvasArgs.packagePath.empty() || !scenePresetArgs.op.empty() ||
-                                   !visualArgs.packagePath.empty();
+    const bool nonV13TimelineEdit = !editArgs.op.empty() || !autoZoomArgs.packagePath.empty() ||
+                                    !motionArgs.packagePath.empty() || !openingArgs.packagePath.empty() ||
+                                    !canvasArgs.packagePath.empty() || !scenePresetArgs.op.empty() ||
+                                    !visualArgs.packagePath.empty();
+    const bool otherTimelineEdit = nonV13TimelineEdit || v13Command;
     if (v011AudioCommand && (otherTimelineEdit || !timelineExportPath.empty() || !audioArgs.m4aPackagePath.empty())) {
         std::cerr << "Error: --timeline-audio* commands cannot be combined with other --timeline-* / --scene-preset-* / export commands.\n";
         return 1;
@@ -5217,6 +5925,10 @@ int wmain(int argc, wchar_t* argv[]) {
     if (!audioArgs.synthRenderOut.empty() &&
         (otherTimelineEdit || v011AudioCommand || !timelineExportPath.empty() || !audioArgs.m4aPackagePath.empty())) {
         std::cerr << "Error: --sound-synth-render cannot be combined with timeline commands.\n";
+        return 1;
+    }
+    if (v13Command && (nonV13TimelineEdit || !timelineExportPath.empty() || !timelineInfoPath.empty())) {
+        std::cerr << "Error: v0.13 subtitle/pause/speech commands cannot be combined with other --timeline-* / --scene-preset-* / export commands.\n";
         return 1;
     }
     if (v011AudioCommand) {
@@ -5244,10 +5956,37 @@ int wmain(int argc, wchar_t* argv[]) {
     if (audioArgs.op != "clip" && reportOrphans(audioClipOnlyOptions, "--timeline-audio-clip")) return 1;
     if (audioArgs.synthRenderOut.empty() && reportOrphans(synthRenderOnlyOptions, "--sound-synth-render")) return 1;
     if (visualArgs.packagePath.empty() && reportOrphans(visualOnlyOptions, "--timeline-visual")) return 1;
+
+    const bool hasPauseOrSnapCmd = hasAnalyzePauses || hasTightenPauses || (hasSubEdit && !subtitleArgs.snapCueId.empty());
+    const bool hasAudioScopeCmd = hasPauseOrSnapCmd || hasTranscribe;
+    if (!hasPauseOrSnapCmd && reportOrphans(pauseOnlyOptions, "--timeline-analyze-pauses, --timeline-tighten-pauses, or --sub-snap")) return 1;
+    if (!hasAudioScopeCmd && reportOrphans(audioScopeOptions, "--timeline-analyze-pauses, --timeline-tighten-pauses, --timeline-transcribe, or --sub-snap")) return 1;
+    if (!hasSubEdit && reportOrphans(subtitleOnlyOptions, "--timeline-subtitles")) return 1;
+    if (!hasImportSrt && !hasExportSrt && reportOrphans(srtOnlyOptions, "--timeline-import-srt or --timeline-export-srt")) return 1;
+    if (hasImportSrt) {
+        for (const auto& opt : srtOnlyOptions) {
+            if (opt == "--srt-bom" || opt == "--srt-crlf") {
+                std::cerr << "Error: " << opt << " is only valid with --timeline-export-srt.\n";
+                return 1;
+            }
+        }
+    }
+    if (!hasTranscribe && reportOrphans(speechOnlyOptions, "--timeline-transcribe")) return 1;
+    if (hasSubEdit) {
+        if ((subtitleArgs.hasAddPrimary || subtitleArgs.hasAddSecondary) && !subtitleArgs.hasAdd) {
+            std::cerr << "Error: --sub-primary / --sub-secondary require --sub-add <start>-<end>.\n";
+            return 1;
+        }
+        if (subtitleOnlyOptions.empty()) {
+            std::cerr << "Error: --timeline-subtitles requires at least one --sub-* edit option.\n";
+            return 1;
+        }
+    }
     if (dryRunSeen && editArgs.op.empty() && autoZoomArgs.packagePath.empty() &&
         motionArgs.packagePath.empty() && openingArgs.packagePath.empty() &&
         canvasArgs.packagePath.empty() && scenePresetArgs.op != "apply" && !v011AudioEdit &&
-        visualArgs.packagePath.empty()) {
+        visualArgs.packagePath.empty() &&
+        !hasTightenPauses && !hasSubEdit && !hasImportSrt && !hasTranscribe) {
         std::cerr << "Error: --dry-run requires a --timeline-* edit command.\n";
         return 1;
     }
@@ -5265,6 +6004,18 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     if (waveformMedia.empty() && reportOrphans(waveformOnlyOptions, "--waveform")) return 1;
     if (thumbnailsMedia.empty() && reportOrphans(thumbnailsOnlyOptions, "--thumbnails")) return 1;
+    if (hasCheckPacks || hasTranscribe) {
+        transcribeArgs.dryRun = dryRunSeen;
+        return RunSpeechCommand(transcribeArgs);
+    }
+    if (hasAnalyzePauses || hasTightenPauses) {
+        pauseArgs.dryRun = dryRunSeen;
+        return RunPauseAnalysisOrTightenCommand(pauseArgs);
+    }
+    if (hasSubEdit || hasImportSrt || hasExportSrt) {
+        subtitleArgs.dryRun = dryRunSeen;
+        return RunSubtitleCommand(subtitleArgs, pauseArgs);
+    }
     if (!timelineInfoPath.empty()) return RunTimelineInfoCommand(timelineInfoPath);
     if (!visualArgs.packagePath.empty()) {
         // --timeline-visual edits one package on its own: mixing it with another

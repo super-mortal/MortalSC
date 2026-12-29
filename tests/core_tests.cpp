@@ -8466,7 +8466,7 @@ void TestV08TimelineModel() {
         EXPECT_FALSE(ParseImportMediaMode("link", mode));
         EXPECT_EQ(std::string(ToString(ImportMediaMode::Reference)), std::string("reference"));
         EXPECT_TRUE(std::string(kEditTimelineFileName) == "edit_timeline.json");
-        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 5);
+        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 6);
         EXPECT_EQ(kEditTimeUnitsPerSecond, 10'000'000LL);
     }
 
@@ -9246,7 +9246,7 @@ void TestV08Persistence() {
         auto noSchema = ParseEditTimelineJson(R"({"sources":[],"clips":[],"markers":[]})");
         EXPECT_FALSE(noSchema.Ok());
         EXPECT_TRUE(noSchema.error.code == ErrorCode::InvalidArgument);
-        auto newer = ParseEditTimelineJson(R"({"schemaVersion": 6, "sources":[], "clips":[], "markers":[]})");
+        auto newer = ParseEditTimelineJson("{\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion + 1) + ", \"sources\":[], \"clips\":[], \"markers\":[]}");
         EXPECT_FALSE(newer.Ok());
         EXPECT_TRUE(newer.error.code == ErrorCode::SchemaUnsupported);
         EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion": 0, "sources":[], "clips":[],"markers":[]})").Ok());
@@ -14101,6 +14101,114 @@ void TestV08PipChromaSampling() {
     EXPECT_EQ(int(u), 128);
     chromaAt(52, 52, u, v);
     EXPECT_TRUE(std::abs(int(u) - 240) <= 20 && std::abs(int(v) - 110) <= 20);
+
+    // 5. Macroblock-padded camera NV12 aperture cropping (regression): H.264
+    // streams whose height is not a multiple of 16 (e.g. 160x90 -> coded 160x96,
+    // 1920x1080 -> coded 1920x1088) carry uninitialized decoder padding rows
+    // outside MF_MT_MINIMUM_DISPLAY_APERTURE. CameraFrameReader must crop to
+    // the visible display aperture so poisoned padding rows never leak into
+    // the bottom edge of the PiP.
+    {
+        constexpr uint32_t kVisW = 160, kVisH = 90, kCodedW = 160, kCodedH = 96;
+        const size_t yBytes = static_cast<size_t>(kCodedW) * kCodedH;
+        const size_t uvBytes = static_cast<size_t>(kCodedW) * (kCodedH / 2u);
+        std::vector<uint8_t> raw(yBytes + uvBytes);
+        // Visible rows (0..89 / UV 0..44): clean flat white (Y=235, U=128, V=128).
+        std::fill(raw.begin(), raw.begin() + static_cast<size_t>(kVisW) * kVisH, static_cast<uint8_t>(235));
+        // Cropped macroblock padding rows (90..95): poisoned dark luma.
+        std::fill(raw.begin() + static_cast<size_t>(kVisW) * kVisH, raw.begin() + yBytes, static_cast<uint8_t>(180));
+        // Visible UV rows (0..44): neutral chroma (128, 128).
+        std::fill(raw.begin() + yBytes, raw.begin() + yBytes + static_cast<size_t>(kVisW) * (kVisH / 2u), static_cast<uint8_t>(128));
+        // Cropped UV padding rows (45..47): poisoned saturated cyan (U=245, V=16).
+        for (size_t i = yBytes + static_cast<size_t>(kVisW) * (kVisH / 2u); i < raw.size(); i += 2) {
+            raw[i] = 245;
+            raw[i + 1] = 16;
+        }
+
+        project_export_test::CameraPlanes cropped;
+        EXPECT_TRUE(project_export_test::StoreNv12SampleWithAperture(
+            raw.data(), raw.size(), kVisW, kVisH, kCodedW, kCodedH, static_cast<int32_t>(kCodedW), 0, 0, cropped));
+        EXPECT_EQ(cropped.width, kVisW);
+        EXPECT_EQ(cropped.height, kVisH);
+        EXPECT_EQ(cropped.y.size(), static_cast<size_t>(kVisW) * kVisH);
+        EXPECT_EQ(cropped.uv.size(), static_cast<size_t>(kVisW) * (kVisH / 2u));
+        bool anyPoison = false;
+        for (uint8_t yv : cropped.y) {
+            if (yv != 235) { anyPoison = true; break; }
+        }
+        for (uint8_t cv : cropped.uv) {
+            if (cv != 128) { anyPoison = true; break; }
+        }
+        EXPECT_FALSE(anyPoison);
+
+        // Composite onto a 320x180 neutral screen and verify zero cyan leak.
+        const uint32_t sw = 320, sh = 180;
+        std::vector<uint8_t> screenNv12(static_cast<size_t>(sw) * sh * 3u / 2u);
+        FillNv12Solid(screenNv12, sw, sh, 91, 64, 128);
+        const PipLayout pip = ComputePipLayout(sw, sh, CameraPosition::BottomRight, CameraSizePreset::Medium);
+        EXPECT_TRUE(project_export_test::CompositePipNv12(
+            screenNv12.data(), screenNv12.size(), sw, sh, cropped, pip.x, pip.y, pip.width, pip.height, false));
+        std::vector<uint8_t> bgra;
+        ConvertNv12FrameToBgra(screenNv12.data(), sw, sh, bgra);
+        EXPECT_EQ(CountCyanPixels(bgra, sw, sh, 0, 0, sw, sh, 25), 0);
+        EXPECT_EQ(MaxBlueOverRedGap(bgra, sw, sh, 0, 0, sw, sh), 0);
+
+        // Pre-CURRENTMEDIATYPECHANGED guard: codedH not yet updated (still 90),
+        // buffer length matches exact 16-row macroblock padded storage (160x96).
+        project_export_test::CameraPlanes inferred;
+        EXPECT_TRUE(project_export_test::StoreNv12SampleWithAperture(
+            raw.data(), raw.size(), kVisW, kVisH, kVisW, kVisH, static_cast<int32_t>(kVisW), 0, 0, inferred));
+        EXPECT_EQ(inferred.height, kVisH);
+        EXPECT_EQ(inferred.uv[0], 128u);
+        EXPECT_EQ(inferred.uv[inferred.uv.size() - 1], 128u);
+
+        // Bottom-up negative stride with poisoned padding at storage rows 0..5.
+        std::vector<uint8_t> bottomUp(yBytes + uvBytes);
+        for (uint32_t r = 0; r < kCodedH; ++r) {
+            std::memcpy(bottomUp.data() + static_cast<size_t>(kCodedH - 1u - r) * kCodedW,
+                        raw.data() + static_cast<size_t>(r) * kCodedW, kCodedW);
+        }
+        for (uint32_t r = 0; r < kCodedH / 2u; ++r) {
+            std::memcpy(bottomUp.data() + yBytes + static_cast<size_t>(kCodedH / 2u - 1u - r) * kCodedW,
+                        raw.data() + yBytes + static_cast<size_t>(r) * kCodedW, kCodedW);
+        }
+        project_export_test::CameraPlanes buCropped;
+        EXPECT_TRUE(project_export_test::StoreNv12SampleWithAperture(
+            bottomUp.data(), bottomUp.size(), kVisW, kVisH, kCodedW, kCodedH, -static_cast<int32_t>(kCodedW), 0, 0, buCropped));
+        EXPECT_EQ(buCropped.width, kVisW);
+        EXPECT_EQ(buCropped.height, kVisH);
+        EXPECT_EQ(buCropped.y.front(), 235u);
+        EXPECT_EQ(buCropped.y.back(), 235u);
+        EXPECT_EQ(buCropped.uv.front(), 128u);
+        EXPECT_EQ(buCropped.uv.back(), 128u);
+
+        // Non-zero aperture offset (cropX=4, cropY=2) extracts exact visible subrect.
+        constexpr uint32_t cw = 48, ch = 32, vw = 32, vh = 18;
+        std::vector<uint8_t> cropBuf(static_cast<size_t>(cw) * ch * 3u / 2u, 16);
+        std::fill(cropBuf.begin() + static_cast<size_t>(cw) * ch, cropBuf.end(), static_cast<uint8_t>(240));
+        for (uint32_t r = 2; r < 2 + vh; ++r) {
+            std::fill(cropBuf.begin() + static_cast<size_t>(r) * cw + 4,
+                      cropBuf.begin() + static_cast<size_t>(r) * cw + 4 + vw, static_cast<uint8_t>(200));
+        }
+        for (uint32_t r = 1; r < 1 + vh / 2u; ++r) {
+            std::fill(cropBuf.begin() + static_cast<size_t>(cw) * ch + static_cast<size_t>(r) * cw + 4,
+                      cropBuf.begin() + static_cast<size_t>(cw) * ch + static_cast<size_t>(r) * cw + 4 + vw, static_cast<uint8_t>(128));
+        }
+        project_export_test::CameraPlanes sub;
+        EXPECT_TRUE(project_export_test::StoreNv12SampleWithAperture(
+            cropBuf.data(), cropBuf.size(), vw, vh, cw, ch, static_cast<int32_t>(cw), 4, 2, sub));
+        EXPECT_EQ(sub.width, vw);
+        EXPECT_EQ(sub.height, vh);
+        EXPECT_EQ(sub.y.front(), 200u);
+        EXPECT_EQ(sub.y.back(), 200u);
+        EXPECT_EQ(sub.uv.front(), 128u);
+        EXPECT_EQ(sub.uv.back(), 128u);
+
+        // Undersized sample buffer is rejected cleanly.
+        project_export_test::CameraPlanes bad;
+        EXPECT_FALSE(project_export_test::StoreNv12SampleWithAperture(
+            raw.data(), raw.size() - 640u, kVisW, kVisH, kCodedW, kCodedH, static_cast<int32_t>(kCodedW), 0, 0, bad));
+    }
 }
 
 // Interactive timeline preview (TimelinePreviewSession): export-identical
@@ -14433,6 +14541,18 @@ void TestV08TimelinePreviewSession() {
         const int offCyan25 = CountCyanPixels(rn.bgraPixels, rn.width, rn.height, 0, 0, rn.width, rn.height);
         const int offCyan80 = CountCyanPixels(rn.bgraPixels, rn.width, rn.height, 0, 0, rn.width, rn.height, 80);
         EXPECT_TRUE(offCyan80 <= 1);
+        // Bottom interior of the 160x90 flat-235 camera PiP must stay bright
+        // neutral white (regression: uncropped 160x96 macroblock padding rows
+        // previously leaked zeroed/stale heap pixels into the bottom of the PiP).
+        {
+            const PipLayout pip = ComputePipLayout(rn.width, rn.height, CameraPosition::BottomRight, CameraSizePreset::Medium);
+            const uint32_t probeX = static_cast<uint32_t>(pip.x + pip.width / 2);
+            const uint32_t probeY = static_cast<uint32_t>(pip.y + pip.height - 2);
+            const size_t offPx = (static_cast<size_t>(probeY) * rn.width + probeX) * 4u;
+            EXPECT_TRUE(rn.bgraPixels[offPx] > 210);
+            EXPECT_TRUE(rn.bgraPixels[offPx + 1] > 210);
+            EXPECT_TRUE(rn.bgraPixels[offPx + 2] > 210);
+        }
         // Margin report for both encoder paths: chroma noise of the software
         // encoder (seen on CI at the bright camera PiP) against the ripple,
         // both at the strict threshold; maxGap is the largest blue-over-red
@@ -17437,7 +17557,7 @@ void TestV09Schema() {
     }
     EXPECT_TRUE(ValidateEditTimeline(rich).empty());
     EXPECT_EQ(rich.schemaVersion, kCurrentEditTimelineSchemaVersion);
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 5);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 6);
     {
         const std::string json = SerializeEditTimelineJson(rich, 2);
         Result<EditTimeline> parsed = ParseEditTimelineJson(json);
@@ -17567,8 +17687,7 @@ void TestV09Schema() {
             EXPECT_EQ(p.value.Duration100ns(), 5 * kSec);
             EXPECT_EQ(p.value.clips.size(), 1u);
             EXPECT_TRUE(p.value.clips[0].timelineStart100ns == 0);
-            EXPECT_TRUE(SerializeEditTimelineJson(p.value).find(
-                            "\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion)) != npos);
+            EXPECT_TRUE(SerializeEditTimelineJson(p.value).find("\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion)) != npos);
             EXPECT_TRUE(SerializeEditTimelineJson(p.value).find("\"motion\"") == npos);
         }
         const std::string base = R"({"schemaVersion": 2, "sources": [{"id":"src-screen","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":50000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-screen","sourceIn100ns":0,"sourceOut100ns":50000000,"speed":1}], "markers": [])";
@@ -17652,8 +17771,8 @@ void TestV09Schema() {
             R"({"zooms": [{"id": "z", "start100ns": 49000000, "duration100ns": 2000000, "zoom": 2}]})"));
         EXPECT_FALSE(oor.Ok());
         EXPECT_TRUE(HasProblem({oor.error}, "缩放片段 \"z\" 超出时间线范围。"));
-        // Schema guard (anything newer than the current schema 5 is refused).
-        Result<EditTimeline> sFuture = ParseEditTimelineJson("{\"schemaVersion\": 6, \"sources\": [], \"clips\": [], \"markers\": []}");
+        // Schema guard (anything newer than the current schema is refused).
+        Result<EditTimeline> sFuture = ParseEditTimelineJson("{\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion + 1) + ", \"sources\": [], \"clips\": [], \"markers\": []}");
         EXPECT_FALSE(sFuture.Ok());
         EXPECT_EQ(sFuture.error.code, ErrorCode::SchemaUnsupported);
         Result<EditTimeline> s0 = ParseEditTimelineJson("{\"schemaVersion\": 0, \"sources\": [], \"clips\": [], \"markers\": []}");
@@ -19199,7 +19318,7 @@ void MeanRegionRgb(
 }
 
 void TestV10Schema() {
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 5);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 6);
 
     // Schema 1 & 2 backward compatibility: load with identity scene, omit "scene" when identity.
     const std::string v1 = R"({"schemaVersion": 1, "sources": [{"id":"src-1","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":30000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-1","sourceIn100ns":0,"sourceOut100ns":30000000,"speed":1}], "markers": []})";
@@ -19209,35 +19328,40 @@ void TestV10Schema() {
     EXPECT_TRUE(p1.Ok());
     EXPECT_TRUE(p2.Ok());
     if (p1.Ok()) {
-        EXPECT_EQ(p1.value.schemaVersion, 5);
+        EXPECT_EQ(p1.value.schemaVersion, 6);
         EXPECT_TRUE(IsSceneIdentity(p1.value.scene));
         EXPECT_TRUE(SerializeEditTimelineJson(p1.value).find("\"scene\"") == std::string::npos);
         EXPECT_TRUE(IsAudioIdentity(p1.value.audio));
         EXPECT_TRUE(SerializeEditTimelineJson(p1.value).find("\"audio\"") == std::string::npos);
         EXPECT_TRUE(IsVisualIdentity(p1.value.visual));
         EXPECT_TRUE(SerializeEditTimelineJson(p1.value).find("\"visual\"") == std::string::npos);
+        EXPECT_TRUE(IsSubtitleTrackIdentity(p1.value.subtitles));
+        EXPECT_TRUE(SerializeEditTimelineJson(p1.value).find("\"subtitles\"") == std::string::npos);
     }
     if (p2.Ok()) {
-        EXPECT_EQ(p2.value.schemaVersion, 5);
+        EXPECT_EQ(p2.value.schemaVersion, 6);
         EXPECT_TRUE(IsSceneIdentity(p2.value.scene));
         EXPECT_TRUE(IsVisualIdentity(p2.value.visual));
+        EXPECT_TRUE(IsSubtitleTrackIdentity(p2.value.subtitles));
     }
 
-    // Future schema 6 rejected with SchemaUnsupported
-    auto p4 = ParseEditTimelineJson(R"({"schemaVersion": 6, "sources": [], "clips": [], "markers": []})");
-    EXPECT_FALSE(p4.Ok());
-    EXPECT_EQ(p4.error.code, ErrorCode::SchemaUnsupported);
+    // Future schema 7 rejected with SchemaUnsupported
+    auto p7 = ParseEditTimelineJson(R"({"schemaVersion": 7, "sources": [], "clips": [], "markers": []})");
+    EXPECT_FALSE(p7.Ok());
+    EXPECT_EQ(p7.error.code, ErrorCode::SchemaUnsupported);
 
-    // Schema 3 (v0.10) loads with an identity audio mix and an empty visual track, and re-serializes as 5 without "audio" / "visual" keys.
+    // Schema 3 (v0.10) loads with identity audio/visual/subtitles, and re-serializes as 6 without those keys.
     {
         auto p3 = ParseEditTimelineJson(R"({"schemaVersion": 3, "sources": [{"id":"src-1","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":30000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-1","sourceIn100ns":0,"sourceOut100ns":30000000,"speed":1}], "markers": []})");
         EXPECT_TRUE(p3.Ok());
         if (p3.Ok()) {
-            EXPECT_EQ(p3.value.schemaVersion, 5);
+            EXPECT_EQ(p3.value.schemaVersion, 6);
             EXPECT_TRUE(IsAudioIdentity(p3.value.audio));
             EXPECT_TRUE(SerializeEditTimelineJson(p3.value).find("\"audio\"") == std::string::npos);
             EXPECT_TRUE(IsVisualIdentity(p3.value.visual));
             EXPECT_TRUE(SerializeEditTimelineJson(p3.value).find("\"visual\"") == std::string::npos);
+            EXPECT_TRUE(IsSubtitleTrackIdentity(p3.value.subtitles));
+            EXPECT_TRUE(SerializeEditTimelineJson(p3.value).find("\"subtitles\"") == std::string::npos);
         }
     }
 
@@ -20028,7 +20152,7 @@ void TestV10Cli() {
         "--cut-transition", "0.35"
     }));
     EXPECT_TRUE(out.find("TIMELINE_CANVAS ok=1 saved=1") != std::string::npos);
-    EXPECT_TRUE(out.find("schema=5") != std::string::npos);
+    EXPECT_TRUE(out.find("schema=" + std::to_string(kCurrentEditTimelineSchemaVersion)) != std::string::npos);
 
     // Add camera motion clip
     EXPECT_TRUE(runOk({
@@ -20407,7 +20531,7 @@ bool ReplaceOnce(std::string& text, const std::string& from, const std::string& 
 // ---------------------------------------------------------------------------
 
 void TestV11SchemaAndJson() {
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 5);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 6);
     EXPECT_TRUE(IsAudioIdentity(AudioTrack{}));
     EXPECT_TRUE(IsSoundSynthIdentity(SoundSynthSettings{}));
     {
@@ -20427,7 +20551,7 @@ void TestV11SchemaAndJson() {
     const EditTimeline tl0 = PaperTimeline3();
     EXPECT_TRUE(IsAudioIdentity(tl0.audio));
     const std::string json0 = SerializeEditTimelineJson(tl0);
-    EXPECT_TRUE(json0.find("\"schemaVersion\": 5") != std::string::npos);
+    EXPECT_TRUE(json0.find("\"schemaVersion\": 6") != std::string::npos);
     EXPECT_TRUE(json0.find("\"audio\"") == std::string::npos);
     auto p0 = ParseEditTimelineJson(json0);
     EXPECT_TRUE(p0.Ok());
@@ -20435,17 +20559,17 @@ void TestV11SchemaAndJson() {
     // v0.10 (schema 3) documents without an audio block stay readable.
     {
         std::string json3 = json0;
-        EXPECT_TRUE(ReplaceOnce(json3, "\"schemaVersion\": 5", "\"schemaVersion\": 3"));
+        EXPECT_TRUE(ReplaceOnce(json3, "\"schemaVersion\": 6", "\"schemaVersion\": 3"));
         auto p3 = ParseEditTimelineJson(json3);
         EXPECT_TRUE(p3.Ok());
         EXPECT_TRUE(IsAudioIdentity(p3.value.audio));
-        EXPECT_TRUE(p3.value.schemaVersion == 5);
+        EXPECT_TRUE(p3.value.schemaVersion == 6);
         // A newer schema is refused, never silently upgraded.
-        std::string json6 = json0;
-        EXPECT_TRUE(ReplaceOnce(json6, "\"schemaVersion\": 5", "\"schemaVersion\": 6"));
-        auto p6 = ParseEditTimelineJson(json6);
-        EXPECT_FALSE(p6.Ok());
-        EXPECT_EQ(p6.error.code, ErrorCode::SchemaUnsupported);
+        std::string json7 = json0;
+        EXPECT_TRUE(ReplaceOnce(json7, "\"schemaVersion\": 6", "\"schemaVersion\": 7"));
+        auto p7 = ParseEditTimelineJson(json7);
+        EXPECT_FALSE(p7.Ok());
+        EXPECT_EQ(p7.error.code, ErrorCode::SchemaUnsupported);
     }
 
     // Settings edits persist inside the audio block (identity sub-objects stay omitted).
@@ -20985,9 +21109,10 @@ void TestV11SchemaAndJson() {
         std::vector<uint8_t> bytes;
         EXPECT_TRUE(ReadFileBytes(fx.pkg / L"edit_timeline.json", bytes));
         const std::string text(bytes.begin(), bytes.end());
-        EXPECT_TRUE(text.find("\"schemaVersion\": 5") != std::string::npos);
+        EXPECT_TRUE(text.find("\"schemaVersion\": 6") != std::string::npos);
         EXPECT_TRUE(text.find("\"audio\"") != std::string::npos);
         EXPECT_TRUE(text.find("\"visual\"") == std::string::npos);
+        EXPECT_TRUE(text.find("\"subtitles\"") == std::string::npos);
         auto loaded = LoadEditTimeline(pkg);
         EXPECT_TRUE(loaded.Ok());
         EXPECT_FALSE(loaded.value.derivedFromLegacyProject);
@@ -21000,23 +21125,24 @@ void TestV11SchemaAndJson() {
         EXPECT_TRUE(std::string(bytes.begin(), bytes.end()).find("\"audio\"") == std::string::npos);
         auto reloaded = LoadEditTimeline(pkg);
         EXPECT_TRUE(reloaded.Ok() && IsAudioIdentity(reloaded.value.audio));
-        // A v0.11 schema 4 file (audio block, no visual block) loads, upgrades to 5
-        // and keeps the audio block byte-stable (the visual track is empty)
+        // A v0.11 schema 4 file (audio block, no visual/subtitles) loads, upgrades to 6
+        // and keeps the audio block byte-stable (the visual/subtitle tracks are empty)
         std::string older = SerializeEditTimelineJson(tl);
-        EXPECT_TRUE(ReplaceOnce(older, "\"schemaVersion\": 5", "\"schemaVersion\": 4"));
+        EXPECT_TRUE(ReplaceOnce(older, "\"schemaVersion\": 6", "\"schemaVersion\": 4"));
         {
             std::ofstream f(fx.pkg / L"edit_timeline.json", std::ios::binary | std::ios::trunc);
             f.write(older.data(), static_cast<std::streamsize>(older.size()));
         }
         auto upgraded = LoadEditTimeline(pkg);
         EXPECT_TRUE(upgraded.Ok());
-        EXPECT_EQ(upgraded.value.schemaVersion, 5);
+        EXPECT_EQ(upgraded.value.schemaVersion, 6);
         EXPECT_TRUE(upgraded.value.audio == tl.audio);
         EXPECT_TRUE(IsVisualIdentity(upgraded.value.visual));
+        EXPECT_TRUE(IsSubtitleTrackIdentity(upgraded.value.subtitles));
         EXPECT_EQ(SerializeEditTimelineJson(upgraded.value), SerializeEditTimelineJson(tl));
         // A file with a newer schemaVersion is never overwritten
         std::string newer = SerializeEditTimelineJson(tl);
-        EXPECT_TRUE(ReplaceOnce(newer, "\"schemaVersion\": 5", "\"schemaVersion\": 6"));
+        EXPECT_TRUE(ReplaceOnce(newer, "\"schemaVersion\": 6", "\"schemaVersion\": 7"));
         {
             std::ofstream f(fx.pkg / L"edit_timeline.json", std::ios::binary | std::ios::trunc);
             f.write(newer.data(), static_cast<std::streamsize>(newer.size()));
@@ -22917,7 +23043,7 @@ void TestV11Cli() {
                        "--audio-loudness", "1", "--audio-loudness-target", "-20", "--audio-limiter", "1",
                        "--audio-synth", "1", "--audio-synth-whoosh", "1"}));
     EXPECT_TRUE(has("TIMELINE_AUDIO op=settings ok=1 saved=1 file=" + PathToUtf8(tlPath)));
-    EXPECT_TRUE(has("schema=5"));
+    EXPECT_TRUE(has("schema=" + std::to_string(kCurrentEditTimelineSchemaVersion)));
     EXPECT_TRUE(has("audioClips=0 audioSources=0 audioActive=1 synth=1"));
     EXPECT_TRUE(has("mix={system -6.0 dB | mic +0.0 dB (denoise standard) | duck off | loudness on (target -20.0 LUFS) | limiter on (ceiling -1.0 dBFS) | synth on (typing mechanical, click crisp, whoosh airy, pitch 1.0)}"));
     EXPECT_TRUE(fs::exists(tlPath));
@@ -23262,7 +23388,7 @@ void TestV11Cli() {
         EXPECT_FALSE(fs::exists(fx2.pkg / L"edit_timeline.json"));
         EXPECT_TRUE(runOk({"--timeline-audio", PathToUtf8(fx2.pkg), "--audio-mic-mute", "1"}));
         EXPECT_TRUE(fs::exists(fx2.pkg / L"edit_timeline.json"));
-        EXPECT_TRUE(has("schema=5"));
+        EXPECT_TRUE(has("schema=" + std::to_string(kCurrentEditTimelineSchemaVersion)));
     }
 }
 

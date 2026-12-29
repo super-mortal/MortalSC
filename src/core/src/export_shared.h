@@ -142,16 +142,40 @@ bool StoreNv12PlanesFromSample(
     int32_t stride,
     CameraFrameStore& out);
 
+// Stores an NV12 decoder sample whose storage layout may carry macroblock
+// padding (codedW/codedH), signed stride (negative = bottom-up) and a display
+// aperture (cropX/cropY, visW/visH) into tight visible planes. Discards
+// cropped-out macroblock padding rows (e.g. rows 90..95 on 160x90 or
+// 1080..1087 on 1920x1080 H.264 streams) instead of leaking uninitialized
+// decoder padding into the camera PiP.
+bool StoreNv12PlanesFromApertureSample(
+    const uint8_t* data,
+    size_t len,
+    uint32_t visW,
+    uint32_t visH,
+    uint32_t codedW,
+    uint32_t codedH,
+    int32_t stride,
+    uint32_t cropX,
+    uint32_t cropY,
+    CameraFrameStore& out,
+    std::vector<uint8_t>* scratchNv12 = nullptr);
+
 struct CameraFrameReader {
     ComPtr<IMFSourceReader> reader;
-    uint32_t width = 0;
-    uint32_t height = 0;
+    uint32_t width = 0;   // even-aligned visible display width
+    uint32_t height = 0;  // even-aligned visible display height
+    uint32_t codedW = 0;  // decoder coded width (macroblock-aligned)
+    uint32_t codedH = 0;  // decoder coded height (macroblock-aligned)
+    uint32_t cropX = 0;   // display aperture X offset (even-aligned)
+    uint32_t cropY = 0;   // display aperture Y offset (even-aligned)
     LONG stride = 0;
     LONGLONG nominalFrameDur = 0;
     bool eos = false;
     ComPtr<IMFSample> pending;
     LONGLONG pendingTs = 0;
     CameraFrameStore latest;
+    std::vector<uint8_t> scratchNv12;
     // Manifest TrackClockModel for the camera track (track time -> reference).
     TrackClockModel clock{};
     // Previous AdvanceCameraTo() target (track time, 100 ns); -1 = none yet.
@@ -161,6 +185,7 @@ struct CameraFrameReader {
     bool primed = false;
 
     bool Open(const std::filesystem::path& p, std::string& error);
+    void InspectCurrentType();
     bool ReadNext();
     bool StoreSample(IMFSample* sample);
     // Advances the camera stream forward so the latest stored frame is the

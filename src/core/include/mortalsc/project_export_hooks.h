@@ -41,6 +41,21 @@ bool StoreNv12SampleWithStride(
     int32_t stride,
     CameraPlanes& out);
 
+// Stores an NV12 raw sample with coded macroblock dimensions and a display
+// aperture (cropX/cropY, visW/visH) into tight visible out planes, matching
+// CameraFrameReader::StoreSample.
+bool StoreNv12SampleWithAperture(
+    const uint8_t* data,
+    size_t dataBytes,
+    uint32_t visW,
+    uint32_t visH,
+    uint32_t codedW,
+    uint32_t codedH,
+    int32_t stride,
+    uint32_t cropX,
+    uint32_t cropY,
+    CameraPlanes& out);
+
 // Decodes a WAV track through the real WavPcmReader using the TrackClockModel
 // mapping (output frame n -> reference time -> InverseMapTrackTime100ns ->
 // source position) and returns 48 kHz stereo 16-bit PCM.

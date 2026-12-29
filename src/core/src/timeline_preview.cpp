@@ -662,6 +662,10 @@ bool TimelinePreviewSession::HasBakedCursorTrack() const noexcept { return impl_
 bool TimelinePreviewSession::HasMotion() const noexcept { return impl_->motionActive; }
 bool TimelinePreviewSession::HasScene() const noexcept { return impl_->sceneActive; }
 bool TimelinePreviewSession::HasVisual() const noexcept { return impl_->visualActive; }
+bool TimelinePreviewSession::HasSubtitles() const noexcept {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    return impl_->timeline.subtitles.enabled && !impl_->timeline.subtitles.cues.empty();
+}
 bool TimelinePreviewSession::LegacyCaptureMetadataMissing() const noexcept {
     return impl_->legacyCaptureMetadataMissing;
 }
@@ -905,6 +909,10 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
         frameState.cursor.visible ||
         !frameState.cursor.activeClicks.empty() ||
         !frameState.keyHints.empty();
+    // v0.13: evaluate subtitle cue on output timeline clock (applies to every clip kind).
+    frameState.subtitle = EvaluateSubtitleFrame(timeline.subtitles, t);
+    const bool hasSubtitleToDraw = frameState.subtitle.visible;
+    const bool anyOverlayToDraw = hasOverlayToDraw || hasSubtitleToDraw;
 
     if (impl_->scenePathActive) {
         ErrorInfo compErr;
@@ -1036,11 +1044,11 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
         res.motionApplied = plan.motionActive;
         res.motionSubframes = plan.motionActive ? static_cast<int>(plan.frame.subframes.size()) : 1;
         res.supersample = plan.motionActive ? plan.supersample : 1;
-        res.compositorApplied = hasOverlayToDraw;
+        res.compositorApplied = anyOverlayToDraw;
         res.cameraPipApplied = cameraFrameReady && evalScene.cameraGeometry.visible;
         res.usedHardwareGpu = impl_->compositor->IsHardwareAccelerated();
         if (plan.motionActive) ++impl_->stats.motionFrames;
-        if (hasOverlayToDraw) ++impl_->stats.compositedFrames;
+        if (anyOverlayToDraw) ++impl_->stats.compositedFrames;
         if (res.cameraPipApplied) ++impl_->stats.cameraFrames;
 
         res.bgraPixels = impl_->bgra;
@@ -1106,11 +1114,11 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
         res.motionApplied = true;
         res.motionSubframes = static_cast<int>(plan.frame.subframes.size());
         res.supersample = plan.supersample;
-        res.compositorApplied = hasOverlayToDraw;
+        res.compositorApplied = anyOverlayToDraw;
         res.cameraPipApplied = cameraFrameReady;
         res.usedHardwareGpu = impl_->compositor->IsHardwareAccelerated();
         ++impl_->stats.motionFrames;
-        if (hasOverlayToDraw) ++impl_->stats.compositedFrames;
+        if (anyOverlayToDraw) ++impl_->stats.compositedFrames;
         if (cameraFrameReady) ++impl_->stats.cameraFrames;
     } else {
         // v0.8 identity path (byte-identical to the previous release).
@@ -1122,12 +1130,12 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
                 ++impl_->stats.cameraFrames;
             }
         }
-        if (!isBlackPicture && primarySegment && hasOverlayToDraw) {
+        if ((!isBlackPicture && primarySegment && hasOverlayToDraw) || hasSubtitleToDraw) {
             ErrorInfo compErr;
             if (!impl_->EnsureCompositor(compErr)) {
                 if (!impl_->compositorWarned) {
                     impl_->compositorWarned = true;
-                    res.warnings.push_back("GPU 共享帧合成器初始化失败，预览跳过光标与特效：" + compErr.message);
+                    res.warnings.push_back("GPU 共享帧合成器初始化失败，预览跳过光标/特效/字幕：" + compErr.message);
                 }
             } else {
                 ErrorInfo overlayErr = impl_->compositor->CompositeNv12FrameInPlace(

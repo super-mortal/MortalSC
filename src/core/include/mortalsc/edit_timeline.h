@@ -5,6 +5,7 @@
 #include "mortalsc/project.h"
 #include "mortalsc/scene_timeline.h"
 #include "mortalsc/visual_timeline.h"
+#include "mortalsc/subtitle_track.h"
 
 #include <atomic>
 #include <cstdint>
@@ -50,9 +51,13 @@ namespace mortalsc {
 //       animations, camera/overlay order). v1..v4 files load with an empty
 //       visual track; the key is omitted when the track is empty, so projects
 //       without visual clips stay byte-identical apart from the version number.
+//   6 - v0.13 adds the optional `subtitles` object (bilingual subtitle track,
+//       style inspector settings, entrance animations, holdToNext). v1..v5
+//       files load with an empty default subtitle track; the key is omitted
+//       when the subtitle track is identity.
 // ---------------------------------------------------------------------------
 
-constexpr int kCurrentEditTimelineSchemaVersion = 5;
+constexpr int kCurrentEditTimelineSchemaVersion = 6;
 constexpr const char* kEditTimelineFileName = "edit_timeline.json";
 
 constexpr int64_t kEditTimeUnitsPerSecond = 10'000'000LL;
@@ -146,6 +151,9 @@ struct EditTimeline {
     // Empty for v0.8-v0.10 projects; ripple edits remap every visual clip
     // together with the main track so overlays stay on their content.
     VisualTrack visual;
+    // v0.13 bilingual subtitle track (output clock). Empty/default for older
+    // projects; ripple edits remap subtitle cues together with markers/motion/scene/visual.
+    SubtitleTrack subtitles;
     // Runtime-only: true when synthesized from a package without edit_timeline.json.
     bool derivedFromLegacyProject = false;
 

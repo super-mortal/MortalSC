@@ -519,7 +519,7 @@ bool IsTimelineExportFastPathEligible(
     if (!source || source->kind != EditSourceKind::Screen || source->external) return false;
     if (source->duration100ns > 0 && clip.sourceOut100ns != source->duration100ns) return false;
     if (primaryFpsNum == 0) return false;
-    // A camera-motion or v0.10 scene track needs the GPU compositor; the v0.7 exporter cannot render it.
+    // A camera-motion, v0.10 scene, or v0.13 subtitle track needs the GPU compositor; the v0.7 exporter cannot render it.
     if (!options.disableMotion && !IsMotionIdentity(timeline.motion)) return false;
     if (!IsSceneIdentity(timeline.scene)) return false;
     // v0.11: any audio setting (bus gain, denoise, clips, synth, ducking,
@@ -527,6 +527,8 @@ bool IsTimelineExportFastPathEligible(
     if (!IsAudioIdentity(timeline.audio)) return false;
     // v0.12 visual overlays are rendered by the scene pipeline only.
     if (!IsVisualIdentity(timeline.visual)) return false;
+    // v0.13 subtitles need the GPU compositor; the v0.7 exporter cannot render them.
+    if (timeline.subtitles.enabled && !timeline.subtitles.cues.empty()) return false;
     const uint32_t sourceFps = static_cast<uint32_t>(std::lround(
         static_cast<double>(primaryFpsNum) / static_cast<double>(std::max(1u, primaryFpsDen))));
     return sourceFps == options.fps;
@@ -870,7 +872,8 @@ TimelineExportResult ExportEditTimelineToMp4(
     const bool keyHintOverlayWanted =
         !keyHintTrack.IsEmpty() && compositorSettings.keyHintsVisible &&
         compositorSettings.keyHintOpacity > 1e-3f;
-    const bool needsCompositing = cursorOverlayWanted || clickOverlayWanted || keyHintOverlayWanted;
+    const bool subtitlesActive = timeline.subtitles.enabled && !timeline.subtitles.cues.empty();
+    const bool needsCompositing = cursorOverlayWanted || clickOverlayWanted || keyHintOverlayWanted || subtitlesActive;
     bool posterCaptured = false;
 
     ZeroPhaseSpringTrack cursorTrack;
@@ -907,9 +910,9 @@ TimelineExportResult ExportEditTimelineToMp4(
         }
         ErrorInfo initErr = frameCompositor.Initialize(outW, outH);
         if (!initErr.Ok()) {
-            if (motionActive || scenePath) {
+            if (motionActive || scenePath || subtitlesActive) {
                 res.error = ErrorInfo::Make(
-                    initErr.code, "运镜/场景/视觉图层导出需要 GPU 合成器，初始化失败：" + initErr.message);
+                    initErr.code, "运镜/场景/视觉图层/字幕导出需要 GPU 合成器，初始化失败：" + initErr.message);
                 return res;
             }
             res.warnings.push_back("GPU 共享帧合成器初始化失败，已降级为跳过光标与特效合成：" + initErr.message);
@@ -958,6 +961,7 @@ TimelineExportResult ExportEditTimelineToMp4(
     VisualAssetCache visualAssets;   // v0.12 sticker images + B-Roll overlay decoders
     uint64_t cameraPipFrames = 0;
     uint64_t motionFrames = 0;
+    uint64_t subtitleFrames = 0;
     std::vector<uint8_t> cameraBgra; // GPU PiP upload buffer (motion/scene path)
 
     // v0.11 audio: the shared mix engine (bus gains / denoise / music + sfx +
@@ -1217,6 +1221,7 @@ TimelineExportResult ExportEditTimelineToMp4(
         }
 
         // Overlays at the mapped source time (same evaluation for both paths).
+        const int64_t absTimelineT = range.start100ns + outTs;
         CompositorFrameState frameState{};
         if (compositorActive && !isBlack && primarySegment) {
             const double frameTimeSec = static_cast<double>(srcTime) / 1e7;
@@ -1227,13 +1232,17 @@ TimelineExportResult ExportEditTimelineToMp4(
                 frameState.keyHints = keyHintTrack.Evaluate(frameTimeSec, compositorSettings);
             }
         }
+        if (subtitlesActive) {
+            frameState.subtitle = EvaluateSubtitleFrame(timeline.subtitles, absTimelineT);
+        }
+        const bool hasSubtitleToDraw = frameState.subtitle.visible;
+        if (hasSubtitleToDraw) ++subtitleFrames;
         const bool hasOverlayToDraw =
             frameState.cursor.visible ||
             !frameState.cursor.activeClicks.empty() ||
             !frameState.keyHints.empty();
 
         // Camera PiP: apply ±10s multi-anchor sync offset when v0.10 scene is active.
-        const int64_t absTimelineT = range.start100ns + outTs;
         EvaluatedSceneFrameState prelimScene{};
         if (scenePath) {
             prelimScene = EvaluateSceneFrame(
@@ -1429,7 +1438,7 @@ TimelineExportResult ExportEditTimelineToMp4(
                 if (composed) ++cameraPipFrames;
             }
 
-            if (compositorActive && !isBlack && primarySegment && hasOverlayToDraw) {
+            if (compositorActive && ((!isBlack && primarySegment && hasOverlayToDraw) || hasSubtitleToDraw)) {
                 ErrorInfo compErr = frameCompositor.CompositeNv12FrameInPlace(
                     frame.data(), frameBytes, outW, outH, frameState, compositorSettings);
                 if (!compErr.Ok()) return failExport(compErr);
@@ -1528,6 +1537,8 @@ TimelineExportResult ExportEditTimelineToMp4(
     res.sceneApplied = sceneActive;
     res.visualApplied = visualActive;
     res.clampedForCodec = outDims.clampedForCodec;
+    res.subtitlesApplied = subtitlesActive && subtitleFrames > 0;
+    res.subtitleFrames = subtitleFrames;
     res.videoFramesWritten = videoFramesWritten;
     res.audioFramesWritten = audioFramesFed;
     reportProgress(1.0);

@@ -160,6 +160,22 @@ void RemapSceneRemoved(SceneTrack& scene, int64_t a, int64_t b) {
         });
 }
 
+void RemapSubtitlesRemoved(SubtitleTrack& subtitles, int64_t a, int64_t b) {
+    const int64_t d = b - a;
+    RemapSubtitleTrackIntervals(
+        subtitles,
+        [a, b, d](int64_t p) -> std::optional<int64_t> {
+            if (p < a) return p;
+            if (p < b) return a;
+            return p - d;
+        },
+        [a, b, d](int64_t p) -> std::optional<int64_t> {
+            if (p <= a) return p;
+            if (p <= b) return a;
+            return p - d;
+        });
+}
+
 // Inserts `dur` at `pos`: motion clips starting at/after pos shift right, a
 // clip ending exactly at pos is not stretched, a clip straddling pos grows.
 void RemapMotionInserted(MotionTrack& motion, int64_t pos, int64_t dur) {
@@ -176,6 +192,17 @@ void RemapMotionInserted(MotionTrack& motion, int64_t pos, int64_t dur) {
 void RemapSceneInserted(SceneTrack& scene, int64_t pos, int64_t dur) {
     RemapSceneTrackIntervals(
         scene,
+        [pos, dur](int64_t p) -> std::optional<int64_t> {
+            return p < pos ? p : p + dur;
+        },
+        [pos, dur](int64_t p) -> std::optional<int64_t> {
+            return p <= pos ? p : p + dur;
+        });
+}
+
+void RemapSubtitlesInserted(SubtitleTrack& subtitles, int64_t pos, int64_t dur) {
+    RemapSubtitleTrackIntervals(
+        subtitles,
         [pos, dur](int64_t p) -> std::optional<int64_t> {
             return p < pos ? p : p + dur;
         },
@@ -208,6 +235,23 @@ void RemapSceneRescaled(SceneTrack& scene, int64_t a, int64_t oldDur, int64_t ne
     const int64_t delta = newDur - oldDur;
     RemapSceneTrackIntervals(
         scene,
+        [a, oldDur, ratio, delta](int64_t p) -> std::optional<int64_t> {
+            if (p < a) return p;
+            if (p < a + oldDur) return a + RoundTo100ns(static_cast<double>(p - a) * ratio);
+            return p + delta;
+        },
+        [a, oldDur, ratio, delta](int64_t p) -> std::optional<int64_t> {
+            if (p <= a) return p;
+            if (p <= a + oldDur) return a + RoundTo100ns(static_cast<double>(p - a) * ratio);
+            return p + delta;
+        });
+}
+
+void RemapSubtitlesRescaled(SubtitleTrack& subtitles, int64_t a, int64_t oldDur, int64_t newDur) {
+    const double ratio = oldDur > 0 ? static_cast<double>(newDur) / static_cast<double>(oldDur) : 1.0;
+    const int64_t delta = newDur - oldDur;
+    RemapSubtitleTrackIntervals(
+        subtitles,
         [a, oldDur, ratio, delta](int64_t p) -> std::optional<int64_t> {
             if (p < a) return p;
             if (p < a + oldDur) return a + RoundTo100ns(static_cast<double>(p - a) * ratio);
@@ -305,6 +349,7 @@ std::string MakeUniqueId(const EditTimeline& t, const char* prefix, const std::v
     for (const auto& sp : t.visual.spotlights) note(sp.id);
     for (const auto& ov : t.visual.overlays) note(ov.id);
     for (const auto& st : t.visual.stickers) note(st.id);
+    for (const auto& sub : t.subtitles.cues) note(sub.id);
     if (extra) {
         for (const auto& id : *extra) note(id);
     }
@@ -679,6 +724,14 @@ std::vector<ErrorInfo> ValidateEditTimeline(const EditTimeline& timeline) {
         for (const ErrorInfo& e : ValidateVisualTrack(timeline.visual, total, sourceIds, reserved)) {
             add(e.message);
         }
+        // v0.13 subtitle track (cue ids must not collide with audio or visual ids).
+        for (const auto& b : timeline.visual.blurRegions) reserved.push_back(b.id);
+        for (const auto& sp : timeline.visual.spotlights) reserved.push_back(sp.id);
+        for (const auto& ov : timeline.visual.overlays) reserved.push_back(ov.id);
+        for (const auto& st : timeline.visual.stickers) reserved.push_back(st.id);
+        for (const ErrorInfo& e : ValidateSubtitleTrack(timeline.subtitles, total, reserved)) {
+            add(e.message);
+        }
     }
     return problems;
 }
@@ -702,6 +755,7 @@ Result<EditTimeline> NormalizeEditTimeline(EditTimeline timeline) {
     // Audio clips never reach past the timeline end.
     ClampAudioTrackToDuration(timeline.audio, timeline.Duration100ns());
     timeline.visual.Sort();
+    timeline.subtitles.Sort();
 
     const std::vector<ErrorInfo> problems = ValidateEditTimeline(timeline);
     if (!problems.empty()) {
@@ -953,6 +1007,7 @@ Result<EditTimeline> RippleTrimClip(
         RemapSceneRemoved(next.scene, a, timeline100ns);
         RemapAudioRemoved(next, a, timeline100ns);
         RemapVisualRemoved(next.visual, a, timeline100ns);
+        RemapSubtitlesRemoved(next.subtitles, a, timeline100ns);
     } else {
         if (clip.kind == EditClipKind::Media) {
             const int64_t cut = MediaSourceTimeAt(clip, timeline100ns);
@@ -969,6 +1024,7 @@ Result<EditTimeline> RippleTrimClip(
         RemapSceneRemoved(next.scene, timeline100ns, b);
         RemapAudioRemoved(next, timeline100ns, b);
         RemapVisualRemoved(next.visual, timeline100ns, b);
+        RemapSubtitlesRemoved(next.subtitles, timeline100ns, b);
     }
     if (clip.duration100ns < kEditMinClipDuration100ns) {
         return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "修剪后片段时长不足 1 ms。");
@@ -990,6 +1046,7 @@ Result<EditTimeline> RippleDeleteClip(const EditTimeline& timeline, const std::s
     RemapSceneRemoved(next.scene, a, b);
     RemapAudioRemoved(next, a, b);
     RemapVisualRemoved(next.visual, a, b);
+    RemapSubtitlesRemoved(next.subtitles, a, b);
     PruneSceneOverridesForTimeline(next);
     Relayout(next.clips);
     return Finish(std::move(next));
@@ -1036,6 +1093,7 @@ Result<EditTimeline> RippleDeleteRange(
     RemapSceneRemoved(next.scene, start100ns, end100ns);
     RemapAudioRemoved(next, start100ns, end100ns);
     RemapVisualRemoved(next.visual, start100ns, end100ns);
+    RemapSubtitlesRemoved(next.subtitles, start100ns, end100ns);
     PruneSceneOverridesForTimeline(next);
     Relayout(next.clips);
     return Finish(std::move(next));
@@ -1160,6 +1218,7 @@ Result<EditTimeline> InsertClipAt(EditTimeline next, int64_t pos100ns, EditClip 
     RemapSceneInserted(next.scene, pos100ns, dur);
     RemapAudioTrackInserted(next.audio, pos100ns, dur);
     RemapVisualInserted(next.visual, pos100ns, dur);
+    RemapSubtitlesInserted(next.subtitles, pos100ns, dur);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -1306,6 +1365,7 @@ Result<EditTimeline> SetClipSpeed(
     RemapSceneRescaled(next.scene, a, oldDur, newDur);
     RemapAudioTrackRescaled(next.audio, a, oldDur, newDur);
     RemapVisualRescaled(next.visual, a, oldDur, newDur);
+    RemapSubtitlesRescaled(next.subtitles, a, oldDur, newDur);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -1817,6 +1877,15 @@ Result<EditTimeline> ParseEditTimelineJson(const std::string& jsonText) {
         t.visual = std::move(parsed.value);
     }
 
+    // v0.13 (schema 6): optional bilingual subtitle track; absent = empty default track.
+    if (const JsonValue* subs = root.Find("subtitles")) {
+        Result<SubtitleTrack> parsed = ParseSubtitleTrackJson(*subs);
+        if (!parsed.Ok()) {
+            return fail("edit_timeline.json 内容无效：" + parsed.error.message);
+        }
+        t.subtitles = std::move(parsed.value);
+    }
+
     auto normalized = NormalizeEditTimeline(std::move(t));
     if (!normalized.Ok()) {
         return Result<EditTimeline>::Failure(
@@ -1895,6 +1964,10 @@ std::string SerializeEditTimelineJson(const EditTimeline& timeline, int indent) 
     // v0.12: omitted while the visual track is empty (camera-on-top default).
     if (!IsVisualIdentity(timeline.visual)) {
         root["visual"] = VisualTrackToJson(timeline.visual);
+    }
+    // v0.13: omitted while the subtitle track is empty/default.
+    if (!IsSubtitleTrackIdentity(timeline.subtitles)) {
+        root["subtitles"] = SubtitleTrackToJson(timeline.subtitles);
     }
     return SerializeJson(root, indent);
 }
@@ -2078,6 +2151,9 @@ std::string FormatEditTimelineSummary(const EditTimeline& timeline) {
         << (timeline.derivedFromLegacyProject ? "（由 v0.6/v0.7 工程推导的单片段时间线）" : "");
     if (!IsMotionIdentity(timeline.motion)) {
         oss << "，" << FormatMotionSummary(timeline.motion);
+    }
+    if (!IsSubtitleTrackIdentity(timeline.subtitles)) {
+        oss << "，" << FormatSubtitleSummary(timeline.subtitles);
     }
     return oss.str();
 }

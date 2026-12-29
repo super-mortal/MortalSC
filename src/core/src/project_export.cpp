@@ -1324,6 +1324,30 @@ bool StoreNv12SampleWithStride(
     return true;
 }
 
+bool StoreNv12SampleWithAperture(
+    const uint8_t* data,
+    size_t dataBytes,
+    uint32_t visW,
+    uint32_t visH,
+    uint32_t codedW,
+    uint32_t codedH,
+    int32_t stride,
+    uint32_t cropX,
+    uint32_t cropY,
+    CameraPlanes& out)
+{
+    CameraFrameStore store{};
+    if (!export_detail::StoreNv12PlanesFromApertureSample(
+            data, dataBytes, visW, visH, codedW, codedH, stride, cropX, cropY, store)) {
+        return false;
+    }
+    out.width = store.width;
+    out.height = store.height;
+    out.y = std::move(store.y);
+    out.uv = std::move(store.uv);
+    return true;
+}
+
 bool DecodeWavToStereo48kForTest(
     const std::string& wavPathUtf8,
     double sourceTimeScale,

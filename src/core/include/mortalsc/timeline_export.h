@@ -109,6 +109,9 @@ struct TimelineExportResult {
     // v0.12: privacy / overlay / sticker track rendered (implies sceneApplied pipeline).
     bool visualApplied = false;
     bool clampedForCodec = false;
+    // v0.13 subtitle composition diagnostics
+    bool subtitlesApplied = false;
+    uint64_t subtitleFrames = 0;
     TimelineExportEstimate estimate{};
     uint64_t videoFramesWritten = 0;
     uint64_t audioFramesWritten = 0;
