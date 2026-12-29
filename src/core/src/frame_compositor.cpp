@@ -1489,12 +1489,13 @@ float3 SamplePicture(float2 p, float radius, float2 texel) {
     if (radius < 0.35) {
         return gInput.SampleLevel(gLinear, uv, 0).rgb;
     }
-    // Shallow depth of field: centre + two 4-tap rings (9 taps, unit weight).
-    float3 c = gInput.SampleLevel(gLinear, uv, 0).rgb * 0.25;
+    // Shallow depth of field: centre + two 4-tap rings (9 taps, weights 0.2 +
+    // 8 x 0.1 = 1 so the blur never brightens the picture).
+    float3 c = gInput.SampleLevel(gLinear, uv, 0).rgb * 0.2;
     [unroll]
     for (int i = 0; i < 4; ++i) {
-        c += gInput.SampleLevel(gLinear, (p + kRingA[i] * radius) * texel, 0).rgb * 0.125;
-        c += gInput.SampleLevel(gLinear, (p + kRingB[i] * radius * 0.70710678) * texel, 0).rgb * 0.125;
+        c += gInput.SampleLevel(gLinear, (p + kRingA[i] * radius) * texel, 0).rgb * 0.1;
+        c += gInput.SampleLevel(gLinear, (p + kRingB[i] * radius * 0.70710678) * texel, 0).rgb * 0.1;
     }
     return c;
 }
@@ -1535,9 +1536,10 @@ float4 WarpPs(VsOut input) : SV_Target {
         float w = dot(r2.xyz, q);
         if (w < 1e-6) continue;
         float2 p = float2(dot(r0.xyz, q), dot(r1.xyz, q)) / w;
-        // Coverage: 1 inside the picture, fading to 0 one texel outside.
-        float edge = min(min(p.x + 0.5, pictureSize.x - 0.5 - p.x),
-                         min(p.y + 0.5, pictureSize.y - 0.5 - p.y));
+        // Coverage: 1 inside the picture ([0, size] in texel-centre
+        // coordinates), fading to 0 one texel outside either border.
+        float edge = min(min(p.x + 0.5, pictureSize.x + 0.5 - p.x),
+                         min(p.y + 0.5, pictureSize.y + 0.5 - p.y));
         float cov = saturate(edge + 0.5) * r0.w;
         if (cov <= 0.0) continue;
         acc += SamplePicture(p, radius, texel) * cov;
@@ -2329,6 +2331,12 @@ struct SharedFrameCompositor::Impl {
             ID3D11RenderTargetView* ssRtv = motionSsRtv.Get();
             d3dContext->OMSetRenderTargets(1, &ssRtv, nullptr);
             d3dContext->Draw(3, 0);
+
+            // Unbind the supersampled target before using it as an input: a
+            // resource bound as output cannot be bound as a shader resource
+            // (the runtime would null the slot and the downsample would read
+            // nothing).
+            d3dContext->OMSetRenderTargets(0, nullptr, nullptr);
 
             // 2x2 box downsample onto the canvas-sized render target.
             ID3D11ShaderResourceView* ssSrv = motionSsSrv.Get();
