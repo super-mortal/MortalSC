@@ -56,6 +56,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -93,6 +94,7 @@ void Check(bool cond, const char* expr, const char* file, int line) {
 #define EXPECT_TRUE(x) Check((x), #x, __FILE__, __LINE__)
 #define EXPECT_FALSE(x) Check(!(x), "!(" #x ")", __FILE__, __LINE__)
 #define EXPECT_EQ(a, b) Check(((a) == (b)), #a " == " #b, __FILE__, __LINE__)
+#define EXPECT_NE(a, b) Check(((a) != (b)), #a " != " #b, __FILE__, __LINE__)
 
 void TestUtf8RoundtripAndPaths() {
     const std::string utf8 = "C:/Users/测试用户/Videos/录屏文件 01.mp4";
@@ -14995,17 +14997,3807 @@ int RunV08Tests(const char* filter) {
 
 } // namespace v08
 
+// ===========================================================================
+// v0.9 camera motion: click-follow Auto-Zoom, 3D perspective motion track,
+// opening sequence, copy / paste API, schema 2 persistence, the shared GPU
+// compositing path, export / preview parity and the CLI commands.
+// ===========================================================================
+
+namespace v09 {
+
+using namespace v08;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+inline int64_t S(double sec) { return static_cast<int64_t>(std::llround(sec * 1e7)); }
+
+inline bool Near(double a, double b, double tol = 1e-9) noexcept { return std::fabs(a - b) <= tol; }
+
+void ExpectNearValue(double actual, double expected, double tol, const char* what) {
+    const bool ok = std::isfinite(actual) && std::fabs(actual - expected) <= tol;
+    if (!ok) std::cerr << "[v0.9] " << what << ": actual=" << actual << " expected=" << expected << " tol=" << tol << "\n";
+    EXPECT_TRUE(ok);
+}
+#define NEAR(actual, expected, tol) ExpectNearValue((actual), (expected), (tol), #actual " ~ " #expected)
+
+EditMediaSource PaperScreen(int64_t duration100ns) {
+    EditMediaSource src;
+    src.id = "src-screen";
+    src.kind = EditSourceKind::Screen;
+    src.path = "tracks/screen.mp4";
+    src.displayName = "屏幕录制";
+    src.width = 320;
+    src.height = 180;
+    src.fps = 30.0;
+    src.duration100ns = duration100ns;
+    return src;
+}
+
+EditClip PaperMediaClip(const char* id, int64_t start, int64_t sourceIn, int64_t sourceOut, double speed = 1.0) {
+    EditClip c;
+    c.id = id;
+    c.kind = EditClipKind::Media;
+    c.sourceId = "src-screen";
+    c.sourceIn100ns = sourceIn;
+    c.sourceOut100ns = sourceOut;
+    c.speed = speed;
+    c.timelineStart100ns = start;
+    c.duration100ns = static_cast<int64_t>(std::llround(static_cast<double>(sourceOut - sourceIn) / speed));
+    return c;
+}
+
+EditClip PaperBlack(const char* id, int64_t start, int64_t duration) {
+    EditClip c;
+    c.id = id;
+    c.kind = EditClipKind::Black;
+    c.timelineStart100ns = start;
+    c.duration100ns = duration;
+    return c;
+}
+
+EditClip PaperFreeze(const char* id, int64_t start, int64_t duration, int64_t frozenAt) {
+    EditClip c;
+    c.id = id;
+    c.kind = EditClipKind::Freeze;
+    c.sourceId = "src-screen";
+    c.sourceIn100ns = frozenAt;
+    c.sourceOut100ns = frozenAt;
+    c.timelineStart100ns = start;
+    c.duration100ns = duration;
+    return c;
+}
+
+// One Media clip covering [0, seconds) of a 320x180 @ 30 fps screen source.
+EditTimeline PaperTimeline(double seconds) {
+    EditTimeline tl;
+    tl.sources = {PaperScreen(S(seconds))};
+    tl.clips = {PaperMediaClip("clip-1", 0, 0, S(seconds))};
+    tl.motion.edgeSafeInset = 0.0;
+    return tl;
+}
+
+// Three Media clips of one 10 s source: clip-1 [0,4) clip-2 [4,7) clip-3 [7,10).
+EditTimeline PaperTimeline3() {
+    EditTimeline tl;
+    tl.sources = {PaperScreen(10 * kSec)};
+    tl.clips = {
+        PaperMediaClip("clip-1", 0, 0, 4 * kSec),
+        PaperMediaClip("clip-2", 4 * kSec, 4 * kSec, 7 * kSec),
+        PaperMediaClip("clip-3", 7 * kSec, 7 * kSec, 10 * kSec),
+    };
+    tl.motion.edgeSafeInset = 0.0;
+    return tl;
+}
+
+MotionEvalContext FullCanvasCtx() {
+    MotionEvalContext ctx;
+    ctx.letterbox = FittedRect{0, 0, 320, 180};
+    ctx.canvasWidth = 320;
+    ctx.canvasHeight = 180;
+    return ctx;
+}
+
+ZoomClip MakeZoom(const char* id, double startSec, double durSec, double zoom, double fx, double fy,
+                  MotionEasing easing = MotionEasing::Linear, int64_t in100ns = kMotionDefaultTransitionIn100ns,
+                  int64_t out100ns = kMotionDefaultTransitionOut100ns) {
+    ZoomClip z;
+    z.id = id;
+    z.start100ns = S(startSec);
+    z.duration100ns = S(durSec);
+    z.zoom = zoom;
+    z.focusX = fx;
+    z.focusY = fy;
+    z.easing = easing;
+    z.transitionIn100ns = in100ns;
+    z.transitionOut100ns = out100ns;
+    return z;
+}
+
+Motion3dKeyframe Kf(double sec, double pitch = 0.0, double yaw = 0.0, double roll = 0.0, double persp = 0.0,
+                    MotionEasing easing = MotionEasing::Linear) {
+    Motion3dKeyframe k;
+    k.time100ns = S(sec);
+    k.values.pitchDeg = pitch;
+    k.values.yawDeg = yaw;
+    k.values.rollDeg = roll;
+    k.values.perspective = persp;
+    k.easing = easing;
+    return k;
+}
+
+Motion3dClip MakeClip3d(const char* id, double startSec, double durSec, std::vector<Motion3dKeyframe> kfs,
+                        int64_t in100ns = 0, int64_t out100ns = 0) {
+    Motion3dClip c;
+    c.id = id;
+    c.start100ns = S(startSec);
+    c.duration100ns = S(durSec);
+    c.keyframes = std::move(kfs);
+    c.transitionIn100ns = in100ns;
+    c.transitionOut100ns = out100ns;
+    return c;
+}
+
+MouseEventRecord Ev(int64_t tMs, const char* type, int x, int y, const char* button = "") {
+    MouseEventRecord e;
+    e.tMs = tMs;
+    e.type = type;
+    e.x = x;
+    e.y = y;
+    e.button = button;
+    e.visible = true;
+    return e;
+}
+
+bool HasProblem(const std::vector<ErrorInfo>& problems, const char* needle) {
+    for (const auto& p : problems) {
+        if (p.message.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
+MotionViewState StateAt(const EditTimeline& tl, double sec, const MotionEvalContext& ctx = FullCanvasCtx()) {
+    return EvaluateMotionState(tl, S(sec), ctx);
+}
+
+double ZoomAt(const EditTimeline& tl, double sec) { return StateAt(tl, sec).zoom; }
+
+// Same, on the 100 ns output clock (for tick-exact boundary checks).
+double ZoomAt100(const EditTimeline& tl, int64_t t100ns) { return EvaluateMotionState(tl, t100ns, FullCanvasCtx()).zoom; }
+
+// Diagnostic for count mismatches: the generation stats and the clip layout.
+void DumpAutoZoom(const char* what, const AutoZoomStats& s, const EditTimeline& tl) {
+    std::cerr << "[v0.9] autozoom " << what << ": clicks=" << s.clicks << " clusters=" << s.clusters
+              << " added=" << s.clipsAdded << " dropped=" << s.clipsDropped << " |";
+    for (const auto& z : tl.motion.zooms) {
+        std::cerr << " " << z.id << "@" << (static_cast<double>(z.start100ns) / 1e7) << "+"
+                  << (static_cast<double>(z.duration100ns) / 1e7) << (z.automatic ? "a" : "m");
+    }
+    std::cerr << "\n";
+}
+
+CompositorSettings OverlaysOff() {
+    CompositorSettings off;
+    off.cursorEnabled = false;
+    off.clickEffect = ClickEffectStyle::None;
+    off.keyHintsVisible = false;
+    return off;
+}
+
+// NV12 frame: Y = 128 everywhere, Cb 64 above `splitLumaRow` and 200 below it
+// (Cr 128). Through BT.709 limited range the halves are (130,144,0) and
+// (130,115,255), so the blue channel locates the split after a BGRA conversion.
+std::vector<uint8_t> MakeChromaSplitNv12(uint32_t w, uint32_t h, uint32_t splitLumaRow) {
+    std::vector<uint8_t> nv12(static_cast<size_t>(w) * h * 3u / 2u, 128);
+    const size_t yBytes = static_cast<size_t>(w) * h;
+    for (uint32_t cy = 0; cy < h / 2; ++cy) {
+        const uint8_t cb = (2 * cy < splitLumaRow) ? 64 : 200;
+        for (uint32_t cx = 0; cx < w / 2; ++cx) {
+            nv12[yBytes + static_cast<size_t>(cy) * w + static_cast<size_t>(cx) * 2] = cb;
+            nv12[yBytes + static_cast<size_t>(cy) * w + static_cast<size_t>(cx) * 2 + 1] = 128;
+        }
+    }
+    return nv12;
+}
+
+uint8_t Ypx(const std::vector<uint8_t>& nv12, uint32_t w, uint32_t x, uint32_t y) {
+    return nv12[static_cast<size_t>(y) * w + x];
+}
+
+// First chroma row (sampled at the centre column) with Cb above `thr`; -1 when none.
+int FirstCbAbove(const std::vector<uint8_t>& nv12, uint32_t w, uint32_t h, uint8_t thr) {
+    const size_t yBytes = static_cast<size_t>(w) * h;
+    const size_t cx = (w / 4) * 2;   // Cb byte of the centre chroma sample (2 bytes per sample)
+    for (uint32_t cy = 0; cy < h / 2; ++cy) {
+        if (nv12[yBytes + static_cast<size_t>(cy) * w + cx] > thr) return static_cast<int>(cy);
+    }
+    return -1;
+}
+
+int FirstCbAboveFrame(const DecodedFrame& f, uint8_t thr) {
+    for (size_t cy = 0; cy < f.cbRows.size(); ++cy) {
+        if (f.cbRows[cy] > thr) return static_cast<int>(cy);
+    }
+    return -1;
+}
+
+template <typename PixelY>
+uint8_t MinYImpl(const std::vector<uint8_t>& buf, uint32_t w, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, PixelY px) {
+    uint8_t best = 255;
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const uint8_t v = px(buf, w, x, y);
+            if (v < best) best = v;
+        }
+    }
+    return best;
+}
+
+uint8_t MinY(const std::vector<uint8_t>& nv12, uint32_t w, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    return MinYImpl(nv12, w, x0, y0, x1, y1, [](const std::vector<uint8_t>& b, uint32_t w, uint32_t x, uint32_t y) {
+        return b[static_cast<size_t>(y) * w + x];
+    });
+}
+
+// Limited-range BT.709 luma of a BGRA pixel (black -> 16, grey 130 -> ~128).
+double BgraLuma(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t x, uint32_t y) {
+    const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+    const double b = bgra[off] / 255.0;
+    const double g = bgra[off + 1] / 255.0;
+    const double r = bgra[off + 2] / 255.0;
+    return 16.0 + 219.0 * (0.2126 * r + 0.7152 * g + 0.0722 * b);
+}
+
+double BgraMeanLuma(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    double sum = 0.0;
+    size_t n = 0;
+    x1 = std::min(x1, w);
+    y1 = std::min(y1, h);
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            sum += BgraLuma(bgra, w, x, y);
+            ++n;
+        }
+    }
+    return n ? sum / static_cast<double>(n) : 0.0;
+}
+
+uint8_t MinBgraLuma8(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t x, uint32_t y) {
+    return static_cast<uint8_t>(std::clamp(BgraLuma(bgra, w, x, y), 0.0, 255.0));
+}
+
+// Rows at column x whose blue channel is a mixture of the two halves.
+int CountIntermediateRows(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint32_t x) {
+    int n = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+        if (bgra[off] > 40 && bgra[off] < 215) ++n;
+    }
+    return n;
+}
+
+int FirstBlueRow(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint32_t x) {
+    for (uint32_t y = 0; y < h; ++y) {
+        const size_t off = (static_cast<size_t>(y) * w + x) * 4u;
+        if (bgra[off] > bgra[off + 2] + 60) return static_cast<int>(y);
+    }
+    return -1;
+}
+
+// Path of mortalsc-cli.exe next to this test executable ("" when absent).
+std::wstring CliExePath() {
+    wchar_t buf[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return std::wstring();
+    std::error_code ec;
+    const std::filesystem::path exe = std::filesystem::path(std::wstring(buf, n)).parent_path() / L"mortalsc-cli.exe";
+    return std::filesystem::is_regular_file(exe, ec) ? exe.wstring() : std::wstring();
+}
+
+// Runs the CLI with `args`, capturing stdout + stderr (UTF-8 bytes) into
+// `out`. Returns the exit code, or -1 when the executable is not available.
+int RunCli(std::string& out, const std::vector<std::string>& args) {
+    out.clear();
+    const std::wstring exe = CliExePath();
+    if (exe.empty()) return -1;
+    static int counter = 0;
+    const std::filesystem::path outFile =
+        std::filesystem::temp_directory_path() / ("mortalsc_v09_cli_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(++counter) + ".txt");
+    // cmd.exe strips the outermost quotes of a /c command that carries more
+    // than two quote characters, so the whole command line gets an extra
+    // enclosing pair.
+    std::wstring cmd = L"\"\"" + exe + L"\"";
+    for (const auto& a : args) cmd += L" \"" + Utf8ToWide(a) + L"\"";
+    cmd += L" > \"" + outFile.wstring() + L"\" 2>&1\"";
+    const int rc = _wsystem(cmd.c_str());
+    std::vector<uint8_t> bytes;
+    ReadFileBytes(outFile, bytes);
+    out.assign(bytes.begin(), bytes.end());
+    std::error_code ec;
+    std::filesystem::remove(outFile, ec);
+    if (rc != 0 && rc != 1) {
+        std::cerr << "[v0.9] cli launch returned " << rc << " for: " << WideToUtf8(cmd) << "\n" << out << "\n";
+    }
+    return rc;
+}
+
+bool DecodeAll(const fs::path& mp4, DecodedVideo& dv, uint32_t w, uint32_t h, size_t frames, const char* what) {
+    if (!DecodeMp4Frames(mp4, dv, 0)) {
+        std::cerr << "[v0.9] " << what << ": decode failed: " << dv.error << "\n";
+        EXPECT_TRUE(false);
+        return false;
+    }
+    EXPECT_EQ(dv.width, w);
+    EXPECT_EQ(dv.height, h);
+    if (dv.frames.size() != frames) {
+        std::cerr << "[v0.9] " << what << ": " << dv.frames.size() << " frames, expected " << frames << "\n";
+        EXPECT_TRUE(false);
+        return false;
+    }
+    return true;
+}
+
+SynthMp4Spec ChromaSplitSpec(uint32_t fps, uint32_t frames) {
+    SynthMp4Spec spec;
+    spec.fps = fps;
+    spec.frameCount = frames;
+    spec.lumaCoded = false;
+    spec.flatLuma = 128;
+    spec.chromaSplitRow = 90;
+    spec.chromaTopCb = 64;
+    spec.chromaBottomCb = 200;
+    return spec;
+}
+
+// ---------------------------------------------------------------------------
+// Easing curves
+// ---------------------------------------------------------------------------
+
+void TestV09Easing() {
+    const MotionEasingParams p{};
+    const MotionEasing all[] = {MotionEasing::Linear, MotionEasing::Quad, MotionEasing::Cubic,
+                                MotionEasing::Quint, MotionEasing::Spring, MotionEasing::Bezier};
+    // Enum <-> text: case-insensitive, trimmed, with the documented aliases.
+    {
+        MotionEasing e{};
+        EXPECT_TRUE(ParseMotionEasing("linear", e)); EXPECT_TRUE(e == MotionEasing::Linear);
+        EXPECT_TRUE(ParseMotionEasing("quad", e)); EXPECT_TRUE(e == MotionEasing::Quad);
+        EXPECT_TRUE(ParseMotionEasing("cubic", e)); EXPECT_TRUE(e == MotionEasing::Cubic);
+        EXPECT_TRUE(ParseMotionEasing("quint", e)); EXPECT_TRUE(e == MotionEasing::Quint);
+        EXPECT_TRUE(ParseMotionEasing("spring", e)); EXPECT_TRUE(e == MotionEasing::Spring);
+        EXPECT_TRUE(ParseMotionEasing("bezier", e)); EXPECT_TRUE(e == MotionEasing::Bezier);
+        EXPECT_TRUE(ParseMotionEasing("Spring", e)); EXPECT_TRUE(e == MotionEasing::Spring);
+        EXPECT_TRUE(ParseMotionEasing(" Quintic ", e)); EXPECT_TRUE(e == MotionEasing::Quint);
+        EXPECT_TRUE(ParseMotionEasing("cubic-bezier", e)); EXPECT_TRUE(e == MotionEasing::Bezier);
+        EXPECT_FALSE(ParseMotionEasing("spline", e));
+        EXPECT_FALSE(ParseMotionEasing("", e));
+        EXPECT_EQ(std::string(ToString(MotionEasing::Linear)), std::string("linear"));
+        EXPECT_EQ(std::string(ToString(MotionEasing::Quad)), std::string("quad"));
+        EXPECT_EQ(std::string(ToString(MotionEasing::Cubic)), std::string("cubic"));
+        EXPECT_EQ(std::string(ToString(MotionEasing::Quint)), std::string("quint"));
+        EXPECT_EQ(std::string(ToString(MotionEasing::Spring)), std::string("spring"));
+        EXPECT_EQ(std::string(ToString(MotionEasing::Bezier)), std::string("bezier"));
+        ZoomHoldMode hm{};
+        EXPECT_TRUE(ParseZoomHoldMode("hold", hm)); EXPECT_TRUE(hm == ZoomHoldMode::Hold);
+        EXPECT_TRUE(ParseZoomHoldMode("slowpush", hm)); EXPECT_TRUE(hm == ZoomHoldMode::SlowPush);
+        EXPECT_TRUE(ParseZoomHoldMode("push", hm)); EXPECT_TRUE(hm == ZoomHoldMode::SlowPush);
+        EXPECT_FALSE(ParseZoomHoldMode("zoom", hm));
+        EXPECT_EQ(std::string(ToString(ZoomHoldMode::SlowPush)), std::string("slowpush"));
+        EXPECT_EQ(std::string(ToString(ZoomHoldMode::Hold)), std::string("hold"));
+        OpeningPreset op{};
+        EXPECT_TRUE(ParseOpeningPreset("none", op)); EXPECT_TRUE(op == OpeningPreset::None);
+        EXPECT_TRUE(ParseOpeningPreset("off", op)); EXPECT_TRUE(op == OpeningPreset::None);
+        EXPECT_TRUE(ParseOpeningPreset("gather", op)); EXPECT_TRUE(op == OpeningPreset::Gather);
+        EXPECT_TRUE(ParseOpeningPreset("slide", op)); EXPECT_TRUE(op == OpeningPreset::Slide);
+        EXPECT_TRUE(ParseOpeningPreset("light3d", op)); EXPECT_TRUE(op == OpeningPreset::Light3d);
+        EXPECT_TRUE(ParseOpeningPreset("3d", op)); EXPECT_TRUE(op == OpeningPreset::Light3d);
+        EXPECT_FALSE(ParseOpeningPreset("light", op));
+        EXPECT_EQ(std::string(ToString(OpeningPreset::Light3d)), std::string("light3d"));
+        MotionClipKind ck{};
+        EXPECT_TRUE(ParseMotionClipKind("zoom", ck)); EXPECT_TRUE(ck == MotionClipKind::Zoom);
+        EXPECT_TRUE(ParseMotionClipKind("3d", ck)); EXPECT_TRUE(ck == MotionClipKind::ThreeD);
+        EXPECT_TRUE(ParseMotionClipKind("Zoom", ck)); EXPECT_TRUE(ck == MotionClipKind::Zoom);
+        EXPECT_TRUE(ParseMotionClipKind("clip3d", ck)); EXPECT_TRUE(ck == MotionClipKind::ThreeD);
+        EXPECT_FALSE(ParseMotionClipKind("clip", ck));
+        EXPECT_EQ(std::string(ToString(MotionClipKind::ThreeD)), std::string("3d"));
+        EXPECT_EQ(std::string(ToString(MotionClipKind::Zoom)), std::string("zoom"));
+    }
+    // Linear identity
+    NEAR(EvaluateMotionEasing(MotionEasing::Linear, 0.0, p), 0.0, 0.0);
+    NEAR(EvaluateMotionEasing(MotionEasing::Linear, 0.25, p), 0.25, 0.0);
+    NEAR(EvaluateMotionEasing(MotionEasing::Linear, 1.0, p), 1.0, 0.0);
+    // Clamps for every easing (t <= 0 -> 0, t >= 1 -> exactly 1, NaN -> 0)
+    for (MotionEasing e : all) {
+        NEAR(EvaluateMotionEasing(e, -0.5, p), 0.0, 0.0);
+        NEAR(EvaluateMotionEasing(e, 0.0, p), 0.0, 0.0);
+        NEAR(EvaluateMotionEasing(e, 1.0, p), 1.0, 0.0);
+        NEAR(EvaluateMotionEasing(e, 1.5, p), 1.0, 0.0);
+        NEAR(EvaluateMotionEasing(e, 7.0, p), 1.0, 0.0);
+        NEAR(EvaluateMotionEasing(e, std::nan(""), p), 0.0, 0.0);
+    }
+    // Quad / Cubic / Quint: ease in/out quarter points, symmetry, monotone
+    struct {
+        MotionEasing e;
+        double quarter;
+    } curves[] = {{MotionEasing::Quad, 0.125}, {MotionEasing::Cubic, 0.0625}, {MotionEasing::Quint, 0.015625}};
+    for (const auto& c : curves) {
+        NEAR(EvaluateMotionEasing(c.e, 0.25, p), c.quarter, 1e-12);
+        NEAR(EvaluateMotionEasing(c.e, 0.5, p), 0.5, 1e-12);
+        NEAR(EvaluateMotionEasing(c.e, 0.75, p), 1.0 - c.quarter, 1e-12);
+        double prev = 0.0;
+        for (int i = 1; i <= 100; ++i) {
+            const double t = i / 100.0;
+            const double v = EvaluateMotionEasing(c.e, t, p);
+            NEAR(EvaluateMotionEasing(c.e, 1.0 - t, p), 1.0 - v, 1e-12);
+            EXPECT_TRUE(v >= prev - 1e-12);
+            EXPECT_TRUE(v <= 1.0 + 1e-12);
+            prev = v;
+        }
+    }
+    // Spring: ends exactly at 0 / 1, settles, bounded overshoot, converges
+    for (double z : {0.5, 0.75, 0.9, 1.0, 1.25, 2.0}) {
+        MotionEasingParams sp;
+        sp.springDampingRatio = z;
+        NEAR(EvaluateMotionEasing(MotionEasing::Spring, 0.0, sp), 0.0, 0.0);
+        NEAR(EvaluateMotionEasing(MotionEasing::Spring, 1.0, sp), 1.0, 1e-12);
+        EXPECT_TRUE(std::fabs(EvaluateMotionEasing(MotionEasing::Spring, 0.9, sp) - 1.0) < 0.04);
+        double peak = 0.0;
+        double peakT = 0.0;
+        double prev = 0.0;
+        for (int i = 0; i <= 1000; ++i) {
+            const double t = i / 1000.0;
+            const double v = EvaluateMotionEasing(MotionEasing::Spring, t, sp);
+            EXPECT_TRUE(v <= 1.25 + 1e-12);
+            EXPECT_TRUE(v >= -0.25 - 1e-12);
+            EXPECT_TRUE(std::fabs(v - prev) < 0.05); // smooth: no snap anywhere
+            prev = v;
+            if (v > peak) {
+                peak = v;
+                peakT = t;
+            }
+        }
+        // Under-damped springs overshoot unless their first crest lies past
+        // t = 1 (with the 1 % settle window that is the case for z = 0.9:
+        // crest at t = (pi / sqrt(1 - z^2)) * z / ln(100) = 1.41): then the
+        // curve is simply still monotone inside the transition.
+        const double pi = std::acos(-1.0);
+        const bool crestInside = z < 1.0 && (pi / std::sqrt(1.0 - z * z)) * z / std::log(100.0) < 1.0;
+        if (crestInside) {
+            EXPECT_TRUE(peak > 1.0);
+            EXPECT_TRUE(peak <= 1.25);
+        } else {
+            NEAR(peak, 1.0, 1e-9);      // monotone up to the end of the window
+            EXPECT_TRUE(peakT > 0.99);
+        }
+    }
+    {
+        MotionEasingParams sp;
+        sp.springDampingRatio = 0.5;
+        double peak = 0.0, peakT = 0.0;
+        for (int i = 0; i <= 2000; ++i) {
+            const double t = i / 2000.0;
+            const double v = EvaluateMotionEasing(MotionEasing::Spring, t, sp);
+            if (v > peak) {
+                peak = v;
+                peakT = t;
+            }
+        }
+        EXPECT_TRUE(peak >= 1.15 && peak <= 1.19);
+        EXPECT_TRUE(peakT >= 0.37 && peakT <= 0.42);
+    }
+    {
+        MotionEasingParams sp;
+        sp.springDampingRatio = 0.75;
+        double peak = 0.0;
+        for (int i = 0; i <= 2000; ++i) peak = std::max(peak, EvaluateMotionEasing(MotionEasing::Spring, i / 2000.0, sp));
+        EXPECT_TRUE(peak > 1.005 && peak <= 1.06);
+    }
+    // Bezier (CSS cubic-bezier semantics)
+    NEAR(EvaluateMotionEasing(MotionEasing::Bezier, 0.5, p), 0.8024, 5e-3);
+    {
+        MotionEasingParams b;
+        b.bezierX1 = 1.0 / 3.0; b.bezierY1 = 1.0 / 3.0; b.bezierX2 = 2.0 / 3.0; b.bezierY2 = 2.0 / 3.0;
+        for (int i = 1; i < 10; ++i) NEAR(EvaluateMotionEasing(MotionEasing::Bezier, i / 10.0, b), i / 10.0, 1e-6);
+        b.bezierX1 = 0.0; b.bezierY1 = 0.0; b.bezierX2 = 1.0; b.bezierY2 = 1.0;
+        for (int i = 1; i < 10; ++i) NEAR(EvaluateMotionEasing(MotionEasing::Bezier, i / 10.0, b), i / 10.0, 1e-6);
+    }
+    {
+        MotionEasingParams b;
+        b.bezierY1 = 2.0; b.bezierY2 = 2.0;
+        double mx = 0.0;
+        for (int i = 0; i <= 200; ++i) mx = std::max(mx, EvaluateMotionEasing(MotionEasing::Bezier, i / 200.0, b));
+        NEAR(mx, 1.25, 1e-9);
+        b.bezierY1 = -1.0; b.bezierY2 = -1.0;
+        double mn = 0.0;
+        for (int i = 0; i <= 200; ++i) mn = std::min(mn, EvaluateMotionEasing(MotionEasing::Bezier, i / 200.0, b));
+        NEAR(mn, -0.25, 1e-9);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-Zoom generation from clicks
+// ---------------------------------------------------------------------------
+
+void TestV09AutoZoom() {
+    const MotionEvalContext ctx = FullCanvasCtx();
+    // Identity mapper (capture size == output size), full-canvas letterbox.
+    CursorCoordinateMapper mapper;
+    mapper.captureWidth = 320;
+    mapper.captureHeight = 360 / 2;
+    mapper.outputWidth = 320;
+    mapper.outputHeight = 180;
+    const FittedRect lb{0, 0, 320, 180};
+    EditTimeline tl = PaperTimeline(8);
+    AutoZoomOptions options{};
+    AutoZoomStats stats{};
+
+    // Cluster A: 1000 + 1200 ms (close in time and space); B: 1500 ms (far);
+    // P1 / P2: two clicks at 2000 ms far apart (P1 collapses into a zero-length
+    // clip); C: 5000 + 5100 ms; D: 5950 ms (850 ms after C's last click ->
+    // new cluster). Right button / "up" / "move" / t >= total are ignored.
+    std::vector<MouseEventRecord> events = {
+        Ev(8000, "down", 100, 100, "left"),    // at the end: outside [0, total)
+        Ev(5000, "down", 400, 100, "left"),
+        Ev(1000, "down", 100, 100, "left"),
+        Ev(2000, "down", 100, 100, "left"),
+        Ev(1200, "down", 120, 110, "left"),
+        Ev(1500, "down", 300, 100, "left"),
+        Ev(1300, "down", 100, 100, "right"),   // other button
+        Ev(1400, "up", 100, 100, "left"),      // release
+        Ev(900, "move", 50, 50),               // hover
+        Ev(2000, "down", 300, 170, "left"),
+        Ev(5100, "down", 400, 100, "left"),
+        Ev(5950, "down", 300, 150, "left"),
+    };
+    Result<EditTimeline> gen = GenerateAutoZoomClips(tl, events, options, mapper, lb, &stats);
+    EXPECT_TRUE(gen.Ok());
+    if (!gen.Ok()) return;
+    EXPECT_EQ(stats.clicks, 8);
+    if (stats.clusters != 6 || stats.clipsAdded != 5) DumpAutoZoom("click clusters", stats, gen.value);
+    EXPECT_EQ(stats.clusters, 6);
+    EXPECT_EQ(stats.clipsAdded, 5);
+    EXPECT_EQ(stats.clipsDropped, 1);
+    EXPECT_TRUE(ValidateEditTimeline(gen.value).empty());
+    const MotionTrack& mt = gen.value.motion;
+    EXPECT_EQ(mt.zooms.size(), 5u);
+    if (mt.zooms.size() == 5) {
+        const char* ids = "autozoom-1 autozoom-2 autozoom-3 autozoom-4 autozoom-5";
+        EXPECT_EQ(mt.zooms[0].id, std::string("autozoom-1"));
+        EXPECT_EQ(mt.zooms[1].id, std::string("autozoom-2"));
+        EXPECT_EQ(mt.zooms[2].id, std::string("autozoom-3"));
+        EXPECT_EQ(mt.zooms[3].id, std::string("autozoom-4"));
+        EXPECT_EQ(mt.zooms[4].id, std::string("autozoom-5"));
+        EXPECT_NE(ids, nullptr);
+        // A [1.0, 1.5) (truncated at B) | B [1.5, 2.0) (truncated at P2) |
+        // P2 [2.0, 3.2) | C [5.0, 5.95) (truncated at D) | D [5.95, 7.15)
+        EXPECT_EQ(mt.zooms[0].start100ns, S(1.0)); EXPECT_EQ(mt.zooms[0].duration100ns, S(0.5));
+        EXPECT_EQ(mt.zooms[1].start100ns, S(1.5)); EXPECT_EQ(mt.zooms[1].duration100ns, S(0.5));
+        EXPECT_EQ(mt.zooms[2].start100ns, S(2.0)); EXPECT_EQ(mt.zooms[2].duration100ns, S(1.2));
+        EXPECT_EQ(mt.zooms[3].start100ns, S(5.0)); EXPECT_EQ(mt.zooms[3].duration100ns, S(0.95));
+        EXPECT_EQ(mt.zooms[4].start100ns, S(5.95)); EXPECT_EQ(mt.zooms[4].duration100ns, S(1.2));
+        for (const auto& z : mt.zooms) {
+            NEAR(z.zoom, 2.5, 0.0);
+            EXPECT_TRUE(z.easing == MotionEasing::Spring);
+            EXPECT_TRUE(z.holdMode == ZoomHoldMode::Hold);
+            EXPECT_EQ(z.transitionIn100ns, 600LL * 10'000LL);      // 600 ms
+            EXPECT_EQ(z.transitionOut100ns, 500LL * 10'000LL);     // 500 ms
+            EXPECT_EQ(z.transitionIn100ns, kMotionDefaultTransitionIn100ns);
+            EXPECT_EQ(kMotionSeamlessRefocusGap100ns, S(1.5));
+            EXPECT_TRUE(z.automatic);
+            EXPECT_EQ(z.label, std::string("自动缩放"));
+        }
+        // Focus = cluster mean -> source-normalized (canvas == source here)
+        NEAR(mt.zooms[0].focusX, 110.0 / 320.0, 1e-9);
+        NEAR(mt.zooms[0].focusY, 105.0 / 180.0, 1e-9);
+        NEAR(mt.zooms[1].focusX, 300.0 / 320.0, 1e-9);
+        NEAR(mt.zooms[1].focusY, 100.0 / 180.0, 1e-9);
+        NEAR(mt.zooms[2].focusX, 300.0 / 320.0, 1e-9);
+        NEAR(mt.zooms[2].focusY, 170.0 / 180.0, 1e-9);
+        NEAR(mt.zooms[3].focusX, 1.0, 0.0);           // x = 400 is outside the canvas: clamped
+        NEAR(mt.zooms[3].focusY, 100.0 / 180.0, 1e-9);
+    }
+    // Rendering: the generated clips zoom in and hand over seamlessly. P2's
+    // core (600 ms in / 500 ms out on a 1.2 s clip) is [2.6, 2.7); the hand-over
+    // A -> B at 1.5 s stays at 2.5x (both clips share the zoom level).
+    NEAR(ZoomAt(gen.value, 0.9), 1.0, 1e-12);
+    NEAR(ZoomAt(gen.value, 2.65), 2.5, 1e-9);
+    EXPECT_TRUE(ZoomAt(gen.value, 2.8) > 1.0 && ZoomAt(gen.value, 2.8) < 2.5);   // out transition towards 1x
+    EXPECT_TRUE(ZoomAt(gen.value, 3.0) < ZoomAt(gen.value, 2.8));
+    NEAR(ZoomAt(gen.value, 1.25), 2.5, 1e-9);
+    NEAR(ZoomAt(gen.value, 1.5), 2.5, 1e-9);
+    NEAR(ZoomAt(gen.value, 1.75), 2.5, 1e-9);
+    NEAR(StateAt(gen.value, 1.25).centerX, 110.0 / 320.0, 1e-9);                  // A's focus...
+    NEAR(StateAt(gen.value, 1.75).centerX, 0.8, 1e-9);                            // ... reframes to B's (0.9375 clamped to 1 - 1/2.5)
+    // The reframe runs across A's out segment [1.25, 1.75) on the unclamped hold
+    // views, so the centre is strictly between the two focuses at 1.4 s and
+    // already at the clamp when B starts.
+    EXPECT_TRUE(StateAt(gen.value, 1.4).centerX > 110.0 / 320.0 && StateAt(gen.value, 1.4).centerX < 0.8);
+    EXPECT_TRUE(StateAt(gen.value, 1.5).centerX > 110.0 / 320.0 && StateAt(gen.value, 1.5).centerX <= 0.8);
+    NEAR(ZoomAt(gen.value, 3.2), 1.0, 1e-12);
+    NEAR(ZoomAt(gen.value, 4.0), 1.0, 1e-12);
+    EXPECT_TRUE(IsMotionIdentity(tl.motion));
+    EXPECT_FALSE(IsMotionIdentity(mt));
+    // Idempotent: regenerating replaces the automatic clips.
+    {
+        AutoZoomStats again{};
+        Result<EditTimeline> regen = GenerateAutoZoomClips(gen.value, events, options, mapper, lb, &again);
+        EXPECT_TRUE(regen.Ok());
+        EXPECT_EQ(again.clipsAdded, 5);
+        EXPECT_EQ(again.clipsDropped, 1);
+        EXPECT_TRUE(SerializeEditTimelineJson(regen.value) == SerializeEditTimelineJson(gen.value));
+    }
+    // Manual clips are kept; automatic clips overlapping them are dropped.
+    {
+        EditTimeline manual = tl;
+        ZoomClip m = MakeZoom("autozoom-2", 1.4, 1.2, 3.0, 0.5, 0.5);
+        m.automatic = false;
+        manual.motion.zooms = {m};
+        AutoZoomStats ms{};
+        Result<EditTimeline> r = GenerateAutoZoomClips(manual, events, options, mapper, lb, &ms);
+        EXPECT_TRUE(r.Ok());
+        if (!r.Ok()) return;
+        // A, B and P2 overlap [1.4, 2.6) (P1 is zero-length): 4 dropped.
+        if (ms.clipsAdded != 2 || ms.clipsDropped != 4) DumpAutoZoom("manual keep", ms, r.value);
+        EXPECT_EQ(ms.clipsAdded, 2);
+        EXPECT_EQ(ms.clipsDropped, 4);
+        EXPECT_EQ(r.value.motion.zooms.size(), 3u);
+        // Sorted by start: the manual clip first; C gets the first free id
+        // (autozoom-2 is taken by the manual clip), D the next free one.
+        EXPECT_EQ(r.value.motion.zooms[0].id, std::string("autozoom-2"));
+        EXPECT_FALSE(r.value.motion.zooms[0].automatic);
+        EXPECT_EQ(r.value.motion.zooms[0].start100ns, S(1.4));
+        EXPECT_EQ(r.value.motion.zooms[0].duration100ns, S(1.2));
+        EXPECT_EQ(r.value.motion.zooms[1].id, std::string("autozoom-1"));
+        EXPECT_TRUE(r.value.motion.zooms[1].automatic);
+        EXPECT_EQ(r.value.motion.zooms[1].start100ns, S(5.0));
+        EXPECT_EQ(r.value.motion.zooms[1].duration100ns, S(0.95));
+        EXPECT_EQ(r.value.motion.zooms[2].id, std::string("autozoom-3"));
+        EXPECT_TRUE(r.value.motion.zooms[2].automatic);
+        EXPECT_EQ(r.value.motion.zooms[2].start100ns, S(5.95));
+        EXPECT_TRUE(ValidateEditTimeline(r.value).empty());
+        // Deleting a manual clip through the clip API keeps the automatic ones.
+        auto del = RemoveMotionClip(r.value, "autozoom-2");
+        EXPECT_TRUE(del.Ok());
+        EXPECT_EQ(del.value.motion.zooms.size(), 2u);
+        EXPECT_TRUE(del.value.motion.zooms[0].automatic);
+    }
+    // Ids avoid markers as well.
+    {
+        EditTimeline withMarker = tl;
+        EditMarker mk;
+        mk.id = "autozoom-1";
+        mk.timeline100ns = S(1.0);
+        withMarker.markers = {mk};
+        AutoZoomStats ms{};
+        Result<EditTimeline> r = GenerateAutoZoomClips(withMarker, events, options, mapper, lb, &ms);
+        EXPECT_TRUE(r.Ok());
+        EXPECT_EQ(r.value.motion.zooms[0].id, std::string("autozoom-2"));
+    }
+    // hold = 0: a cluster of a single click has no duration and is dropped;
+    // the two-click clusters A and C keep the span between their clicks.
+    {
+        AutoZoomOptions o0 = options;
+        o0.hold100ns = 0;
+        AutoZoomStats s0{};
+        Result<EditTimeline> r = GenerateAutoZoomClips(tl, events, o0, mapper, lb, &s0);
+        EXPECT_TRUE(r.Ok());
+        if (!r.Ok()) return;
+        if (s0.clipsAdded != 2 || s0.clipsDropped != 4) DumpAutoZoom("hold 0", s0, r.value);
+        EXPECT_EQ(s0.clipsAdded, 2);
+        EXPECT_EQ(s0.clipsDropped, 4);
+        EXPECT_EQ(r.value.motion.zooms.size(), 2u);
+        if (r.value.motion.zooms.size() == 2u) {
+            EXPECT_EQ(r.value.motion.zooms[0].id, std::string("autozoom-1"));
+            EXPECT_EQ(r.value.motion.zooms[0].start100ns, S(1.0)); EXPECT_EQ(r.value.motion.zooms[0].duration100ns, S(0.2));
+            EXPECT_EQ(r.value.motion.zooms[1].id, std::string("autozoom-2"));
+            EXPECT_EQ(r.value.motion.zooms[1].start100ns, S(5.0)); EXPECT_EQ(r.value.motion.zooms[1].duration100ns, S(0.1));
+        }
+    }
+    // Dead zone absorbs a nearby click even after a pause within the gap; a
+    // far click after a pause within the gap starts a new cluster; a pause
+    // longer than the gap always starts a new cluster, even at the same spot.
+    {
+        std::vector<MouseEventRecord> e2 = {
+            Ev(1000, "down", 100, 100, "left"),
+            Ev(1700, "down", 130, 130, "left"),   // 700 ms later, 42 px from the mean: absorbed
+            Ev(3100, "down", 100, 400, "left"),   // 100 ms later but far: new cluster
+            Ev(3200, "down", 100, 400, "left"),   // same spot: absorbed
+            Ev(6000, "down", 105, 100, "left"),   // 2.8 s later: new cluster regardless of distance
+        };
+        AutoZoomStats s2{};
+        Result<EditTimeline> r = GenerateAutoZoomClips(tl, e2, options, mapper, lb, &s2);
+        EXPECT_TRUE(r.Ok());
+        if (!r.Ok()) return;
+        if (s2.clusters != 3 || s2.clipsAdded != 3) DumpAutoZoom("deadzone", s2, r.value);
+        EXPECT_EQ(s2.clicks, 5);
+        EXPECT_EQ(s2.clusters, 3);
+        EXPECT_EQ(s2.clipsAdded, 3);
+        EXPECT_EQ(s2.clipsDropped, 0);
+        EXPECT_EQ(r.value.motion.zooms.size(), 3u);
+        if (r.value.motion.zooms.size() == 3u) {
+            EXPECT_EQ(r.value.motion.zooms[0].start100ns, S(1.0));
+            EXPECT_EQ(r.value.motion.zooms[0].duration100ns, S(1.9)); // 1.7 + 1.2 hold
+            EXPECT_EQ(r.value.motion.zooms[1].start100ns, S(3.1));
+            EXPECT_EQ(r.value.motion.zooms[1].duration100ns, S(1.3)); // 3.2 + 1.2 hold - 3.1
+            EXPECT_EQ(r.value.motion.zooms[2].start100ns, S(6.0));
+            EXPECT_EQ(r.value.motion.zooms[2].duration100ns, S(1.2));
+            NEAR(r.value.motion.zooms[0].focusX, 115.0 / 320.0, 1e-9);
+            NEAR(r.value.motion.zooms[0].focusY, 115.0 / 180.0, 1e-9);
+            NEAR(r.value.motion.zooms[1].focusX, 100.0 / 320.0, 1e-9);
+            NEAR(r.value.motion.zooms[1].focusY, 1.0, 0.0);           // y = 400 is outside the canvas: clamped
+            NEAR(r.value.motion.zooms[2].focusX, 105.0 / 320.0, 1e-9);
+            NEAR(r.value.motion.zooms[2].focusY, 100.0 / 180.0, 1e-9);
+        }
+        EXPECT_TRUE(ValidateEditTimeline(r.value).empty());
+    }
+    // Options are validated.
+    {
+        auto failWith = [&](AutoZoomOptions o, const char* needle) {
+            AutoZoomStats s{};
+            Result<EditTimeline> r = GenerateAutoZoomClips(tl, events, o, mapper, lb, &s);
+            EXPECT_FALSE(r.Ok());
+            EXPECT_EQ(r.error.code, ErrorCode::InvalidArgument);
+            EXPECT_TRUE(HasProblem({r.error}, needle));
+        };
+        AutoZoomOptions o = options;
+        o.zoom = 9.0;
+        failWith(o, "自动缩放倍率必须在 [1, 6] 之间。");
+        o = options; o.pushZoom = 2.0;
+        failWith(o, "自动缩放慢推倍率必须在 [1, 1.5] 之间。");
+        o = options; o.clusterGap100ns = -1;
+        failWith(o, "自动缩放参数不能为负数。");
+        o = options; o.deadzonePx = -1.0;
+        failWith(o, "自动缩放参数不能为负数。");
+        o = options; o.transitionIn100ns = -1;
+        failWith(o, "自动缩放过场时长不能为负数。");
+        o = options; o.easingParams.springDampingRatio = 5.0;
+        failWith(o, "自动缩放缓动参数无效。");
+        o = options; o.zoom = 6.0; o.pushZoom = 1.5;
+        AutoZoomStats s{};
+        EXPECT_TRUE(GenerateAutoZoomClips(tl, events, o, mapper, lb, &s).Ok());
+        EditTimeline empty{};
+        Result<EditTimeline> er = GenerateAutoZoomClips(empty, events, options, mapper, lb, &s);
+        EXPECT_FALSE(er.Ok());
+        EXPECT_TRUE(HasProblem({er.error}, "时间线为空，无法生成自动缩放。"));
+    }
+    // Pillarbox geometry: aspect-fit mapper, letterbox rect and the focus
+    // conversion all agree (640x360 capture -> 400x180 canvas).
+    {
+        CursorCoordinateMapper pm;
+        pm.captureWidth = 640;
+        pm.captureHeight = 360;
+        pm.outputWidth = 400;
+        pm.outputHeight = 180;
+        float cx = 0.0f, cy = 0.0f;
+        pm.MapToCanvas(0, 0, cx, cy);
+        EXPECT_TRUE(std::fabs(cx - 40.0f) < 1e-3f && std::fabs(cy - 0.0f) < 1e-3f);
+        pm.MapToCanvas(320, 180, cx, cy);
+        EXPECT_TRUE(std::fabs(cx - 200.0f) < 1e-3f && std::fabs(cy - 90.0f) < 1e-3f);
+        pm.MapToCanvas(640, 360, cx, cy);
+        EXPECT_TRUE(std::fabs(cx - 360.0f) < 1e-3f && std::fabs(cy - 180.0f) < 1e-3f);
+        pm.captureOriginX = -10;
+        pm.captureOriginY = 20;
+        pm.MapToCanvas(-10, 20, cx, cy);
+        EXPECT_TRUE(std::fabs(cx - 40.0f) < 1e-3f && std::fabs(cy - 0.0f) < 1e-3f);
+        const FittedRect lbx = TimelineExportLetterboxRect(320, 180, 400, 180);
+        EXPECT_EQ(lbx.left, 40); EXPECT_EQ(lbx.top, 0); EXPECT_EQ(lbx.right, 360); EXPECT_EQ(lbx.bottom, 180);
+        const FittedRect full = TimelineExportLetterboxRect(320, 180, 320, 180);
+        EXPECT_EQ(full.left, 0); EXPECT_EQ(full.top, 0); EXPECT_EQ(full.right, 320); EXPECT_EQ(full.bottom, 180);
+        double nx = 0.0, ny = 0.0;
+        EXPECT_TRUE(CanvasToSourceNormalized(320, 180, lbx, nx, ny));
+        NEAR(nx, 0.875, 1e-12);
+        NEAR(ny, 1.0, 1e-12);
+        EXPECT_TRUE(CanvasToSourceNormalized(40, 0, lbx, nx, ny));
+        NEAR(nx, 0.0, 1e-12);
+        NEAR(ny, 0.0, 1e-12);
+        EXPECT_TRUE(CanvasToSourceNormalized(-50, 999, lbx, nx, ny));   // clamped into [0, 1]
+        NEAR(nx, 0.0, 1e-12);
+        NEAR(ny, 1.0, 1e-12);
+        EXPECT_FALSE(CanvasToSourceNormalized(10, 10, FittedRect{0, 0, 0, 180}, nx, ny));
+        EXPECT_FALSE(CanvasToSourceNormalized(10, 10, FittedRect{0, 0, 320, 0}, nx, ny));
+        // A click at the canvas centre lands on the source centre.
+        CursorCoordinateMapper pm2;
+        pm2.captureWidth = 640; pm2.captureHeight = 360; pm2.outputWidth = 400; pm2.outputHeight = 180;
+        std::vector<MouseEventRecord> e3 = {Ev(1000, "down", 320, 180, "left")};
+        AutoZoomStats s3{};
+        Result<EditTimeline> r = GenerateAutoZoomClips(tl, e3, options, pm2, lbx, &s3);
+        EXPECT_TRUE(r.Ok());
+        NEAR(r.value.motion.zooms[0].focusX, 0.5, 1e-9);
+        NEAR(r.value.motion.zooms[0].focusY, 0.5, 1e-9);
+    }
+    // Edge-safe focus clamp.
+    {
+        double fx = 0.0, fy = 0.0;
+        ClampFocusToSafeArea(2.0, fx, fy, 320, 180, 0.0);
+        NEAR(fx, 0.25, 1e-12); NEAR(fy, 0.25, 1e-12);
+        fx = 0.9; fy = 1.5;
+        ClampFocusToSafeArea(2.0, fx, fy, 320, 180, 0.0);
+        NEAR(fx, 0.75, 1e-12); NEAR(fy, 0.75, 1e-12);
+        fx = 0.2; fy = 0.8;
+        ClampFocusToSafeArea(2.0, fx, fy, 320, 180, 3.6);
+        NEAR(fx, 0.26125, 1e-12); NEAR(fy, 0.73, 1e-12);
+        fx = 0.1; fy = 0.1;
+        ClampFocusToSafeArea(1.0, fx, fy, 320, 180, 0.0);
+        NEAR(fx, 0.5, 1e-12); NEAR(fy, 0.5, 1e-12);
+        fx = 0.2; fy = 0.2;
+        ClampFocusToSafeArea(2.0, fx, fy, 320, 180, 200.0);   // inset leaves no room: centred
+        NEAR(fx, 0.5, 1e-12); NEAR(fy, 0.5, 1e-12);
+    }
+    EXPECT_TRUE(ctx.letterbox.right == 320);
+}
+
+// ---------------------------------------------------------------------------
+// Zoom / 3D evaluation
+// ---------------------------------------------------------------------------
+
+void TestV09ZoomEval() {
+    const MotionEvalContext ctx = FullCanvasCtx();
+
+    // Linear 4x over [10, 14) with 1 s in / out on a 20 s timeline.
+    {
+        EditTimeline tl = PaperTimeline(20);
+        tl.motion.zooms = {MakeZoom("z", 10.0, 4.0, 4.0, 0.5, 0.5, MotionEasing::Linear, S(1.0), S(1.0))};
+        NEAR(ZoomAt(tl, 9.999), 1.0, 1e-12);
+        NEAR(ZoomAt(tl, 10.0), 1.0, 1e-12);
+        NEAR(ZoomAt(tl, 10.25), std::sqrt(2.0), 1e-9);   // log-space interpolation
+        NEAR(ZoomAt(tl, 10.5), 2.0, 1e-9);
+        NEAR(ZoomAt(tl, 10.75), 4.0 / std::sqrt(2.0), 1e-9);
+        NEAR(ZoomAt(tl, 11.0), 4.0, 1e-9);
+        NEAR(ZoomAt(tl, 12.0), 4.0, 1e-9);
+        NEAR(ZoomAt(tl, 13.0), 4.0, 1e-9);
+        NEAR(ZoomAt(tl, 13.5), 2.0, 1e-9);
+        NEAR(ZoomAt(tl, 14.0), 1.0, 1e-12);
+        NEAR(ZoomAt(tl, 15.0), 1.0, 1e-12);
+        // Centre stays centred; the view state is identity outside the clip.
+        const MotionViewState s = StateAt(tl, 12.0);
+        NEAR(s.centerX, 0.5, 1e-12);
+        NEAR(s.centerY, 0.5, 1e-12);
+        EXPECT_TRUE(StateAt(tl, 9.0).IsIdentity());
+        EXPECT_TRUE(StateAt(tl, 15.0).IsIdentity());
+        EXPECT_FALSE(s.IsIdentity());
+        // Viewport at 4x: a quarter of the canvas, centred.
+        const MotionRectD vp = ComputeMotionViewport(s, ctx);
+        NEAR(vp.x, 120.0, 1e-9); NEAR(vp.y, 67.5, 1e-9); NEAR(vp.width, 80.0, 1e-9); NEAR(vp.height, 45.0, 1e-9);
+    }
+    // Spring transitions overshoot smoothly and end exactly at the target.
+    {
+        EditTimeline tl = PaperTimeline(20);
+        tl.motion.zooms = {MakeZoom("z", 10.0, 4.0, 4.0, 0.5, 0.5, MotionEasing::Spring, S(1.0), S(1.0))};
+        tl.motion.zooms[0].easingParams.springDampingRatio = 0.75;
+        double peak = 0.0, prev = 1.0, maxStep = 0.0;
+        for (int ms = 0; ms < 1000; ++ms) {
+            const double z = ZoomAt(tl, 10.0 + ms / 1000.0);
+            peak = std::max(peak, z);
+            maxStep = std::max(maxStep, std::fabs(z - prev));
+            prev = z;
+        }
+        EXPECT_TRUE(peak > 4.0 && peak <= 4.2);
+        EXPECT_TRUE(maxStep < 0.15);
+        NEAR(ZoomAt(tl, 11.0), 4.0, 1e-9);
+        tl.motion.zooms[0].easingParams.springDampingRatio = 0.5;
+        peak = 0.0;
+        for (int ms = 0; ms < 1000; ++ms) peak = std::max(peak, ZoomAt(tl, 10.0 + ms / 1000.0));
+        EXPECT_TRUE(peak > 4.3);
+        NEAR(ZoomAt(tl, 11.0), 4.0, 1e-9);
+    }
+    // SlowPush keeps zooming across the whole clip; in 0 / out 1 s.
+    {
+        EditTimeline tl = PaperTimeline(20);
+        ZoomClip z = MakeZoom("z", 10.0, 4.0, 2.0, 0.5, 0.5, MotionEasing::Linear, 0, S(1.0));
+        z.holdMode = ZoomHoldMode::SlowPush;
+        z.pushZoom = 1.5;
+        tl.motion.zooms = {z};
+        NEAR(ZoomAt(tl, 10.0), 2.0, 1e-12);
+        NEAR(ZoomAt(tl, 11.0), 2.25, 1e-9);
+        NEAR(ZoomAt(tl, 12.0), 2.5, 1e-9);
+        NEAR(ZoomAt(tl, 13.0), 2.75, 1e-9);
+        NEAR(ZoomAt(tl, 13.5), std::sqrt(2.875), 1e-9);
+        NEAR(ZoomAt(tl, 14.0), 1.0, 1e-12);
+    }
+    // Edge-safe inset keeps the viewport off the picture border.
+    {
+        EditTimeline tl = PaperTimeline(20);
+        tl.motion.edgeSafeInset = 0.02;
+        tl.motion.zooms = {MakeZoom("z", 10.0, 4.0, 2.0, 0.2, 0.8, MotionEasing::Linear, 0, 0)};
+        const MotionViewState s = StateAt(tl, 12.0);
+        NEAR(s.centerX, 0.26125, 1e-9);
+        NEAR(s.centerY, 0.73, 1e-9);
+        tl.motion.edgeSafeInset = 0.0;
+        NEAR(StateAt(tl, 12.0).centerX, 0.25, 1e-12);
+        NEAR(StateAt(tl, 12.0).centerY, 0.75, 1e-12);
+        tl.motion.edgeSafeInset = 0.02;
+        tl.motion.zooms = {MakeZoom("z", 10.0, 4.0, 4.0, 0.25, 0.75, MotionEasing::Linear, 0, 0)};
+        NEAR(StateAt(tl, 12.0).centerX, 0.25, 1e-12);   // room for the inset: unchanged
+        NEAR(StateAt(tl, 12.0).centerY, 0.75, 1e-12);
+        // Inset alone is still an identity track.
+        tl.motion.zooms.clear();
+        EXPECT_TRUE(IsMotionIdentity(tl.motion));
+    }
+    // Seamless refocus: A [10,12) 2x -> B [12.5,15) 3x (0.5 s gap).
+    {
+        EditTimeline tl = PaperTimeline(20);
+        tl.motion.zooms = {MakeZoom("a", 10.0, 2.0, 2.0, 0.3, 0.3, MotionEasing::Linear, S(0.5), S(0.5)),
+                           MakeZoom("b", 12.5, 2.5, 3.0, 0.7, 0.7, MotionEasing::Linear, S(0.5), S(0.5))};
+        NEAR(ZoomAt(tl, 10.0), 1.0, 1e-12);
+        NEAR(ZoomAt(tl, 10.25), std::sqrt(2.0), 1e-9);
+        NEAR(ZoomAt(tl, 10.5), 2.0, 1e-9);
+        NEAR(ZoomAt(tl, 11.5), 2.0, 1e-9);
+        NEAR(ZoomAt(tl, 12.0), 2.0 * std::pow(1.5, 1.0 / 3.0), 1e-9);   // 1/3 of the way (log) from 2x to 3x
+        NEAR(ZoomAt(tl, 12.25), std::sqrt(6.0), 1e-9);
+        NEAR(ZoomAt(tl, 12.5), std::cbrt(18.0), 1e-9);
+        NEAR(ZoomAt(tl, 13.0), 3.0, 1e-9);
+        NEAR(ZoomAt(tl, 14.5), 3.0, 1e-9);
+        NEAR(ZoomAt(tl, 15.0), 1.0, 1e-12);
+        NEAR(StateAt(tl, 12.25).centerX, 0.5, 1e-9);
+        NEAR(StateAt(tl, 12.25).centerY, 0.5, 1e-9);
+        NEAR(StateAt(tl, 12.0).centerX, 0.3 + 0.4 / 3.0, 1e-9);
+        // Never dips below the previous zoom between the two clips; continuous at the hand-over.
+        for (int ms = 11500; ms < 13000; ms += 10) {
+            const double z = ZoomAt(tl, ms / 1000.0);
+            EXPECT_TRUE(z >= 2.0 - 1e-9);
+            EXPECT_TRUE(std::fabs(ZoomAt(tl, ms / 1000.0 + 0.001) - z) < 0.005);
+        }
+        // A chain of three keeps the continuity at every hand-over.
+        tl.motion.zooms.push_back(MakeZoom("c", 15.5, 2.5, 4.0, 0.5, 0.5, MotionEasing::Linear, S(0.5), S(0.5)));
+        EXPECT_TRUE(ValidateEditTimeline(tl).empty());
+        NEAR(ZoomAt(tl, 12.5), ZoomAt(tl, 12.499), 0.005);
+        NEAR(ZoomAt(tl, 15.5), ZoomAt(tl, 15.499), 0.005);
+        NEAR(ZoomAt(tl, 15.5), std::cbrt(48.0), 1e-9);
+        NEAR(ZoomAt(tl, 17.75), 2.0, 1e-9);
+        NEAR(ZoomAt(tl, 18.0), 1.0, 1e-12);
+    }
+    // Not seamless (2 s gap): the camera returns to 1x inside the clip's own
+    // out transition and stays there until the next clip starts.
+    {
+        EditTimeline tl = PaperTimeline(20);
+        tl.motion.zooms = {MakeZoom("a", 10.0, 2.0, 2.0, 0.5, 0.5, MotionEasing::Linear, S(0.5), S(0.5)),
+                           MakeZoom("b", 14.0, 2.0, 3.0, 0.5, 0.5, MotionEasing::Linear, S(0.5), S(0.5))};
+        NEAR(ZoomAt(tl, 11.75), std::sqrt(2.0), 1e-9);   // back towards 1x, not towards B
+        NEAR(ZoomAt(tl, 12.0), 1.0, 1e-12);
+        NEAR(ZoomAt(tl, 12.25), 1.0, 1e-12);
+        NEAR(ZoomAt(tl, 13.5), 1.0, 1e-12);
+        NEAR(ZoomAt(tl, 14.0), 1.0, 1e-12);
+        NEAR(ZoomAt(tl, 14.25), std::sqrt(3.0), 1e-9);
+        NEAR(ZoomAt(tl, 14.5), 3.0, 1e-9);
+        // Exactly the seamless gap (1.5 s) still counts as seamless: A's out
+        // transition runs until B's core starts (14.0) and aims at 3x.
+        tl.motion.zooms[1].start100ns = S(13.5);
+        tl.motion.zooms[1].duration100ns = S(2.5);
+        NEAR(ZoomAt(tl, 13.0), 2.0 * std::pow(1.5, 0.6), 1e-9);
+        NEAR(ZoomAt(tl, 14.0), 3.0, 1e-9);
+        NEAR(ZoomAt(tl, 11.5), 2.0, 1e-9);                    // A's core end
+        EXPECT_TRUE(ZoomAt(tl, 12.0) > 2.0 && ZoomAt(tl, 12.0) < 2.5);   // no dip to 1x inside the gap
+        // One 100 ns tick beyond the gap is not seamless.
+        tl.motion.zooms[1].start100ns = S(13.5) + 1;
+        NEAR(ZoomAt(tl, 13.0), 1.0, 1e-12);
+        NEAR(ZoomAt100(tl, S(13.5) + 1), 1.0, 1e-12);         // B starts from 1x
+        NEAR(ZoomAt(tl, 13.5 + 1), 3.0, 1e-9);                // ... and holds 3x in its core (14.5 s)
+    }
+    // Transition lengths are clamped to half the clip duration.
+    {
+        EditTimeline tl = PaperTimeline(20);
+        tl.motion.zooms = {MakeZoom("z", 10.0, 2.0, 2.0, 0.5, 0.5, MotionEasing::Linear, S(3.0), S(3.0))};
+        NEAR(ZoomAt(tl, 10.5), std::sqrt(2.0), 1e-9);
+        NEAR(ZoomAt(tl, 11.0), 2.0, 1e-9);
+        NEAR(ZoomAt(tl, 12.0), 1.0, 1e-12);
+    }
+    // 3D clips: keyframe interpolation (Cubic transitions in / out), pose fields.
+    {
+        EditTimeline tl = PaperTimeline(20);
+        tl.motion.clips3d = {MakeClip3d("t", 10.0, 3.0, {Kf(0.0), Kf(2.0, 20.0, 10.0)}, S(1.0), S(1.0))};
+        const auto pitch = [&](double sec) { return StateAt(tl, sec).pitchDeg; };
+        NEAR(pitch(10.0), 0.0, 1e-12);
+        NEAR(pitch(10.25), 0.15625, 1e-9);   // Cubic(0.25) = 0.0625 of the 2.5 the keyframes reach at 0.25 s
+        NEAR(pitch(10.5), 2.5, 1e-9);
+        NEAR(pitch(11.0), 10.0, 1e-9);
+        NEAR(pitch(11.5), 15.0, 1e-9);
+        NEAR(pitch(12.0), 20.0, 1e-9);
+        NEAR(pitch(12.25), 18.75, 1e-9);
+        NEAR(pitch(12.5), 10.0, 1e-9);
+        NEAR(pitch(12.75), 1.25, 1e-9);
+        NEAR(pitch(13.0), 0.0, 1e-12);
+        NEAR(StateAt(tl, 11.0).yawDeg, 5.0, 1e-9);
+        // The last keyframe holds until the clip ends.
+        tl.motion.clips3d[0].transitionIn100ns = 0;
+        tl.motion.clips3d[0].transitionOut100ns = 0;
+        tl.motion.clips3d[0].keyframes = {Kf(0.0), Kf(1.0, 20.0, 10.0, -4.0, 0.6, MotionEasing::Linear)};
+        Motion3dValues& v = tl.motion.clips3d[0].keyframes[1].values;
+        v.zoom = 2.0;
+        v.offsetX = 0.5;
+        v.offsetY = -0.25;
+        const MotionViewState s = StateAt(tl, 11.0);
+        NEAR(s.pitchDeg, 20.0, 1e-9);
+        NEAR(s.yawDeg, 10.0, 1e-9);
+        NEAR(s.rollDeg, -4.0, 1e-9);
+        NEAR(s.perspective, 0.6, 1e-9);
+        NEAR(s.zoom, 2.0, 1e-9);                 // 3D zoom multiplies the (identity) Auto-Zoom
+        NEAR(s.centerX, 0.5 + 0.5 * 0.25, 1e-9);  // offset scaled by the slack 0.5 * (1 - 1 / zoom)
+        NEAR(s.centerY, 0.5 - 0.25 * 0.25, 1e-9);
+        // Zoom clip and 3D zoom multiply; 3D zoom alone never goes below 1.
+        tl.motion.zooms = {MakeZoom("z", 10.0, 3.0, 2.0, 0.5, 0.5, MotionEasing::Linear, 0, 0)};
+        NEAR(ZoomAt(tl, 11.0), 4.0, 1e-9);
+        tl.motion.zooms.clear();
+        v.zoom = 0.5;
+        NEAR(ZoomAt(tl, 11.0), 1.0, 1e-9);
+        // Offsets are clamped so the viewport stays inside the picture.
+        v.zoom = 1.0;
+        v.offsetX = 1.0;
+        tl.motion.zooms = {MakeZoom("z", 10.0, 3.0, 2.0, 0.5, 0.5, MotionEasing::Linear, 0, 0)};
+        NEAR(StateAt(tl, 11.0).centerX, 0.75, 1e-9);
+        v.offsetX = 2.0;
+        NEAR(StateAt(tl, 11.0).centerX, 0.75, 1e-9);
+        v.offsetX = -1.0;
+        NEAR(StateAt(tl, 11.0).centerX, 0.25, 1e-9);
+        tl.motion.zooms.clear();
+        NEAR(StateAt(tl, 11.0).centerX, 0.5, 1e-9);   // zoom 1: no slack, centred
+    }
+    // Mouse-follow micro-parallax, vignette and depth of field values.
+    {
+        EditTimeline tl = PaperTimeline(20);
+        tl.motion.parallax.enabled = true;
+        tl.motion.parallax.strengthDeg = 6.0;
+        MotionEvalContext ctxR = ctx;
+        ctxR.hasCursor = true;
+        ctxR.cursorX = 320.0;
+        ctxR.cursorY = 90.0;
+        MotionViewState s = StateAt(tl, 1.0, ctxR);
+        NEAR(s.yawDeg, -6.0, 1e-9);   // cursor right: right edge tilts away
+        NEAR(s.pitchDeg, 0.0, 1e-9);
+        ctxR.cursorX = 0.0;
+        s = StateAt(tl, 1.0, ctxR);
+        NEAR(s.yawDeg, 6.0, 1e-9);
+        ctxR.cursorX = 160.0; ctxR.cursorY = 0.0;
+        s = StateAt(tl, 1.0, ctxR);
+        NEAR(s.pitchDeg, -6.0, 1e-9);
+        ctxR.cursorY = 180.0;
+        s = StateAt(tl, 1.0, ctxR);
+        NEAR(s.pitchDeg, 6.0, 1e-9);
+        ctxR.cursorX = 160.0; ctxR.cursorY = 90.0;
+        s = StateAt(tl, 1.0, ctxR);
+        NEAR(s.pitchDeg, 0.0, 1e-9);
+        NEAR(s.yawDeg, 0.0, 1e-9);
+        s = StateAt(tl, 1.0, ctx);     // no cursor: no parallax
+        NEAR(s.pitchDeg, 0.0, 1e-9);
+        tl.motion.parallax.strengthDeg = 30.0;   // clamped to the 15 degree maximum
+        ctxR.cursorX = 320.0; ctxR.cursorY = 90.0;
+        s = StateAt(tl, 1.0, ctxR);
+        NEAR(s.yawDeg, -15.0, 1e-9);
+        tl.motion.parallax.strengthDeg = 0.0;
+        s = StateAt(tl, 1.0, ctxR);
+        NEAR(s.yawDeg, 0.0, 1e-9);
+        tl.motion.parallax.enabled = false;
+        tl.motion.parallax.strengthDeg = 6.0;
+        tl.motion.vignette.enabled = true;
+        tl.motion.vignette.strength = 2.0;
+        NEAR(StateAt(tl, 1.0).vignette, 1.0, 1e-12);
+        tl.motion.vignette.strength = -1.0;
+        NEAR(StateAt(tl, 1.0).vignette, 0.0, 1e-12);
+        tl.motion.vignette.enabled = false;
+        NEAR(StateAt(tl, 1.0).vignette, 0.0, 1e-12);
+        tl.motion.dof.enabled = true;
+        tl.motion.dof.strength = 0.8;
+        NEAR(StateAt(tl, 1.0).dof, 0.8, 1e-12);
+        tl.motion.motionBlur.enabled = true;
+        EXPECT_FALSE(IsMotionIdentity(tl.motion));
+    }
+    // Identity / equality helpers, sorting and lookup.
+    {
+        EditTimeline tl = PaperTimeline(20);
+        EXPECT_TRUE(IsMotionIdentity(tl.motion));
+        EXPECT_TRUE(StateAt(tl, 3.0).IsIdentity());
+        tl.motion.parallax.enabled = true;
+        tl.motion.parallax.strengthDeg = 0.0;
+        EXPECT_TRUE(IsMotionIdentity(tl.motion));   // strength 0 = off
+        tl.motion.vignette.enabled = true;
+        EXPECT_FALSE(IsMotionIdentity(tl.motion));
+        MotionViewState a{};
+        a.zoom = 2.0;
+        MotionViewState b = a;
+        b.zoom = 2.0 + 1e-7;
+        EXPECT_TRUE(a.NearlyEquals(b));
+        EXPECT_FALSE(a.IsIdentity());
+        tl.motion.vignette.enabled = false;
+        tl.motion.zooms = {MakeZoom("b", 5.0, 1.0, 2.0, 0.5, 0.5), MakeZoom("a", 1.0, 1.0, 2.0, 0.5, 0.5)};
+        tl.motion.clips3d = {MakeClip3d("y", 7.0, 1.0, {Kf(0.0)}), MakeClip3d("x", 3.0, 1.0, {Kf(0.0), Kf(0.0)})};
+        tl.motion.clips3d[1].keyframes[1].time100ns = S(0.5);
+        std::swap(tl.motion.clips3d[1].keyframes[0], tl.motion.clips3d[1].keyframes[1]);
+        tl.motion.Sort();
+        EXPECT_EQ(tl.motion.zooms[0].id, std::string("a"));
+        EXPECT_EQ(tl.motion.zooms[1].id, std::string("b"));
+        EXPECT_EQ(tl.motion.clips3d[0].id, std::string("x"));
+        EXPECT_EQ(tl.motion.clips3d[1].id, std::string("y"));
+        EXPECT_EQ(tl.motion.clips3d[0].keyframes[0].time100ns, 0);
+        EXPECT_EQ(tl.motion.clips3d[0].keyframes[1].time100ns, S(0.5));
+        EXPECT_NE(tl.motion.FindZoom("a"), nullptr);
+        EXPECT_EQ(tl.motion.FindZoom("b")->start100ns, S(5.0));
+        EXPECT_EQ(tl.motion.FindZoom("x"), nullptr);
+        EXPECT_NE(tl.motion.FindClip3d("x"), nullptr);
+        EXPECT_EQ(tl.motion.FindClip3d("a"), nullptr);
+    }
+    // Viewports: clamped inside the letterbox, never exposing the canvas.
+    {
+        MotionViewState s;
+        s.zoom = 2.0;
+        s.centerX = 0.5; s.centerY = 0.5;
+        MotionRectD vp = ComputeMotionViewport(s, ctx);
+        NEAR(vp.x, 80.0, 1e-9); NEAR(vp.y, 45.0, 1e-9); NEAR(vp.width, 160.0, 1e-9); NEAR(vp.height, 90.0, 1e-9);
+        s.centerX = -1.0; s.centerY = 3.0;
+        vp = ComputeMotionViewport(s, ctx);
+        NEAR(vp.x, 0.0, 1e-9); NEAR(vp.y, 90.0, 1e-9);
+        MotionEvalContext pillar = ctx;
+        pillar.canvasWidth = 400;
+        pillar.letterbox = FittedRect{40, 0, 360, 180};
+        s.centerX = 0.0; s.centerY = 0.0;
+        // The viewport has the canvas aspect (400 x 180 / zoom) and is clamped
+        // inside the 320 x 180 letterbox while it fits there.
+        vp = ComputeMotionViewport(s, pillar);
+        NEAR(vp.x, 40.0, 1e-9); NEAR(vp.y, 0.0, 1e-9); NEAR(vp.width, 200.0, 1e-9); NEAR(vp.height, 90.0, 1e-9);
+        s.centerX = 1.0; s.centerY = 1.0;
+        vp = ComputeMotionViewport(s, pillar);
+        NEAR(vp.x, 160.0, 1e-9); NEAR(vp.y, 90.0, 1e-9);
+        // Below the bar ratio the viewport is wider than the letterbox: it is
+        // clamped inside the canvas and centred so the bars show on both sides.
+        s.zoom = 1.1;
+        s.centerX = 0.5; s.centerY = 0.5;
+        vp = ComputeMotionViewport(s, pillar);
+        NEAR(vp.width, 400.0 / 1.1, 1e-9); NEAR(vp.height, 180.0 / 1.1, 1e-9);
+        NEAR(vp.x, 200.0 - 200.0 / 1.1, 1e-9); NEAR(vp.y, 90.0 - 90.0 / 1.1, 1e-9);
+        s.centerX = 0.0; s.centerY = 0.0;
+        vp = ComputeMotionViewport(s, pillar);
+        NEAR(vp.x, 0.0, 1e-9); NEAR(vp.y, 0.0, 1e-9);
+        s.zoom = 2.0;
+        s.centerX = 0.5; s.centerY = 0.0;
+        vp = ComputeMotionViewport(s, ctx);
+        NEAR(vp.x, 80.0, 1e-9); NEAR(vp.y, 0.0, 1e-9);
+        MotionViewState one;
+        vp = ComputeMotionViewport(one, ctx);
+        NEAR(vp.width, 320.0, 1e-9); NEAR(vp.height, 180.0, 1e-9);
+        MotionViewState half = one;
+        half.zoom = 0.5;
+        vp = ComputeMotionViewport(half, ctx);   // zoom below 1 is treated as 1
+        NEAR(vp.width, 320.0, 1e-9);
+        MotionEvalContext degenerate = ctx;
+        degenerate.letterbox = FittedRect{0, 0, 0, 0};
+        vp = ComputeMotionViewport(s, degenerate);
+        NEAR(vp.width, 0.0, 1e-9);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opening sequence
+// ---------------------------------------------------------------------------
+
+void TestV09Opening() {
+    MotionEvalContext ctx = FullCanvasCtx();
+    ctx.hasCameraPip = true;
+    ctx.pipCenterX = 0.9;
+    ctx.pipCenterY = 0.9;
+    EditTimeline tl = PaperTimeline(10);
+    OpeningSettings& o = tl.motion.opening;
+    o.preset = OpeningPreset::Gather;
+    o.duration100ns = S(2.0);
+    o.stagger100ns = S(0.5);
+    EXPECT_FALSE(IsMotionIdentity(tl.motion));
+    EXPECT_TRUE(ValidateEditTimeline(tl).empty());
+
+    OpeningState s0 = EvaluateOpeningState(o, 0, ctx);
+    EXPECT_TRUE(s0.active);
+    NEAR(s0.screenAlpha, 0.0, 1e-12);
+    NEAR(s0.screenScale, 0.86, 1e-12);
+    NEAR(s0.screenOffsetY, 0.06, 1e-12);
+    NEAR(s0.screenOffsetX, 0.0, 1e-12);
+    EXPECT_TRUE(s0.camera.enabled);
+    NEAR(s0.camera.scale, 0.4, 1e-12);
+    NEAR(s0.camera.offsetX, 0.4, 1e-12);   // from the PiP centre towards the canvas centre
+    NEAR(s0.camera.offsetY, 0.4, 1e-12);
+    NEAR(s0.camera.alpha, 1.0, 1e-12);
+    EXPECT_FALSE(s0.poster.enabled);
+
+    OpeningState s1 = EvaluateOpeningState(o, S(1.0), ctx);
+    EXPECT_TRUE(s1.active);
+    NEAR(s1.screenAlpha, 1.0, 1e-12);       // fully visible after 40 % of the duration
+    NEAR(s1.screenScale, 0.93, 1e-12);
+    NEAR(s1.screenOffsetY, 0.03, 1e-12);
+    EXPECT_TRUE(s1.camera.enabled);
+    NEAR(s1.camera.scale, 0.475, 1e-12);
+    NEAR(s1.camera.offsetX, 0.35, 1e-12);
+
+    OpeningState s2 = EvaluateOpeningState(o, S(2.0), ctx);
+    EXPECT_TRUE(s2.active);                  // the camera is still animating
+    NEAR(s2.screenAlpha, 1.0, 1e-12);
+    NEAR(s2.screenScale, 1.0, 1e-12);
+    NEAR(s2.screenOffsetY, 0.0, 1e-12);
+    NEAR(s2.camera.scale, 0.925, 1e-12);
+    NEAR(s2.camera.offsetX, 0.05, 1e-12);
+
+    EXPECT_FALSE(EvaluateOpeningState(o, S(2.5), ctx).active);
+    EXPECT_FALSE(EvaluateOpeningState(o, S(3.0), ctx).active);
+    EXPECT_FALSE(EvaluateOpeningState(o, -1, ctx).active);
+    OpeningState sLate = EvaluateOpeningState(o, S(2.5) - 1, ctx);
+    EXPECT_TRUE(sLate.camera.enabled);
+    EXPECT_TRUE(sLate.camera.scale > 0.999);
+
+    // EvaluateMotionState carries the opening pose and is identity afterwards.
+    MotionViewState v = StateAt(tl, 0.0, ctx);
+    NEAR(v.screenAlpha, 0.0, 1e-12);
+    NEAR(v.screenScale, 0.86, 1e-12);
+    NEAR(v.screenOffsetY, 0.06, 1e-12);
+    NEAR(v.zoom, 1.0, 1e-12);
+    EXPECT_FALSE(v.IsIdentity());
+    EXPECT_TRUE(StateAt(tl, 3.0, ctx).IsIdentity());
+
+    // Elements can be switched off independently.
+    {
+        OpeningSettings off = o;
+        off.animateScreen = false;
+        OpeningState t0 = EvaluateOpeningState(off, 0, ctx);
+        EXPECT_TRUE(t0.active);
+        NEAR(t0.screenAlpha, 1.0, 1e-12);
+        NEAR(t0.screenScale, 1.0, 1e-12);
+        EXPECT_TRUE(t0.camera.enabled);
+        off = o;
+        off.animateCamera = false;
+        t0 = EvaluateOpeningState(off, 0, ctx);
+        EXPECT_FALSE(t0.camera.enabled);
+        EXPECT_TRUE(t0.active);
+        EXPECT_FALSE(EvaluateOpeningState(off, S(2.0), ctx).active);   // screen done, no camera part
+        // Without a PiP the camera gathers from the canvas centre.
+        MotionEvalContext noPip = ctx;
+        noPip.hasCameraPip = false;
+        OpeningElementState c = EvaluateOpeningState(o, 0, noPip).camera;
+        NEAR(c.offsetX, 0.0, 1e-12);
+        NEAR(c.offsetY, 0.0, 1e-12);
+        NEAR(c.scale, 0.4, 1e-12);
+    }
+    // Slide: screen slides in from the right, camera from the left (Cubic).
+    {
+        OpeningSettings sl;
+        sl.preset = OpeningPreset::Slide;
+        sl.duration100ns = S(2.0);
+        sl.stagger100ns = S(0.5);
+        OpeningState t0 = EvaluateOpeningState(sl, 0, ctx);
+        NEAR(t0.screenOffsetX, 0.12, 1e-12);
+        NEAR(t0.camera.offsetX, -0.15, 1e-12);
+        NEAR(t0.camera.scale, 1.0, 1e-12);
+        OpeningState t1 = EvaluateOpeningState(sl, S(1.0), ctx);
+        NEAR(t1.screenOffsetX, 0.06, 1e-12);
+        NEAR(t1.camera.offsetX, -0.15 * (1.0 - 0.0625), 1e-12);
+        EXPECT_TRUE(t1.active);
+    }
+    // Light 3D: yaw / pitch / perspective settle with Quint easing.
+    {
+        OpeningSettings l3;
+        l3.preset = OpeningPreset::Light3d;
+        l3.duration100ns = S(2.0);
+        l3.stagger100ns = S(0.5);
+        OpeningState t1 = EvaluateOpeningState(l3, S(1.0), ctx);
+        NEAR(t1.screenYawDeg, -8.0, 1e-12);
+        NEAR(t1.screenPitchDeg, 3.5, 1e-12);
+        NEAR(t1.screenPerspective, 0.275, 1e-12);
+        NEAR(t1.screenScale, 0.96, 1e-12);
+        NEAR(t1.camera.scale, 0.6 + 0.4 * 0.015625, 1e-12);
+        NEAR(t1.camera.offsetX, 0.08 * (1.0 - 0.015625), 1e-12);
+        OpeningState t0 = EvaluateOpeningState(l3, 0, ctx);
+        NEAR(t0.screenYawDeg, -16.0, 1e-12);
+        NEAR(t0.screenAlpha, 0.0, 1e-12);
+    }
+    // Poster: fades in over the first 30 %, holds, fades out over the last 40 %.
+    {
+        OpeningSettings po = o;
+        po.stagger100ns = 0;
+        po.showPoster = true;
+        po.animateScreen = false;   // the poster is independent of the screen animation
+        auto poster = [&](double sec) { return EvaluateOpeningState(po, S(sec), ctx).poster; };
+        PosterElementState p = poster(0.3);
+        EXPECT_TRUE(p.enabled);
+        NEAR(p.alpha, 0.5, 1e-12);
+        NEAR(p.scale, 1.0 + 0.10 * (1.0 - 2.0 * 0.15 * 0.15), 1e-12);
+        NEAR(poster(0.6).alpha, 1.0, 1e-12);
+        NEAR(poster(0.9).alpha, 1.0, 1e-12);
+        NEAR(poster(1.2).alpha, 1.0, 1e-12);
+        NEAR(poster(1.5).alpha, 0.625, 1e-12);
+        NEAR(poster(1.98).alpha, 0.025, 1e-12);
+        NEAR(poster(1.0).scale, 1.05, 1e-12);
+        EXPECT_FALSE(poster(2.0).enabled);
+        EXPECT_FALSE(poster(3.0).enabled);
+        // Slide / light3d poster motion
+        OpeningSettings sp;
+        sp.preset = OpeningPreset::Slide;
+        sp.duration100ns = S(2.0);
+        sp.showPoster = true;
+        NEAR(EvaluateOpeningState(sp, S(1.0), ctx).poster.offsetX, -0.04, 1e-12);
+        OpeningSettings lp;
+        lp.preset = OpeningPreset::Light3d;
+        lp.duration100ns = S(2.0);
+        lp.showPoster = true;
+        PosterElementState l = EvaluateOpeningState(lp, S(1.0), ctx).poster;
+        NEAR(l.yawDeg, 6.0, 1e-12);
+        NEAR(l.scale, 1.02, 1e-12);
+    }
+    // None / duration 0 = no opening (identity track).
+    {
+        EditTimeline t = PaperTimeline(5);
+        OpeningSettings& n = t.motion.opening;
+        n.preset = OpeningPreset::None;
+        n.duration100ns = S(2.0);
+        EXPECT_FALSE(EvaluateOpeningState(n, 0, ctx).active);
+        n.preset = OpeningPreset::Gather;
+        n.duration100ns = 0;
+        EXPECT_FALSE(EvaluateOpeningState(n, 0, ctx).active);
+        EXPECT_TRUE(IsMotionIdentity(t.motion));
+        n.duration100ns = S(1.0);
+        EXPECT_FALSE(IsMotionIdentity(t.motion));
+        // Validation
+        n.stagger100ns = S(2.0);
+        EXPECT_TRUE(HasProblem(ValidateEditTimeline(t), "开场交错延迟必须在 0 与开场时长之间。"));
+        n.stagger100ns = S(1.0);
+        EXPECT_TRUE(ValidateEditTimeline(t).empty());
+        n.duration100ns = S(11.0);
+        n.stagger100ns = 0;
+        EXPECT_TRUE(HasProblem(ValidateEditTimeline(t), "开场时长必须在 0 到 10 秒之间。"));
+        n.duration100ns = -1;
+        EXPECT_TRUE(HasProblem(ValidateEditTimeline(t), "开场时长必须在 0 到 10 秒之间。"));
+        n.preset = OpeningPreset::Gather;
+        n.duration100ns = S(10.0);
+        n.stagger100ns = S(10.0);
+        EXPECT_TRUE(ValidateEditTimeline(t).empty());
+        // None is identity regardless of the duration.
+        n.preset = OpeningPreset::None;
+        n.duration100ns = S(2.0);
+        EXPECT_TRUE(IsMotionIdentity(t.motion));
+    }
+    // Per-frame evaluation: the opening animates the screen quad inside the
+    // motion-blur sub-frames; the camera / poster elements use the frame start.
+    {
+        EditTimeline t = PaperTimeline(10);
+        t.motion.opening.preset = OpeningPreset::Gather;
+        t.motion.opening.duration100ns = S(2.0);
+        t.motion.opening.showPoster = true;
+        t.motion.motionBlur.enabled = true;
+        t.motion.motionBlur.subframes = 4;
+        t.motion.motionBlur.shutter = 0.5;
+        const int64_t frame = kSec / 30;
+        MotionFrameState f = EvaluateMotionFrame(t, S(0.5), frame, ctx, 8);
+        EXPECT_TRUE(f.motionActive);
+        EXPECT_EQ(f.subframes.size(), 4u);
+        const int64_t span = frame / 2;
+        for (size_t k = 0; k < f.subframes.size(); ++k) {
+            const int64_t offset = static_cast<int64_t>(std::llround(static_cast<double>(span) * static_cast<double>(k) / 4.0));
+            const MotionViewState expect = EvaluateMotionState(t, S(0.5) + offset, ctx);
+            EXPECT_TRUE(f.subframes[k].NearlyEquals(expect));
+            if (k > 0) EXPECT_TRUE(f.subframes[k].screenScale > f.subframes[k - 1].screenScale);
+        }
+        EXPECT_TRUE(f.poster.enabled);
+        NEAR(f.poster.alpha, 0.25 / 0.3, 1e-12);   // fade-in over the first 30 % (pS = 0.25 at the frame start)
+        MotionFrameState still = EvaluateMotionFrame(t, S(5.0), frame, ctx, 8);
+        EXPECT_EQ(still.subframes.size(), 1u);     // static: collapses to one sample
+        EXPECT_FALSE(still.poster.enabled);
+        EXPECT_FALSE(still.camera.enabled);
+        MotionFrameState capped = EvaluateMotionFrame(t, S(0.5), frame, ctx, 1);
+        EXPECT_EQ(capped.subframes.size(), 1u);    // quality tier without blur
+        // The camera element is evaluated at the frame start only.
+        t.motion.opening.stagger100ns = S(0.5);
+        f = EvaluateMotionFrame(t, S(1.0), frame, ctx, 8);
+        EXPECT_TRUE(f.camera.enabled);
+        const OpeningState o1 = EvaluateOpeningState(t.motion.opening, S(1.0), ctx);
+        NEAR(f.camera.scale, o1.camera.scale, 0.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ripple edit operations remap the motion track
+// ---------------------------------------------------------------------------
+
+void TestV09Remap() {
+    const MotionEvalContext ctx = FullCanvasCtx();
+    auto base = [] {
+        EditTimeline tl = PaperTimeline3();
+        // z-s straddles the start (2 s) of the range removed below and shares
+        // z-1's view, so the seamless chain z-1 -> z-s -> z-2 is independent of
+        // the transition progress; z-3 has cut transitions so its state does
+        // not depend on what precedes it after a remap.
+        tl.motion.zooms = {
+            MakeZoom("z-1", 0.0, 0.4, 2.0, 0.5, 0.5),
+            MakeZoom("z-s", 1.8, 0.4, 2.0, 0.5, 0.5),
+            MakeZoom("z-2", 2.6, 0.4, 3.0, 0.2, 0.2),
+            MakeZoom("z-3", 5.0, 1.5, 2.6, 0.8, 0.2, MotionEasing::Linear, 0, 0),
+        };
+        tl.motion.clips3d = {MakeClip3d("c-1", 2.0, 0.8, {Kf(0.0), Kf(0.4, 10.0, 5.0), Kf(0.8, 0.0, 0.0, 8.0)})};
+        return tl;
+    };
+    const EditTimeline before = base();
+    EXPECT_TRUE(ValidateEditTimeline(before).empty());
+    EXPECT_EQ(before.Duration100ns(), 10 * kSec);
+    const auto zoomIds = [](const EditTimeline& tl) {
+        std::string s;
+        for (const auto& z : tl.motion.zooms) s += z.id + "@" + std::to_string(z.start100ns / kSec) + "+" + std::to_string(z.duration100ns / kSec) + ";";
+        return s;
+    };
+    EXPECT_EQ(zoomIds(before), std::string("z-1@0+0;z-s@1+0;z-2@2+0;z-3@5+1;"));
+
+    // Ripple delete [2, 5): clips inside vanish, later ones shift left by 3 s,
+    // z-s shrinks to the part before the range.
+    {
+        Result<EditTimeline> del = RippleDeleteRange(before, S(2.0), S(5.0));
+        EXPECT_TRUE(del.Ok());
+        if (!del.Ok()) return;
+        EXPECT_EQ(del.value.Duration100ns(), 7 * kSec);
+        EXPECT_TRUE(ValidateEditTimeline(del.value).empty());
+        EXPECT_EQ(del.value.motion.zooms.size(), 3u);
+        EXPECT_EQ(del.value.motion.clips3d.size(), 0u);
+        EXPECT_EQ(zoomIds(del.value), std::string("z-1@0+0;z-s@1+0;z-3@2+1;"));
+        EXPECT_EQ(del.value.motion.zooms[1].id, std::string("z-s"));
+        EXPECT_EQ(del.value.motion.zooms[1].start100ns, S(1.8));
+        EXPECT_EQ(del.value.motion.zooms[1].duration100ns, S(0.2));
+        EXPECT_EQ(del.value.motion.zooms[2].id, std::string("z-3"));
+        EXPECT_EQ(del.value.motion.zooms[2].start100ns, S(2.0));
+        EXPECT_EQ(del.value.motion.zooms[2].duration100ns, S(1.5));
+        for (double t : {2.0, 2.5, 3.0, 3.4}) {
+            EXPECT_TRUE(StateAt(del.value, t, ctx).NearlyEquals(StateAt(before, t + 3.0, ctx)));
+        }
+        for (double t : {0.1, 0.2, 0.39, 1.0, 1.5, 1.85}) {
+            EXPECT_TRUE(StateAt(del.value, t, ctx).NearlyEquals(StateAt(before, t, ctx)));
+        }
+        EXPECT_TRUE(StateAt(del.value, 5.0, ctx).IsIdentity());
+    }
+    // Ripple delete of a clip drops the motion inside it.
+    {
+        Result<EditTimeline> del = RippleDeleteClip(before, "clip-2");
+        EXPECT_TRUE(del.Ok());
+        EXPECT_EQ(del.value.Duration100ns(), 7 * kSec);
+        EXPECT_EQ(zoomIds(del.value), std::string("z-1@0+0;z-s@1+0;z-2@2+0;"));
+        EXPECT_EQ(del.value.motion.clips3d.size(), 1u);
+        EXPECT_TRUE(ValidateEditTimeline(del.value).empty());
+    }
+    // Insert black at 4 s for 2 s: later motion shifts right.
+    {
+        Result<EditTimeline> ins = InsertBlack(before, S(4.0), S(2.0));
+        EXPECT_TRUE(ins.Ok());
+        EXPECT_EQ(ins.value.Duration100ns(), 12 * kSec);
+        EXPECT_EQ(zoomIds(ins.value), std::string("z-1@0+0;z-s@1+0;z-2@2+0;z-3@7+1;"));
+        EXPECT_EQ(ins.value.motion.clips3d[0].start100ns, S(2.0));
+        EXPECT_TRUE(ValidateEditTimeline(ins.value).empty());
+    }
+    // Insertion boundary rules: a clip ending exactly at the cut is not stretched.
+    {
+        auto withSingle = [&](const char* id, double start, double dur) {
+            EditTimeline tl = PaperTimeline3();
+            tl.motion.zooms = {MakeZoom(id, start, dur, 2.0, 0.5, 0.5)};
+            return tl;
+        };
+        Result<EditTimeline> end = InsertBlack(withSingle("z-end", 3.0, 1.0), S(4.0), S(2.0));
+        EXPECT_TRUE(end.Ok());
+        EXPECT_EQ(end.value.motion.zooms[0].start100ns, S(3.0));
+        EXPECT_EQ(end.value.motion.zooms[0].duration100ns, kSec);
+        Result<EditTimeline> start = InsertBlack(withSingle("z-start", 4.0, 0.5), S(4.0), S(2.0));
+        EXPECT_TRUE(start.Ok());
+        EXPECT_EQ(start.value.motion.zooms[0].start100ns, S(6.0));
+        EXPECT_EQ(start.value.motion.zooms[0].duration100ns, S(0.5));
+        Result<EditTimeline> straddle = InsertBlack(withSingle("z-mid", 3.5, 1.0), S(4.0), S(2.0));
+        EXPECT_TRUE(straddle.Ok());
+        EXPECT_EQ(straddle.value.motion.zooms[0].start100ns, S(3.5));
+        EXPECT_EQ(straddle.value.motion.zooms[0].duration100ns, S(3.0));
+        // A 3D clip straddling the insertion grows with the clip and its
+        // keyframes are rescaled proportionally.
+        EditTimeline t3 = PaperTimeline3();
+        t3.motion.clips3d = {MakeClip3d("c", 3.5, 1.0, {Kf(0.0), Kf(0.8, 10.0)})};
+        Result<EditTimeline> r = InsertBlack(t3, S(4.0), S(2.0));
+        EXPECT_TRUE(r.Ok());
+        EXPECT_EQ(r.value.motion.clips3d[0].duration100ns, S(3.0));
+        EXPECT_EQ(r.value.motion.clips3d[0].keyframes.size(), 2u);
+        EXPECT_EQ(r.value.motion.clips3d[0].keyframes[1].time100ns, S(2.4));   // rescaled with the stretched clip
+    }
+    // Freeze frame inserted at 1 s for 0.5 s shifts everything after 1 s.
+    {
+        Result<EditTimeline> fr = InsertFreezeFrame(before, "clip-1", S(1.0), S(0.5));
+        EXPECT_TRUE(fr.Ok());
+        EXPECT_EQ(fr.value.Duration100ns(), 105 * kSec / 10);
+        EXPECT_EQ(zoomIds(fr.value), std::string("z-1@0+0;z-s@2+0;z-2@3+0;z-3@5+1;"));
+        EXPECT_EQ(fr.value.motion.zooms[1].start100ns, S(2.3));
+        EXPECT_EQ(fr.value.motion.zooms[1].duration100ns, S(0.4));
+        EXPECT_EQ(fr.value.motion.zooms[2].start100ns, S(3.1));
+        EXPECT_EQ(fr.value.motion.zooms[3].start100ns, S(5.5));
+        EXPECT_EQ(fr.value.motion.clips3d[0].start100ns, S(2.5));
+        EXPECT_EQ(fr.value.motion.clips3d[0].keyframes.size(), 3u);
+        EXPECT_EQ(fr.value.motion.clips3d[0].keyframes[2].time100ns, S(0.8));
+        EXPECT_TRUE(ValidateEditTimeline(fr.value).empty());
+    }
+    // Speed change: motion inside the clip is rescaled, later motion shifts.
+    {
+        EditTimeline b = base();
+        b.motion.clips3d.push_back(MakeClip3d("c-9", 4.0, 3.0, {Kf(0.0), Kf(1.0, 5.0), Kf(2.0, 0.0, 5.0)}));
+        EXPECT_TRUE(ValidateEditTimeline(b).empty());
+        Result<EditTimeline> fast = SetClipSpeed(b, "clip-2", 2.0);
+        EXPECT_TRUE(fast.Ok());
+        EXPECT_EQ(fast.value.Duration100ns(), 850 * kSec / 100);
+        EXPECT_EQ(fast.value.motion.zooms[3].id, std::string("z-3"));
+        EXPECT_EQ(fast.value.motion.zooms[3].start100ns, S(4.5));
+        EXPECT_EQ(fast.value.motion.zooms[3].duration100ns, S(0.75));
+        EXPECT_EQ(fast.value.motion.clips3d[1].start100ns, S(4.0));
+        EXPECT_EQ(fast.value.motion.clips3d[1].duration100ns, S(1.5));
+        EXPECT_EQ(fast.value.motion.clips3d[1].keyframes.size(), 3u);
+        EXPECT_EQ(fast.value.motion.clips3d[1].keyframes[1].time100ns, S(0.5));
+        EXPECT_EQ(fast.value.motion.clips3d[1].keyframes[2].time100ns, kSec);
+        EXPECT_TRUE(ValidateEditTimeline(fast.value).empty());
+        // Speeds below 1x are not offered (v0.8 contract): rejected, nothing changes.
+        Result<EditTimeline> slow = SetClipSpeed(b, "clip-2", 0.5);
+        EXPECT_FALSE(slow.Ok());
+        EXPECT_TRUE(HasProblem({slow.error}, "速度无效（允许 1x~100x）"));
+        // 1.5x: clip-2 [4, 7) becomes 2 s (total 9 s); z-3 and c-9 inside it
+        // are rescaled by 2/3 with 100 ns rounding, later clips shift by 1 s.
+        Result<EditTimeline> mid = SetClipSpeed(b, "clip-2", 1.5);
+        EXPECT_TRUE(mid.Ok());
+        if (!mid.Ok()) return;
+        EXPECT_EQ(mid.value.Duration100ns(), 9 * kSec);
+        EXPECT_EQ(mid.value.motion.zooms[3].id, std::string("z-3"));
+        EXPECT_EQ(mid.value.motion.zooms[3].start100ns, S(4.0) + 6'666'667);   // 4 + 1 s * 2/3
+        EXPECT_EQ(mid.value.motion.zooms[3].duration100ns, 10'000'000);        // 1.5 s * 2/3
+        EXPECT_EQ(mid.value.motion.clips3d[1].start100ns, S(4.0));
+        EXPECT_EQ(mid.value.motion.clips3d[1].duration100ns, S(2.0));
+        EXPECT_EQ(mid.value.motion.clips3d[1].keyframes.size(), 3u);
+        EXPECT_EQ(mid.value.motion.clips3d[1].keyframes[1].time100ns, 6'666'667);
+        EXPECT_EQ(mid.value.motion.clips3d[1].keyframes[2].time100ns, 13'333'333);
+        EXPECT_EQ(mid.value.clips[2].timelineStart100ns, S(6.0));
+        EXPECT_TRUE(ValidateEditTimeline(mid.value).empty());
+    }
+    // Ripple trim the head of clip-1 at 1 s.
+    {
+        Result<EditTimeline> trim = RippleTrimClip(before, "clip-1", EditTrimSide::Before, S(1.0));
+        EXPECT_TRUE(trim.Ok());
+        EXPECT_EQ(trim.value.Duration100ns(), 9 * kSec);
+        EXPECT_EQ(zoomIds(trim.value), std::string("z-s@0+0;z-2@1+0;z-3@4+1;"));
+        EXPECT_EQ(trim.value.motion.zooms[0].start100ns, S(0.8));
+        EXPECT_EQ(trim.value.motion.zooms[0].duration100ns, S(0.4));
+        EXPECT_EQ(trim.value.motion.zooms[1].start100ns, S(1.6));
+        EXPECT_EQ(trim.value.motion.zooms[1].duration100ns, S(0.4));
+        EXPECT_EQ(trim.value.motion.zooms[2].start100ns, S(4.0));
+        EXPECT_EQ(trim.value.motion.clips3d[0].start100ns, kSec);
+        EXPECT_EQ(trim.value.motion.clips3d[0].duration100ns, S(0.8));
+        EXPECT_TRUE(ValidateEditTimeline(trim.value).empty());
+    }
+    // Ripple trim the tail at 9 s: a clip straddling the cut is shortened.
+    {
+        EditTimeline b = base();
+        b.motion.zooms.push_back(MakeZoom("z-9", 8.5, 1.0, 2.0, 0.5, 0.5));
+        Result<EditTimeline> trim = RippleTrimClip(b, "clip-3", EditTrimSide::After, S(9.0));
+        EXPECT_TRUE(trim.Ok());
+        EXPECT_EQ(trim.value.Duration100ns(), 9 * kSec);
+        const ZoomClip* z9 = trim.value.motion.FindZoom("z-9");
+        EXPECT_NE(z9, nullptr);
+        if (z9) {
+            EXPECT_EQ(z9->start100ns, S(8.5));
+            EXPECT_EQ(z9->duration100ns, S(0.5));
+        }
+        EXPECT_TRUE(ValidateEditTimeline(trim.value).empty());
+    }
+    // Split and merge do not touch the motion track.
+    {
+        Result<EditTimeline> split = SplitClip(before, "clip-2", S(5.5));
+        EXPECT_TRUE(split.Ok());
+        EXPECT_EQ(split.value.clips.size(), 4u);
+        EXPECT_EQ(split.value.clips[2].id, std::string("clip-4"));
+        EXPECT_TRUE(split.value.motion.zooms.size() == before.motion.zooms.size());
+        EXPECT_TRUE(zoomIds(split.value) == zoomIds(before));
+        EXPECT_EQ(split.value.motion.clips3d[0].start100ns, S(2.0));
+        Result<EditTimeline> merged = MergeClips(split.value, "clip-2", "clip-4");
+        EXPECT_TRUE(merged.Ok());
+        EXPECT_TRUE(zoomIds(merged.value) == zoomIds(before));
+        EXPECT_TRUE(SerializeEditTimelineJson(merged.value) == SerializeEditTimelineJson(before));
+        // Every edit result of the base validates.
+        EXPECT_TRUE(ValidateEditTimeline(merged.value).empty());
+    }
+    // The generic interval remap: nullopt drops, results are sorted.
+    {
+        MotionTrack track;
+        track.zooms = {MakeZoom("z-b", 5.0, 1.0, 2.0, 0.5, 0.5), MakeZoom("z-a", 1.0, 1.0, 2.0, 0.5, 0.5)};
+        track.clips3d = {MakeClip3d("c-b", 5.0, 1.0, {Kf(0.0), Kf(1.0, 10.0)}), MakeClip3d("c-a", 1.0, 1.0, {Kf(0.0)})};
+        RemapMotionTrackIntervals(
+            track,
+            [](int64_t p) -> std::optional<int64_t> {
+                if (p < 3 * kSec) return std::nullopt;
+                return p - 3 * kSec;
+            });
+        EXPECT_EQ(track.zooms.size(), 1u);
+        EXPECT_EQ(track.zooms[0].id, std::string("z-b"));
+        EXPECT_EQ(track.zooms[0].start100ns, 2 * kSec);
+        EXPECT_EQ(track.zooms[0].duration100ns, kSec);
+        EXPECT_EQ(track.clips3d.size(), 1u);
+        EXPECT_EQ(track.clips3d[0].id, std::string("c-b"));
+        EXPECT_EQ(track.clips3d[0].keyframes[1].time100ns, kSec);
+        RemapMotionTrackIntervals(
+            track,
+            [](int64_t p) -> std::optional<int64_t> { return p + kSec; },
+            [](int64_t) -> std::optional<int64_t> { return std::nullopt; });
+        EXPECT_TRUE(track.zooms.empty());
+        EXPECT_TRUE(track.clips3d.empty());
+        // Shrinking rescales 3D keyframes and drops those beyond the new end.
+        track.clips3d = {MakeClip3d("c", 0.0, 2.0, {Kf(0.0), Kf(1.0, 10.0), Kf(2.0, 20.0)})};
+        RemapMotionTrackIntervals(
+            track,
+            [](int64_t p) -> std::optional<int64_t> { return p / 2; },
+            [](int64_t p) -> std::optional<int64_t> { return p / 2; });
+        EXPECT_EQ(track.clips3d[0].duration100ns, kSec);
+        EXPECT_EQ(track.clips3d[0].keyframes.size(), 3u);
+        EXPECT_EQ(track.clips3d[0].keyframes[1].time100ns, kSec / 2);
+        EXPECT_EQ(track.clips3d[0].keyframes[2].time100ns, kSec);
+        // Unsorted input comes out sorted.
+        track.zooms = {MakeZoom("z-2", 6.0, 1.0, 2.0, 0.5, 0.5), MakeZoom("z-1", 1.0, 1.0, 2.0, 0.5, 0.5)};
+        RemapMotionTrackIntervals(track, [](int64_t p) -> std::optional<int64_t> { return p; });
+        EXPECT_EQ(track.zooms[0].id, std::string("z-1"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3D homography, quality tiers and motion-blur sub-frames
+// ---------------------------------------------------------------------------
+
+void TestV09ThreeD() {
+    double x = 0.0, y = 0.0, x2 = 0.0, y2 = 0.0;
+    // Identity
+    {
+        MotionHomographyInput in;
+        in.canvasWidth = 320;
+        in.canvasHeight = 180;
+        in.viewport = MotionRectD{0.0, 0.0, 320.0, 180.0};
+        double osc = 0.0;
+        const MotionHomography h = ComputeMotionHomography(in, &osc);
+        EXPECT_TRUE(h.Apply(10.0, 20.0, x, y));
+        NEAR(x, 10.0, 1e-9);
+        NEAR(y, 20.0, 1e-9);
+        NEAR(osc, 1.0, 1e-12);
+        MotionHomography id;
+        EXPECT_TRUE(h.m[0] == id.m[0] && h.m[8] == id.m[8]);
+    }
+    // Zoom viewport: output pixel -> input texel centre coordinates.
+    {
+        MotionHomographyInput in;
+        in.canvasWidth = 320;
+        in.canvasHeight = 180;
+        in.viewport = MotionRectD{80.0, 45.0, 160.0, 90.0};
+        const MotionHomography h = ComputeMotionHomography(in);
+        EXPECT_TRUE(h.Apply(0.0, 0.0, x, y));
+        NEAR(x, 80.0, 1e-9); NEAR(y, 45.0, 1e-9);
+        EXPECT_TRUE(h.Apply(160.0, 90.0, x, y));
+        NEAR(x, 160.0, 1e-9); NEAR(y, 90.0, 1e-9);
+        EXPECT_TRUE(h.Apply(320.0, 180.0, x, y));
+        NEAR(x, 240.0, 1e-9); NEAR(y, 135.0, 1e-9);
+        // Inverse round trip
+        const MotionHomography inv = h.Inverse();
+        EXPECT_TRUE(h.Apply(77.0, 123.0, x, y));
+        EXPECT_TRUE(inv.Apply(x, y, x2, y2));
+        NEAR(x2, 77.0, 1e-6);
+        NEAR(y2, 123.0, 1e-6);
+    }
+    // Opening pose without overscan: a 0.86 scale exposes the canvas around the quad.
+    {
+        MotionHomographyInput in;
+        in.canvasWidth = 320;
+        in.canvasHeight = 180;
+        in.viewport = MotionRectD{0.0, 0.0, 320.0, 180.0};
+        in.screenScale = 0.86;
+        double osc = 0.0;
+        const MotionHomography h = ComputeMotionHomography(in, &osc);
+        EXPECT_TRUE(h.Apply(0.0, 0.0, x, y));
+        NEAR(x, 160.0 - 160.0 / 0.86, 1e-6);
+        NEAR(y, 90.0 - 90.0 / 0.86, 1e-6);
+        NEAR(osc, 1.0, 1e-12);
+        EXPECT_TRUE(h.Apply(160.0, 90.0, x, y));
+        NEAR(x, 160.0, 1e-9);
+        NEAR(y, 90.0, 1e-9);
+        in.screenScale = 1.0;
+        in.screenOffsetX = 0.12;
+        const MotionHomography hs = ComputeMotionHomography(in);
+        EXPECT_TRUE(hs.Apply(0.0, 0.0, x, y));
+        NEAR(x, -0.12 * 320.0, 1e-6);
+    }
+    // 3D pose: overscan covers the canvas; directions of the rotations.
+    {
+        MotionHomographyInput in;
+        in.canvasWidth = 320;
+        in.canvasHeight = 180;
+        in.viewport = MotionRectD{0.0, 0.0, 320.0, 180.0};
+        in.rollDeg = 10.0;
+        double osc = 0.0;
+        MotionHomography h = ComputeMotionHomography(in, &osc);
+        EXPECT_TRUE(osc > 1.28 && osc < 1.31);
+        EXPECT_TRUE(h.Apply(160.0, 90.0, x, y));
+        NEAR(x, 160.0, 1e-6);
+        NEAR(y, 90.0, 1e-6);
+        EXPECT_TRUE(h.Apply(320.0, 90.0, x, y));
+        EXPECT_TRUE(y < 90.0);      // clockwise roll: the right edge shows content from above the centre
+        EXPECT_TRUE(x > 160.0);
+        EXPECT_TRUE(h.Apply(160.0, 0.0, x, y));
+        EXPECT_TRUE(x < 160.0);     // top edge shows content from the left (clockwise roll)
+        EXPECT_TRUE(h.Inverse().Apply(x, y, x2, y2));
+        NEAR(x2, 160.0, 1e-5);
+        NEAR(y2, 0.0, 1e-5);
+        in.rollDeg = -10.0;
+        h = ComputeMotionHomography(in, &osc);
+        EXPECT_TRUE(osc > 1.28 && osc < 1.31);
+        EXPECT_TRUE(h.Apply(320.0, 90.0, x, y));
+        EXPECT_TRUE(y > 90.0);
+        // Positive pitch: the top edge tilts away, so the top output rows cover
+        // more input rows than the bottom ones (needs perspective > 0; the
+        // affine pose is an axis squash with the same span on both sides).
+        in.rollDeg = 0.0;
+        in.pitchDeg = 15.0;
+        in.perspective = 1.0;
+        h = ComputeMotionHomography(in, &osc);
+        EXPECT_TRUE(osc > 1.05 && osc < 1.12);
+        EXPECT_TRUE(h.Apply(160.0, 20.0, x, y));
+        NEAR(x, 160.0, 1e-6);
+        const double yIn20 = y;
+        EXPECT_TRUE(h.Apply(160.0, 0.0, x, y));
+        const double yIn0 = y;
+        EXPECT_TRUE(h.Apply(160.0, 180.0, x, y));
+        const double yIn180 = y;
+        EXPECT_TRUE(h.Apply(160.0, 160.0, x, y));
+        const double yIn160 = y;
+        const double topSpan = yIn20 - yIn0;
+        const double botSpan = yIn180 - yIn160;
+        EXPECT_TRUE(topSpan > 20.0);
+        EXPECT_TRUE(botSpan < 20.0);
+        EXPECT_TRUE(topSpan - botSpan > 2.0);
+        NEAR(topSpan, 20.70, 0.02);
+        NEAR(botSpan, 17.73, 0.02);
+        // Positive yaw: the right edge tilts away, so the right output columns
+        // cover more input columns than the left ones.
+        in.pitchDeg = 0.0;
+        in.yawDeg = 15.0;
+        h = ComputeMotionHomography(in, &osc);
+        EXPECT_TRUE(osc > 1.08 && osc < 1.16);
+        EXPECT_TRUE(h.Apply(320.0, 90.0, x, y));
+        const double xRight = x;
+        EXPECT_TRUE(h.Apply(300.0, 90.0, x, y));
+        EXPECT_TRUE(xRight - x > 20.0);
+        NEAR(xRight - x, 21.40, 0.02);
+        EXPECT_TRUE(h.Apply(0.0, 90.0, x, y));
+        const double xLeft = x;
+        EXPECT_TRUE(h.Apply(20.0, 90.0, x, y));
+        EXPECT_TRUE(x - xLeft < 20.0);
+        NEAR(x - xLeft, 16.16, 0.02);
+        // Combined with the zoom viewport and perspective: still a valid homography whose
+        // canvas centre maps to the viewport centre.
+        in.pitchDeg = 8.0;
+        in.perspective = 0.5;
+        in.viewport = MotionRectD{80.0, 45.0, 160.0, 90.0};
+        h = ComputeMotionHomography(in, &osc);
+        EXPECT_TRUE(h.Apply(160.0, 90.0, x, y));
+        NEAR(x, 160.0, 1e-6);
+        NEAR(y, 90.0, 1e-6);
+        const MotionHomography inv = h.Inverse();
+        EXPECT_TRUE(h.Apply(33.0, 150.0, x, y));
+        EXPECT_TRUE(inv.Apply(x, y, x2, y2));
+        NEAR(x2, 33.0, 1e-5);
+        NEAR(y2, 150.0, 1e-5);
+        // The four canvas corners stay inside the overscanned picture.
+        const double corners[][2] = {{0.0, 0.0}, {320.0, 0.0}, {0.0, 180.0}, {320.0, 180.0}};
+        for (const auto& c : corners) {
+            EXPECT_TRUE(h.Apply(c[0], c[1], x, y));
+            EXPECT_TRUE(x >= 80.0 - 1e-6 && x <= 240.0 + 1e-6);
+            EXPECT_TRUE(y >= 45.0 - 1e-6 && y <= 135.0 + 1e-6);
+        }
+    }
+    // Pillarbox canvas: the canvas-aspect viewport (ComputeMotionViewport for
+    // zoom 2 centred in the top-left quarter) fills the canvas exactly.
+    {
+        MotionHomographyInput in;
+        in.canvasWidth = 400;
+        in.canvasHeight = 180;
+        in.viewport = MotionRectD{40.0, 0.0, 200.0, 90.0};
+        const MotionHomography h = ComputeMotionHomography(in);
+        EXPECT_TRUE(h.Apply(0.0, 0.0, x, y));
+        NEAR(x, 40.0, 1e-9); NEAR(y, 0.0, 1e-9);
+        EXPECT_TRUE(h.Apply(400.0, 180.0, x, y));
+        NEAR(x, 240.0, 1e-9); NEAR(y, 90.0, 1e-9);
+        EXPECT_TRUE(h.Apply(200.0, 90.0, x, y));
+        NEAR(x, 140.0, 1e-9); NEAR(y, 45.0, 1e-9);
+        const MotionHomography p = ComputePosterHomography(320, 180, PosterElementState{});
+        EXPECT_TRUE(p.Apply(5.0, 6.0, x, y));
+        NEAR(x, 5.0, 1e-9); NEAR(y, 6.0, 1e-9);
+    }
+    // Poster decal homography.
+    {
+        PosterElementState pe;
+        pe.enabled = true;
+        pe.scale = 1.1;
+        const MotionHomography p = ComputePosterHomography(320, 180, pe);
+        EXPECT_TRUE(p.Apply(0.0, 0.0, x, y));
+        NEAR(x, 160.0 - 160.0 / 1.1, 1e-6);
+        NEAR(y, 90.0 - 90.0 / 1.1, 1e-6);
+        pe.scale = 1.0;
+        pe.offsetX = 0.08;
+        const MotionHomography po = ComputePosterHomography(320, 180, pe);
+        EXPECT_TRUE(po.Apply(0.0, 0.0, x, y));
+        NEAR(x, -0.08 * 320.0, 1e-6);
+        pe.offsetX = 0.0;
+        pe.yawDeg = 12.0;
+        const MotionHomography py = ComputePosterHomography(320, 180, pe);
+        EXPECT_TRUE(py.Apply(160.0, 90.0, x, y));
+        NEAR(x, 160.0, 1e-6);
+        NEAR(y, 90.0, 1e-6);
+        EXPECT_TRUE(py.Apply(0.0, 0.0, x, y));
+        // Affine yaw: the picture is squashed by cos(yaw), so the left output
+        // column samples outside the poster (the decal shader fades it out).
+        NEAR(x, 160.0 - 160.0 / std::cos(12.0 * 3.141592653589793 / 180.0), 1e-6);
+        EXPECT_TRUE(std::fabs(x - 160.0) > 100.0);
+    }
+    // Quality tiers (explicit degradation rules).
+    {
+        MotionTrack t;
+        MotionQuality q = ResolveMotionQuality(true, t);
+        EXPECT_EQ(q.supersample, 2);
+        EXPECT_EQ(q.maxSubframes, kMotionMaxMotionBlurSubframes);
+        EXPECT_TRUE(q.allowDof);
+        t.motionBlur.enabled = true;
+        q = ResolveMotionQuality(true, t);
+        EXPECT_EQ(q.supersample, 1);
+        EXPECT_EQ(q.maxSubframes, 8);
+        t.motionBlur.enabled = false;
+        t.dof.enabled = true;
+        q = ResolveMotionQuality(true, t);
+        EXPECT_EQ(q.supersample, 1);
+        EXPECT_EQ(q.maxSubframes, 4);
+        EXPECT_TRUE(q.allowDof);
+        t.motionBlur.enabled = true;
+        q = ResolveMotionQuality(true, t);
+        EXPECT_EQ(q.supersample, 1);
+        EXPECT_EQ(q.maxSubframes, 4);
+        q = ResolveMotionQuality(false, t);
+        EXPECT_EQ(q.supersample, 1);
+        EXPECT_EQ(q.maxSubframes, 2);
+        EXPECT_FALSE(q.allowDof);
+        t.motionBlur.enabled = false;
+        t.dof.enabled = false;
+        q = ResolveMotionQuality(false, t);
+        EXPECT_EQ(q.supersample, 1);
+        EXPECT_EQ(q.maxSubframes, 2);
+        EXPECT_FALSE(q.allowDof);
+    }
+    // Motion-blur sub-frames: shutter window, quality cap, fps, determinism.
+    {
+        const MotionEvalContext ctx = FullCanvasCtx();
+        EditTimeline tl = PaperTimeline(4);
+        tl.motion.zooms = {MakeZoom("z", 0.0, 4.0, 6.0, 0.5, 0.5, MotionEasing::Linear, S(2.0), 0)};
+        tl.motion.motionBlur.enabled = true;
+        tl.motion.motionBlur.subframes = 4;
+        tl.motion.motionBlur.shutter = 0.5;
+        const auto zoomAtSec = [&](double sec) { return std::pow(6.0, sec / 2.0); };
+        const int64_t frame30 = kSec / 30;
+        MotionFrameState f = EvaluateMotionFrame(tl, S(0.5), frame30, ctx, 8);
+        EXPECT_TRUE(f.motionActive);
+        EXPECT_EQ(f.subframes.size(), 4u);
+        // The implementation offsets by llround(span * k / n) with the unrounded
+        // span (166 666.5 ticks here).
+        const double span = static_cast<double>(frame30) * 0.5;
+        for (size_t k = 0; k < f.subframes.size(); ++k) {
+            const int64_t offset = static_cast<int64_t>(std::llround(span * static_cast<double>(k) / 4.0));
+            NEAR(f.subframes[k].zoom, zoomAtSec(0.5 + static_cast<double>(offset) / 1e7), 1e-9);
+            EXPECT_TRUE(f.subframes[k].centerX == 0.5);
+        }
+        MotionFrameState f3 = EvaluateMotionFrame(tl, S(0.5), frame30, ctx, 3);
+        EXPECT_EQ(f3.subframes.size(), 3u);
+        NEAR(f3.subframes[1].zoom, zoomAtSec(0.5 + static_cast<double>(static_cast<int64_t>(std::llround(span / 3.0))) / 1e7), 1e-9);
+        MotionFrameState f1 = EvaluateMotionFrame(tl, S(0.5), frame30, ctx, 1);
+        EXPECT_EQ(f1.subframes.size(), 1u);
+        NEAR(f1.subframes[0].zoom, zoomAtSec(0.5), 1e-9);
+        // Shutter 1.0 spans the whole frame interval.
+        tl.motion.motionBlur.shutter = 1.0;
+        f = EvaluateMotionFrame(tl, S(0.5), frame30, ctx, 8);
+        EXPECT_EQ(f.subframes.size(), 4u);
+        const int64_t spanFull = frame30;
+        for (size_t k = 0; k < f.subframes.size(); ++k) {
+            const int64_t offset = static_cast<int64_t>(std::llround(static_cast<double>(spanFull) * static_cast<double>(k) / 4.0));
+            NEAR(f.subframes[k].zoom, zoomAtSec(0.5 + static_cast<double>(offset) / 1e7), 1e-9);
+        }
+        // 60 fps: half the interval.
+        tl.motion.motionBlur.shutter = 0.5;
+        const int64_t frame60 = kSec / 60;
+        f = EvaluateMotionFrame(tl, S(0.5), frame60, ctx, 8);
+        EXPECT_EQ(f.subframes.size(), 4u);
+        const int64_t span60 = static_cast<int64_t>(std::llround(static_cast<double>(frame60) * 0.5));
+        NEAR(f.subframes[3].zoom, zoomAtSec(0.5 + static_cast<double>(static_cast<int64_t>(std::llround(static_cast<double>(span60) * 3.0 / 4.0))) / 1e7), 1e-9);
+        // Static view (zoom held) collapses to a single sample; deterministic.
+        MotionFrameState still = EvaluateMotionFrame(tl, S(3.0), frame30, ctx, 8);
+        EXPECT_EQ(still.subframes.size(), 1u);
+        NEAR(still.subframes[0].zoom, 6.0, 1e-9);
+        MotionFrameState a = EvaluateMotionFrame(tl, S(1.0), frame30, ctx, 8);
+        MotionFrameState b = EvaluateMotionFrame(tl, S(1.0), frame30, ctx, 8);
+        EXPECT_EQ(a.subframes.size(), b.subframes.size());
+        for (size_t k = 0; k < a.subframes.size(); ++k) {
+            EXPECT_TRUE(a.subframes[k].zoom == b.subframes[k].zoom);
+            EXPECT_TRUE(a.subframes[k].NearlyEquals(b.subframes[k]));
+        }
+        // Shutter below 1 % is clamped; the frame duration guards the blur.
+        tl.motion.motionBlur.shutter = 0.001;
+        f = EvaluateMotionFrame(tl, S(0.5), frame30, ctx, 8);
+        EXPECT_EQ(f.subframes.size(), 4u);
+        MotionFrameState zero = EvaluateMotionFrame(tl, S(0.5), 0, ctx, 8);
+        EXPECT_EQ(zero.subframes.size(), 1u);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Copy / paste API
+// ---------------------------------------------------------------------------
+
+void TestV09CopyPaste() {
+    EditTimeline tl = PaperTimeline(10);
+    ZoomClip z = MakeZoom("zoom-1", 1.0, 2.0, 3.0, 0.25, 0.75, MotionEasing::Quad, S(0.3), S(0.2));
+    z.holdMode = ZoomHoldMode::SlowPush;
+    z.pushZoom = 1.3;
+    z.label = "hero";
+    tl.motion.zooms = {z};
+    tl.motion.clips3d = {MakeClip3d("3d-1", 1.0, 2.0, {Kf(0.0), Kf(1.0, 10.0, -5.0), Kf(2.0, 0.0, 0.0, 8.0, 0.5)}, S(0.25), S(0.3))};
+    tl.motion.clips3d[0].label = "tilt";
+    EXPECT_TRUE(ValidateEditTimeline(tl).empty());
+
+    // Full copy / paste: fresh id, new position, manual, look + label copied.
+    {
+        Result<MotionClipboard> cb = CopyMotionClip(tl, MotionClipKind::Zoom, "zoom-1");
+        EXPECT_TRUE(cb.Ok());
+        if (!cb.Ok()) return;
+        EXPECT_TRUE(cb.value.kind == MotionClipKind::Zoom);
+        EXPECT_EQ(cb.value.zoom.label, std::string("hero"));
+        Result<EditTimeline> pasted = PasteMotionClip(tl, cb.value, S(5.0));
+        EXPECT_TRUE(pasted.Ok());
+        EXPECT_TRUE(ValidateEditTimeline(pasted.value).empty());
+        EXPECT_EQ(pasted.value.motion.zooms.size(), 2u);
+        const ZoomClip* p = pasted.value.motion.FindZoom("zoom-2");
+        EXPECT_NE(p, nullptr);
+        if (p) {
+            EXPECT_EQ(p->start100ns, S(5.0));
+            EXPECT_EQ(p->duration100ns, S(2.0));
+            NEAR(p->zoom, 3.0, 0.0);
+            NEAR(p->focusX, 0.25, 0.0);
+            NEAR(p->focusY, 0.75, 0.0);
+            EXPECT_TRUE(p->easing == MotionEasing::Quad);
+            EXPECT_TRUE(p->holdMode == ZoomHoldMode::SlowPush);
+            NEAR(p->pushZoom, 1.3, 0.0);
+            EXPECT_EQ(p->transitionIn100ns, S(0.3));
+            EXPECT_EQ(p->transitionOut100ns, S(0.2));
+            EXPECT_FALSE(p->automatic);
+            EXPECT_EQ(p->label, std::string("hero"));
+        }
+        EXPECT_EQ(pasted.value.motion.zooms[0].id, std::string("zoom-1"));   // sorted
+        EXPECT_EQ(pasted.value.motion.zooms[1].id, std::string("zoom-2"));
+        // Original untouched
+        EXPECT_EQ(tl.motion.zooms.size(), 1u);
+        // An automatic clip becomes manual when pasted.
+        MotionClipboard autoCb = cb.value;
+        autoCb.zoom.automatic = true;
+        Result<EditTimeline> pa = PasteMotionClip(tl, autoCb, S(5.0));
+        EXPECT_FALSE(pa.value.motion.FindZoom("zoom-2")->automatic);
+    }
+    // Overlap / range / empty / zero-length failures.
+    {
+        Result<MotionClipboard> cb = CopyMotionClip(tl, MotionClipKind::Zoom, "zoom-1");
+        EXPECT_TRUE(cb.Ok());
+        Result<EditTimeline> over = PasteMotionClip(tl, cb.value, S(2.5));
+        EXPECT_FALSE(over.Ok());
+        EXPECT_TRUE(HasProblem({over.error}, "粘贴的缩放片段与 \"zoom-1\" 重叠。"));
+        over = PasteMotionClip(tl, cb.value, S(2.99));
+        EXPECT_FALSE(over.Ok());
+        Result<EditTimeline> range = PasteMotionClip(tl, cb.value, S(9.0));
+        EXPECT_FALSE(range.Ok());
+        EXPECT_TRUE(HasProblem({range.error}, "粘贴位置超出时间线范围。"));
+        range = PasteMotionClip(tl, cb.value, -1);
+        EXPECT_FALSE(range.Ok());
+        EditTimeline empty{};
+        Result<EditTimeline> e = PasteMotionClip(empty, cb.value, 0);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_TRUE(HasProblem({e.error}, "时间线为空，无法粘贴运镜片段。"));
+        MotionClipboard zero = cb.value;
+        zero.zoom.duration100ns = 0;
+        Result<EditTimeline> z = PasteMotionClip(tl, zero, S(5.0));
+        EXPECT_FALSE(z.Ok());
+        EXPECT_TRUE(HasProblem({z.error}, "剪贴板中的缩放片段没有时长。"));
+        // Touching clips do not overlap.
+        Result<EditTimeline> touch = PasteMotionClip(tl, cb.value, S(3.0));
+        EXPECT_TRUE(touch.Ok());
+        // Zoom and 3D clips live on separate lanes: they may overlap.
+        Result<MotionClipboard> c3 = CopyMotionClip(tl, MotionClipKind::ThreeD, "3d-1");
+        EXPECT_TRUE(c3.Ok());
+        EXPECT_TRUE(c3.value.kind == MotionClipKind::ThreeD);
+        EXPECT_EQ(c3.value.clip3d.label, std::string("tilt"));
+        Result<EditTimeline> p3 = PasteMotionClip(tl, c3.value, S(1.5));
+        EXPECT_FALSE(p3.Ok());
+        EXPECT_TRUE(HasProblem({p3.error}, "粘贴的 3D 片段与 \"3d-1\" 重叠。"));
+        p3 = PasteMotionClip(tl, c3.value, S(3.0));   // touching 3d-1's end
+        EXPECT_TRUE(p3.Ok());
+        EXPECT_TRUE(ValidateEditTimeline(p3.value).empty());
+        EXPECT_EQ(p3.value.motion.clips3d.size(), 2u);
+        EXPECT_EQ(p3.value.motion.clips3d[0].id, std::string("3d-1"));   // sorted
+        EXPECT_EQ(p3.value.motion.clips3d[1].id, std::string("motion3d-1"));
+        const Motion3dClip* pc = p3.value.motion.FindClip3d("motion3d-1");
+        EXPECT_NE(pc, nullptr);
+        if (pc) {
+            EXPECT_EQ(pc->start100ns, S(3.0));
+            EXPECT_EQ(pc->duration100ns, S(2.0));
+            EXPECT_EQ(pc->keyframes.size(), 3u);
+            EXPECT_EQ(pc->keyframes[2].time100ns, S(2.0));
+            NEAR(pc->keyframes[2].values.rollDeg, 8.0, 0.0);
+            EXPECT_EQ(pc->transitionIn100ns, S(0.25));
+            EXPECT_EQ(pc->transitionOut100ns, S(0.3));
+            EXPECT_EQ(pc->label, std::string("tilt"));
+        }
+        Result<EditTimeline> over3 = PasteMotionClip(p3.value, c3.value, S(2.0));
+        EXPECT_FALSE(over3.Ok());
+        EXPECT_TRUE(HasProblem({over3.error}, "粘贴的 3D 片段与 \"3d-1\" 重叠。"));
+        MotionClipboard zero3 = c3.value;
+        zero3.clip3d.duration100ns = 0;
+        Result<EditTimeline> z3 = PasteMotionClip(tl, zero3, S(5.0));
+        EXPECT_FALSE(z3.Ok());
+        EXPECT_TRUE(HasProblem({z3.error}, "剪贴板中的 3D 片段没有时长。"));
+    }
+    // Paste attributes only: look without timing / id / label.
+    {
+        EditTimeline t = tl;
+        ZoomClip target = MakeZoom("zoom-2", 5.0, 1.0, 2.0, 0.5, 0.5, MotionEasing::Linear, 0, S(0.4));
+        target.label = "keep";
+        target.automatic = true;
+        t.motion.zooms.push_back(target);
+        Result<MotionClipboard> cb = CopyMotionClip(t, MotionClipKind::Zoom, "zoom-1");
+        Result<EditTimeline> r = PasteMotionAttributesOnly(t, cb.value, MotionClipKind::Zoom, "zoom-2");
+        EXPECT_TRUE(r.Ok());
+        EXPECT_TRUE(ValidateEditTimeline(r.value).empty());
+        const ZoomClip* p = r.value.motion.FindZoom("zoom-2");
+        EXPECT_NE(p, nullptr);
+        if (p) {
+            EXPECT_EQ(p->id, std::string("zoom-2"));
+            EXPECT_EQ(p->start100ns, S(5.0));
+            EXPECT_EQ(p->duration100ns, kSec);
+            EXPECT_EQ(p->label, std::string("keep"));
+            EXPECT_TRUE(p->automatic);
+            NEAR(p->zoom, 3.0, 0.0);
+            NEAR(p->focusX, 0.25, 0.0);
+            NEAR(p->focusY, 0.75, 0.0);
+            EXPECT_TRUE(p->easing == MotionEasing::Quad);
+            EXPECT_TRUE(p->holdMode == ZoomHoldMode::SlowPush);
+            NEAR(p->pushZoom, 1.3, 0.0);
+            EXPECT_EQ(p->transitionIn100ns, S(0.3));
+            EXPECT_EQ(p->transitionOut100ns, S(0.2));
+        }
+        EXPECT_EQ(r.value.motion.FindZoom("zoom-1")->zoom, 3.0);
+        // 3D: keyframes rescaled to the target duration, transitions copied, timing kept.
+        Motion3dClip t3 = MakeClip3d("3d-2", 6.0, 1.0, {Kf(0.0)}, S(0.1), S(0.1));
+        t.motion.clips3d.push_back(t3);
+        Result<MotionClipboard> c3 = CopyMotionClip(t, MotionClipKind::ThreeD, "3d-1");
+        Result<EditTimeline> r3 = PasteMotionAttributesOnly(t, c3.value, MotionClipKind::ThreeD, "3d-2");
+        EXPECT_TRUE(r3.Ok());
+        EXPECT_TRUE(ValidateEditTimeline(r3.value).empty());
+        const Motion3dClip* p3 = r3.value.motion.FindClip3d("3d-2");
+        EXPECT_NE(p3, nullptr);
+        if (p3) {
+            EXPECT_EQ(p3->start100ns, S(6.0));
+            EXPECT_EQ(p3->duration100ns, kSec);
+            EXPECT_EQ(p3->transitionIn100ns, S(0.25));
+            EXPECT_EQ(p3->transitionOut100ns, S(0.3));
+            EXPECT_EQ(p3->keyframes.size(), 3u);
+            EXPECT_EQ(p3->keyframes[0].time100ns, 0);
+            EXPECT_EQ(p3->keyframes[1].time100ns, S(0.5));
+            EXPECT_EQ(p3->keyframes[2].time100ns, kSec);
+            NEAR(p3->keyframes[1].values.pitchDeg, 10.0, 0.0);
+            NEAR(p3->keyframes[2].values.rollDeg, 8.0, 0.0);
+            EXPECT_TRUE(p3->label.empty());
+        }
+        // Into a shorter clip the keyframes are rescaled; one landing exactly
+        // on the target duration is kept.
+        Motion3dClip t4 = MakeClip3d("3d-3", 8.0, 0.4, {Kf(0.0)});
+        t.motion.clips3d.push_back(t4);
+        Result<EditTimeline> r4 = PasteMotionAttributesOnly(t, c3.value, MotionClipKind::ThreeD, "3d-3");
+        EXPECT_TRUE(r4.Ok());
+        EXPECT_TRUE(ValidateEditTimeline(r4.value).empty());
+        const Motion3dClip* p4 = r4.value.motion.FindClip3d("3d-3");
+        EXPECT_NE(p4, nullptr);
+        if (p4) {
+            EXPECT_EQ(p4->keyframes.size(), 3u);
+            EXPECT_EQ(p4->keyframes[0].time100ns, 0);
+            EXPECT_EQ(p4->keyframes[1].time100ns, S(0.2));
+            EXPECT_EQ(p4->keyframes[2].time100ns, S(0.4));
+            EXPECT_EQ(p4->duration100ns, S(0.4));
+            EXPECT_EQ(p4->transitionIn100ns, S(0.25));
+            EXPECT_EQ(p4->transitionOut100ns, S(0.3));
+        }
+        // Kind mismatch / unknown targets
+        Result<EditTimeline> bad = PasteMotionAttributesOnly(t, cb.value, MotionClipKind::ThreeD, "3d-1");
+        EXPECT_FALSE(bad.Ok());
+        EXPECT_TRUE(HasProblem({bad.error}, "只能把缩放片段的属性粘贴到同类片段。"));
+        bad = PasteMotionAttributesOnly(t, c3.value, MotionClipKind::Zoom, "zoom-1");
+        EXPECT_FALSE(bad.Ok());
+        EXPECT_TRUE(HasProblem({bad.error}, "只能把3D片段的属性粘贴到同类片段。"));
+        bad = PasteMotionAttributesOnly(t, cb.value, MotionClipKind::Zoom, "nope");
+        EXPECT_FALSE(bad.Ok());
+        EXPECT_TRUE(HasProblem({bad.error}, "运镜轨道中不存在 ID 为 \"nope\" 的缩放片段。"));
+    }
+    // Remove / unknown ids.
+    {
+        Result<EditTimeline> r = RemoveMotionClip(tl, "zoom-1");
+        EXPECT_TRUE(r.Ok());
+        EXPECT_TRUE(r.value.motion.zooms.empty());
+        EXPECT_EQ(r.value.motion.clips3d.size(), 1u);
+        r = RemoveMotionClip(tl, "3d-1");
+        EXPECT_TRUE(r.Ok());
+        EXPECT_TRUE(r.value.motion.clips3d.empty());
+        r = RemoveMotionClip(tl, "nope");
+        EXPECT_FALSE(r.Ok());
+        EXPECT_TRUE(HasProblem({r.error}, "运镜轨道中不存在 ID 为 \"nope\" 的片段。"));
+        r = RemoveMotionClip(tl, "clip-1");
+        EXPECT_FALSE(r.Ok());
+        Result<MotionClipboard> cb = CopyMotionClip(tl, MotionClipKind::Zoom, "nope");
+        EXPECT_FALSE(cb.Ok());
+        EXPECT_TRUE(HasProblem({cb.error}, "运镜轨道中不存在 ID 为 \"nope\" 的缩放片段。"));
+        cb = CopyMotionClip(tl, MotionClipKind::ThreeD, "nope");
+        EXPECT_FALSE(cb.Ok());
+        EXPECT_TRUE(HasProblem({cb.error}, "运镜轨道中不存在 ID 为 \"nope\" 的3D片段。"));
+        cb = CopyMotionClip(tl, MotionClipKind::Zoom, "3d-1");
+        EXPECT_FALSE(cb.Ok());
+    }
+    // Ids of pasted clips avoid markers.
+    {
+        EditTimeline t = tl;
+        t.motion.zooms.clear();
+        EditMarker mk;
+        mk.id = "zoom-1";
+        mk.timeline100ns = S(0.5);
+        t.markers = {mk};
+        Result<MotionClipboard> cb = CopyMotionClip(tl, MotionClipKind::Zoom, "zoom-1");
+        Result<EditTimeline> r = PasteMotionClip(t, cb.value, S(5.0));
+        EXPECT_TRUE(r.Ok());
+        EXPECT_NE(r.value.motion.FindZoom("zoom-2"), nullptr);
+        EXPECT_EQ(r.value.motion.FindZoom("zoom-1"), nullptr);
+        EXPECT_TRUE(ValidateEditTimeline(r.value).empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema 2 persistence
+// ---------------------------------------------------------------------------
+
+void TestV09Schema() {
+    // Round trip of a fully populated track.
+    EditTimeline rich = PaperTimeline(20);
+    {
+        ZoomClip a = MakeZoom("zoom-1", 1.0, 2.0, 3.5, 0.25, 0.75, MotionEasing::Bezier, S(0.3), S(0.2));
+        a.easingParams.bezierX1 = 0.1;
+        a.easingParams.bezierY1 = 1.5;
+        a.easingParams.bezierX2 = 0.9;
+        a.easingParams.bezierY2 = 0.5;
+        a.holdMode = ZoomHoldMode::SlowPush;
+        a.pushZoom = 1.4;
+        a.label = "hero";
+        ZoomClip b = MakeZoom("zoom-2", 5.0, 3.0, 2.0, 0.5, 0.5, MotionEasing::Spring, 0, 0);
+        b.easingParams.springDampingRatio = 1.2;
+        b.automatic = true;
+        b.label = "自动缩放";
+        rich.motion.zooms = {a, b};
+        Motion3dClip c = MakeClip3d("3d-1", 9.0, 2.0, {Kf(0.0), Kf(1.0, 10.0, -5.0, 3.0, 0.6, MotionEasing::Quint), Kf(2.0)}, S(0.25), S(0.3));
+        c.keyframes[1].values.zoom = 1.5;
+        c.keyframes[1].values.offsetX = 0.25;
+        c.keyframes[2].values.offsetY = -0.5;
+        c.keyframes[2].easing = MotionEasing::Spring;
+        c.keyframes[2].easingParams.springDampingRatio = 0.9;
+        c.label = "tilt";
+        rich.motion.clips3d = {c};
+        rich.motion.parallax.enabled = true;
+        rich.motion.parallax.strengthDeg = 8.0;
+        rich.motion.vignette.enabled = true;
+        rich.motion.vignette.strength = 0.5;
+        rich.motion.motionBlur.enabled = true;
+        rich.motion.motionBlur.subframes = 6;
+        rich.motion.motionBlur.shutter = 0.8;
+        rich.motion.dof.enabled = true;
+        rich.motion.dof.strength = 0.3;
+        rich.motion.edgeSafeInset = 0.05;
+        rich.motion.opening.preset = OpeningPreset::Gather;
+        rich.motion.opening.duration100ns = S(1.2);
+        rich.motion.opening.stagger100ns = S(0.3);
+        rich.motion.opening.animateScreen = false;
+        rich.motion.opening.animateCamera = true;
+        rich.motion.opening.showPoster = true;
+    }
+    EXPECT_TRUE(ValidateEditTimeline(rich).empty());
+    EXPECT_EQ(rich.schemaVersion, kCurrentEditTimelineSchemaVersion);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 2);
+    {
+        const std::string json = SerializeEditTimelineJson(rich, 2);
+        Result<EditTimeline> parsed = ParseEditTimelineJson(json);
+        EXPECT_TRUE(parsed.Ok());
+        if (!parsed.Ok()) {
+            std::cerr << "[v0.9] parse: " << parsed.error.message << "\n";
+            return;
+        }
+        const EditTimeline& p = parsed.value;
+        EXPECT_EQ(p.schemaVersion, 2);
+        EXPECT_EQ(p.motion.zooms.size(), 2u);
+        EXPECT_EQ(p.motion.clips3d.size(), 1u);
+        EXPECT_TRUE(p.motion.parallax.enabled);
+        NEAR(p.motion.parallax.strengthDeg, 8.0, 0.0);
+        EXPECT_TRUE(p.motion.vignette.enabled);
+        NEAR(p.motion.vignette.strength, 0.5, 0.0);
+        EXPECT_TRUE(p.motion.motionBlur.enabled);
+        EXPECT_EQ(p.motion.motionBlur.subframes, 6);
+        NEAR(p.motion.motionBlur.shutter, 0.8, 0.0);
+        EXPECT_TRUE(p.motion.dof.enabled);
+        NEAR(p.motion.dof.strength, 0.3, 0.0);
+        NEAR(p.motion.edgeSafeInset, 0.05, 0.0);
+        EXPECT_TRUE(p.motion.opening.preset == OpeningPreset::Gather);
+        EXPECT_EQ(p.motion.opening.duration100ns, S(1.2));
+        EXPECT_EQ(p.motion.opening.stagger100ns, S(0.3));
+        EXPECT_FALSE(p.motion.opening.animateScreen);
+        EXPECT_TRUE(p.motion.opening.animateCamera);
+        EXPECT_TRUE(p.motion.opening.showPoster);
+        EXPECT_TRUE(SerializeEditTimelineJson(p, 2) == json);   // deterministic, stable
+        const ZoomClip& a = p.motion.zooms[0];
+        EXPECT_EQ(a.id, std::string("zoom-1"));
+        EXPECT_EQ(a.start100ns, S(1.0));
+        EXPECT_EQ(a.duration100ns, S(2.0));
+        NEAR(a.zoom, 3.5, 0.0);
+        NEAR(a.focusX, 0.25, 0.0);
+        NEAR(a.focusY, 0.75, 0.0);
+        EXPECT_TRUE(a.easing == MotionEasing::Bezier);
+        NEAR(a.easingParams.bezierX1, 0.1, 0.0);
+        NEAR(a.easingParams.bezierY1, 1.5, 0.0);
+        NEAR(a.easingParams.bezierX2, 0.9, 0.0);
+        NEAR(a.easingParams.bezierY2, 0.5, 0.0);
+        EXPECT_TRUE(a.holdMode == ZoomHoldMode::SlowPush);
+        NEAR(a.pushZoom, 1.4, 0.0);
+        EXPECT_EQ(a.transitionIn100ns, S(0.3));
+        EXPECT_EQ(a.transitionOut100ns, S(0.2));
+        EXPECT_FALSE(a.automatic);
+        EXPECT_EQ(a.label, std::string("hero"));
+        const ZoomClip& b = p.motion.zooms[1];
+        EXPECT_TRUE(b.easing == MotionEasing::Spring);
+        NEAR(b.easingParams.springDampingRatio, 1.2, 0.0);
+        NEAR(b.easingParams.bezierX1, 0.25, 0.0);   // defaults restored for the inactive params
+        EXPECT_EQ(b.transitionIn100ns, 0);
+        EXPECT_EQ(b.transitionOut100ns, 0);
+        EXPECT_TRUE(b.automatic);
+        EXPECT_EQ(b.label, std::string("自动缩放"));
+        const Motion3dClip& c = p.motion.clips3d[0];
+        EXPECT_EQ(c.id, std::string("3d-1"));
+        EXPECT_EQ(c.start100ns, S(9.0));
+        EXPECT_EQ(c.duration100ns, S(2.0));
+        EXPECT_EQ(c.transitionIn100ns, S(0.25));
+        EXPECT_EQ(c.transitionOut100ns, S(0.3));
+        EXPECT_EQ(c.label, std::string("tilt"));
+        EXPECT_EQ(c.keyframes.size(), 3u);
+        EXPECT_EQ(c.keyframes[1].time100ns, kSec);
+        NEAR(c.keyframes[1].values.pitchDeg, 10.0, 0.0);
+        NEAR(c.keyframes[1].values.yawDeg, -5.0, 0.0);
+        NEAR(c.keyframes[1].values.rollDeg, 3.0, 0.0);
+        NEAR(c.keyframes[1].values.perspective, 0.6, 0.0);
+        NEAR(c.keyframes[1].values.zoom, 1.5, 0.0);
+        NEAR(c.keyframes[1].values.offsetX, 0.25, 0.0);
+        NEAR(c.keyframes[2].values.offsetY, -0.5, 0.0);
+        EXPECT_TRUE(c.keyframes[0].easing == MotionEasing::Linear);
+        EXPECT_TRUE(c.keyframes[1].easing == MotionEasing::Quint);
+        EXPECT_TRUE(c.keyframes[2].easing == MotionEasing::Spring);
+        NEAR(c.keyframes[2].easingParams.springDampingRatio, 0.9, 0.0);
+    }
+    // Default-valued fields are omitted; the v0.8 layout stays untouched.
+    {
+        EditTimeline tl = PaperTimeline(5);
+        tl.motion.edgeSafeInset = 0.02;   // PaperTimeline uses 0; the default is omitted too
+        ZoomClip z;
+        z.id = "zoom-1";
+        z.start100ns = kSec;
+        z.duration100ns = 2 * kSec;
+        tl.motion.zooms = {z};
+        const std::string json = SerializeEditTimelineJson(tl, 2);
+        const size_t m = json.find("\"motion\"");
+        EXPECT_TRUE(m != npos);
+        const std::string motion = json.substr(m);
+        EXPECT_TRUE(motion.find("\"zooms\"") != npos);
+        EXPECT_TRUE(motion.find("\"clips3d\"") != npos);
+        EXPECT_TRUE(motion.find("\"parallax\"") != npos);
+        EXPECT_TRUE(motion.find("\"vignette\"") != npos);
+        EXPECT_TRUE(motion.find("\"motionBlur\"") != npos);
+        EXPECT_TRUE(motion.find("\"dof\"") != npos);
+        EXPECT_TRUE(motion.find("\"opening\"") != npos);
+        EXPECT_TRUE(motion.find("\"none\"") != npos);
+        for (const char* absent : {"focusX", "focusY", "easing", "holdMode", "pushZoom", "transitionIn100ns", "transitionOut100ns",
+                                   "automatic", "label", "springDamping", "bezier", "strength", "subframes", "shutter",
+                                   "edgeSafeInset", "stagger100ns", "animateScreen", "animateCamera", "showPoster"}) {
+            if (motion.find(absent) != npos) {
+                std::cerr << "[v0.9] default motion JSON unexpectedly contains '" << absent << "': " << motion << "\n";
+            }
+            EXPECT_TRUE(motion.find(absent) == npos);
+        }
+        Result<EditTimeline> parsed = ParseEditTimelineJson(json);
+        EXPECT_TRUE(parsed.Ok());
+        EXPECT_EQ(parsed.value.motion.zooms[0].zoom, 2.0);
+        EXPECT_TRUE(parsed.value.motion.zooms[0].easing == MotionEasing::Spring);
+        EXPECT_EQ(parsed.value.motion.zooms[0].transitionIn100ns, kMotionDefaultTransitionIn100ns);
+        EXPECT_EQ(parsed.value.motion.zooms[0].transitionOut100ns, kMotionDefaultTransitionOut100ns);
+    }
+    // Identity tracks are not written at all; schema 1 files load as schema 2.
+    {
+        EditTimeline tl = PaperTimeline(5);
+        EXPECT_TRUE(SerializeEditTimelineJson(tl).find("\"motion\"") == npos);
+        tl.motion.edgeSafeInset = 0.1;
+        EXPECT_TRUE(IsMotionIdentity(tl.motion));
+        EXPECT_TRUE(SerializeEditTimelineJson(tl).find("\"motion\"") == npos);
+        const std::string v1 = R"({"schemaVersion": 1, "sources": [{"id":"src-screen","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":50000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-screen","sourceIn100ns":0,"sourceOut100ns":50000000,"speed":1}], "markers": []})";
+        Result<EditTimeline> p = ParseEditTimelineJson(v1);
+        EXPECT_TRUE(p.Ok());
+        if (p.Ok()) {
+            EXPECT_EQ(p.value.schemaVersion, 2);
+            EXPECT_TRUE(IsMotionIdentity(p.value.motion));
+            EXPECT_EQ(p.value.motion.edgeSafeInset, 0.02);
+            EXPECT_EQ(p.value.Duration100ns(), 5 * kSec);
+            EXPECT_EQ(p.value.clips.size(), 1u);
+            EXPECT_TRUE(p.value.clips[0].timelineStart100ns == 0);
+            EXPECT_TRUE(SerializeEditTimelineJson(p.value).find("\"schemaVersion\": 2") != npos);
+            EXPECT_TRUE(SerializeEditTimelineJson(p.value).find("\"motion\"") == npos);
+        }
+        const std::string base = R"({"schemaVersion": 2, "sources": [{"id":"src-screen","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":50000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-screen","sourceIn100ns":0,"sourceOut100ns":50000000,"speed":1}], "markers": [])";
+        const auto withMotion = [&](const std::string& motionJson) { return base + ", \"motion\": " + motionJson + "}"; };
+        // Strict: a present key must have the expected type; unknown enum values are rejected.
+        struct {
+            const char* json;
+            const char* needle;
+        } bad[] = {
+            {"[]", "motion 必须是对象"},
+            {"{\"zooms\": 1}", "motion zooms 必须是数组"},
+            {"{\"zooms\": [1]}", "motion.zooms[0] 必须是对象"},
+            {"{\"zooms\": [{\"start100ns\": 0, \"duration100ns\": 1000000, \"zoom\": 2}]}", "motion.zooms[0] 缺少 id"},
+            {"{\"zooms\": [{\"id\": \"z\", \"duration100ns\": 1000000, \"zoom\": 2}]}", "motion.zooms[0] 缺少 start100ns"},
+            {"{\"zooms\": [{\"id\": \"z\", \"start100ns\": 0, \"zoom\": 2}]}", "motion.zooms[0] 缺少 duration100ns"},
+            {"{\"zooms\": [{\"id\": \"z\", \"start100ns\": 0, \"duration100ns\": 1000000, \"easing\": \"bogus\"}]}", "easing 取值未知：\"bogus\""},
+            {"{\"zooms\": [{\"id\": \"z\", \"start100ns\": 0, \"duration100ns\": 1000000, \"zoom\": \"x\"}]}", "motion.zooms[0] zoom 必须是数字"},
+            {"{\"zooms\": [{\"id\": \"z\", \"start100ns\": 0, \"duration100ns\": 1000000, \"automatic\": 1}]}", "motion.zooms[0] automatic 必须是布尔值"},
+            {"{\"zooms\": [{\"id\": \"z\", \"start100ns\": 0, \"duration100ns\": 1000000, \"bezier\": [1, 2, 3]}]}", "bezier 必须是 4 个数字的数组"},
+            {"{\"zooms\": [{\"id\": \"z\", \"start100ns\": 0, \"duration100ns\": 1000000, \"holdMode\": \"x\"}]}", "holdMode 取值未知"},
+            {"{\"clips3d\": {}}", "motion clips3d 必须是数组"},
+            {"{\"clips3d\": [{\"id\": \"c\", \"start100ns\": 0, \"duration100ns\": 1000000}]}", "缺少 keyframes"},
+            {"{\"clips3d\": [{\"id\": \"c\", \"start100ns\": 0, \"duration100ns\": 1000000, \"keyframes\": {}}]}", "keyframes 必须是数组"},
+            {"{\"clips3d\": [{\"id\": \"c\", \"start100ns\": 0, \"duration100ns\": 1000000, \"keyframes\": [{\"pitch\": 1}]}]}", "keyframes[0] 缺少 time100ns"},
+            {"{\"clips3d\": [{\"id\": \"c\", \"start100ns\": 0, \"duration100ns\": 1000000, \"keyframes\": [{\"time100ns\": 0, \"time100ns\": 1}]}]}", "edit_timeline.json 解析失败"},
+            {"{\"parallax\": 1}", "motion.parallax 必须是对象"},
+            {"{\"parallax\": {\"strength\": \"x\"}}", "motion.parallax strength 必须是数字"},
+            {"{\"vignette\": []}", "motion.vignette 必须是对象"},
+            {"{\"motionBlur\": {\"subframes\": 2.5}}", "motion.motionBlur subframes 必须是整数"},
+            {"{\"motionBlur\": {\"enabled\": \"yes\"}}", "motion.motionBlur enabled 必须是布尔值"},
+            {"{\"dof\": 0}", "motion.dof 必须是对象"},
+            {"{\"edgeSafeInset\": \"0\"}", "motion edgeSafeInset 必须是数字"},
+            {"{\"opening\": {\"preset\": \"zoom\"}}", "opening preset 取值未知：\"zoom\""},
+            {"{\"opening\": {\"duration100ns\": \"1\"}}", "motion.opening duration100ns 必须是整数"},
+            {"{\"opening\": []}", "motion.opening 必须是对象"},
+        };
+        for (const auto& b : bad) {
+            Result<EditTimeline> r = ParseEditTimelineJson(withMotion(b.json));
+            EXPECT_FALSE(r.Ok());
+            if (r.Ok()) {
+                std::cerr << "[v0.9] strict motion JSON accepted: " << b.json << "\n";
+                continue;
+            }
+            EXPECT_EQ(r.error.code, ErrorCode::InvalidArgument);
+            if (r.error.message.find(b.needle) == npos) {
+                std::cerr << "[v0.9] strict motion JSON: expected '" << b.needle << "' in: " << r.error.message << "\n";
+            }
+            EXPECT_TRUE(r.error.message.find(b.needle) != npos);
+        }
+        // Valid motion with omitted optional keys and unknown (future) keys.
+        Result<EditTimeline> ok = ParseEditTimelineJson(withMotion(
+            R"({"zooms": [{"id": "z", "start100ns": 1000000, "duration100ns": 2000000, "zoom": 3, "focusX": 0.25, "focusY": 0.75, "easing": "quad", "holdMode": "slowpush", "pushZoom": 1.2, "transitionIn100ns": 0, "transitionOut100ns": 250000, "automatic": true, "label": "auto", "futureKey": 1}],)"
+            R"( "clips3d": [{"id": "c", "start100ns": 4000000, "duration100ns": 1000000, "transitionIn100ns": 100000, "transitionOut100ns": 50000, "label": "t", "keyframes": [{"time100ns": 0}, {"time100ns": 1000000, "pitch": 10, "yaw": -5, "roll": 3, "perspective": 0.6, "zoom": 1.5, "offsetX": 0.25, "offsetY": -0.5, "easing": "quint"}]}],)"
+            R"( "parallax": {"enabled": true, "strength": 8}, "vignette": {"enabled": true, "strength": 0.5}, "motionBlur": {"enabled": true, "subframes": 6, "shutter": 0.8}, "dof": {"enabled": true, "strength": 0.3}, "edgeSafeInset": 0.05, "opening": {"preset": "gather", "duration100ns": 1200000, "stagger100ns": 300000, "animateScreen": false, "animateCamera": true, "showPoster": true}})"));
+        EXPECT_TRUE(ok.Ok());
+        if (ok.Ok()) {
+            EXPECT_EQ(ok.value.motion.zooms[0].id, std::string("z"));
+            EXPECT_TRUE(ok.value.motion.zooms[0].automatic);
+            EXPECT_EQ(ok.value.motion.zooms[0].transitionIn100ns, 0);
+            EXPECT_EQ(ok.value.motion.zooms[0].transitionOut100ns, 250000);
+            EXPECT_TRUE(ok.value.motion.zooms[0].easing == MotionEasing::Quad);
+            EXPECT_TRUE(ok.value.motion.zooms[0].holdMode == ZoomHoldMode::SlowPush);
+            EXPECT_EQ(ok.value.motion.clips3d[0].keyframes[1].time100ns, 1000000);
+            NEAR(ok.value.motion.clips3d[0].keyframes[1].values.rollDeg, 3.0, 0.0);
+            EXPECT_TRUE(ok.value.motion.clips3d[0].keyframes[1].easing == MotionEasing::Quint);
+            EXPECT_TRUE(ok.value.motion.clips3d[0].keyframes[0].easing == MotionEasing::Cubic);
+            EXPECT_FALSE(ok.value.motion.opening.animateScreen);
+            EXPECT_TRUE(ok.value.motion.opening.showPoster);
+        }
+        // Structurally invalid motion is rejected through the timeline parse.
+        Result<EditTimeline> ov = ParseEditTimelineJson(withMotion(
+            R"({"zooms": [{"id": "z1", "start100ns": 1000000, "duration100ns": 2000000, "zoom": 2}, {"id": "z2", "start100ns": 2000000, "duration100ns": 1000000, "zoom": 2}]})"));
+        EXPECT_FALSE(ov.Ok());
+        EXPECT_TRUE(HasProblem({ov.error}, "运镜数据无效：缩放片段 \"z2\" 与前一个运镜片段重叠或未按开始时间排序。"));
+        Result<EditTimeline> dup = ParseEditTimelineJson(withMotion(
+            R"({"zooms": [{"id": "clip-1", "start100ns": 1000000, "duration100ns": 1000000, "zoom": 2}]})"));
+        EXPECT_FALSE(dup.Ok());
+        EXPECT_TRUE(HasProblem({dup.error}, "缩放片段 ID \"clip-1\" 重复。"));
+        // 4.9 s + 0.2 s reaches past the 5 s timeline.
+        Result<EditTimeline> oor = ParseEditTimelineJson(withMotion(
+            R"({"zooms": [{"id": "z", "start100ns": 49000000, "duration100ns": 2000000, "zoom": 2}]})"));
+        EXPECT_FALSE(oor.Ok());
+        EXPECT_TRUE(HasProblem({oor.error}, "缩放片段 \"z\" 超出时间线范围。"));
+        // Schema guard.
+        Result<EditTimeline> s3 = ParseEditTimelineJson("{\"schemaVersion\": 3, \"sources\": [], \"clips\": [], \"markers\": []}");
+        EXPECT_FALSE(s3.Ok());
+        EXPECT_EQ(s3.error.code, ErrorCode::SchemaUnsupported);
+        Result<EditTimeline> s0 = ParseEditTimelineJson("{\"schemaVersion\": 0, \"sources\": [], \"clips\": [], \"markers\": []}");
+        EXPECT_FALSE(s0.Ok());
+        EXPECT_EQ(s0.error.code, ErrorCode::InvalidArgument);
+    }
+    // Validation matrix (messages are prefixed for the timeline problems list).
+    {
+        const auto problems = [](EditTimeline tl) { return ValidateEditTimeline(tl); };
+        EditTimeline tl = PaperTimeline(10);
+        auto z = MakeZoom("z", 1.0, 2.0, 2.0, 0.5, 0.5);
+        auto bad = [&](auto mutate, const char* needle) {
+            EditTimeline t = tl;
+            ZoomClip zz = z;
+            mutate(zz);
+            t.motion.zooms = {zz};
+            const std::vector<ErrorInfo> ps = problems(t);
+            EXPECT_FALSE(ps.empty());
+            EXPECT_TRUE(ps[0].message.find("运镜数据无效：") == 0);
+            EXPECT_TRUE(HasProblem(ps, needle));
+        };
+        bad([](ZoomClip& c) { c.zoom = 7.0; }, "的缩放倍率必须在 [1, 6] 之间。");
+        bad([](ZoomClip& c) { c.zoom = 0.5; }, "的缩放倍率必须在 [1, 6] 之间。");
+        bad([](ZoomClip& c) { c.focusX = 1.5; }, "的焦点坐标必须在 [0, 1] 之间。");
+        bad([](ZoomClip& c) { c.focusY = -0.1; }, "的焦点坐标必须在 [0, 1] 之间。");
+        bad([](ZoomClip& c) { c.pushZoom = 2.0; }, "的慢推倍率必须在 [1, 1.5] 之间。");
+        bad([](ZoomClip& c) { c.transitionIn100ns = -1; }, "的过场时长不能为负数。");
+        bad([](ZoomClip& c) { c.transitionOut100ns = -1; }, "的过场时长不能为负数。");
+        bad([](ZoomClip& c) { c.easingParams.springDampingRatio = 3.0; }, "的缓动参数超出范围");
+        bad([](ZoomClip& c) { c.easingParams.bezierX1 = 1.5; }, "的缓动参数超出范围");
+        bad([](ZoomClip& c) { c.easingParams.bezierY2 = 2.5; }, "的缓动参数超出范围");
+        bad([](ZoomClip& c) { c.duration100ns = 5000; }, "的时长无效。");
+        bad([](ZoomClip& c) { c.duration100ns = -1; }, "的时长无效。");
+        bad([](ZoomClip& c) { c.start100ns = -1; }, " 超出时间线范围。");
+        bad([](ZoomClip& c) { c.start100ns = 9 * kSec; }, " 超出时间线范围。");
+        bad([](ZoomClip& c) { c.id.clear(); }, "缩放片段缺少 ID。");
+        bad([](ZoomClip& c) { c.id = "clip-1"; }, "缩放片段 ID \"clip-1\" 重复。");
+        bad([](ZoomClip& c) { c.id = "src-screen"; }, "缩放片段 ID \"src-screen\" 重复。");
+        {
+            EditTimeline t = tl;
+            t.motion.zooms = {z, MakeZoom("z2", 2.0, 1.0, 2.0, 0.5, 0.5)};
+            EXPECT_TRUE(HasProblem(problems(t), "缩放片段 \"z2\" 与前一个运镜片段重叠或未按开始时间排序。"));
+            t.motion.zooms = {MakeZoom("z2", 3.0, 1.0, 2.0, 0.5, 0.5), z};
+            EXPECT_TRUE(HasProblem(problems(t), "与前一个运镜片段重叠或未按开始时间排序。"));
+            t.motion.zooms = {z, MakeZoom("z2", 3.0, 1.0, 2.0, 0.5, 0.5)};
+            EXPECT_TRUE(problems(t).empty());
+            // Zoom and 3D clips may overlap each other.
+            t.motion.clips3d = {MakeClip3d("c", 1.5, 1.0, {Kf(0.0)})};
+            EXPECT_TRUE(problems(t).empty());
+            t.motion.clips3d = {MakeClip3d("z", 5.0, 1.0, {Kf(0.0)})};
+            EXPECT_TRUE(HasProblem(problems(t), "3D 片段 ID \"z\" 重复。"));
+            t.motion.clips3d = {MakeClip3d("c", 5.0, 1.0, {})};
+            EXPECT_TRUE(HasProblem(problems(t), "3D 片段 \"c\" 的关键帧数量必须在 1 到 16 之间。"));
+            t.motion.clips3d = {MakeClip3d("c", 5.0, 1.0, std::vector<Motion3dKeyframe>(17, Kf(0.0)))};
+            EXPECT_TRUE(HasProblem(problems(t), "的关键帧数量必须在 1 到 16 之间。"));
+            t.motion.clips3d = {MakeClip3d("c", 5.0, 1.0, {Kf(0.5)})};
+            EXPECT_TRUE(HasProblem(problems(t), "关键帧 0 必须位于片段起点。"));
+            t.motion.clips3d = {MakeClip3d("c", 5.0, 1.0, {Kf(0.0), Kf(0.0)})};
+            EXPECT_TRUE(HasProblem(problems(t), "关键帧 1 的时间必须严格递增。"));
+            t.motion.clips3d = {MakeClip3d("c", 5.0, 1.0, {Kf(0.0), Kf(1.5)})};
+            EXPECT_TRUE(HasProblem(problems(t), "关键帧 1 超出片段时长。"));
+            t.motion.clips3d = {MakeClip3d("c", 5.0, 1.0, {Kf(0.0), Kf(0.5, 50.0)})};
+            EXPECT_TRUE(HasProblem(problems(t), "关键帧 1 的旋转角度必须在 [-45, 45] 度之间。"));
+            t.motion.clips3d = {MakeClip3d("c", 5.0, 1.0, {Kf(0.0), Kf(0.5, 0.0, -46.0)})};
+            EXPECT_TRUE(HasProblem(problems(t), "的旋转角度必须在 [-45, 45] 度之间。"));
+            t.motion.clips3d = {MakeClip3d("c", 5.0, 1.0, {Kf(0.0), Kf(0.5, 0.0, 0.0, 0.0, 2.0)})};
+            EXPECT_TRUE(HasProblem(problems(t), "关键帧 1 的透视强度必须在 [0, 1] 之间。"));
+            t.motion.clips3d = {MakeClip3d("c", 5.0, 1.0, {Kf(0.0), Kf(0.5)})};
+            t.motion.clips3d[0].keyframes[1].values.zoom = 5.0;
+            EXPECT_TRUE(HasProblem(problems(t), "关键帧 1 的缩放倍率必须在 [0.5, 4] 之间。"));
+            t.motion.clips3d[0].keyframes[1].values.zoom = 1.0;
+            t.motion.clips3d[0].keyframes[1].values.offsetX = 2.0;
+            EXPECT_TRUE(HasProblem(problems(t), "关键帧 1 的偏移必须在 [-1, 1] 之间。"));
+            t.motion.clips3d[0].keyframes[1].values.offsetX = 0.0;
+            t.motion.clips3d[0].keyframes[1].values.offsetY = -1.5;
+            EXPECT_TRUE(HasProblem(problems(t), "的偏移必须在 [-1, 1] 之间。"));
+            t.motion.clips3d = {MakeClip3d("c", 5.0, 1.0, {Kf(0.0, 10.0, 0.0, 0.0, 0.0, MotionEasing::Spring)})};
+            t.motion.clips3d[0].keyframes[0].easingParams.springDampingRatio = 0.1;
+            EXPECT_TRUE(HasProblem(problems(t), "关键帧 0 的缓动参数超出范围"));
+            t.motion.clips3d = {MakeClip3d("c", 5.0, 1.0, {Kf(0.0)})};
+            t.motion.clips3d[0].transitionIn100ns = -5;
+            EXPECT_TRUE(HasProblem(problems(t), "3D 片段 \"c\" 的过场时长不能为负数。"));
+            t.motion.clips3d.clear();
+            // Track-wide settings.
+            t.motion = MotionTrack{};
+            t.motion.parallax.strengthDeg = 20.0;
+            EXPECT_TRUE(HasProblem(problems(t), "鼠标视差强度必须在 [0, 15] 度之间。"));
+            t.motion = MotionTrack{};
+            t.motion.vignette.strength = 2.0;
+            EXPECT_TRUE(HasProblem(problems(t), "暗角强度必须在 [0, 1] 之间。"));
+            t.motion = MotionTrack{};
+            t.motion.motionBlur.subframes = 1;
+            EXPECT_TRUE(HasProblem(problems(t), "运动模糊子帧数必须在 2 到 8 之间。"));
+            t.motion.motionBlur.subframes = 9;
+            EXPECT_TRUE(HasProblem(problems(t), "运动模糊子帧数必须在 2 到 8 之间。"));
+            t.motion.motionBlur.subframes = 4;
+            t.motion.motionBlur.shutter = 0.0;
+            EXPECT_TRUE(HasProblem(problems(t), "运动模糊快门必须在 (0, 1] 之间。"));
+            t.motion.motionBlur.shutter = 1.5;
+            EXPECT_TRUE(HasProblem(problems(t), "运动模糊快门必须在 (0, 1] 之间。"));
+            t.motion = MotionTrack{};
+            t.motion.dof.strength = 0.0;
+            EXPECT_TRUE(HasProblem(problems(t), "景深强度必须在 (0, 1] 之间。"));
+            t.motion.dof.strength = 1.2;
+            EXPECT_TRUE(HasProblem(problems(t), "景深强度必须在 (0, 1] 之间。"));
+            t.motion = MotionTrack{};
+            t.motion.edgeSafeInset = 0.5;
+            EXPECT_TRUE(HasProblem(problems(t), "焦点安全边距必须在 [0, 0.25] 之间。"));
+            EXPECT_TRUE(problems(rich).empty());
+            // An invalid track makes every edit operation fail.
+            EditTimeline broken = rich;
+            broken.motion.zooms.push_back(MakeZoom("zoom-9", 1.5, 1.0, 2.0, 0.5, 0.5));
+            EXPECT_FALSE(ValidateEditTimeline(broken).empty());
+            EXPECT_FALSE(SplitClip(broken, "clip-1", S(5.0)).Ok());
+            EXPECT_FALSE(NormalizeEditTimeline(broken).Ok());
+            EXPECT_FALSE(AddMarker(broken, S(1.0), "x").Ok());
+        }
+    }
+    // Summary line.
+    {
+        EditTimeline t = PaperTimeline(10);
+        EXPECT_EQ(FormatMotionSummary(t.motion), std::string("运镜 无"));
+        t.motion.zooms = {MakeZoom("a", 1.0, 1.0, 2.0, 0.5, 0.5), MakeZoom("b", 3.0, 1.0, 2.0, 0.5, 0.5)};
+        t.motion.zooms[1].automatic = true;
+        EXPECT_EQ(FormatMotionSummary(t.motion), std::string("运镜 缩放 2 个（自动 1）"));
+        t.motion.clips3d = {MakeClip3d("c", 6.0, 1.0, {Kf(0.0)})};
+        t.motion.opening.preset = OpeningPreset::Gather;
+        t.motion.opening.duration100ns = S(1.2);
+        t.motion.opening.stagger100ns = S(0.3);
+        t.motion.parallax.enabled = true;
+        t.motion.vignette.enabled = true;
+        t.motion.motionBlur.enabled = true;
+        t.motion.dof.enabled = true;
+        EXPECT_EQ(FormatMotionSummary(t.motion), std::string("运镜 缩放 2 个（自动 1） · 3D 1 个 · 开场 聚拢 1.2 s（交错 0.3 s） · 鼠标视差 · 暗角 · 运动模糊 · 景深"));
+        t.motion.opening.preset = OpeningPreset::Slide;
+        EXPECT_TRUE(FormatMotionSummary(t.motion).find("开场 侧滑") != npos);
+        t.motion.opening.preset = OpeningPreset::Light3d;
+        EXPECT_TRUE(FormatMotionSummary(t.motion).find("开场 轻3D") != npos);
+        t.motion.opening.preset = OpeningPreset::None;
+        EXPECT_TRUE(FormatMotionSummary(t.motion).find("开场") == npos);
+        t.motion.opening.preset = OpeningPreset::Gather;
+        t.motion.opening.duration100ns = S(1.25);
+        EXPECT_TRUE(FormatMotionSummary(t.motion).find("开场 聚拢 1.2 s") != npos);   // one decimal
+    }
+    // Save / load through the package: schema checks, atomic file, project.json untouched.
+    {
+        Fixture fx(L"mortalsc_v09_schema");
+        EXPECT_TRUE(fx.MakeScreen(30, 600));   // 20 s: the rich motion spans up to 11 s
+        if (!fx.ready) return;
+        std::vector<uint8_t> projectBefore;
+        EXPECT_TRUE(ReadFileBytes(fx.pkg / L"project.json", projectBefore));
+        const std::string dir = PathToUtf8(fx.pkg);
+        EXPECT_FALSE(HasEditTimelineFile(dir));
+        Result<EditTimeline> legacy = LoadEditTimeline(dir);
+        EXPECT_TRUE(legacy.Ok());
+        EXPECT_TRUE(legacy.value.derivedFromLegacyProject);
+        // Save refuses other schema versions.
+        EditTimeline s1 = rich;
+        s1.schemaVersion = 1;
+        ErrorInfo e = SaveEditTimeline(dir, s1, true);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_EQ(e.code, ErrorCode::InvalidArgument);
+        EXPECT_TRUE(e.message.find("schemaVersion 必须为 2") != npos);
+        EditTimeline s3 = rich;
+        s3.schemaVersion = 3;
+        e = SaveEditTimeline(dir, s3, true);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_EQ(e.code, ErrorCode::SchemaUnsupported);
+        // Save refuses an invalid track.
+        EditTimeline badTl = rich;
+        badTl.motion.zooms.push_back(MakeZoom("zoom-9", 1.5, 1.0, 2.0, 0.5, 0.5));
+        e = SaveEditTimeline(dir, badTl, true);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_TRUE(e.message.find("运镜数据无效") != npos);
+        EXPECT_FALSE(HasEditTimelineFile(dir));
+        // Save -> load round trip, project manifest unchanged.
+        EditTimeline toSave = rich;
+        toSave.sources = legacy.value.sources;
+        toSave.clips = legacy.value.clips;
+        e = SaveEditTimeline(dir, toSave, true);
+        EXPECT_TRUE(e.Ok());
+        if (!e.Ok()) {
+            std::cerr << "[v0.9] save: " << e.message << "\n";
+            return;
+        }
+        EXPECT_TRUE(HasEditTimelineFile(dir));
+        Result<EditTimeline> loaded = LoadEditTimeline(dir);
+        EXPECT_TRUE(loaded.Ok());
+        EXPECT_FALSE(loaded.value.derivedFromLegacyProject);
+        EXPECT_TRUE(SerializeEditTimelineJson(loaded.value) == SerializeEditTimelineJson(toSave));
+        EXPECT_TRUE(loaded.value.motion.zooms.size() == 2);
+        std::vector<uint8_t> projectAfter;
+        EXPECT_TRUE(ReadFileBytes(fx.pkg / L"project.json", projectAfter));
+        EXPECT_TRUE(projectBefore == projectAfter);
+        std::error_code ec;
+        EXPECT_FALSE(std::filesystem::exists(fx.pkg / L"edit_timeline.json.tmp", ec));
+        // Overwrite needs the flag; an existing file is kept intact on refusal.
+        e = SaveEditTimeline(dir, toSave, false);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_TRUE(e.message.find("已存在") != npos);
+        // A corrupt edit_timeline.json is never overwritten and fails loudly.
+        const fs::path tlPath = fx.pkg / L"edit_timeline.json";
+        {
+            std::ofstream f(tlPath, std::ios::binary | std::ios::trunc);
+            f << "{\"schemaVersion\": 2, \"motion\": {\"zooms\": 1}}";
+        }
+        e = SaveEditTimeline(dir, toSave, true);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_TRUE(e.message.find("拒绝覆盖") != npos);
+        Result<EditTimeline> corrupt = LoadEditTimeline(dir);
+        EXPECT_FALSE(corrupt.Ok());
+        EXPECT_TRUE(HasProblem({corrupt.error}, "zooms 必须是数组"));
+        // A newer schema is reported as unsupported, not overwritten.
+        {
+            std::ofstream f(tlPath, std::ios::binary | std::ios::trunc);
+            f << "{\"schemaVersion\": 99, \"sources\": [], \"clips\": [], \"markers\": []}";
+        }
+        EXPECT_EQ(LoadEditTimeline(dir).error.code, ErrorCode::SchemaUnsupported);
+        EXPECT_EQ(SaveEditTimeline(dir, toSave, true).code, ErrorCode::SchemaUnsupported);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared GPU compositor: motion frames
+// ---------------------------------------------------------------------------
+
+void TestV09Compositor() {
+    const uint32_t W = 320;
+    const uint32_t H = 180;
+    const MotionEvalContext ctx = FullCanvasCtx();
+    const CompositorSettings off = OverlaysOff();
+    SharedFrameCompositor comp;
+    const ErrorInfo init = comp.Initialize(W, H);
+    EXPECT_TRUE(init.Ok());
+    if (!init.Ok()) {
+        std::cerr << "[v0.9] compositor init failed: " << init.message << "\n";
+        return;
+    }
+    const bool hw = comp.IsHardwareAccelerated();
+    EXPECT_FALSE(comp.HasPoster());
+    const std::vector<uint8_t> chroma = MakeChromaSplitNv12(W, H, 90);
+    EXPECT_EQ(FirstCbAbove(chroma, W, H, 128), 45);
+
+    // Composites the chroma-split picture at `t` through `tl`'s motion track.
+    auto composite = [&](const EditTimeline& tl, int64_t t, int supersample, std::vector<uint8_t>* outBgra, bool capturePoster) {
+        std::vector<uint8_t> nv12 = chroma;
+        MotionCompositeRequest req{};
+        req.nv12Data = nv12.data();
+        req.nv12Bytes = nv12.size();
+        req.width = W;
+        req.height = H;
+        req.settings = off;
+        req.motion = EvaluateMotionFrame(tl, t, kSec / 30, ctx, 8);
+        req.letterbox = ctx.letterbox;
+        req.supersample = supersample;
+        req.capturePoster = capturePoster;
+        if (outBgra) {
+            req.writeNv12InPlace = false;
+            req.outBgra = outBgra;
+        }
+        const ErrorInfo err = comp.CompositeMotionFrame(req);
+        EXPECT_TRUE(err.Ok());
+        if (!err.Ok()) std::cerr << "[v0.9] CompositeMotionFrame failed: " << err.message << "\n";
+        return nv12;
+    };
+    auto bgraLuma = [&](const EditTimeline& tl, int64_t t, uint32_t x, uint32_t y, double& luma) {
+        std::vector<uint8_t> bgra;
+        composite(tl, t, 1, &bgra, false);
+        EXPECT_EQ(bgra.size(), static_cast<size_t>(W) * H * 4u);
+        luma = bgra.size() == static_cast<size_t>(W) * H * 4u ? BgraLuma(bgra, W, x, y) : -1.0;
+    };
+
+    // Identity: the picture passes through at both supersampling tiers.
+    {
+        EditTimeline flat;
+        flat.motion.edgeSafeInset = 0.02;
+        std::vector<uint8_t> nv = composite(flat, 0, 1, nullptr, false);
+        EXPECT_TRUE(std::abs(FirstCbAbove(nv, W, H, 128) - 45) <= 1);
+        EXPECT_TRUE(Ypx(nv, W, 10, 10) >= 115);
+        nv = composite(flat, 0, 2, nullptr, false);
+        if (std::abs(FirstCbAbove(nv, W, H, 128) - 45) > 1 || Ypx(nv, W, 300, 170) < 115) {
+            std::cerr << "[v0.9] ss2 identity: split=" << FirstCbAbove(nv, W, H, 128)
+                      << " y(10,10)=" << static_cast<int>(Ypx(nv, W, 10, 10))
+                      << " y(160,90)=" << static_cast<int>(Ypx(nv, W, 160, 90))
+                      << " y(300,170)=" << static_cast<int>(Ypx(nv, W, 300, 170))
+                      << " minY=" << static_cast<int>(MinY(nv, W, 0, 0, W, H))
+                      << " hw=" << hw << "\n";
+        }
+        EXPECT_TRUE(std::abs(FirstCbAbove(nv, W, H, 128) - 45) <= 1);
+        EXPECT_TRUE(Ypx(nv, W, 300, 170) >= 115);
+        std::vector<uint8_t> bgra;
+        composite(flat, 0, 1, &bgra, false);
+        EXPECT_EQ(bgra.size(), static_cast<size_t>(W) * H * 4u);
+        EXPECT_TRUE(bgra[3] == 255);
+        EXPECT_TRUE(CountIntermediateRows(bgra, W, H, 160) <= 3);
+        const int firstBlue = FirstBlueRow(bgra, W, H, 160);
+        EXPECT_TRUE(firstBlue >= 89 && firstBlue <= 91);
+    }
+    // Zoom 2x on (0.5, 0.3): the split moves to output row 162 (chroma row 81).
+    {
+        EditTimeline z = PaperTimeline(2);
+        z.motion.zooms = {MakeZoom("z", 0.0, 2.0, 2.0, 0.5, 0.3, MotionEasing::Linear, 0, 0)};
+        const std::vector<uint8_t> nv = composite(z, S(1.0), 1, nullptr, false);
+        const int split = FirstCbAbove(nv, W, H, 128);
+        EXPECT_TRUE(split >= 79 && split <= 83);
+        EXPECT_TRUE(Ypx(nv, W, 160, 100) >= 115);
+        std::vector<uint8_t> bgra;
+        composite(z, S(1.0), 1, &bgra, false);
+        const int row = FirstBlueRow(bgra, W, H, 160);
+        EXPECT_TRUE(row >= 159 && row <= 165);
+        // Zoom 1.5: row 135.
+        z.motion.zooms[0].zoom = 1.5;
+        const std::vector<uint8_t> nv15 = composite(z, S(1.0), 1, nullptr, false);
+        EXPECT_TRUE(std::abs(FirstCbAbove(nv15, W, H, 128) - 67) <= 2);
+    }
+    // Zoom 2x on the top-left corner: clamped, no black border.
+    {
+        EditTimeline z = PaperTimeline(2);
+        z.motion.zooms = {MakeZoom("z", 0.0, 2.0, 2.0, 0.0, 0.0, MotionEasing::Linear, 0, 0)};
+        const std::vector<uint8_t> nv = composite(z, S(1.0), 1, nullptr, false);
+        EXPECT_TRUE(MinY(nv, W, 0, 0, W, H) >= 60);
+        EXPECT_TRUE(FirstCbAbove(nv, W, H, 128) < 0);   // the viewport lies entirely inside the green half
+        // ... and the bottom-right corner shows only blue.
+        z.motion.zooms[0].focusX = 1.0;
+        z.motion.zooms[0].focusY = 1.0;
+        const std::vector<uint8_t> nvbr = composite(z, S(1.0), 1, nullptr, false);
+        if (MinY(nvbr, W, 0, 0, W, H) < 60) {
+            std::cerr << "[v0.9] zoom br: minY=" << static_cast<int>(MinY(nvbr, W, 0, 0, W, H))
+                      << " lastCol=" << static_cast<int>(MinY(nvbr, W, W - 1, 0, W, H))
+                      << " lastRow=" << static_cast<int>(MinY(nvbr, W, 0, H - 1, W, H))
+                      << " col318=" << static_cast<int>(MinY(nvbr, W, W - 2, 0, W - 1, H)) << "\n";
+        }
+        EXPECT_TRUE(MinY(nvbr, W, 0, 0, W, H) >= 60);
+        EXPECT_EQ(FirstCbAbove(nvbr, W, H, 128), 0);
+        // Focus outside [0, 1] is clamped: (3, -2) -> (0.75, 0.25), the top-right
+        // quadrant of the picture (still the Cb-64 half: no blue row).
+        z.motion.zooms[0].focusX = 3.0;
+        z.motion.zooms[0].focusY = -2.0;
+        const std::vector<uint8_t> nvc = composite(z, S(1.0), 1, nullptr, false);
+        EXPECT_TRUE(FirstCbAbove(nvc, W, H, 128) < 0);
+        EXPECT_TRUE(MinY(nvc, W, 0, 0, W, H) >= 60);
+    }
+    // 3D roll + perspective with vignette: overscan keeps the canvas covered.
+    {
+        EditTimeline r = PaperTimeline(2);
+        r.motion.clips3d = {MakeClip3d("r", 0.0, 2.0, {Kf(0.0, 0.0, 0.0, 10.0, 0.4)})};
+        r.motion.vignette.enabled = true;
+        r.motion.vignette.strength = 0.35;
+        const std::vector<uint8_t> nv = composite(r, S(1.0), 1, nullptr, false);
+        if (MinY(nv, W, 0, 0, W, H) < 60) {
+            std::cerr << "[v0.9] roll+persp: minY=" << static_cast<int>(MinY(nv, W, 0, 0, W, H))
+                      << " tl=" << static_cast<int>(Ypx(nv, W, 0, 0)) << " tr=" << static_cast<int>(Ypx(nv, W, W - 1, 0))
+                      << " bl=" << static_cast<int>(Ypx(nv, W, 0, H - 1)) << " br=" << static_cast<int>(Ypx(nv, W, W - 1, H - 1))
+                      << " row1=" << static_cast<int>(MinY(nv, W, 0, 1, W, 2))
+                      << " inner=" << static_cast<int>(MinY(nv, W, 2, 2, W - 2, H - 2)) << "\n";
+        }
+        EXPECT_TRUE(MinY(nv, W, 0, 0, W, H) >= 60);
+        EXPECT_TRUE(Ypx(nv, W, 160, 90) >= 120);
+        std::vector<uint8_t> bgra;
+        composite(r, S(1.0), 2, &bgra, false);
+        {
+            const double corner = BgraMeanLuma(bgra, W, H, 0, 0, 8, 8);
+            const double centre = BgraMeanLuma(bgra, W, H, 150, 80, 170, 100);
+            if (!(corner < centre - 10.0)) {
+                std::cerr << "[v0.9] vignette ss2: corner=" << corner << " centre=" << centre
+                          << " minY=" << static_cast<int>(MinY(composite(r, S(1.0), 2, nullptr, false), W, 0, 0, W, H)) << "\n";
+            }
+            EXPECT_TRUE(corner < centre - 10.0);
+        }
+        // Yaw / pitch alone.
+        r.motion.vignette.enabled = false;
+        r.motion.clips3d = {MakeClip3d("y", 0.0, 2.0, {Kf(0.0, 0.0, 25.0, 0.0, 0.7)})};
+        EXPECT_TRUE(MinY(composite(r, S(1.0), 1, nullptr, false), W, 0, 0, W, H) >= 60);
+        r.motion.clips3d = {MakeClip3d("p", 0.0, 2.0, {Kf(0.0, 25.0, 0.0, 0.0, 0.7)})};
+        EXPECT_TRUE(MinY(composite(r, S(1.0), 1, nullptr, false), W, 0, 0, W, H) >= 60);
+        r.motion.clips3d = {MakeClip3d("all", 0.0, 2.0, {Kf(0.0, 20.0, -20.0, -15.0, 0.8)})};
+        r.motion.zooms = {MakeZoom("z", 0.0, 2.0, 1.5, 0.3, 0.6, MotionEasing::Linear, 0, 0)};
+        EXPECT_TRUE(MinY(composite(r, S(1.0), 1, nullptr, false), W, 0, 0, W, H) >= 60);
+    }
+    // Opening gather at 0.8 s: scale 0.905 exposes black corners, the picture stays centred.
+    {
+        EditTimeline o = PaperTimeline(2);
+        o.motion.opening.preset = OpeningPreset::Gather;
+        o.motion.opening.duration100ns = S(2.0);
+        const std::vector<uint8_t> nv = composite(o, S(0.8), 1, nullptr, false);
+        EXPECT_TRUE(Ypx(nv, W, 0, 0) <= 30);
+        EXPECT_TRUE(Ypx(nv, W, 1, 1) <= 30);
+        EXPECT_TRUE(Ypx(nv, W, 160, 90) >= 115);
+        // The frame start has alpha 0: fully black.
+        const std::vector<uint8_t> nv0 = composite(o, 0, 1, nullptr, false);
+        EXPECT_TRUE(MinY(nv0, W, 0, 0, W, H) <= 20);
+        // After the opening: identity again.
+        const std::vector<uint8_t> nvEnd = composite(o, S(2.0), 1, nullptr, false);
+        EXPECT_TRUE(std::abs(FirstCbAbove(nvEnd, W, H, 128) - 45) <= 1);
+        EXPECT_TRUE(MinY(nvEnd, W, 0, 0, 4, 4) >= 115);
+    }
+    // Poster decal: captured from the first frame, drawn over a hidden screen.
+    {
+        EditTimeline p = PaperTimeline(2);
+        composite(p, 0, 1, nullptr, true);
+        EXPECT_TRUE(comp.HasPoster());
+        const auto posterFrame = [&](double alpha) {
+            std::vector<uint8_t> nv12 = chroma;
+            MotionFrameState frame{};
+            MotionViewState st{};
+            st.screenAlpha = 0.0;
+            frame.subframes = {st};
+            frame.poster.enabled = true;
+            frame.poster.alpha = alpha;
+            frame.poster.scale = 1.0;
+            MotionCompositeRequest req{};
+            req.nv12Data = nv12.data();
+            req.nv12Bytes = nv12.size();
+            req.width = W;
+            req.height = H;
+            req.settings = off;
+            req.motion = frame;
+            req.letterbox = ctx.letterbox;
+            const ErrorInfo err = comp.CompositeMotionFrame(req);
+            EXPECT_TRUE(err.Ok());
+            return nv12;
+        };
+        const std::vector<uint8_t> full = posterFrame(1.0);
+        EXPECT_TRUE(std::abs(static_cast<int>(Ypx(full, W, 160, 90)) - 128) <= 12);
+        EXPECT_TRUE(std::abs(static_cast<int>(Ypx(full, W, 40, 40)) - 128) <= 12);
+        EXPECT_TRUE(FirstCbAbove(full, W, H, 128) >= 43 && FirstCbAbove(full, W, H, 128) <= 47);
+        const std::vector<uint8_t> half = posterFrame(0.5);
+        const int yHalf = Ypx(half, W, 160, 90);
+        EXPECT_TRUE(yHalf >= 50 && yHalf <= 95);
+        const std::vector<uint8_t> none = posterFrame(0.0);
+        EXPECT_TRUE(Ypx(none, W, 160, 90) <= 20);
+        // A disabled poster draws nothing.
+        std::vector<uint8_t> nv12 = chroma;
+        MotionFrameState frame{};
+        MotionViewState st{};
+        st.screenAlpha = 0.0;
+        frame.subframes = {st};
+        frame.poster.alpha = 1.0;
+        frame.poster.scale = 1.0;
+        MotionCompositeRequest req{};
+        req.nv12Data = nv12.data();
+        req.nv12Bytes = nv12.size();
+        req.width = W;
+        req.height = H;
+        req.settings = off;
+        req.motion = frame;
+        req.letterbox = ctx.letterbox;
+        EXPECT_TRUE(comp.CompositeMotionFrame(req).Ok());
+        EXPECT_TRUE(MinY(nv12, W, 0, 0, W, H) <= 20);
+    }
+    // Motion blur: four sub-frames of a fast zoom spread the colour edge. The
+    // zoom reaches 6x over 0.1 s; at t = 1/30 s (p = 1/3) the split row of the
+    // chroma picture (input row 90) lies at 36 z + 90 = 155..170 across the
+    // sub-frames, so those output rows blend blue and green.
+    {
+        EditTimeline b = PaperTimeline(1);
+        b.motion.zooms = {MakeZoom("bz", 0.0, 1.0, 6.0, 0.5, 0.3, MotionEasing::Linear, S(0.1), 0)};
+        b.motion.motionBlur.enabled = true;
+        b.motion.motionBlur.subframes = 4;
+        b.motion.motionBlur.shutter = 0.5;
+        std::vector<uint8_t> blur, single;
+        composite(b, kSec / 30, 1, &blur, false);
+        EditTimeline s = b;
+        s.motion.motionBlur.enabled = false;
+        composite(s, kSec / 30, 1, &single, false);
+        EXPECT_EQ(blur.size(), single.size());
+        EXPECT_EQ(blur.size(), static_cast<size_t>(W) * H * 4u);
+        const int blurredRows = CountIntermediateRows(blur, W, H, 160);
+        const int singleRows = CountIntermediateRows(single, W, H, 160);
+        if (blurredRows < 10 || singleRows > 3) {
+            std::cerr << "[v0.9] blur rows: blurred=" << blurredRows << " single=" << singleRows << "\n";
+        }
+        EXPECT_TRUE(blurredRows >= 10);
+        EXPECT_TRUE(blurredRows > singleRows + 5);
+        EXPECT_TRUE(singleRows <= 3);
+        // Shutter 1.0 spans the whole frame interval (more spread).
+        EditTimeline b2 = b;
+        b2.motion.motionBlur.shutter = 1.0;
+        std::vector<uint8_t> blurFull;
+        composite(b2, kSec / 30, 1, &blurFull, false);
+        EXPECT_TRUE(CountIntermediateRows(blurFull, W, H, 160) >= 10);
+        // The sub-frame set really differs inside the frame.
+        MotionFrameState f = EvaluateMotionFrame(b, kSec / 30, kSec / 30, ctx, 8);
+        EXPECT_EQ(f.subframes.size(), 4u);
+        EXPECT_TRUE(f.subframes[3].zoom > f.subframes[0].zoom);
+        NEAR(f.subframes[0].zoom, std::pow(6.0, 1.0 / 3.0), 1e-5);   // p = (kSec / 30) / S(0.1)
+    }
+    // Vignette at full strength darkens the corners.
+    {
+        EditTimeline v = PaperTimeline(2);
+        v.motion.vignette.enabled = true;
+        v.motion.vignette.strength = 1.0;
+        std::vector<uint8_t> bgra;
+        composite(v, S(1.0), 1, &bgra, false);
+        const double corner = BgraMeanLuma(bgra, W, H, 2, 2, 10, 10);
+        const double centre = BgraMeanLuma(bgra, W, H, 150, 80, 170, 100);
+        EXPECT_TRUE(corner < centre - 15.0);
+        EXPECT_TRUE(centre > 110.0);
+        // 2x supersampling produces the same picture within rounding.
+        std::vector<uint8_t> bgra2;
+        composite(v, S(1.0), 2, &bgra2, false);
+        EXPECT_TRUE(std::fabs(BgraMeanLuma(bgra2, W, H, 2, 2, 10, 10) - corner) < 12.0);
+    }
+    // Depth of field blurs away from the centre only (hardware tier).
+    if (hw) {
+        EditTimeline d = PaperTimeline(2);
+        d.motion.dof.enabled = true;
+        d.motion.dof.strength = 0.8;
+        std::vector<uint8_t> bgra;
+        composite(d, S(1.0), 1, &bgra, false);
+        const int centreRows = CountIntermediateRows(bgra, W, H, 160);
+        const int sideRows = CountIntermediateRows(bgra, W, H, 10);
+        if (sideRows < 3 || sideRows <= centreRows) {
+            std::cerr << "[v0.9] dof rows: side=" << sideRows << " centre=" << centreRows << "\n";
+        }
+        EXPECT_TRUE(sideRows >= 3);
+        EXPECT_TRUE(sideRows > centreRows);
+        // The planar camera converter is bit-identical to the compositor's NV12 -> BGRA path.
+        const uint32_t pw = 16, ph = 8;
+        std::vector<uint8_t> pn(static_cast<size_t>(pw) * ph * 3u / 2u);
+        for (size_t i = 0; i < pn.size(); ++i) pn[i] = static_cast<uint8_t>((i * 7 + 3) & 0xFF);
+        std::vector<uint8_t> a, c;
+        ConvertPlanarNv12ToBgraBt709(pn.data(), pn.data() + static_cast<size_t>(pw) * ph, pw, ph, a);
+        ConvertNv12FrameToBgra(pn.data(), pw, ph, c);
+        EXPECT_EQ(a.size(), c.size());
+        EXPECT_TRUE(a == c);
+        ConvertPlanarNv12ToBgraBt709(nullptr, nullptr, 0, 0, a);
+        EXPECT_TRUE(a.empty());
+    } else {
+        // WARP: the quality tier disables DoF (checked through ResolveMotionQuality in TestV09ThreeD).
+        MotionQuality q = ResolveMotionQuality(false, MotionTrack{});
+        EXPECT_FALSE(q.allowDof);
+    }
+    // Determinism and the output-buffer contract.
+    {
+        EditTimeline z = PaperTimeline(2);
+        z.motion.zooms = {MakeZoom("z", 0.0, 2.0, 2.0, 0.5, 0.3, MotionEasing::Linear, 0, 0)};
+        z.motion.motionBlur.enabled = true;
+        std::vector<uint8_t> a = composite(z, S(0.6), 1, nullptr, false);
+        std::vector<uint8_t> b = composite(z, S(0.6), 1, nullptr, false);
+        EXPECT_TRUE(a == b);
+        std::vector<uint8_t> nv12 = chroma;
+        MotionCompositeRequest req{};
+        req.nv12Data = nv12.data();
+        req.nv12Bytes = nv12.size();
+        req.width = W;
+        req.height = H;
+        req.settings = off;
+        req.motion = EvaluateMotionFrame(z, S(0.6), kSec / 30, ctx, 8);
+        req.letterbox = ctx.letterbox;
+        req.writeNv12InPlace = false;
+        req.outBgra = nullptr;
+        const ErrorInfo err = comp.CompositeMotionFrame(req);
+        EXPECT_FALSE(err.Ok());
+        EXPECT_EQ(err.code, ErrorCode::InvalidArgument);
+        EXPECT_EQ(err.message, std::string("运镜输出缓冲为空。"));
+        // NV12 and BGRA outputs of the same frame agree on the layout.
+        std::vector<uint8_t> bgraA, bgraB;
+        composite(z, S(1.0), 1, &bgraA, false);
+        const std::vector<uint8_t> nv = composite(z, S(1.0), 1, nullptr, false);
+        ConvertNv12FrameToBgra(nv.data(), W, H, bgraB);
+        int diffs = 0;
+        for (size_t i = 0; i < bgraA.size(); i += 4) {
+            if (std::abs(static_cast<int>(bgraA[i]) - static_cast<int>(bgraB[i])) > 40) ++diffs;
+        }
+        EXPECT_TRUE(diffs < 200);
+    }
+    // Luma helper sanity (keeps the lambda referenced).
+    {
+        double luma = 0.0;
+        bgraLuma(PaperTimeline(1), 0, 160, 90, luma);
+        EXPECT_TRUE(luma > 100.0);
+        EXPECT_TRUE(MinYImpl(std::vector<uint8_t>(16, 7), 4, 0, 0, 4, 4, [](const std::vector<uint8_t>& b, uint32_t, uint32_t x, uint32_t y) { return b[y * 4 + x]; }) == 7);
+        EXPECT_TRUE(MinBgraLuma8(std::vector<uint8_t>(16, 0), 4, 0, 0) == 16);
+        EXPECT_NE(static_cast<int>(hw), -1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export: the motion track is rendered into the MP4
+// ---------------------------------------------------------------------------
+
+void TestV09Export() {
+    TimelineExportOptions o;
+    o.quality = TimelineExportQuality::Compact;
+
+    // 2 s chroma-split screen, zoom 1.5x on (0.5, 0.3) for the whole clip.
+    {
+        Fixture fx(L"mortalsc_v09_export");
+        EXPECT_TRUE(fx.MakeScreenWithSpec(ChromaSplitSpec(30, 60), 2.0));
+        if (!fx.ready) return;
+        EditTimeline tl = LegacyTimeline(fx);
+        if (tl.clips.size() != 1) return;
+        EditTimeline z = tl;
+        z.motion.zooms = {MakeZoom("z", 0.0, 2.0, 1.5, 0.5, 0.3, MotionEasing::Linear, 0, 0)};
+        EXPECT_FALSE(IsTimelineExportFastPathEligible(z, o, 30, 1));
+        TimelineExportResult r = ExportTimeline(fx, z, fx.root / L"zoom.mp4", o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.9] zoom export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_FALSE(r.usedFastPath);
+        EXPECT_TRUE(r.compositorApplied);
+        EXPECT_TRUE(r.motionApplied);
+        EXPECT_EQ(r.motionFrames, 60u);
+        EXPECT_FALSE(r.posterCaptured);
+        EXPECT_TRUE((r.motionSupersample == 2 && r.motionMaxSubframes == 8) || (r.motionSupersample == 1 && r.motionMaxSubframes == 2));
+        EXPECT_EQ(r.videoFramesWritten, 60u);
+        VerifyExport(fx.root / L"zoom.mp4", 320, 180);
+        DecodedVideo dv;
+        if (DecodeAll(fx.root / L"zoom.mp4", dv, 320, 180, 60, "zoom export")) {
+            for (size_t i : {size_t(0), size_t(30), size_t(59)}) {
+                // Centre clamped to 0.3333 + 0.02 (inset): viewport [0.02, 0.6867]
+                // -> the split (0.5) lands on output row 129.6 -> chroma row 65.
+                const int split = FirstCbAboveFrame(dv.frames[i], 128);
+                EXPECT_TRUE(split >= 64 && split <= 68);
+                EXPECT_TRUE(dv.frames[i].meanY > 100.0);
+                EXPECT_TRUE(dv.frames[i].edgeMeanY > 100.0);
+            }
+        }
+        // Motion disabled: v0.8 look (fast path, split stays at row 45).
+        TimelineExportOptions flat = o;
+        flat.disableMotion = true;
+        flat.quality = TimelineExportQuality::High;
+        EXPECT_TRUE(IsTimelineExportFastPathEligible(z, flat, 30, 1));
+        r = ExportTimeline(fx, z, fx.root / L"flat.mp4", flat);
+        EXPECT_TRUE(r.success);
+        EXPECT_TRUE(r.usedFastPath);
+        EXPECT_FALSE(r.motionApplied);
+        EXPECT_EQ(r.motionFrames, 0u);
+        EXPECT_FALSE(r.posterCaptured);
+        DecodedVideo dvf;
+        if (DecodeAll(fx.root / L"flat.mp4", dvf, 320, 180, 60, "flat export")) {
+            EXPECT_TRUE(std::abs(FirstCbAboveFrame(dvf.frames[30], 128) - 45) <= 1);
+        }
+        // An identity track keeps the v0.8 paths exactly.
+        EXPECT_TRUE(IsTimelineExportFastPathEligible(tl, flat, 30, 1));
+        EditTimeline insetOnly = tl;
+        insetOnly.motion.edgeSafeInset = 0.1;
+        EXPECT_TRUE(IsTimelineExportFastPathEligible(insetOnly, flat, 30, 1));
+        EditTimeline vignette = tl;
+        vignette.motion.vignette.enabled = true;
+        // Vignette alone needs the GPU warp (motion enabled); with motion
+        // disabled the flat v0.8 path is used.
+        TimelineExportOptions on = flat;
+        on.disableMotion = false;
+        EXPECT_FALSE(IsTimelineExportFastPathEligible(vignette, on, 30, 1));
+        EXPECT_TRUE(IsTimelineExportFastPathEligible(vignette, flat, 30, 1));
+        // Estimate carries the motion flag.
+        Result<TimelineExportEstimate> est = EstimateTimelineExport(z, o, 320, 180);
+        EXPECT_TRUE(est.Ok());
+    }
+    // Range export [1.0, 1.6): the zoom eases in across the exported frames.
+    {
+        Fixture fx(L"mortalsc_v09_export_range");
+        EXPECT_TRUE(fx.MakeScreenWithSpec(ChromaSplitSpec(30, 120), 4.0));
+        if (!fx.ready) return;
+        EditTimeline tl = LegacyTimeline(fx);
+        if (tl.clips.size() != 1) return;
+        tl.motion.zooms = {MakeZoom("z", 1.0, 1.0, 2.0, 0.5, 0.0, MotionEasing::Linear, S(1.0), 0)};
+        TimelineExportOptions ro = o;
+        ro.rangeStart100ns = S(1.0);
+        ro.rangeEnd100ns = S(1.6);
+        TimelineExportResult r = ExportTimeline(fx, tl, fx.root / L"range.mp4", ro);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.9] range export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 18u);
+        EXPECT_EQ(r.motionFrames, 18u);
+        DecodedVideo dv;
+        if (DecodeAll(fx.root / L"range.mp4", dv, 320, 180, 18, "range export")) {
+            // The 1 s in-transition is clamped to half the clip: the zoom reaches
+            // 2x at 1.5 s (frame 15); with the 0.02 inset the centre is pushed to
+            // 0.5/z + 0.02, so the split sits at row 172.8 (chroma 86) at 2x and
+            // at row 127 (chroma 63-64) at frame 9 (z = 2^0.6).
+            EXPECT_TRUE(std::abs(FirstCbAboveFrame(dv.frames[0], 128) - 45) <= 1);
+            EXPECT_TRUE(FirstCbAboveFrame(dv.frames[17], 128) >= 84);
+            EXPECT_TRUE(FirstCbAboveFrame(dv.frames[17], 128) <= 88);
+            EXPECT_TRUE(FirstCbAboveFrame(dv.frames[9], 128) >= 61);
+            EXPECT_TRUE(FirstCbAboveFrame(dv.frames[9], 128) <= 67);
+            EXPECT_TRUE(FirstCbAboveFrame(dv.frames[9], 128) > FirstCbAboveFrame(dv.frames[0], 128));
+            EXPECT_TRUE(FirstCbAboveFrame(dv.frames[17], 128) > FirstCbAboveFrame(dv.frames[9], 128));
+            for (const auto& f : dv.frames) EXPECT_TRUE(f.edgeMeanY > 100.0);
+        }
+        // Range export with motion disabled returns the flat picture.
+        TimelineExportOptions rf = ro;
+        rf.disableMotion = true;
+        r = ExportTimeline(fx, tl, fx.root / L"range_flat.mp4", rf);
+        EXPECT_TRUE(r.success);
+        DecodedVideo dvf;
+        if (DecodeAll(fx.root / L"range_flat.mp4", dvf, 320, 180, 18, "range flat export")) {
+            EXPECT_TRUE(std::abs(FirstCbAboveFrame(dvf.frames[17], 128) - 45) <= 1);
+        }
+    }
+    // Opening (gather + poster) followed by a 3D roll clip.
+    {
+        Fixture fx(L"mortalsc_v09_export_opening");
+        EXPECT_TRUE(fx.MakeScreenWithSpec(ChromaSplitSpec(30, 60), 2.0));
+        if (!fx.ready) return;
+        EditTimeline tl = LegacyTimeline(fx);
+        if (tl.clips.size() != 1) return;
+        tl.motion.opening.preset = OpeningPreset::Gather;
+        tl.motion.opening.duration100ns = S(0.8);
+        tl.motion.opening.showPoster = true;
+        tl.motion.clips3d = {MakeClip3d("roll", 1.0, 1.0, {Kf(0.0), Kf(0.5, 0.0, 0.0, 10.0)})};
+        TimelineExportResult r = ExportTimeline(fx, tl, fx.root / L"opening.mp4", o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.9] opening export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_TRUE(r.motionApplied);
+        EXPECT_TRUE(r.posterCaptured);
+        EXPECT_EQ(r.motionFrames, 60u);
+        EXPECT_EQ(r.videoFramesWritten, 60u);
+        EXPECT_EQ(r.estimate.duration100ns, 2 * kSec);
+        VerifyExport(fx.root / L"opening.mp4", 320, 180);
+        DecodedVideo dv;
+        if (DecodeAll(fx.root / L"opening.mp4", dv, 320, 180, 60, "opening export")) {
+            EXPECT_TRUE(dv.frames[0].meanY <= 20.0);         // alpha 0 at t = 0
+            // 0.4 s of the 0.8 s opening: the screen quad is still shrunk, but
+            // the poster decal (alpha 1 between 30 % and 60 %) shows the full picture.
+            EXPECT_TRUE(dv.frames[12].meanY > 100.0);
+            EXPECT_TRUE(dv.frames[12].bandMeanY > 100.0);
+            EXPECT_TRUE(dv.frames[30].meanY > 100.0);
+            EXPECT_TRUE(dv.frames[30].bandMeanY > 100.0);
+            EXPECT_TRUE(dv.frames[50].meanY > 100.0);        // roll 10 degrees
+            EXPECT_TRUE(dv.frames[50].edgeMeanY > 100.0);
+            EXPECT_TRUE(dv.frames[59].edgeMeanY > 100.0);
+        }
+        // No poster requested: none captured, and the gather shrink is visible.
+        EditTimeline noPoster = tl;
+        noPoster.motion.opening.showPoster = false;
+        r = ExportTimeline(fx, noPoster, fx.root / L"opening_np.mp4", o);
+        EXPECT_TRUE(r.success);
+        EXPECT_FALSE(r.posterCaptured);
+        DecodedVideo dvnp;
+        if (r.success && DecodeAll(fx.root / L"opening_np.mp4", dvnp, 320, 180, 60, "opening (no poster) export")) {
+            EXPECT_TRUE(dvnp.frames[12].meanY > 100.0);
+            EXPECT_TRUE(dvnp.frames[12].bandMeanY < 100.0);  // scale 0.93: the border band is partly black
+            EXPECT_TRUE(dvnp.frames[30].bandMeanY > 100.0);
+        }
+        // Opening does not change the timeline length / A/V sync.
+        EXPECT_EQ(tl.Duration100ns(), 2 * kSec);
+        ErrorInfo after = SaveEditTimeline(PathToUtf8(fx.pkg), tl, true);
+        EXPECT_TRUE(after.Ok());
+    }
+    // Mixed layout: media | black | freeze | 2x media with zoom + 3D + blur.
+    {
+        Fixture fx(L"mortalsc_v09_export_mixed");
+        EXPECT_TRUE(fx.MakeScreenWithSpec(ChromaSplitSpec(30, 120), 4.0));
+        if (!fx.ready) return;
+        EditTimeline legacy = LegacyTimeline(fx);
+        if (legacy.sources.size() != 1) return;
+        EditTimeline m;
+        m.sources = legacy.sources;
+        m.clips = {
+            PaperMediaClip("clip-1", 0, 0, S(0.75)),
+            PaperBlack("clip-2", S(0.75), S(0.5)),
+            PaperFreeze("clip-3", S(1.25), S(0.75), S(0.75)),
+            PaperMediaClip("clip-4", S(2.0), S(0.75), S(2.75), 2.0),
+        };
+        for (auto& c : m.clips) c.sourceId = legacy.sources[0].id;   // the paper helpers use their own id
+        EXPECT_TRUE(ValidateEditTimeline(m).empty());
+        Result<EditTimeline> n = NormalizeEditTimeline(m);
+        EXPECT_TRUE(n.Ok());
+        if (!n.Ok()) {
+            std::cerr << "[v0.9] mixed normalize failed: " << n.error.message << "\n";
+            return;
+        }
+        m = n.value;
+        EXPECT_TRUE(ValidateEditTimeline(m).empty());
+        m.motion.zooms = {MakeZoom("z", 1.25, 1.5, 2.0, 0.5, 0.5, MotionEasing::Linear, 0, 0)};
+        m.motion.clips3d = {MakeClip3d("r", 2.0, 0.75, {Kf(0.0), Kf(0.75, 0.0, 0.0, 6.0)})};
+        m.motion.motionBlur.enabled = true;
+        EXPECT_TRUE(ValidateEditTimeline(m).empty());
+        TimelineExportResult r = ExportTimeline(fx, m, fx.root / L"mixed.mp4", o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.9] mixed export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 90u);
+        EXPECT_EQ(r.motionFrames, 75u);     // black frames stay black (no warp)
+        EXPECT_EQ(r.motionSupersample, 1);  // blur: no supersampling
+        DecodedVideo dv;
+        if (DecodeAll(fx.root / L"mixed.mp4", dv, 320, 180, 90, "mixed export")) {
+            // Layout: media frames 0-22, black 23-37, freeze 38-59, 2x media 60-89.
+            EXPECT_TRUE(dv.frames[22].meanY > 100.0);
+            EXPECT_TRUE(dv.frames[23].meanY <= 20.0);        // inside the black clip
+            EXPECT_TRUE(dv.frames[37].meanY <= 20.0);
+            EXPECT_TRUE(dv.frames[38].meanY > 100.0);
+            EXPECT_TRUE(dv.frames[60].meanY > 100.0);        // zoomed + rolled
+            EXPECT_TRUE(dv.frames[60].edgeMeanY > 100.0);
+            EXPECT_TRUE(dv.frames[89].edgeMeanY > 100.0);
+            // Freeze frame holds the picture at 0.75 s while the zoom continues.
+            EXPECT_TRUE(dv.frames[45].meanY > 100.0);
+        }
+    }
+    // 60 fps with motion blur + depth of field: 4 (hardware) / 2 (WARP) sub-frames.
+    {
+        Fixture fx(L"mortalsc_v09_export_60");
+        EXPECT_TRUE(fx.MakeScreenWithSpec(ChromaSplitSpec(60, 120), 2.0));
+        if (!fx.ready) return;
+        EditTimeline tl = LegacyTimeline(fx);
+        if (tl.clips.size() != 1) return;
+        tl.motion.zooms = {MakeZoom("z", 0.0, 2.0, 1.5, 0.5, 0.5, MotionEasing::Linear, 0, 0)};
+        tl.motion.motionBlur.enabled = true;
+        tl.motion.motionBlur.subframes = 6;
+        tl.motion.dof.enabled = true;
+        TimelineExportOptions o60 = o;
+        o60.fps = 60;
+        TimelineExportResult r = ExportTimeline(fx, tl, fx.root / L"sixty.mp4", o60);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.9] 60 fps export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_EQ(r.videoFramesWritten, 120u);
+        EXPECT_EQ(r.motionFrames, 120u);
+        EXPECT_EQ(r.motionSupersample, 1);
+        EXPECT_TRUE(r.motionMaxSubframes == 4 || r.motionMaxSubframes == 2);
+        DecodedVideo dv;
+        if (DecodeAll(fx.root / L"sixty.mp4", dv, 320, 180, 120, "60 fps export")) {
+            EXPECT_TRUE(dv.frames[100].meanY > 90.0);
+            EXPECT_TRUE(dv.frames[100].edgeMeanY > 90.0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timeline preview: same evaluation, same pixels as the export
+// ---------------------------------------------------------------------------
+
+void TestV09Preview() {
+    Fixture fx(L"mortalsc_v09_preview");
+    EXPECT_TRUE(fx.MakeScreenWithSpec(ChromaSplitSpec(30, 60), 2.0));
+    if (!fx.ready) return;
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    EditTimeline z = tl;
+    z.motion.zooms = {MakeZoom("z", 0.0, 2.0, 2.0, 0.5, 0.3, MotionEasing::Linear, S(0.5), S(0.5))};
+    z.motion.motionBlur.enabled = true;
+    z.motion.motionBlur.subframes = 4;
+    const std::string pkg = PathToUtf8(fx.pkg);
+    const CompositorSettings off = OverlaysOff();
+    TimelinePreviewOpenOptions po;
+    po.includeCamera = false;
+
+    {
+        TimelinePreviewSession s;
+        ErrorInfo e = s.Open(pkg, z, po);
+        EXPECT_TRUE(e.Ok());
+        if (!e.Ok()) {
+            std::cerr << "[v0.9] preview open failed: " << e.message << "\n";
+            return;
+        }
+        EXPECT_TRUE(s.HasMotion());
+        EXPECT_FALSE(s.HasOverlays());             // the fixture package has no event tracks
+        auto r = s.RenderFrame(S(1.0), &off);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.9] preview render failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_TRUE(r.motionApplied);
+        EXPECT_EQ(r.motionSubframes, 1);           // static inside the frame
+        EXPECT_EQ(r.supersample, 1);               // motion blur: no supersampling
+        EXPECT_EQ(r.bgraPixels.size(), static_cast<size_t>(320) * 180 * 4u);
+        const bool hw = r.usedHardwareGpu;
+        const int row = FirstBlueRow(r.bgraPixels, 320, 180, 160);
+        EXPECT_TRUE(row >= 159 && row <= 165);
+        // Mid transition with blur: the quality tier's sub-frame count.
+        auto rt = s.RenderFrame(S(0.25), &off);
+        EXPECT_TRUE(rt.success);
+        EXPECT_TRUE(rt.motionApplied);
+        EXPECT_EQ(rt.motionSubframes, hw ? 4 : 2);
+        EXPECT_EQ(rt.supersample, 1);
+        // Frame start 0: zoom 1.
+        auto r0 = s.RenderFrame(0, &off);
+        EXPECT_TRUE(r0.success);
+        EXPECT_TRUE(std::abs(FirstBlueRow(r0.bgraPixels, 320, 180, 160) - 90) <= 1);
+        EXPECT_EQ(s.Stats().motionFrames, 3u);
+        EXPECT_EQ(s.Stats().renderedFrames, 3u);
+        // Without motion blur the hardware tier supersamples 2x and reports the tier.
+        TimelinePreviewSession s2;
+        EXPECT_TRUE(s2.Open(pkg, tl, po).Ok());
+        EXPECT_FALSE(s2.HasMotion());              // identity track
+        auto rFlat = s2.RenderFrame(S(1.0), &off);
+        EXPECT_TRUE(rFlat.success);
+        EXPECT_FALSE(rFlat.motionApplied);
+        EXPECT_TRUE(std::abs(FirstBlueRow(rFlat.bgraPixels, 320, 180, 160) - 90) <= 1);
+        EXPECT_TRUE(s2.SetTimeline(z).Ok());
+        EXPECT_TRUE(s2.HasMotion());
+        auto rBlur = s2.RenderFrame(S(1.0), &off);
+        EXPECT_TRUE(rBlur.motionApplied);
+        EXPECT_EQ(rBlur.supersample, 1);             // blur: no supersampling on any tier
+        // Without motion blur the hardware tier supersamples 2x and reports the tier.
+        EditTimeline zSharp = z;
+        zSharp.motion.motionBlur.enabled = false;
+        EXPECT_TRUE(s2.SetTimeline(zSharp).Ok());
+        EXPECT_TRUE(s2.HasMotion());
+        auto rSharp = s2.RenderFrame(S(1.0), &off);
+        EXPECT_TRUE(rSharp.motionApplied);
+        EXPECT_EQ(rSharp.supersample, hw ? 2 : 1);
+        EXPECT_EQ(rSharp.motionSubframes, 1);
+        EXPECT_TRUE(rSharp.usedHardwareGpu == hw);
+        EXPECT_EQ(s2.Stats().motionFrames, 2u);
+        EXPECT_TRUE(s2.SetTimeline(tl).Ok());
+        EXPECT_FALSE(s2.HasMotion());
+        // Snapshots are trusted like the v0.8 clip layout (validation happens
+        // on load / save): an overlapping zoom is taken over, the evaluation
+        // stays well defined (latest clip starting at or before t wins) and
+        // the validator reports the overlap.
+        EditTimeline broken = z;
+        broken.motion.zooms.push_back(MakeZoom("z2", 1.0, 1.0, 2.0, 0.5, 0.5));
+        EXPECT_TRUE(s2.SetTimeline(broken).Ok());
+        EXPECT_TRUE(s2.HasMotion());
+        // (z carries motion blur: the frame at 1.5 s spans a moving zoom, so the
+        // tier's sub-frame count is used.)
+        EXPECT_FALSE(EvaluateMotionFrame(broken, S(1.5), kSec / 30, FullCanvasCtx(), 8).subframes.empty());
+        EXPECT_TRUE(HasProblem(ValidateEditTimeline(broken), "与前一个运镜片段重叠或未按开始时间排序。"));
+        EditTimeline noClips = broken;
+        noClips.clips.clear();
+        EXPECT_FALSE(s2.SetTimeline(noClips).Ok());
+    }
+    // motionEnabled = false shows the v0.8 look.
+    {
+        TimelinePreviewSession s;
+        TimelinePreviewOpenOptions poff = po;
+        poff.motionEnabled = false;
+        EXPECT_TRUE(s.Open(pkg, z, poff).Ok());
+        EXPECT_FALSE(s.HasMotion());
+        auto r = s.RenderFrame(S(1.0), &off);
+        EXPECT_TRUE(r.success);
+        EXPECT_FALSE(r.motionApplied);
+        EXPECT_TRUE(std::abs(FirstBlueRow(r.bgraPixels, 320, 180, 160) - 90) <= 1);
+    }
+    // Opening: black at t = 0, picture at 0.4 s, poster captured once.
+    {
+        EditTimeline o = tl;
+        o.motion.opening.preset = OpeningPreset::Gather;
+        o.motion.opening.duration100ns = S(1.0);
+        o.motion.opening.showPoster = true;
+        TimelinePreviewSession s;
+        EXPECT_TRUE(s.Open(pkg, o, po).Ok());
+        EXPECT_TRUE(s.HasMotion());
+        auto r0 = s.RenderFrame(0, &off);
+        EXPECT_TRUE(r0.success);
+        EXPECT_TRUE(r0.motionApplied);
+        double y = 0.0, cb = 0.0;
+        BgraMeanYuv709(r0.bgraPixels, r0.width, r0.height, 0, 0, r0.width, r0.height, y, cb);
+        EXPECT_TRUE(y <= 20.0);
+        auto r4 = s.RenderFrame(S(0.4), &off);
+        EXPECT_TRUE(r4.success);
+        BgraMeanYuv709(r4.bgraPixels, r4.width, r4.height, 0, 0, r4.width, r4.height, y, cb);
+        EXPECT_TRUE(y > 100.0);
+        auto r2 = s.RenderFrame(S(2.0) - 1, &off);
+        EXPECT_TRUE(r2.success);
+        BgraMeanYuv709(r2.bgraPixels, r2.width, r2.height, 0, 0, r2.width, r2.height, y, cb);
+        EXPECT_TRUE(y > 100.0);
+        EXPECT_EQ(s.Stats().motionFrames, 3u);
+    }
+    // Preview / export parity: the same split row in both.
+    {
+        TimelinePreviewSession s;
+        EXPECT_TRUE(s.Open(pkg, z, po).Ok());
+        auto r = s.RenderFrame(S(1.0), &off);
+        EXPECT_TRUE(r.success);
+        const int previewRow = FirstBlueRow(r.bgraPixels, 320, 180, 160);
+        TimelineExportOptions eo;
+        eo.quality = TimelineExportQuality::Compact;
+        TimelineExportResult er = ExportTimeline(fx, z, fx.root / L"parity.mp4", eo);
+        EXPECT_TRUE(er.success);
+        DecodedVideo dv;
+        if (er.success && DecodeAll(fx.root / L"parity.mp4", dv, 320, 180, 60, "parity export")) {
+            const int exportRow = FirstCbAboveFrame(dv.frames[30], 128) * 2;
+            EXPECT_TRUE(std::abs(previewRow - exportRow) <= 4);
+            const int exportRow0 = FirstCbAboveFrame(dv.frames[0], 128) * 2;
+            EXPECT_TRUE(std::abs(exportRow0 - 90) <= 2);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI: --timeline-auto-zoom / --timeline-motion / --timeline-opening /
+// --timeline-info / --timeline-export --export-motion
+// ---------------------------------------------------------------------------
+
+void TestV09Cli() {
+    const std::wstring exe = CliExePath();
+    if (exe.empty()) {
+        std::cout << "[v0.9] mortalsc-cli.exe not found next to the test executable; CLI checks skipped" << std::endl;
+        return;
+    }
+    Fixture fx(L"mortalsc_v09_cli");
+    // Grey-coded screen (Y = GreyCodeY(f), neutral chroma): the CLI exports
+    // composite the cursor through the RGB round trip, which clips saturated
+    // low-luma colours (Y 16 / Cb 64 -> Y 25 / Cb 123), so only neutral
+    // pictures let the luma checks below be exact.
+    SynthMp4Spec greySpec;
+    greySpec.fps = 30;
+    greySpec.frameCount = 120;
+    greySpec.lumaCoded = false;
+    greySpec.greyCoded = true;
+    EXPECT_TRUE(fx.MakeScreenWithSpec(greySpec, 4.0)); // 4.0 s
+    if (!fx.ready) return;
+    EXPECT_TRUE(fx.SaveManifest(30, 320, 180, 4.0, nullptr, true));
+    EXPECT_TRUE(fx.WriteMouseEvents(
+        "{\"t\":100,\"type\":\"move\",\"x\":50,\"y\":50,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":200,\"type\":\"down\",\"x\":100,\"y\":100,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":260,\"type\":\"up\",\"x\":100,\"y\":100,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":1500,\"type\":\"down\",\"x\":300,\"y\":100,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"
+        "{\"t\":1560,\"type\":\"down\",\"x\":300,\"y\":110,\"button\":\"left\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n"));
+    const std::string pkg = PathToUtf8(fx.pkg);
+    const fs::path tlPath = fx.pkg / L"edit_timeline.json";
+    const fs::path mp4 = fx.root / L"cli.mp4";
+    std::string out;
+    auto run = [&](std::vector<std::string> args) {
+        const int rc = RunCli(out, args);
+        EXPECT_TRUE(rc == 0 || rc == 1);
+        return rc;
+    };
+    auto runOk = [&](std::vector<std::string> args) {
+        const int rc = RunCli(out, args);
+        if (rc != 0) std::cerr << "[v0.9] cli exit " << rc << " for " << args[0] << ":\n" << out << "\n";
+        EXPECT_EQ(rc, 0);
+        return rc == 0;
+    };
+    auto runFail = [&](std::vector<std::string> args) {
+        const int rc = RunCli(out, args);
+        if (rc != 1) std::cerr << "[v0.9] cli expected exit 1, got " << rc << ":\n" << out << "\n";
+        EXPECT_EQ(rc, 1);
+        return rc == 1;
+    };
+    auto fileBytes = [&]() {
+        std::vector<uint8_t> b;
+        ReadFileBytes(tlPath, b);
+        return b;
+    };
+    auto expectLine = [&](const char* needle, const char* what) {
+        if (out.find(needle) == npos) std::cerr << "[v0.9] " << what << ": missing '" << needle << "' in:\n" << out << "\n";
+        EXPECT_TRUE(out.find(needle) != npos);
+    };
+
+    // Help and the invalid-argument matrix.
+    EXPECT_EQ(RunCli(out, {"--help"}), 0);
+    expectLine("--timeline-auto-zoom", "help");
+    expectLine("--motion-paste-at", "help");
+    expectLine("--opening-preset", "help");
+    expectLine("--export-motion", "help");
+    EXPECT_EQ(RunCli(out, {"-h"}), 0);
+    EXPECT_FALSE(fs::exists(tlPath));
+
+    // Auto-Zoom from the recorded clicks: two clusters (200 ms, 1500+1560 ms), 500 ms hold.
+    // Reloads the saved timeline; stops the test on a load failure so a broken
+    // file never crashes the run (Result::value of a failed result).
+    Result<EditTimeline> saved;
+    auto loadSaved = [&]() -> bool {
+        saved = LoadEditTimeline(pkg);
+        if (!saved.Ok()) std::cerr << "[v0.9] cli: edit_timeline.json did not load: " << saved.error.message << "\n";
+        EXPECT_TRUE(saved.Ok());
+        return saved.Ok();
+    };
+    EXPECT_TRUE(runOk({"--timeline-auto-zoom", pkg, "--auto-zoom-hold", "500"}));
+    expectLine("TIMELINE_AUTO_ZOOM ok=1 saved=1", "auto-zoom");
+    expectLine("clicks=3 clusters=2 added=2 dropped=0 outputClockEvents=5", "auto-zoom stats");
+    expectLine("motionZooms=2 motionAuto=2 motion3d=0 opening=none motionActive=1", "auto-zoom info line");
+    expectLine("Zoom Clips:", "auto-zoom listing");
+    expectLine("autozoom-1 0.200 - 0.700 (0.500 s) | zoom 2.50x focus (0.31, 0.56)", "auto-zoom clip 1");
+    expectLine("autozoom-2 1.500 - 2.060", "auto-zoom clip 2");
+    expectLine("'自动缩放'", "auto-zoom label");
+    if (!loadSaved()) return;
+    EXPECT_EQ(saved.value.motion.zooms.size(), 2u);
+    // Clearing removes only automatic clips.
+    EXPECT_TRUE(runOk({"--timeline-auto-zoom", pkg, "--auto-zoom-clear"}));
+    expectLine("TIMELINE_AUTO_ZOOM ok=1 saved=1", "auto-zoom clear");
+    expectLine("cleared=2", "auto-zoom clear count");
+    if (!loadSaved()) return;
+    EXPECT_TRUE(saved.value.motion.zooms.empty());
+    EXPECT_TRUE(runOk({"--timeline-auto-zoom", pkg, "--auto-zoom-hold", "500", "--auto-zoom-zoom", "3", "--auto-zoom-easing", "quad", "--auto-zoom-hold-mode", "slowpush"}));
+    if (!loadSaved()) return;
+    EXPECT_EQ(saved.value.motion.zooms.size(), 2u);
+    NEAR(saved.value.motion.zooms[0].zoom, 3.0, 0.0);
+    EXPECT_TRUE(saved.value.motion.zooms[0].easing == MotionEasing::Quad);
+    EXPECT_TRUE(saved.value.motion.zooms[0].holdMode == ZoomHoldMode::SlowPush);
+    // Dry run: applied in memory, nothing written.
+    std::vector<uint8_t> before = fileBytes();
+    EXPECT_TRUE(runOk({"--timeline-auto-zoom", pkg, "--auto-zoom-hold", "300", "--dry-run"}));
+    expectLine("TIMELINE_AUTO_ZOOM ok=1 saved=0 (dry run)", "auto-zoom dry run");
+    expectLine("added=2", "auto-zoom dry run stats");
+    EXPECT_TRUE(fileBytes() == before);
+    // Keep the 500 ms hold version for the following steps.
+    EXPECT_TRUE(runOk({"--timeline-auto-zoom", pkg, "--auto-zoom-hold", "500"}));
+    before = fileBytes();
+
+    // --timeline-motion: add zoom (dry run then saved). zoom-1 = [2.1, 2.9) sits
+    // between autozoom-2 (ends 2.06 s) and the paste target below.
+    EXPECT_TRUE(runOk({"--timeline-motion", pkg, "--motion-add-zoom", "--at-sec", "2.1", "--duration", "0.8", "--motion-zoom", "3",
+                       "--motion-focus", "0.25,0.75", "--motion-easing", "quad", "--dry-run"}));
+    expectLine("TIMELINE_MOTION op=add-zoom ok=1 saved=0 (dry run) newClip=zoom-1 at=2.100", "add-zoom dry run");
+    expectLine("Motion:         运镜", "motion summary");
+    EXPECT_TRUE(fileBytes() == before);
+    EXPECT_TRUE(runOk({"--timeline-motion", pkg, "--motion-add-zoom", "--at-sec", "2.1", "--duration", "0.8", "--motion-zoom", "3",
+                       "--motion-focus", "0.25,0.75", "--motion-easing", "quad"}));
+    expectLine("TIMELINE_MOTION op=add-zoom ok=1 saved=1", "add-zoom saved");
+    expectLine("newClip=zoom-1 at=2.100", "add-zoom id");
+    if (!loadSaved()) return;
+    EXPECT_EQ(saved.value.motion.zooms.size(), 3u);
+    EXPECT_NE(saved.value.motion.FindZoom("zoom-1"), nullptr);
+    if (saved.Ok() && saved.value.motion.FindZoom("zoom-1")) {
+        const ZoomClip& z1 = *saved.value.motion.FindZoom("zoom-1");
+        EXPECT_EQ(z1.start100ns, S(2.1));
+        EXPECT_EQ(z1.duration100ns, S(0.8));
+        EXPECT_FALSE(z1.automatic);
+        NEAR(z1.zoom, 3.0, 0.0);
+        NEAR(z1.focusX, 0.25, 0.0);
+        NEAR(z1.focusY, 0.75, 0.0);
+        EXPECT_TRUE(z1.easing == MotionEasing::Quad);
+    }
+    before = fileBytes();
+    // Overlapping zoom-1 fails (exit 1) and saves nothing.
+    EXPECT_TRUE(runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--at-sec", "2.5", "--duration", "1"}));
+    EXPECT_TRUE(fileBytes() == before);
+    // The default duration (2 s) would overlap as well.
+    EXPECT_TRUE(runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--at-sec", "0.5"}));
+    EXPECT_TRUE(fileBytes() == before);
+    // Add 3D (dry run): flat -> roll 10 at the clip end.
+    EXPECT_TRUE(runOk({"--timeline-motion", pkg, "--motion-add-3d", "--at-sec", "3", "--duration", "1", "--motion-roll", "10", "--dry-run"}));
+    expectLine("TIMELINE_MOTION op=add-3d ok=1 saved=0 (dry run) newClip=motion3d-1 at=3.000", "add-3d dry run");
+    expectLine("3D Clips:", "add-3d listing");
+    expectLine("motion3d-1 3.000 - 4.000 (1.000 s) | 2 keyframes | in 0.000 s out 0.500 s", "add-3d clip line");
+    expectLine("roll 10.0", "add-3d keyframe");
+    EXPECT_TRUE(fileBytes() == before);
+    // Copy / paste (dry run) of the manual zoom clip to 3 s.
+    EXPECT_TRUE(runOk({"--timeline-motion", pkg, "--motion-copy", "zoom:zoom-1", "--motion-paste-at", "3", "--dry-run"}));
+    expectLine("TIMELINE_MOTION op=copy+paste-at ok=1 saved=0 (dry run) copied=zoom:zoom-1 pasted=zoom-2 at=3.000", "paste-at dry run");
+    EXPECT_TRUE(fileBytes() == before);
+    EXPECT_TRUE(runOk({"--timeline-motion", pkg, "--motion-copy", "zoom:zoom-1", "--motion-paste-at", "3", "--at-sec", "9"}));
+    expectLine("pasted=zoom-2 at=3.000", "paste-at wins over --at-sec");
+    if (!loadSaved()) return;
+    EXPECT_NE(saved.value.motion.FindZoom("zoom-2"), nullptr);
+    if (saved.Ok() && saved.value.motion.FindZoom("zoom-2")) {
+        const ZoomClip& z2 = *saved.value.motion.FindZoom("zoom-2");
+        EXPECT_EQ(z2.start100ns, S(3.0));
+        EXPECT_EQ(z2.duration100ns, S(0.8));             // copies zoom-1's length
+        NEAR(z2.zoom, 3.0, 0.0);                         // ... and look
+    }
+    before = fileBytes();
+    // Paste attributes only (dry run).
+    EXPECT_TRUE(runOk({"--timeline-motion", pkg, "--motion-copy", "zoom:zoom-2", "--motion-paste-attrs", "zoom:zoom-1", "--dry-run"}));
+    expectLine("TIMELINE_MOTION op=copy+paste-attrs ok=1 saved=0 (dry run) copied=zoom:zoom-2 attributesTo=zoom:zoom-1", "paste-attrs dry run");
+    EXPECT_TRUE(fileBytes() == before);
+    // Remove (dry run).
+    EXPECT_TRUE(runOk({"--timeline-motion", pkg, "--motion-remove", "zoom-1", "--dry-run"}));
+    expectLine("TIMELINE_MOTION op=remove ok=1 saved=0 (dry run) removed=zoom-1", "remove dry run");
+    EXPECT_TRUE(fileBytes() == before);
+    // Settings (dry run echo, saved).
+    EXPECT_TRUE(runOk({"--timeline-motion", pkg, "--motion-settings", "--motion-parallax", "1", "--motion-parallax-strength", "4", "--motion-vignette", "1",
+                       "--motion-blur", "1", "--motion-blur-subframes", "6", "--motion-dof", "1", "--motion-dof-strength", "0.3", "--motion-edge-inset", "0",
+                       "--dry-run"}));
+    expectLine("TIMELINE_MOTION op=settings ok=1 saved=0 (dry run) parallax=1 parallaxStrength=4 vignette=1 blur=1 blurSubframes=6 dof=1 dofStrength=0.3 edgeInset=0",
+               "settings dry run echo");
+    expectLine("鼠标视差 · 暗角 · 运动模糊 · 景深", "settings summary");
+    EXPECT_TRUE(fileBytes() == before);
+    EXPECT_TRUE(runOk({"--timeline-motion", pkg, "--motion-settings", "--motion-parallax", "1", "--motion-parallax-strength", "4", "--motion-vignette", "1",
+                       "--motion-blur", "1", "--motion-dof", "1"}));
+    expectLine("op=settings ok=1 saved=1 parallax=1 parallaxStrength=4 vignette=1 blur=1 dof=1", "settings saved");
+    if (!loadSaved()) return;
+    EXPECT_TRUE(saved.value.motion.parallax.enabled);
+    NEAR(saved.value.motion.parallax.strengthDeg, 4.0, 0.0);
+    EXPECT_TRUE(saved.value.motion.motionBlur.enabled);
+    EXPECT_EQ(saved.value.motion.motionBlur.subframes, 4);
+    EXPECT_TRUE(saved.value.motion.dof.enabled);
+    // --at-sec also positions add-zoom when given as mm:ss (zoom-3 fills the
+    // remaining 0.2 s after zoom-2).
+    EXPECT_TRUE(runOk({"--timeline-motion", pkg, "--motion-add-zoom", "--at-sec", "00:00:03.8", "--duration", "0.2", "--motion-zoom", "1.5"}));
+    expectLine("newClip=zoom-3 at=3.800", "add-zoom mm:ss");
+    // Info lists everything: 2 automatic + 3 manual zoom clips, no 3D clip (dry
+    // run only), no opening yet.
+    EXPECT_TRUE(runOk({"--timeline-info", pkg}));
+    expectLine("motionZooms=5 motionAuto=2 motion3d=0 opening=none motionActive=1", "info after edits");
+    expectLine("Motion:         运镜 缩放 5 个（自动 2） · 鼠标视差 · 暗角 · 运动模糊 · 景深", "info summary");
+    expectLine("zoom-3 3.800 - 4.000 (0.200 s) | zoom 1.50x", "info zoom clip");
+    expectLine("zoom-1 2.100 - 2.900 (0.800 s) | zoom 3.00x focus (0.25, 0.75) | quad | hold | in 0.600 s out 0.500 s | manual", "info manual zoom clip");
+    expectLine("zoom-2 3.000 - 3.800 (0.800 s) | zoom 3.00x focus (0.25, 0.75) | quad", "info pasted zoom clip");
+
+    // --timeline-opening
+    EXPECT_TRUE(runOk({"--timeline-opening", pkg, "--opening-preset", "gather", "--opening-duration", "1.5", "--opening-stagger", "0.3", "--opening-poster", "1", "--dry-run"}));
+    expectLine("TIMELINE_OPENING ok=1 saved=0 (dry run) preset=gather durationSec=1.500 staggerSec=0.300 screen=1 camera=1 poster=1", "opening dry run");
+    expectLine("开场 聚拢 1.5 s（交错 0.3 s）", "opening summary");
+    EXPECT_TRUE(runOk({"--timeline-opening", pkg, "--opening-preset", "none", "--dry-run"}));
+    expectLine("preset=none durationSec=0.000 staggerSec=0.000 screen=1 camera=1 poster=0", "opening none");
+    EXPECT_TRUE(runOk({"--timeline-opening", pkg, "--opening-duration", "0", "--dry-run"}));
+    expectLine("preset=none durationSec=0.000", "opening duration 0");
+    EXPECT_TRUE(runOk({"--timeline-opening", pkg, "--opening-preset", "slide", "--opening-duration", "1", "--opening-poster", "1", "--opening-camera", "0"}));
+    expectLine("TIMELINE_OPENING ok=1 saved=1 preset=slide durationSec=1.000 staggerSec=0.000 screen=1 camera=0 poster=1", "opening saved");
+    EXPECT_TRUE(runOk({"--timeline-info", pkg}));
+    expectLine("opening=slide", "info opening");
+    if (!loadSaved()) return;
+    EXPECT_TRUE(saved.value.motion.opening.preset == OpeningPreset::Slide);
+    EXPECT_EQ(saved.value.motion.opening.duration100ns, kSec);
+    EXPECT_FALSE(saved.value.motion.opening.animateCamera);
+    EXPECT_TRUE(saved.value.motion.opening.showPoster);
+
+    // Export: estimate + render with and without motion.
+    EXPECT_TRUE(runOk({"--timeline-export", pkg, "--estimate-only", "--export-quality", "compact"}));
+    expectLine("TIMELINE_ESTIMATE", "estimate");
+    expectLine(" motion=1", "estimate motion flag");
+    EXPECT_TRUE(runOk({"--timeline-export", pkg, PathToUtf8(mp4), "--export-quality", "compact"}));
+    expectLine("TIMELINE_EXPORT success=1", "export");
+    expectLine(" motion=1 motionFrames=120", "export motion fields");
+    expectLine("Motion:    applied=1 frames=120", "export motion line");
+    EXPECT_TRUE(fs::exists(mp4));
+    VerifyExport(mp4, 320, 180);
+    DecodedVideo dv;
+    if (DecodeAll(mp4, dv, 320, 180, 120, "cli export")) {
+        // Slide opening: black at t = 0 (the picture itself is Y 24), picture
+        // visible at 1.167 s (vignette / parallax shift the mean, so a loose
+        // bound only; the flat export below checks the exact codes).
+        EXPECT_TRUE(dv.frames[0].meanY <= 20.0);
+        EXPECT_TRUE(dv.frames[35].meanY > 100.0);
+        if (dv.frames[0].meanY > 20.0 || dv.frames[35].meanY <= 100.0) {
+            std::cerr << "[v0.9] motion export luma: f0=" << dv.frames[0].meanY << " f35=" << dv.frames[35].meanY << "\n";
+        }
+    }
+    const fs::path mp4Flat = fx.root / L"cli_flat.mp4";
+    EXPECT_TRUE(runOk({"--timeline-export", pkg, PathToUtf8(mp4Flat), "--export-motion", "0"}));
+    expectLine(" motion=0", "export motion off");
+    EXPECT_TRUE(out.find("Motion:    applied=") == npos);
+    DecodedVideo dvf;
+    if (DecodeAll(mp4Flat, dvf, 320, 180, 120, "cli flat export")) {
+        // Flat export: frame 0 is the plain picture (no opening fade), frame 45
+        // its own code; the cursor overlay is in the frame (event tracks), so
+        // the luma is checked with the encoder's tolerance.
+        if (std::abs(dvf.frames[0].meanY - GreyCodeY(0)) > 4.0 || std::abs(dvf.frames[45].meanY - GreyCodeY(45)) > 4.0) {
+            std::cerr << "[v0.9] flat export luma: f0=" << dvf.frames[0].meanY << " (want " << GreyCodeY(0) << ") f45="
+                      << dvf.frames[45].meanY << " (want " << GreyCodeY(45) << ") f1=" << dvf.frames[1].meanY << " f60=" << dvf.frames[60].meanY << "\n";
+        }
+        EXPECT_TRUE(std::abs(dvf.frames[0].meanY - GreyCodeY(0)) <= 4.0);
+        EXPECT_TRUE(std::abs(dvf.frames[45].meanY - GreyCodeY(45)) <= 4.0);
+    }
+    // --verify of the rendered export still passes.
+    EXPECT_TRUE(runOk({"--verify", PathToUtf8(mp4)}));
+
+    // Invalid arguments exit 1 and leave the file untouched.
+    before = fileBytes();
+    runFail({"--timeline-motion", pkg});                                                     // no operation
+    runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--motion-zoom", "abc"});
+    runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--motion-zoom", "9"});
+    runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--motion-zoom", "0.5"});
+    runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--motion-focus", "1.5,0.5"});
+    runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--duration", "0"});
+    runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--motion-easing", "bogus"});
+    runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--motion-push-zoom", "2"});
+    runFail({"--timeline-motion", pkg, "--motion-add-3d", "--motion-roll", "90"});
+    runFail({"--timeline-motion", pkg, "--motion-add-3d", "--motion-zoom", "5"});
+    runFail({"--timeline-motion", pkg, "--motion-add-3d", "--motion-perspective", "1.5"});
+    runFail({"--timeline-motion", pkg, "--motion-add-3d", "--motion-offset", "2,0"});
+    runFail({"--timeline-motion", pkg, "--motion-remove"});
+    runFail({"--timeline-motion", pkg, "--motion-remove", "nope"});
+    runFail({"--timeline-motion", pkg, "--motion-copy", "zoom:zoom-3", "--motion-paste-at", "3.5"});  // overlaps zoom-2 [3.0, 3.8)
+    runFail({"--timeline-motion", pkg, "--motion-copy", "zoom:zoom-3", "--motion-paste-at", "3.6"});  // ditto
+    runFail({"--timeline-motion", pkg, "--motion-copy", "zoom:zoom-3", "--motion-paste-at", "3.9"});  // 3.9 + 0.2 > 4.0 s: out of range
+    runFail({"--timeline-motion", pkg, "--motion-copy", "zoom:zoom-3", "--motion-paste-at", "4"});
+    runFail({"--timeline-motion", pkg, "--motion-copy", "zoom:zoom-3", "--motion-paste-at", "3.5", "--dry-run"});
+    runFail({"--timeline-motion", pkg, "--motion-copy", "zoom:nope", "--motion-paste-at", "3"});
+    runFail({"--timeline-motion", pkg, "--motion-copy", "clip:zoom-3", "--motion-paste-at", "3"});
+    runFail({"--timeline-motion", pkg, "--motion-copy", "zoom-3", "--motion-paste-at", "3"});
+    runFail({"--timeline-motion", pkg, "--motion-copy", "zoom:zoom-3", "--motion-paste-attrs", "3d:zoom-3"});
+    runFail({"--timeline-motion", pkg, "--motion-copy", "zoom:zoom-3", "--motion-paste-at", "3", "--motion-paste-attrs", "zoom:zoom-3"});
+    runFail({"--timeline-motion", pkg, "--motion-copy", "zoom:zoom-3"});                        // copy without a paste op
+    runFail({"--timeline-motion", pkg, "--motion-copy", "zoom:zoom-3", "--motion-paste-at", "abc"});
+    runFail({"--timeline-motion", pkg, "--motion-paste-at", "1"});                              // paste without copy
+    runFail({"--timeline-motion", pkg, "--motion-settings"});
+    runFail({"--timeline-motion", pkg, "--motion-settings", "--motion-blur-subframes", "1"});
+    runFail({"--timeline-motion", pkg, "--motion-settings", "--motion-blur-subframes", "9"});
+    runFail({"--timeline-motion", pkg, "--motion-settings", "--motion-blur-shutter", "0"});
+    runFail({"--timeline-motion", pkg, "--motion-settings", "--motion-dof-strength", "0"});
+    runFail({"--timeline-motion", pkg, "--motion-settings", "--motion-parallax-strength", "16"});
+    runFail({"--timeline-motion", pkg, "--motion-settings", "--motion-edge-inset", "0.5"});
+    runFail({"--timeline-motion", pkg, "--motion-settings", "--motion-parallax", "2"});
+    runFail({"--timeline-motion", pkg, "--motion-add-zoom", "--motion-add-3d"});                 // two operations
+    runFail({"--motion-parallax", "1"});                                                       // orphan options
+    runFail({"--motion-paste-at", "1"});
+    runFail({"--motion-add-zoom"});
+    runFail({"--auto-zoom-clear"});
+    runFail({"--auto-zoom-zoom", "2"});
+    runFail({"--opening-poster", "1"});
+    runFail({"--export-motion", "0"});
+    runFail({"--dry-run"});
+    runFail({"--timeline-auto-zoom", pkg, "--auto-zoom-zoom", "9"});
+    runFail({"--timeline-auto-zoom", pkg, "--auto-zoom-zoom", "0.5"});
+    runFail({"--timeline-auto-zoom", pkg, "--auto-zoom-gap", "-1"});
+    runFail({"--timeline-auto-zoom", pkg, "--auto-zoom-hold", "abc"});
+    runFail({"--timeline-auto-zoom", pkg, "--auto-zoom-easing", "bogus"});
+    runFail({"--timeline-auto-zoom", pkg, "--auto-zoom-hold-mode", "bogus"});   // ("push" is a valid alias)
+    runFail({"--timeline-opening", pkg, "--opening-preset", "bogus"});
+    runFail({"--timeline-opening", pkg, "--opening-duration", "11"});
+    runFail({"--timeline-opening", pkg, "--opening-duration", "-1"});
+    runFail({"--timeline-opening", pkg, "--opening-stagger", "3"});
+    runFail({"--timeline-opening", pkg, "--opening-poster", "2"});
+    runFail({"--timeline-export", pkg, "--estimate-only", "--export-motion", "2"});
+    runFail({"--timeline-motion"});                                                            // missing package value
+    runFail({"--timeline-auto-zoom"});
+    runFail({"--timeline-opening"});
+    runFail({"--timeline-motion", pkg + "_missing", "--motion-add-zoom"});                      // unknown package
+    EXPECT_TRUE(fileBytes() == before);
+    // The saved timeline is still valid and loads through the core API.
+    if (!loadSaved()) return;
+    EXPECT_TRUE(ValidateEditTimeline(saved.value).empty());
+    EXPECT_FALSE(IsMotionIdentity(saved.value.motion));
+}
+
+// ---------------------------------------------------------------------------
+
+struct V09TestEntry {
+    const char* name;
+    void (*fn)();
+};
+
+const V09TestEntry kV09Tests[] = {
+    {"easing", TestV09Easing},
+    {"autozoom", TestV09AutoZoom},
+    {"zoom_eval", TestV09ZoomEval},
+    {"opening", TestV09Opening},
+    {"remap", TestV09Remap},
+    {"threed", TestV09ThreeD},
+    {"copy_paste", TestV09CopyPaste},
+    {"schema", TestV09Schema},
+    {"compositor", TestV09Compositor},
+    {"export", TestV09Export},
+    {"preview", TestV09Preview},
+    {"cli", TestV09Cli},
+};
+
+// Runs every v0.9 test (or only those whose name contains `filter`).
+// Returns the number of failed assertions.
+int RunV09Tests(const char* filter) {
+    const int failed0 = g_failed;
+    const std::string f = filter ? LowerAscii(std::string(filter)) : std::string();
+    for (const auto& t : kV09Tests) {
+        if (!f.empty() && LowerAscii(std::string(t.name)).find(f) == npos) continue;
+        std::cout << "[v0.9] " << t.name << " ..." << std::endl;
+        const int p0 = g_passed;
+        const int f0 = g_failed;
+        t.fn();
+        std::cout << "[v0.9] " << t.name << " done: +" << (g_passed - p0) << " passed, +"
+                  << (g_failed - f0) << " failed" << std::endl;
+    }
+    return g_failed - failed0;
+}
+
+} // namespace v09
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::cout << "=== Running MortalSC Core Unit Tests ===" << std::endl;
-    // `--v08-only [filter]` runs just the v0.8 NLE tests (developer shortcut).
+    // `--v08-only [filter]` / `--v09-only [filter]` run just one NLE test group
+    // (developer shortcut); by default both groups run before the v0.1-v0.7 tests.
     const bool v08Only = (argc > 1 && std::string(argv[1]) == "--v08-only");
+    const bool v09Only = (argc > 1 && std::string(argv[1]) == "--v09-only");
     const char* v08Filter = (v08Only && argc > 2) ? argv[2] : nullptr;
-    std::cout << "[v0.8] Running v0.8 NLE core tests..." << std::endl;
-    v08::RunV08Tests(v08Filter);
-    std::cout << "[v0.8] NLE core tests done." << std::endl;
+    const char* v09Filter = (v09Only && argc > 2) ? argv[2] : nullptr;
+    if (!v09Only) {
+        std::cout << "[v0.8] Running v0.8 NLE core tests..." << std::endl;
+        v08::RunV08Tests(v08Filter);
+        std::cout << "[v0.8] NLE core tests done." << std::endl;
+    }
     if (v08Only) {
+        std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
+        return (g_failed == 0) ? 0 : 1;
+    }
+    if (!v08Only) {
+        std::cout << "[v0.9] Running v0.9 motion track core tests..." << std::endl;
+        v09::RunV09Tests(v09Filter);
+        std::cout << "[v0.9] Motion track core tests done." << std::endl;
+    }
+    if (v09Only) {
         std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
         return (g_failed == 0) ? 0 : 1;
     }
