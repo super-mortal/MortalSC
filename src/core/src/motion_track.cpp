@@ -697,6 +697,23 @@ OpeningState EvaluateOpeningState(
     return s;
 }
 
+namespace {
+
+// Size (canvas pixels) of the zoom viewport: the canvas scaled by 1 / zoom
+// (ComputeMotionViewport). The warp maps it uniformly onto the whole canvas,
+// so it has the canvas aspect; the letterbox size stands in when the canvas
+// is unknown.
+MotionRectD ViewportSize(double zoom, const MotionEvalContext& ctx) noexcept {
+    const double lbW = static_cast<double>(ctx.letterbox.right) - static_cast<double>(ctx.letterbox.left);
+    const double lbH = static_cast<double>(ctx.letterbox.bottom) - static_cast<double>(ctx.letterbox.top);
+    MotionRectD v{};
+    v.width = ((ctx.canvasWidth > 0) ? static_cast<double>(ctx.canvasWidth) : lbW) / zoom;
+    v.height = ((ctx.canvasHeight > 0) ? static_cast<double>(ctx.canvasHeight) : lbH) / zoom;
+    return v;
+}
+
+} // namespace
+
 MotionViewState EvaluateMotionState(
     const EditTimeline& timeline,
     int64_t timeline100ns,
@@ -723,6 +740,7 @@ MotionViewState EvaluateMotionState(
     double fy = zv.cy;
     const double lbW = static_cast<double>(ctx.letterbox.right) - static_cast<double>(ctx.letterbox.left);
     const double lbH = static_cast<double>(ctx.letterbox.bottom) - static_cast<double>(ctx.letterbox.top);
+    MotionRectD viewport = ViewportSize(totalZoom, ctx);
     if (lbW > 0.0 && lbH > 0.0) {
         const double insetPx = std::clamp(
             std::isfinite(track.edgeSafeInset) ? track.edgeSafeInset : 0.0, 0.0, kMotionMaxEdgeSafeInset)
@@ -733,21 +751,24 @@ MotionViewState EvaluateMotionState(
             fy,
             static_cast<uint32_t>(lbW),
             static_cast<uint32_t>(lbH),
-            insetPx);
+            insetPx,
+            &viewport);
     }
 
-    // 3D offset: +/-1 touches the picture border.
-    const double slack = 0.5 * (1.0 - 1.0 / totalZoom);
-    double cx = fx + v3.offsetX * slack;
-    double cy = fy + v3.offsetY * slack;
-    const double half = 0.5 / totalZoom;
-    if (half < 0.5) {
-        cx = std::clamp(cx, half, 1.0 - half);
-        cy = std::clamp(cy, half, 1.0 - half);
-    } else {
-        cx = 0.5;
-        cy = 0.5;
-    }
+    // 3D offset: +/-1 touches the picture border (per axis: the viewport's
+    // reach inside the letterbox, 1 / zoom for a source-aspect viewport).
+    const auto reach = [&](double viewportPx, double lbPx) noexcept {
+        if (lbPx > 0.0 && viewportPx > 0.0) return std::min(1.0, viewportPx / lbPx);
+        return (std::isfinite(totalZoom) && totalZoom > 0.0) ? std::min(1.0, 1.0 / totalZoom) : 1.0;
+    };
+    const double reachX = reach(viewport.width, lbW);
+    const double reachY = reach(viewport.height, lbH);
+    double cx = fx + v3.offsetX * (0.5 * (1.0 - reachX));
+    double cy = fy + v3.offsetY * (0.5 * (1.0 - reachY));
+    const double halfX = 0.5 * reachX;
+    const double halfY = 0.5 * reachY;
+    cx = std::clamp(cx, halfX, 1.0 - halfX);
+    cy = std::clamp(cy, halfY, 1.0 - halfY);
     s.centerX = cx;
     s.centerY = cy;
 
@@ -823,13 +844,31 @@ MotionRectD ComputeMotionViewport(const MotionViewState& state, const MotionEval
     const double lbH = static_cast<double>(ctx.letterbox.bottom) - lbY;
     if (lbW <= 0.0 || lbH <= 0.0) return r;
     const double zoom = std::max(kMotionMinZoom, state.zoom);
-    const double vw = lbW / zoom;
-    const double vh = lbH / zoom;
+    // The viewport has the canvas aspect (ViewportSize): the warp scales it
+    // uniformly onto the whole canvas, so the picture is never stretched and
+    // no part of a pillarbox / letterbox canvas is left uncovered on one
+    // side only.
+    const MotionRectD size = ViewportSize(zoom, ctx);
+    const double vw = size.width;
+    const double vh = size.height;
     double x = lbX + state.centerX * lbW - vw * 0.5;
     double y = lbY + state.centerY * lbH - vh * 0.5;
-    // Safety net: a zoom never exposes the canvas outside the letterbox.
-    x = (vw >= lbW) ? lbX : std::clamp(x, lbX, lbX + lbW - vw);
-    y = (vh >= lbH) ? lbY : std::clamp(y, lbY, lbY + lbH - vh);
+    // Safety net: while the viewport fits inside the letterbox it is clamped
+    // there, so a zoom never exposes the black bars. A viewport larger than
+    // the letterbox (zoom below the bar ratio) is clamped inside the canvas
+    // instead and shows the bars on both sides alike, as the 1x picture does.
+    double minX = lbX;
+    double minY = lbY;
+    double maxX = lbX + lbW;
+    double maxY = lbY + lbH;
+    if (vw > lbW || vh > lbH) {
+        minX = 0.0;
+        minY = 0.0;
+        maxX = (ctx.canvasWidth > 0) ? static_cast<double>(ctx.canvasWidth) : lbW;
+        maxY = (ctx.canvasHeight > 0) ? static_cast<double>(ctx.canvasHeight) : lbH;
+    }
+    x = (vw >= maxX - minX) ? minX : std::clamp(x, minX, maxX - vw);
+    y = (vh >= maxY - minY) ? minY : std::clamp(y, minY, maxY - vh);
     r.x = x;
     r.y = y;
     r.width = vw;
@@ -843,26 +882,35 @@ void ClampFocusToSafeArea(
     double& focusY,
     uint32_t sourceWidth,
     uint32_t sourceHeight,
-    double insetPx) noexcept
+    double insetPx,
+    const MotionRectD* viewport) noexcept
 {
     if (!(zoom > 1.0) || !std::isfinite(zoom)) {
         focusX = 0.5;
         focusY = 0.5;
         return;
     }
-    const double half = 0.5 / zoom;
+    // Half extents of the viewport in source-normalized units: 1 / (2 zoom)
+    // for a viewport of the source aspect; a canvas-aspect viewport is
+    // converted from its pixel size (never more than half the picture).
+    double halfX = 0.5 / zoom;
+    double halfY = 0.5 / zoom;
+    if (viewport && viewport->width > 0.0 && viewport->height > 0.0 && sourceWidth > 0 && sourceHeight > 0) {
+        halfX = std::min(0.5, 0.5 * viewport->width / static_cast<double>(sourceWidth));
+        halfY = std::min(0.5, 0.5 * viewport->height / static_cast<double>(sourceHeight));
+    }
     const double inset = std::max(0.0, std::isfinite(insetPx) ? insetPx : 0.0);
     const double insetX = sourceWidth > 0 ? inset / static_cast<double>(sourceWidth) : 0.0;
     const double insetY = sourceHeight > 0 ? inset / static_cast<double>(sourceHeight) : 0.0;
-    const auto clampAxis = [half](double f, double inset) noexcept {
+    const auto clampAxis = [](double f, double half, double inset) noexcept {
         const double lo = half + inset;
         const double hi = 1.0 - half - inset;
         if (lo > hi) return 0.5;
         if (!std::isfinite(f)) return 0.5;
         return std::clamp(f, lo, hi);
     };
-    focusX = clampAxis(focusX, insetX);
-    focusY = clampAxis(focusY, insetY);
+    focusX = clampAxis(focusX, halfX, insetX);
+    focusY = clampAxis(focusY, halfY, insetY);
 }
 
 bool CanvasToSourceNormalized(
@@ -1284,12 +1332,12 @@ std::vector<ErrorInfo> ValidateMotionTrack(
     std::vector<std::string> ids = reservedIds;
     const auto noteId = [&](const std::string& id, const char* what) -> bool {
         if (id.empty()) {
-            errors.push_back(MotionError(std::string(what) + "片段缺少 ID。"));
+            errors.push_back(MotionError(std::string(what) + "缺少 ID。"));
             return false;
         }
         for (const auto& u : ids) {
             if (u == id) {
-                errors.push_back(MotionError(std::string(what) + "片段 ID " + IdQuoted(id) + " 重复。"));
+                errors.push_back(MotionError(std::string(what) + " ID " + IdQuoted(id) + " 重复。"));
                 return false;
             }
         }
@@ -1316,8 +1364,8 @@ std::vector<ErrorInfo> ValidateMotionTrack(
 
     int64_t prevEnd = 0;
     for (const auto& z : track.zooms) {
-        if (!noteId(z.id, "缩放")) continue;
-        const std::string where = "缩放片段 " + IdQuoted(z.id);
+        if (!noteId(z.id, "缩放片段")) continue;
+        const std::string where = std::string("缩放片段 ") + IdQuoted(z.id);
         checkTiming(z.start100ns, z.duration100ns, prevEnd, where);
         if (!IsFiniteIn(z.zoom, kMotionMinZoom, kMotionMaxZoom)) {
             errors.push_back(MotionError(where + " 的缩放倍率必须在 [1, 6] 之间。"));
@@ -1335,8 +1383,8 @@ std::vector<ErrorInfo> ValidateMotionTrack(
     }
     prevEnd = 0;
     for (const auto& c : track.clips3d) {
-        if (!noteId(c.id, "3D")) continue;
-        const std::string where = "3D 片段 " + IdQuoted(c.id);
+        if (!noteId(c.id, "3D 片段")) continue;
+        const std::string where = std::string("3D 片段 ") + IdQuoted(c.id);
         checkTiming(c.start100ns, c.duration100ns, prevEnd, where);
         if (c.transitionIn100ns < 0 || c.transitionOut100ns < 0) {
             errors.push_back(MotionError(where + " 的过场时长不能为负数。"));

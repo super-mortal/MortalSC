@@ -54,9 +54,9 @@ constexpr int64_t kMotionMaxClipDuration100ns = 12LL * 3600LL * 10'000'000LL;
 constexpr int64_t kMotionMaxOpeningDuration100ns = 10LL * 10'000'000LL;   // 10 s
 // Gap between two zoom / 3D clips up to which the camera reframes directly
 // from the previous clip to the next one instead of returning to 1x.
-constexpr int64_t kMotionSeamlessRefocusGap100ns = 1LL * 10'000'000LL + 500'000LL; // 1.5 s
-constexpr int64_t kMotionDefaultTransitionIn100ns = 600'000LL;   // 600 ms
-constexpr int64_t kMotionDefaultTransitionOut100ns = 500'000LL;  // 500 ms
+constexpr int64_t kMotionSeamlessRefocusGap100ns = 1LL * 10'000'000LL + 500LL * 10'000LL; // 1.5 s
+constexpr int64_t kMotionDefaultTransitionIn100ns = 600LL * 10'000LL;    // 600 ms
+constexpr int64_t kMotionDefaultTransitionOut100ns = 500LL * 10'000LL;   // 500 ms
 
 enum class MotionEasing {
     Linear = 0,
@@ -67,6 +67,9 @@ enum class MotionEasing {
     Bezier = 5    // custom cubic Bezier (CSS cubic-bezier semantics)
 };
 const char* ToString(MotionEasing easing) noexcept;
+// Text parsers accept the ToString() spelling case-insensitively, ignore
+// surrounding whitespace and tolerate the usual aliases (e.g. "push" for
+// slowpush, "auto-zoom" for zoom, "3d" for light3d).
 bool ParseMotionEasing(const std::string& text, MotionEasing& out) noexcept;
 
 enum class ZoomHoldMode { Hold = 0, SlowPush = 1 };
@@ -306,9 +309,13 @@ MotionFrameState EvaluateMotionFrame(
     const MotionEvalContext& ctx,
     int maxSubframes) noexcept;
 
-// Viewport (canvas pixels) of a view state: the letterbox rect scaled by
-// 1 / zoom around the focus, clamped inside the letterbox so no black border
-// is ever exposed by a zoom.
+// Viewport (canvas pixels) of a view state: the canvas scaled by 1 / zoom
+// around the focus (so the warp, which maps the viewport uniformly onto the
+// whole canvas, neither stretches the picture nor leaves part of a
+// pillarbox / letterbox canvas uncovered), clamped inside the letterbox so no
+// black border is exposed while the viewport fits inside it. A viewport wider
+// or taller than the letterbox (zoom below the bar ratio) is clamped inside
+// the canvas instead and shows the bars on both sides like the 1x picture.
 struct MotionRectD {
     double x = 0.0;
     double y = 0.0;
@@ -319,14 +326,18 @@ MotionRectD ComputeMotionViewport(const MotionViewState& state, const MotionEval
 
 // Edge-safe focus clamp in source-normalized coordinates. `insetPx` is a
 // source-pixel inset that the viewport must keep from the picture border when
-// the zoom leaves room for it.
+// the zoom leaves room for it. The viewport is assumed to cover 1 / zoom of
+// the source unless `viewport` (canvas pixels, from ComputeMotionViewport) is
+// given; its real per-axis reach is used then (canvas-aspect viewport inside
+// a pillarbox / letterbox canvas).
 void ClampFocusToSafeArea(
     double zoom,
     double& focusX,
     double& focusY,
     uint32_t sourceWidth,
     uint32_t sourceHeight,
-    double insetPx) noexcept;
+    double insetPx,
+    const MotionRectD* viewport = nullptr) noexcept;
 
 // Canvas pixel -> source-normalized (letterbox relative). False when the
 // letterbox rect is empty. Results are clamped into [0, 1].
@@ -343,9 +354,9 @@ bool CanvasToSourceNormalized(
 
 struct AutoZoomOptions {
     double zoom = 2.5;                              // [1, 6]
-    int64_t clusterGap100ns = 800'000LL;            // 800 ms: a later click starts a new cluster
+    int64_t clusterGap100ns = 800LL * 10'000LL;     // 800 ms: a later click starts a new cluster
     double deadzonePx = 48.0;                       // canvas px: a closer click is absorbed (debounce)
-    int64_t hold100ns = 1'200'000LL;                // 1.2 s: how long the zoom holds after the last click
+    int64_t hold100ns = 1'200LL * 10'000LL;         // 1.2 s: how long the zoom holds after the last click
     std::string button = "left";                    // primary button
     MotionEasing easing = MotionEasing::Spring;
     MotionEasingParams easingParams{};
