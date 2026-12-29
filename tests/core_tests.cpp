@@ -19376,6 +19376,7 @@ void TestV10BackgroundsCardMockupAnd3D() {
     loopSpec.fps = 30;
     loopSpec.frameCount = 15; // 0.5 s video looped across 1.5 s timeline
     loopSpec.lumaCoded = true;
+    loopSpec.codeOffset = 15; // keep all frames bright (Y=91..161) under software B-frame reordering
     EXPECT_TRUE(CreateSynthMp4(loopMp4, loopSpec));
 
     const std::string pkg = PathToUtf8(fx.pkg);
@@ -19471,7 +19472,7 @@ void TestV10BackgroundsCardMockupAnd3D() {
         double er = 0, eg = 0, eb = 0, lr = 0, lg = 0, lb = 0;
         MeanRegionRgb(rvEarly.bgraPixels, 320, 180, 2, 2, 16, 16, er, eg, eb);
         MeanRegionRgb(rvLooped.bgraPixels, 320, 180, 2, 2, 16, 16, lr, lg, lb);
-        EXPECT_TRUE(er > 10.0 && lr > 10.0); // non-black looped video border
+        EXPECT_TRUE(er > 60.0 && lr > 60.0); // bright looped video border (distinct from dark solid fallback)
     }
 
     // 4. Vector mockup + v0.9 3D perspective joint rendering (no black border on background!)
