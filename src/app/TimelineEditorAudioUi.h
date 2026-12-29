@@ -353,6 +353,9 @@ namespace mortalsc::ui
         m_camMotionSelId.clear();
         m_pendingCamMotionSelId.clear();
         m_timelineCtl.SetCameraMotionSelection(std::string());
+        // v0.12: exclusive with the visual clip selection as well.
+        m_pendingVisualSelId.clear();
+        if (!m_visualSelId.empty()) ClearVisualSelection();
         m_timelineCtl.SetAudioSelection(id);
         if (const AudioClip* clip = m_timeline->audio.FindClip(id))
         {

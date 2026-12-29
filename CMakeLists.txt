@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(MortalSC VERSION 0.11.0 LANGUAGES CXX)
+project(MortalSC VERSION 0.12.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -62,6 +62,8 @@ add_library(mortal_core STATIC
     src/core/src/audio_loudness_cache.cpp
     src/core/src/audio_player.cpp
     src/core/src/audio_session.cpp
+    src/core/src/visual_timeline.cpp
+    src/core/src/visual_assets.cpp
 )
 
 target_include_directories(mortal_core
@@ -194,3 +196,32 @@ endif()
 target_link_libraries(mortal_v010_foundation_tests PRIVATE mortal_core)
 
 add_test(NAME mortal_v010_foundation_tests COMMAND mortal_v010_foundation_tests)
+
+# ---------------------------------------------------------------------------
+# mortal_v012_visual_tests: Independent v0.12 visual overlay unit tests
+# ---------------------------------------------------------------------------
+add_executable(mortal_v012_visual_tests
+    tests/v012_visual_tests.cpp
+    tests/media_synth.cpp
+)
+
+target_compile_definitions(mortal_v012_visual_tests PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(mortal_v012_visual_tests PRIVATE
+        /W3
+        /EHsc
+        /utf-8
+        /permissive-
+        /Zc:__cplusplus
+    )
+endif()
+
+target_link_libraries(mortal_v012_visual_tests PRIVATE mortal_core)
+
+add_test(NAME mortal_v012_visual_tests COMMAND mortal_v012_visual_tests)

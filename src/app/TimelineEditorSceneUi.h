@@ -514,6 +514,8 @@ namespace mortalsc::ui
                 }
             }
         }
+        // v0.12 visual clip overlay follows the same geometry sources.
+        UpdateVisualOverlays();
     }
 
     // -----------------------------------------------------------------------
@@ -1430,9 +1432,16 @@ namespace mortalsc::ui
         {
             SetPlayhead100ns(cm->start100ns);
         }
+        // v0.12: exclusive with the visual clip selection.
+        if (!m_visualSelId.empty())
+        {
+            m_visualSelId.clear();
+            m_timelineCtl.SetVisualSelection(std::string());
+        }
         UpdateInspector();
         UpdateToolbarState();
         UpdateSceneOverlays();
+        UpdateVisualOverlays();
         return true;
     }
 

@@ -399,6 +399,8 @@ EditorLayoutConfig SanitizeEditorLayout(const EditorLayoutConfig& in) noexcept {
     out.mediaBinWidth = std::clamp(out.mediaBinWidth, 200, 480);
     out.inspectorWidth = std::clamp(out.inspectorWidth, 240, 520);
     out.timelineHeight = std::clamp(out.timelineHeight, 160, 640);
+    out.stickerEnterAnimation = std::clamp(out.stickerEnterAnimation, 0, 11);
+    out.stickerExitAnimation = std::clamp(out.stickerExitAnimation, 0, 11);
     auto clampCoord = [](int32_t v) {
         return static_cast<int32_t>(std::clamp<int64_t>(v, -32000, 32000));
     };
@@ -554,7 +556,11 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
         oss << "  \"editorInspectorWidth\": " << ed.inspectorWidth << ",\n";
         oss << "  \"editorTimelineHeight\": " << ed.timelineHeight << ",\n";
         oss << "  \"editorZoomPxPerSec\": " << std::setprecision(6) << ed.zoomPxPerSec << ",\n";
-        oss << "  \"editorPlayheadSec\": " << std::setprecision(6) << ed.playheadSec << "\n";
+        oss << "  \"editorPlayheadSec\": " << std::setprecision(6) << ed.playheadSec << ",\n";
+        oss << "  \"editorVisualLanesPinned\": " << (ed.visualLanesPinned ? "true" : "false") << ",\n";
+        oss << "  \"editorStickerEnterAnimation\": " << ed.stickerEnterAnimation << ",\n";
+        oss << "  \"editorStickerExitAnimation\": " << ed.stickerExitAnimation << ",\n";
+        oss << "  \"editorStickerHideBelow\": " << (ed.stickerHideBelow ? "true" : "false") << "\n";
     }
     oss << "}\n";
     return oss.str();
@@ -802,6 +808,10 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
         if (getInt("editorTimelineHeight", num)) ed.timelineHeight = static_cast<int32_t>(num);
         if (getDouble("editorZoomPxPerSec", dbl)) ed.zoomPxPerSec = dbl;
         if (getDouble("editorPlayheadSec", dbl)) ed.playheadSec = dbl;
+        getBool("editorVisualLanesPinned", ed.visualLanesPinned);
+        if (getInt("editorStickerEnterAnimation", num)) ed.stickerEnterAnimation = static_cast<int32_t>(num);
+        if (getInt("editorStickerExitAnimation", num)) ed.stickerExitAnimation = static_cast<int32_t>(num);
+        getBool("editorStickerHideBelow", ed.stickerHideBelow);
         cfg.editor = SanitizeEditorLayout(ed);
     }
 

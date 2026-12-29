@@ -497,6 +497,85 @@ EvaluatedSceneFrameState EvaluateSceneFrame(
     return out;
 }
 
+SceneScreenLayout EvaluateSceneScreenLayout(
+    uint32_t canvasWidth,
+    uint32_t canvasHeight,
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    bool hasSource,
+    const NormalizedRect2D& cropRect,
+    const CardLayoutSettings& card,
+    const MockupSettings& mockup) noexcept
+{
+    SceneScreenLayout out{};
+    out.screenRectPx = PixelRect2D{0.0, 0.0, static_cast<double>(canvasWidth), static_cast<double>(canvasHeight)};
+    out.outerRectPx = out.screenRectPx;
+    if (!hasSource || canvasWidth < 1u || canvasHeight < 1u || sourceWidth < 2u || sourceHeight < 2u) {
+        return out;
+    }
+
+    out.crop = ClampCropRect(cropRect);
+    const double cropPxW = std::max(1.0, out.crop.width * static_cast<double>(sourceWidth));
+    const double cropPxH = std::max(1.0, out.crop.height * static_cast<double>(sourceHeight));
+    const double contentAspect = cropPxW / cropPxH;
+
+    out.card = EvaluateCardLayout(canvasWidth, canvasHeight, contentAspect, card);
+    PixelRect2D contentPx = out.card.cardRectPx;
+    out.mockup = EvaluateMockupLayout(contentPx, canvasWidth, canvasHeight, mockup);
+
+    // Keep mockup chrome inside the padded canvas area without clipping.
+    if (mockup.preset != MockupPreset::None &&
+        out.mockup.outerFrameRectPx.width > 1.0 && out.mockup.outerFrameRectPx.height > 1.0) {
+        const double availW = std::max(16.0, out.card.outerPaddedAreaPx.width);
+        const double availH = std::max(16.0, out.card.outerPaddedAreaPx.height);
+        const double sx = availW / out.mockup.outerFrameRectPx.width;
+        const double sy = availH / out.mockup.outerFrameRectPx.height;
+        const double shrink = std::min(1.0, std::min(sx, sy));
+        if (shrink < 0.999) {
+            const double nw = contentPx.width * shrink;
+            const double nh = contentPx.height * shrink;
+            contentPx = PixelRect2D{
+                contentPx.CenterX() - nw * 0.5,
+                contentPx.CenterY() - nh * 0.5,
+                nw, nh};
+            out.mockup = EvaluateMockupLayout(contentPx, canvasWidth, canvasHeight, mockup);
+            // Re-center the whole outer mockup frame inside the padded area.
+            const double dx = out.card.cardRectPx.CenterX() - out.mockup.outerFrameRectPx.CenterX();
+            const double dy = out.card.cardRectPx.CenterY() - out.mockup.outerFrameRectPx.CenterY();
+            contentPx.left += dx;
+            contentPx.top += dy;
+            out.mockup = EvaluateMockupLayout(contentPx, canvasWidth, canvasHeight, mockup);
+        }
+    }
+
+    out.contentRectPx = contentPx;
+    out.screenRectPx = out.mockup.screenRectPx;
+    const bool hasMockup = mockup.preset != MockupPreset::None;
+    out.outerRectPx = hasMockup ? out.mockup.outerFrameRectPx : out.screenRectPx;
+    out.outerRadiusPx = hasMockup ? out.mockup.outerCornerRadiusPx : out.card.effectiveCornerRadiusPx;
+    out.screenRadiusPx = hasMockup ? out.mockup.screenCornerRadiusPx : out.card.effectiveCornerRadiusPx;
+    return out;
+}
+
+PixelRect2D MapSourceRectToCanvasPx(
+    const SceneScreenLayout& layout,
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    double sx0, double sy0, double sx1, double sy1) noexcept
+{
+    const double cw = std::max(1e-9, layout.crop.width);
+    const double ch = std::max(1e-9, layout.crop.height);
+    const auto mx = [&](double sx) {
+        const double u = sx / static_cast<double>(std::max<uint32_t>(1u, sourceWidth));
+        return layout.screenRectPx.left + (u - layout.crop.left) / cw * layout.screenRectPx.width;
+    };
+    const auto my = [&](double sy) {
+        const double v = sy / static_cast<double>(std::max<uint32_t>(1u, sourceHeight));
+        return layout.screenRectPx.top + (v - layout.crop.top) / ch * layout.screenRectPx.height;
+    };
+    return PixelRect2D{mx(sx0), my(sy0), mx(sx1) - mx(sx0), my(sy1) - my(sy0)};
+}
+
 ScenePreset BuildScenePresetFromTimeline(
     const EditTimeline& timeline,
     const std::string& presetId,

@@ -8466,7 +8466,7 @@ void TestV08TimelineModel() {
         EXPECT_FALSE(ParseImportMediaMode("link", mode));
         EXPECT_EQ(std::string(ToString(ImportMediaMode::Reference)), std::string("reference"));
         EXPECT_TRUE(std::string(kEditTimelineFileName) == "edit_timeline.json");
-        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 4);
+        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 5);
         EXPECT_EQ(kEditTimeUnitsPerSecond, 10'000'000LL);
     }
 
@@ -9246,7 +9246,7 @@ void TestV08Persistence() {
         auto noSchema = ParseEditTimelineJson(R"({"sources":[],"clips":[],"markers":[]})");
         EXPECT_FALSE(noSchema.Ok());
         EXPECT_TRUE(noSchema.error.code == ErrorCode::InvalidArgument);
-        auto newer = ParseEditTimelineJson(R"({"schemaVersion": 5, "sources":[], "clips":[], "markers":[]})");
+        auto newer = ParseEditTimelineJson(R"({"schemaVersion": 6, "sources":[], "clips":[], "markers":[]})");
         EXPECT_FALSE(newer.Ok());
         EXPECT_TRUE(newer.error.code == ErrorCode::SchemaUnsupported);
         EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion": 0, "sources":[], "clips":[],"markers":[]})").Ok());
@@ -14494,6 +14494,165 @@ void TestV08TimelinePreviewSession() {
 }
 
 // ---------------------------------------------------------------------------
+// Editor reopened at the end of the track on a recorded (fragmented) source.
+// The persisted playhead is restored clamped to the new project's duration, so
+// the very first render of a fresh session is requested at the source's last
+// frame. A seek positions the stream at the first sample at or after the
+// requested time; past the last sample (or inside a fragment whose leading
+// samples are not decodable from that position) the parser reports
+// end-of-stream without a frame, and the preview failed with "no video frame
+// decoded" instead of holding the last frame as the floor rule promises.
+// SourceVideoReader steps the position back and decodes forward again
+// (bounded: never the whole source for a request near its end), so a fresh
+// session must render the correct frame at every such first request. (The
+// legacy parser used by this test process answers such a seek by decoding
+// from the start, so it exercises the contract; the end-of-stream answer of
+// the app's parser is covered by the --smoke-v12 editor reopen.)
+// ---------------------------------------------------------------------------
+void TestV08PreviewFragmentedSourceEndSeek() {
+    Fixture fx(L"mortalsc_v08_preview_fmp4_end");
+    SynthMp4Spec spec;
+    spec.fps = 30;
+    spec.frameCount = 90; // 3 s
+    spec.fragmentedMp4 = true;
+    EXPECT_TRUE(fx.MakeScreenWithSpec(spec, 3.0));
+    if (!fx.ready) return;
+    // The fixture must really be the recorder's container: moov precedes the
+    // fragments and there are several of them.
+    {
+        std::vector<uint8_t> bytes;
+        EXPECT_TRUE(ReadFileBytes(fx.screenMp4, bytes));
+        size_t moofCount = 0;
+        size_t moofBeforeMoov = 0;
+        bool moovSeen = false;
+        for (size_t i = 0; i + 8 <= bytes.size();) {
+            const uint64_t sz = (static_cast<uint64_t>(bytes[i]) << 24) | (static_cast<uint64_t>(bytes[i + 1]) << 16) |
+                (static_cast<uint64_t>(bytes[i + 2]) << 8) | static_cast<uint64_t>(bytes[i + 3]);
+            if (sz < 8 || i + sz > bytes.size()) break;
+            const std::string type(reinterpret_cast<const char*>(&bytes[i + 4]), 4);
+            if (type == "moov") moovSeen = true;
+            if (type == "moof") {
+                ++moofCount;
+                if (!moovSeen) ++moofBeforeMoov;
+            }
+            i += static_cast<size_t>(sz);
+        }
+        EXPECT_TRUE(moofCount >= 2u);
+        EXPECT_TRUE(moofBeforeMoov == 0u);
+    }
+    // Real decoder timestamps and frame codes of the fixture.
+    DecodedVideo dv;
+    EXPECT_TRUE(DecodeMp4Frames(fx.screenMp4, dv, 0));
+    EXPECT_EQ(dv.frames.size(), 90u);
+    if (dv.frames.size() != 90u) return;
+    std::vector<int64_t> ts;
+    ts.reserve(dv.frames.size());
+    for (const auto& f : dv.frames) ts.push_back(f.ts100ns);
+    auto expectedCodeAt = [&](int64_t source100ns) {
+        const int k = FloorFrameIndex(ts, source100ns);
+        return k < 0 ? -1 : dv.frames[static_cast<size_t>(k)].encodedFrameIndex;
+    };
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    const std::string pkg = PathToUtf8(fx.pkg);
+    const int64_t end100ns = tl.Duration100ns();
+    EXPECT_TRUE(end100ns > 0);
+    EXPECT_EQ(expectedCodeAt(end100ns - 1), 89); // the floor frame at the track end is the last frame
+
+    CompositorSettings off;
+    off.cursorEnabled = false;
+    off.clickEffect = ClickEffectStyle::None;
+    off.keyHintsVisible = false;
+    TimelinePreviewOpenOptions noCam;
+    noCam.includeCamera = false;
+
+    // Code read back from the rendered BGRA through signatures calibrated on
+    // the same converter (the conversion clamps out-of-gamut colours, so an
+    // analytic Y/Cb round trip misreads codes; see TestV08TimelinePreviewSession).
+    struct RgbMean { double r = 0, g = 0, b = 0; };
+    auto rgbMean = [](const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
+        RgbMean m;
+        double sr = 0, sg = 0, sb = 0;
+        size_t n = 0;
+        for (uint32_t y = h / 4; y < (h * 3) / 4; ++y) {
+            for (uint32_t x = w / 4; x < (w * 3) / 4; ++x) {
+                const size_t o = (static_cast<size_t>(y) * w + x) * 4u;
+                sb += bgra[o];
+                sg += bgra[o + 1];
+                sr += bgra[o + 2];
+                ++n;
+            }
+        }
+        m.r = sr / static_cast<double>(n);
+        m.g = sg / static_cast<double>(n);
+        m.b = sb / static_cast<double>(n);
+        return m;
+    };
+    std::vector<RgbMean> codeSignature(96);
+    {
+        std::vector<uint8_t> nv12(32 * 18 * 3 / 2);
+        std::vector<uint8_t> bgra;
+        for (int c = 0; c < 96; ++c) {
+            std::fill(nv12.begin(), nv12.begin() + 32 * 18, static_cast<uint8_t>(LumaCodeY(c)));
+            for (size_t i = 32 * 18; i < nv12.size(); i += 2) {
+                nv12[i] = static_cast<uint8_t>(LumaCodeCb(c));
+                nv12[i + 1] = 128;
+            }
+            ConvertNv12FrameToBgra(nv12.data(), 32, 18, bgra);
+            codeSignature[static_cast<size_t>(c)] = rgbMean(bgra, 32, 18);
+        }
+    }
+    auto decodeCode = [&](const TimelinePreviewFrameResult& r) {
+        const RgbMean m = rgbMean(r.bgraPixels, r.width, r.height);
+        int best = -1;
+        double bestD = 1e9;
+        for (int c = 0; c < 96; ++c) {
+            const RgbMean& e = codeSignature[static_cast<size_t>(c)];
+            const double d = std::sqrt((m.r - e.r) * (m.r - e.r) + (m.g - e.g) * (m.g - e.g) + (m.b - e.b) * (m.b - e.b));
+            if (d < bestD) {
+                bestD = d;
+                best = c;
+            }
+        }
+        return bestD > 4.0 ? -1 : best;
+    };
+
+    // Fresh session per first request: inside the last fragment, at the exact
+    // end of the track (what the restored playhead asks for) and past it.
+    for (const int64_t first : {25 * kSec / 10, end100ns - 1, end100ns + kSec}) {
+        TimelinePreviewSession s;
+        EXPECT_TRUE(s.Open(pkg, tl, noCam).Ok());
+        const TimelinePreviewFrameResult r = s.RenderFrame(first, &off);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] fragmented first render @" << first << " failed: " << r.error.message << "\n";
+            continue;
+        }
+        EXPECT_EQ(r.timeline100ns, std::min(first, end100ns - 1));
+        EXPECT_EQ(decodeCode(r), expectedCodeAt(r.source100ns));
+        const TimelinePreviewStats st = s.Stats();
+        std::cout << "[v0.8] fragmented first render @" << first << ": code=" << decodeCode(r)
+                  << " seeks=" << st.seeks << " framesDecoded=" << st.framesDecoded << "\n";
+        if (first >= end100ns - 1) EXPECT_EQ(decodeCode(r), 89); // the last frame is held
+    }
+    // After the end position the session keeps working: back to the start, then
+    // forward again, each time the correct frame.
+    {
+        TimelinePreviewSession s;
+        EXPECT_TRUE(s.Open(pkg, tl, noCam).Ok());
+        auto atEnd = s.RenderFrame(end100ns - 1, &off);
+        EXPECT_TRUE(atEnd.success && decodeCode(atEnd) == 89);
+        auto atStart = s.RenderFrame(kSec / 3, &off);
+        EXPECT_TRUE(atStart.success);
+        EXPECT_EQ(atStart.timeline100ns, kSec / 3);
+        EXPECT_EQ(decodeCode(atStart), expectedCodeAt(atStart.source100ns));
+        auto mid = s.RenderFrame(2 * kSec, &off);
+        EXPECT_TRUE(mid.success);
+        EXPECT_EQ(decodeCode(mid), expectedCodeAt(mid.source100ns));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Camera PiP across non-monotonic source time and Freeze clips: the export
 // positions the camera stream with the preview's shared helper (seek back,
 // then advance; an unchanged target holds), so a repeated clip shows the
@@ -15051,6 +15210,7 @@ const V08TestEntry kV08Tests[] = {
     {"chroma", TestV08ChromaLayoutRegression},
     {"pip_chroma", TestV08PipChromaSampling},
     {"preview", TestV08TimelinePreviewSession},
+    {"preview_fmp4_end", TestV08PreviewFragmentedSourceEndSeek},
     {"cam_seek", TestV08CameraPipSeekParity},
     {"insert_source", TestV08InsertClipFromSource},
     {"editor_layout", TestV08EditorLayoutConfig},
@@ -17277,7 +17437,7 @@ void TestV09Schema() {
     }
     EXPECT_TRUE(ValidateEditTimeline(rich).empty());
     EXPECT_EQ(rich.schemaVersion, kCurrentEditTimelineSchemaVersion);
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 4);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 5);
     {
         const std::string json = SerializeEditTimelineJson(rich, 2);
         Result<EditTimeline> parsed = ParseEditTimelineJson(json);
@@ -17492,8 +17652,8 @@ void TestV09Schema() {
             R"({"zooms": [{"id": "z", "start100ns": 49000000, "duration100ns": 2000000, "zoom": 2}]})"));
         EXPECT_FALSE(oor.Ok());
         EXPECT_TRUE(HasProblem({oor.error}, "缩放片段 \"z\" 超出时间线范围。"));
-        // Schema guard.
-        Result<EditTimeline> sFuture = ParseEditTimelineJson("{\"schemaVersion\": 5, \"sources\": [], \"clips\": [], \"markers\": []}");
+        // Schema guard (anything newer than the current schema 5 is refused).
+        Result<EditTimeline> sFuture = ParseEditTimelineJson("{\"schemaVersion\": 6, \"sources\": [], \"clips\": [], \"markers\": []}");
         EXPECT_FALSE(sFuture.Ok());
         EXPECT_EQ(sFuture.error.code, ErrorCode::SchemaUnsupported);
         Result<EditTimeline> s0 = ParseEditTimelineJson("{\"schemaVersion\": 0, \"sources\": [], \"clips\": [], \"markers\": []}");
@@ -19039,7 +19199,7 @@ void MeanRegionRgb(
 }
 
 void TestV10Schema() {
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 4);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 5);
 
     // Schema 1 & 2 backward compatibility: load with identity scene, omit "scene" when identity.
     const std::string v1 = R"({"schemaVersion": 1, "sources": [{"id":"src-1","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":30000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-1","sourceIn100ns":0,"sourceOut100ns":30000000,"speed":1}], "markers": []})";
@@ -19049,30 +19209,35 @@ void TestV10Schema() {
     EXPECT_TRUE(p1.Ok());
     EXPECT_TRUE(p2.Ok());
     if (p1.Ok()) {
-        EXPECT_EQ(p1.value.schemaVersion, 4);
+        EXPECT_EQ(p1.value.schemaVersion, 5);
         EXPECT_TRUE(IsSceneIdentity(p1.value.scene));
         EXPECT_TRUE(SerializeEditTimelineJson(p1.value).find("\"scene\"") == std::string::npos);
         EXPECT_TRUE(IsAudioIdentity(p1.value.audio));
         EXPECT_TRUE(SerializeEditTimelineJson(p1.value).find("\"audio\"") == std::string::npos);
+        EXPECT_TRUE(IsVisualIdentity(p1.value.visual));
+        EXPECT_TRUE(SerializeEditTimelineJson(p1.value).find("\"visual\"") == std::string::npos);
     }
     if (p2.Ok()) {
-        EXPECT_EQ(p2.value.schemaVersion, 4);
+        EXPECT_EQ(p2.value.schemaVersion, 5);
         EXPECT_TRUE(IsSceneIdentity(p2.value.scene));
+        EXPECT_TRUE(IsVisualIdentity(p2.value.visual));
     }
 
-    // Future schema 5 rejected with SchemaUnsupported
-    auto p4 = ParseEditTimelineJson(R"({"schemaVersion": 5, "sources": [], "clips": [], "markers": []})");
+    // Future schema 6 rejected with SchemaUnsupported
+    auto p4 = ParseEditTimelineJson(R"({"schemaVersion": 6, "sources": [], "clips": [], "markers": []})");
     EXPECT_FALSE(p4.Ok());
     EXPECT_EQ(p4.error.code, ErrorCode::SchemaUnsupported);
 
-    // Schema 3 (v0.10) loads with an identity audio mix and re-serializes as 4 without an "audio" key.
+    // Schema 3 (v0.10) loads with an identity audio mix and an empty visual track, and re-serializes as 5 without "audio" / "visual" keys.
     {
         auto p3 = ParseEditTimelineJson(R"({"schemaVersion": 3, "sources": [{"id":"src-1","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":30000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-1","sourceIn100ns":0,"sourceOut100ns":30000000,"speed":1}], "markers": []})");
         EXPECT_TRUE(p3.Ok());
         if (p3.Ok()) {
-            EXPECT_EQ(p3.value.schemaVersion, 4);
+            EXPECT_EQ(p3.value.schemaVersion, 5);
             EXPECT_TRUE(IsAudioIdentity(p3.value.audio));
             EXPECT_TRUE(SerializeEditTimelineJson(p3.value).find("\"audio\"") == std::string::npos);
+            EXPECT_TRUE(IsVisualIdentity(p3.value.visual));
+            EXPECT_TRUE(SerializeEditTimelineJson(p3.value).find("\"visual\"") == std::string::npos);
         }
     }
 
@@ -19863,7 +20028,7 @@ void TestV10Cli() {
         "--cut-transition", "0.35"
     }));
     EXPECT_TRUE(out.find("TIMELINE_CANVAS ok=1 saved=1") != std::string::npos);
-    EXPECT_TRUE(out.find("schema=4") != std::string::npos);
+    EXPECT_TRUE(out.find("schema=5") != std::string::npos);
 
     // Add camera motion clip
     EXPECT_TRUE(runOk({
@@ -19968,7 +20133,7 @@ int RunV10Tests(const char* filter) {
 } // namespace v10
 
 // ===========================================================================
-// v0.11 Audio Mix Tests (schema 4 `audio` block, bus / microphone DSP, voice
+// v0.11 Audio Mix Tests (`audio` block: schema 4 since v0.11, 5 since v0.12; bus / microphone DSP, voice
 // ducking envelope, EBU R128 loudness + cache, multi-track clips + ripple
 // remapping, procedural sound synth determinism, .m4a export, editor session
 // parity, CLI)
@@ -20238,11 +20403,11 @@ bool ReplaceOnce(std::string& text, const std::string& from, const std::string& 
 }
 
 // ---------------------------------------------------------------------------
-// Schema 4 persistence, validation, edit operations, preset bridge
+// Audio block persistence (schema 5), validation, edit operations, preset bridge
 // ---------------------------------------------------------------------------
 
 void TestV11SchemaAndJson() {
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 4);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 5);
     EXPECT_TRUE(IsAudioIdentity(AudioTrack{}));
     EXPECT_TRUE(IsSoundSynthIdentity(SoundSynthSettings{}));
     {
@@ -20262,7 +20427,7 @@ void TestV11SchemaAndJson() {
     const EditTimeline tl0 = PaperTimeline3();
     EXPECT_TRUE(IsAudioIdentity(tl0.audio));
     const std::string json0 = SerializeEditTimelineJson(tl0);
-    EXPECT_TRUE(json0.find("\"schemaVersion\": 4") != std::string::npos);
+    EXPECT_TRUE(json0.find("\"schemaVersion\": 5") != std::string::npos);
     EXPECT_TRUE(json0.find("\"audio\"") == std::string::npos);
     auto p0 = ParseEditTimelineJson(json0);
     EXPECT_TRUE(p0.Ok());
@@ -20270,16 +20435,17 @@ void TestV11SchemaAndJson() {
     // v0.10 (schema 3) documents without an audio block stay readable.
     {
         std::string json3 = json0;
-        EXPECT_TRUE(ReplaceOnce(json3, "\"schemaVersion\": 4", "\"schemaVersion\": 3"));
+        EXPECT_TRUE(ReplaceOnce(json3, "\"schemaVersion\": 5", "\"schemaVersion\": 3"));
         auto p3 = ParseEditTimelineJson(json3);
         EXPECT_TRUE(p3.Ok());
         EXPECT_TRUE(IsAudioIdentity(p3.value.audio));
+        EXPECT_TRUE(p3.value.schemaVersion == 5);
         // A newer schema is refused, never silently upgraded.
-        std::string json5 = json0;
-        EXPECT_TRUE(ReplaceOnce(json5, "\"schemaVersion\": 4", "\"schemaVersion\": 5"));
-        auto p5 = ParseEditTimelineJson(json5);
-        EXPECT_FALSE(p5.Ok());
-        EXPECT_EQ(p5.error.code, ErrorCode::SchemaUnsupported);
+        std::string json6 = json0;
+        EXPECT_TRUE(ReplaceOnce(json6, "\"schemaVersion\": 5", "\"schemaVersion\": 6"));
+        auto p6 = ParseEditTimelineJson(json6);
+        EXPECT_FALSE(p6.Ok());
+        EXPECT_EQ(p6.error.code, ErrorCode::SchemaUnsupported);
     }
 
     // Settings edits persist inside the audio block (identity sub-objects stay omitted).
@@ -20807,7 +20973,7 @@ void TestV11SchemaAndJson() {
         EXPECT_FALSE(SoundSynthFromPreset(plain, out));
     }
 
-    // File persistence: schema 4 on disk, audio block byte-stable, newer schema never overwritten
+    // File persistence: schema 5 on disk, schema 4 (v0.11) files upgrade with their audio block intact, newer schema never overwritten
     {
         Fixture fx(L"mortalsc_v11_json");
         EXPECT_TRUE(fx.ready);
@@ -20819,8 +20985,9 @@ void TestV11SchemaAndJson() {
         std::vector<uint8_t> bytes;
         EXPECT_TRUE(ReadFileBytes(fx.pkg / L"edit_timeline.json", bytes));
         const std::string text(bytes.begin(), bytes.end());
-        EXPECT_TRUE(text.find("\"schemaVersion\": 4") != std::string::npos);
+        EXPECT_TRUE(text.find("\"schemaVersion\": 5") != std::string::npos);
         EXPECT_TRUE(text.find("\"audio\"") != std::string::npos);
+        EXPECT_TRUE(text.find("\"visual\"") == std::string::npos);
         auto loaded = LoadEditTimeline(pkg);
         EXPECT_TRUE(loaded.Ok());
         EXPECT_FALSE(loaded.value.derivedFromLegacyProject);
@@ -20833,9 +21000,23 @@ void TestV11SchemaAndJson() {
         EXPECT_TRUE(std::string(bytes.begin(), bytes.end()).find("\"audio\"") == std::string::npos);
         auto reloaded = LoadEditTimeline(pkg);
         EXPECT_TRUE(reloaded.Ok() && IsAudioIdentity(reloaded.value.audio));
+        // A v0.11 schema 4 file (audio block, no visual block) loads, upgrades to 5
+        // and keeps the audio block byte-stable (the visual track is empty)
+        std::string older = SerializeEditTimelineJson(tl);
+        EXPECT_TRUE(ReplaceOnce(older, "\"schemaVersion\": 5", "\"schemaVersion\": 4"));
+        {
+            std::ofstream f(fx.pkg / L"edit_timeline.json", std::ios::binary | std::ios::trunc);
+            f.write(older.data(), static_cast<std::streamsize>(older.size()));
+        }
+        auto upgraded = LoadEditTimeline(pkg);
+        EXPECT_TRUE(upgraded.Ok());
+        EXPECT_EQ(upgraded.value.schemaVersion, 5);
+        EXPECT_TRUE(upgraded.value.audio == tl.audio);
+        EXPECT_TRUE(IsVisualIdentity(upgraded.value.visual));
+        EXPECT_EQ(SerializeEditTimelineJson(upgraded.value), SerializeEditTimelineJson(tl));
         // A file with a newer schemaVersion is never overwritten
         std::string newer = SerializeEditTimelineJson(tl);
-        EXPECT_TRUE(ReplaceOnce(newer, "\"schemaVersion\": 4", "\"schemaVersion\": 5"));
+        EXPECT_TRUE(ReplaceOnce(newer, "\"schemaVersion\": 5", "\"schemaVersion\": 6"));
         {
             std::ofstream f(fx.pkg / L"edit_timeline.json", std::ios::binary | std::ios::trunc);
             f.write(newer.data(), static_cast<std::streamsize>(newer.size()));
@@ -22601,7 +22782,7 @@ void TestV11PackageMixAndExport() {
         // The 0.25 system tone scaled by the loudness gain (the envelope is unity)
         const double wantPeak = 0.25 * 32767.0 * DbToLin(ad.loudnessGainDb);
         EXPECT_TRUE(std::abs(PeakAbs(pcm) - wantPeak) < 48.0);
-        // Saving the timeline with ducking + loudness keeps schema 4 and reloads identically
+        // Saving the timeline with ducking + loudness keeps schema 5 and reloads identically
         EXPECT_TRUE(SaveEditTimeline(pkg, tlDuck).Ok());
         const auto re = LoadEditTimeline(pkg);
         EXPECT_TRUE(re.Ok() && re.value.audio == tlDuck.audio && !re.value.derivedFromLegacyProject);
@@ -22730,13 +22911,13 @@ void TestV11Cli() {
     runFail({"--sound-synth-render", PathToUtf8(fx.root / L"x.wav"), "--synth-kind", "typing", "--timeline-audio", pkg, "--audio-duck", "1"});
     EXPECT_FALSE(fs::exists(fx.root / L"x.wav"));
 
-    // --timeline-audio settings: first save creates edit_timeline.json (schema 4)
+    // --timeline-audio settings: first save creates edit_timeline.json (schema 5)
     EXPECT_FALSE(fs::exists(tlPath));
     EXPECT_TRUE(runOk({"--timeline-audio", pkg, "--audio-system-gain", "-6", "--audio-mic-denoise", "standard",
                        "--audio-loudness", "1", "--audio-loudness-target", "-20", "--audio-limiter", "1",
                        "--audio-synth", "1", "--audio-synth-whoosh", "1"}));
     EXPECT_TRUE(has("TIMELINE_AUDIO op=settings ok=1 saved=1 file=" + PathToUtf8(tlPath)));
-    EXPECT_TRUE(has("schema=4"));
+    EXPECT_TRUE(has("schema=5"));
     EXPECT_TRUE(has("audioClips=0 audioSources=0 audioActive=1 synth=1"));
     EXPECT_TRUE(has("mix={system -6.0 dB | mic +0.0 dB (denoise standard) | duck off | loudness on (target -20.0 LUFS) | limiter on (ceiling -1.0 dBFS) | synth on (typing mechanical, click crisp, whoosh airy, pitch 1.0)}"));
     EXPECT_TRUE(fs::exists(tlPath));
@@ -23081,7 +23262,7 @@ void TestV11Cli() {
         EXPECT_FALSE(fs::exists(fx2.pkg / L"edit_timeline.json"));
         EXPECT_TRUE(runOk({"--timeline-audio", PathToUtf8(fx2.pkg), "--audio-mic-mute", "1"}));
         EXPECT_TRUE(fs::exists(fx2.pkg / L"edit_timeline.json"));
-        EXPECT_TRUE(has("schema=4"));
+        EXPECT_TRUE(has("schema=5"));
     }
 }
 

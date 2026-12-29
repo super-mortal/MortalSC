@@ -1114,13 +1114,19 @@ struct PackageAudioBusSource::Impl {
         bool microphone = false;
     };
     struct SourceAudio {
-        std::string sourceId;
+        std::string sourceId;            // entry key (media source id; "<id>/overlay/<clip>" for B-Roll)
+        std::string mediaSourceId;       // EditMediaSource id (differs from the key for B-Roll entries)
         bool isScreen = false;
+        bool isOverlay = false;          // v0.12 B-Roll entry: MP4 audio of the same file, own reader
         TrackClockModel screenClock{};     // screen media time -> project reference clock
         std::vector<TrackEntry> wavTracks; // package tracks (primary screen only)
         std::unique_ptr<IPcmSource> mp4;   // external media audio
         bool opened = false;
         bool silent = false;
+    };
+    struct OverlayEntry {
+        OverlayVideoClip clip;   // copy: never dangles when the caller edits its timeline
+        size_t sourceIndex = 0;  // index into `sources`
     };
     struct Segment {
         EditClipKind kind = EditClipKind::Black;
@@ -1130,6 +1136,7 @@ struct PackageAudioBusSource::Impl {
     };
     std::vector<Segment> segments;
     std::vector<SourceAudio> sources;
+    std::vector<OverlayEntry> overlays;   // v0.12 B-Roll audio (independent volume / fades, speed resample)
     EditTimeline timeline;
     ProjectManifest manifest;
     std::string packageDirUtf8;
@@ -1145,10 +1152,16 @@ struct PackageAudioBusSource::Impl {
     }
 
     SourceAudio* FindOrAdd(const std::string& sourceId, bool isScreen) {
-        if (SourceAudio* s = FindById(sourceId)) return s;
+        return FindOrAdd(sourceId, sourceId, isScreen, false);
+    }
+
+    SourceAudio* FindOrAdd(const std::string& key, const std::string& mediaSourceId, bool isScreen, bool isOverlay) {
+        if (SourceAudio* s = FindById(key)) return s;
         SourceAudio s{};
-        s.sourceId = sourceId;
+        s.sourceId = key;
+        s.mediaSourceId = mediaSourceId;
         s.isScreen = isScreen;
+        s.isOverlay = isOverlay;
         sources.push_back(std::move(s));
         return &sources.back();
     }
@@ -1195,7 +1208,7 @@ struct PackageAudioBusSource::Impl {
             sa.silent = sa.wavTracks.empty();
             return !sa.silent;
         }
-        const EditMediaSource* src = timeline.FindSource(sa.sourceId);
+        const EditMediaSource* src = timeline.FindSource(sa.mediaSourceId.empty() ? sa.sourceId : sa.mediaSourceId);
         if (!src) {
             sa.silent = true;
             return false;
@@ -1209,8 +1222,13 @@ struct PackageAudioBusSource::Impl {
         sa.mp4 = OpenMediaPcmSourceUtf8(sp.value, src->duration100ns, &err);
         if (sa.mp4) return true;
         sa.silent = true;
-        Warn("外部媒体无可用音轨，已按静音处理：" +
-            (src->displayName.empty() ? src->path : src->displayName));
+        // The primary screen track normally carries no MP4 audio (its sound
+        // lives in the package WAV tracks), so a B-Roll layer cut from a screen
+        // recording is silently expected to be picture-only.
+        if (!(sa.isOverlay && src->kind == EditSourceKind::Screen)) {
+            Warn("外部媒体无可用音轨，已按静音处理：" +
+                (src->displayName.empty() ? src->path : src->displayName));
+        }
         return false;
     }
 };
@@ -1228,6 +1246,7 @@ void PackageAudioBusSource::Open(
     Impl& im = *impl_;
     im.segments.clear();
     im.sources.clear();
+    im.overlays.clear();
     im.segCursor = 0;
     im.timeline = timeline;
     im.manifest = manifest;
@@ -1256,6 +1275,16 @@ void PackageAudioBusSource::Open(
         Impl::SourceAudio* sa = im.FindOrAdd(clip.sourceId, isPrimaryScreen);
         if (isPrimaryScreen) sa->screenClock = screenClock;
     }
+    // v0.12 B-Roll overlays: one reader per layer ("<source>/overlay/<clip>" key,
+    // so a source used on both the main track and as an overlay keeps its own
+    // reader), sampled per layer at its own speed / volume / fades.
+    for (const OverlayVideoClip& ov : timeline.visual.overlays) {
+        Impl::SourceAudio* sa = im.FindOrAdd(ov.sourceId + "/overlay/" + ov.id, ov.sourceId, false, true);
+        Impl::OverlayEntry entry{};
+        entry.clip = ov;
+        entry.sourceIndex = static_cast<size_t>(sa - im.sources.data());
+        im.overlays.push_back(std::move(entry));
+    }
 }
 
 uint32_t PackageAudioBusSource::Fetch(int64_t startFrame, uint32_t frames, int16_t* system, int16_t* microphone) {
@@ -1263,8 +1292,8 @@ uint32_t PackageAudioBusSource::Fetch(int64_t startFrame, uint32_t frames, int16
     const size_t cnt = static_cast<size_t>(frames) * 2;
     if (system) std::memset(system, 0, cnt * sizeof(int16_t));
     if (microphone) std::memset(microphone, 0, cnt * sizeof(int16_t));
-    if (im.segments.empty()) return 0;
-    for (uint32_t n = 0; n < frames; ++n) {
+    if (im.segments.empty() && im.overlays.empty()) return 0;
+    for (uint32_t n = 0; n < frames && !im.segments.empty(); ++n) {
         const int64_t t = AudioFrameTime100ns(startFrame + static_cast<int64_t>(n));
         const Impl::Segment* seg = im.SegmentAt(t);
         if (!seg || seg->kind != EditClipKind::Media) continue;
@@ -1307,6 +1336,41 @@ uint32_t PackageAudioBusSource::Fetch(int64_t startFrame, uint32_t frames, int16
             if (sa->mp4->Sample(pos, l, r)) {
                 system[n * 2] = l;
                 system[n * 2 + 1] = r;
+            }
+        }
+    }
+    // v0.12 B-Roll overlays feed the system bus only (programme sound, like the
+    // external media audio): each layer samples its own source at
+    // clip.SourceTimeAt(t) (speed -> inherent linear resample), scaled by its
+    // independent volume and fades, and is summed onto the bus.
+    if (system && !im.overlays.empty()) {
+        for (const Impl::OverlayEntry& ov : im.overlays) {
+            Impl::SourceAudio& sa = im.sources[ov.sourceIndex];
+            const int64_t clipStart = ov.clip.start100ns;
+            const int64_t clipEnd = ov.clip.End100ns();
+            if (AudioFrameTime100ns(startFrame + static_cast<int64_t>(frames) - 1) < clipStart ||
+                AudioFrameTime100ns(startFrame) >= clipEnd) {
+                continue;
+            }
+            if (sa.silent) continue;
+            if (!sa.opened && !im.OpenSourceAudio(sa)) continue;
+            if (!sa.mp4) continue;
+            const double baseVol = std::clamp(ov.clip.volume, 0.0, 1.0);
+            for (uint32_t n = 0; n < frames; ++n) {
+                const int64_t t = AudioFrameTime100ns(startFrame + static_cast<int64_t>(n));
+                if (t < clipStart || t >= clipEnd) continue;
+                const double vol = baseVol *
+                    VisualClipFadeAt(t, clipStart, clipEnd, ov.clip.fadeIn100ns, ov.clip.fadeOut100ns);
+                if (vol <= 0.0) continue;
+                const int64_t srcT = ov.clip.SourceTimeAt(t);
+                const double pos = static_cast<double>(srcT) * static_cast<double>(kPcmSourceSampleRate) / 1e7;
+                int16_t l = 0;
+                int16_t r = 0;
+                if (!sa.mp4->Sample(pos, l, r)) continue;
+                system[n * 2] = static_cast<int16_t>(std::clamp(
+                    static_cast<int32_t>(system[n * 2]) + static_cast<int32_t>(std::lround(l * vol)), -32768, 32767));
+                system[n * 2 + 1] = static_cast<int16_t>(std::clamp(
+                    static_cast<int32_t>(system[n * 2 + 1]) + static_cast<int32_t>(std::lround(r * vol)), -32768, 32767));
             }
         }
     }

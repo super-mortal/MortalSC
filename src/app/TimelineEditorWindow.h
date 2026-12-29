@@ -34,6 +34,7 @@
 #include "TimelineEditorCommon.h"
 #include "TimelineEditorTimeline.h"
 #include "TimelineEditorScene.h"
+#include "TimelineEditorVisual.h"
 #include "AppIcon.h"
 
 #include <mmsystem.h>
@@ -558,6 +559,26 @@ namespace mortalsc::ui
         bool ProbeSceneOverlayCoords(SceneOverlayCoordProbe& out) const;
         bool ProbeCodecExportEstimate(uint32_t srcW, uint32_t srcH, VideoCodec codec, TimelineExportResolution res,
             TimelineExportEstimate& outEst, std::wstring& outNotice) const;
+        // ---- v0.12 visual layers (automation / smoke API) ----
+        bool AddBlurAt(int64_t start100ns, double durationSec, std::string* outId = nullptr);
+        bool AddSpotlightAt(int64_t start100ns, double durationSec, std::string* outId = nullptr);
+        bool AddOverlayFromSource(const std::string& sourceId, int64_t start100ns, double durationSec, std::string* outId = nullptr);
+        bool AddStickerFromImage(const std::string& imagePathUtf8, int64_t start100ns, double durationSec, std::string* outId = nullptr);
+        bool SelectVisualClip(const std::string& id);
+        void ClearVisualSelection();
+        bool RemoveVisualClipSelected();
+        bool OrganizeVisualLayersSelected();
+        bool SetVisualRect(const std::string& id, const NormalizedRect2D& rect);
+        bool SetVisualTrack(const std::string& id, int track);
+        int VisualClipCount() const noexcept;
+        const std::string& SelectedVisualClipId() const noexcept { return m_visualSelId; }
+        std::string VisualSummaryUtf8() const;
+        // Inspector radius slider of the selected visual clip: false when no
+        // clip is selected or the row is hidden; otherwise its visible value.
+        bool ProbeVisualRadiusSlider(double& outValue) const noexcept;
+        bool LastFrameVisualApplied() const noexcept { return m_lastFrameVisualApplied; }
+        void SetVisualLanesPinned(bool pinned);
+        bool VisualLanesPinned() const noexcept { return m_timelineCtl.VisualLanesPinned(); }
 
     private:
         friend struct te_detail::AliveToken;
@@ -1084,6 +1105,71 @@ namespace mortalsc::ui
         // Project switch / shutdown teardown.
         void ResetAudioForProjectChange();
         void ShutdownAudio();
+        // ---- v0.12 visual layers: privacy blur / spotlight, B-Roll, stickers --
+        // Monitor overlay for the selected visual clip (drag = move, 8 handles =
+        // resize, Alt skips canvas snapping). The rect is canvas-normalized
+        // (or source-normalized for follow-motion clips, drawn approximately).
+        struct VisualOverlay
+        {
+            te::ctl::Canvas canvas{ nullptr };
+            te::shp::Rectangle box{ nullptr };
+            te::shp::Line guides[4]{ nullptr, nullptr, nullptr, nullptr };   // snapped guide highlights (2 vertical + 2 horizontal)
+            te::shp::Rectangle handles[8]{ nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+            te::ctl::Border tagBg{ nullptr };
+            te::ctl::TextBlock tag{ nullptr };
+        };
+        struct VisualInspectorUi
+        {
+            te::ctl::StackPanel section{ nullptr };
+            te::ctl::Border addCard{ nullptr };
+            te::ctl::Button addBlurBtn{ nullptr };
+            te::ctl::Button addSpotlightBtn{ nullptr };
+            te::ctl::Button addOverlayBtn{ nullptr };
+            te::ctl::Button addStickerBtn{ nullptr };
+            te::ctl::Button organizeBtn{ nullptr };
+            te::ctl::Button pinLanesBtn{ nullptr };
+            te::ctl::CheckBox aboveCameraCheck{ nullptr };
+            te::ctl::TextBlock infoText{ nullptr };
+            // Selected clip card (rows toggled per family).
+            te::ctl::Border clipCard{ nullptr };
+            te::ctl::TextBlock clipTitle{ nullptr };
+            te::ctl::Button deleteBtn{ nullptr };
+            te::ctl::Button layerUpBtn{ nullptr };
+            te::ctl::Button layerDownBtn{ nullptr };
+            te::ctl::TextBlock layerText{ nullptr };
+            te::ctl::TextBlock rectText{ nullptr };
+            te::xaml::UIElement radiusRow{ nullptr };
+            MotionSlider xSlider, ySlider, wSlider, hSlider, fadeInSlider, fadeOutSlider, radiusSlider;
+            te::ctl::StackPanel blurRows{ nullptr };
+            MotionSlider strengthSlider;
+            te::ctl::StackPanel spotRows{ nullptr };
+            MotionSlider dimmingSlider, concentrationSlider;
+            te::ctl::StackPanel overlayRows{ nullptr };
+            te::ctl::ComboBox sourceCombo{ nullptr };
+            te::ctl::ComboBox maskCombo{ nullptr };
+            MotionSlider opacitySlider, volumeSlider, speedSlider;
+            te::ctl::CheckBox followMotionCheck{ nullptr };
+            std::string sourceComboKey;             // sources identity when the combo was last filled
+            te::ctl::StackPanel stickerRows{ nullptr };
+            MotionSlider stkOpacitySlider, rotationSlider, strokeSlider, shadowSlider, backdropBlurSlider;
+            te::ctl::ComboBox enterAnimCombo{ nullptr };
+            te::ctl::ComboBox exitAnimCombo{ nullptr };
+            te::ctl::CheckBox stkFollowMotionCheck{ nullptr };
+            te::ctl::CheckBox hideBelowCheck{ nullptr };
+        };
+        void BuildVisualOverlays();
+        void UpdateVisualOverlays();
+        void BuildVisualInspector(te::ctl::StackPanel& body);
+        void UpdateVisualInspector();
+        void OnVisualClipClicked(VisualLaneFamily family, const std::string& id, bool ctrl);
+        void OnVisualLaneCreate(VisualLaneFamily family, int64_t start100ns, int64_t duration100ns);
+        void OnVisualClipDrag(VisualLaneFamily family, const std::string& id, int64_t start100ns, int64_t duration100ns, bool final);
+        void ApplyVisualLive(Result<EditTimeline> next, const char* status);
+        void CommitVisualLive();
+        int FreeTrackFor(VisualClipFamily family, int64_t start100ns, int64_t end100ns, const std::string& excludeId) const noexcept;
+        bool AddVisualClipTiming(int64_t start100ns, double durationSec, int64_t* outStart, int64_t* outDur) const noexcept;
+        void SetVisualRectLive(const std::string& id, const NormalizedRect2D& rect, const char* status);
+        bool SetVisualTrackSelected(int newTrack);
 
     private:
         // identity / host
@@ -1179,6 +1265,7 @@ namespace mortalsc::ui
         // timeline area
         TimelineEditorTimelineControl m_timelineCtl;
         te::ctl::Grid m_timelineArea{ nullptr };
+        te::ctl::Grid m_timelineHost{ nullptr };           // sized area of the timeline control (rows re-fit on visual lanes)
         te::ctl::Slider m_zoomSlider{ nullptr };
         te::ctl::Button m_zoomInBtn{ nullptr };
         te::ctl::Button m_zoomOutBtn{ nullptr };
@@ -1338,6 +1425,18 @@ namespace mortalsc::ui
         double m_cameraDragStartX = 0.0;
         double m_cameraDragStartY = 0.0;
         bool m_lastFrameSceneApplied = false;
+        // v0.12 visual layers
+        VisualOverlay m_visualOverlay;
+        VisualInspectorUi m_visualUi;
+        std::string m_visualSelId;
+        std::string m_pendingVisualSelId;
+        bool m_visualDragging = false;
+        CropDragHandle m_visualDragHandle = CropDragHandle::None;
+        NormalizedRect2D m_visualDragStartRect{};
+        double m_visualDragStartX = 0.0;
+        double m_visualDragStartY = 0.0;
+        CanvasSnapResult m_visualSnap{};      // last snap result (guide highlights)
+        bool m_lastFrameVisualApplied = false;
         std::vector<WallpaperEntry> m_windowsWallpapers;
         std::vector<ScenePreset> m_cachedScenePresets;
 
@@ -2197,6 +2296,10 @@ namespace mortalsc::ui
         BuildSceneOverlays();
         m_monitorFrame.Children().Append(m_cropOverlay.canvas);
         m_monitorFrame.Children().Append(m_cameraOverlay.canvas);
+        // v0.12 visual clip overlay sits on top of the v0.10 overlays (it only
+        // takes the pointer while a visual clip is selected).
+        BuildVisualOverlays();
+        m_monitorFrame.Children().Append(m_visualOverlay.canvas);
         m_monitorGrid.Children().Append(m_monitorFrame);
 
         // Focus-board drag on the monitor overlay (the frozen board is the
@@ -2388,6 +2491,8 @@ namespace mortalsc::ui
 
         // v0.10 visual scene: canvas ratio, lossless crop, background & card, mockup, camera post/beauty/motion, presets.
         BuildSceneInspector(body);
+        // v0.12 visual layers: privacy blur / spotlight, B-Roll overlays, stickers.
+        BuildVisualInspector(body);
 
         // v0.11 audio mix: buses, ducking, loudness / limiter, sound synth, audio clip, track actions, voice-over.
         BuildAudioInspector(body);
@@ -2521,6 +2626,7 @@ namespace mortalsc::ui
         m_timelineCtl.Build(m_theme);
         m_timelineCtl.SetSourceVisuals(&m_visuals);
         auto host = c::Grid{};
+        m_timelineHost = host;
         {
             auto weak = weak_from_this();
             auto alive = m_alive;
@@ -2529,8 +2635,8 @@ namespace mortalsc::ui
                 auto self = weak.lock();
                 if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
                 // The control's total height = track + the three motion lanes
-                // + the two v0.11 audio rows.
-                self->m_timelineCtl.SetTrackHeight(static_cast<double>(e.NewSize().Height) - 14.0 - te::kTeTrackTop - te::kTeMotionLanesBlock - te::kTeAudioLanesBlock);
+                // + the two v0.11 audio rows + the dynamic v0.12 visual rows.
+                self->m_timelineCtl.SetTrackHeight(static_cast<double>(e.NewSize().Height) - 14.0 - te::kTeTrackTop - te::kTeMotionLanesBlock - te::kTeAudioLanesBlock - self->m_timelineCtl.VisualLanesBlock());
             });
         }
         auto controlRoot = m_timelineCtl.Root();
@@ -2827,6 +2933,11 @@ namespace mortalsc::ui
             { nullptr, L"D / Delete", L"\u9009\u4E2D\u97F3\u9891\u7247\u6BB5\u65F6\u5220\u9664\u8BE5\u7247\u6BB5" },
             { nullptr, L"\u65C1\u767D\u5F55\u5236\u4E2D\uff1ASpace", L"\u505C\u6B62\u5E76\u628A\u65C1\u767D\u843D\u5230\u64AD\u653E\u5934\u5904\u7684\u65C1\u767D\u8F68" },
             { nullptr, L"\u65C1\u767D\u5F55\u5236\u4E2D\uff1AEsc", L"\u653E\u5F03\u672C\u6B21\u65C1\u767D\u5F55\u5236" },
+            { L"\u89C6\u89C9\u56FE\u5C42", L"\u70B9\u51FB / \u62D6\u62FD\u9690\u79C1\u30FB\u89C6\u89C9\u8F68\u9053\u7A7A\u767D\u5904", L"\u65B0\u5EFA\u6A21\u7CCA\u906E\u7F69\uFF08\u9690\u79C1\u8F68\uFF09\u6216 B-Roll \u753B\u4E2D\u753B\uFF08\u89C6\u89C9\u8F68\uFF09" },
+            { nullptr, L"\u62D6\u52A8\u76D1\u89C6\u5668\u4E2D\u7684\u56FE\u5C42\u6846", L"\u79FB\u52A8\u9009\u4E2D\u7684\u6A21\u7CCA / \u805A\u5149 / B-Roll / \u8D34\u7EB8\uFF1B\u62D6\u8FB9\u624B\u67C4\u8C03\u6574\u5927\u5C0F\uFF0C\u81EA\u52A8\u5438\u9644\u753B\u5E03\u4E2D\u5FC3\u4E0E\u8FB9\u7F18" },
+            { nullptr, L"Alt+\u62D6\u52A8\u56FE\u5C42\u6846", L"\u8DF3\u8FC7\u753B\u5E03\u5438\u9644\uFF08\u4E0D\u5438\u9644\u4E2D\u5FC3 / \u8FB9\u7F18 / \u5176\u4ED6\u56FE\u5C42\uFF09" },
+            { nullptr, L"\u5C5E\u6027\u533A\u300C\u4E0A\u79FB / \u4E0B\u79FB\u300D", L"\u6539\u53D8\u9009\u4E2D\u56FE\u5C42\u7684\u5C42\u53F0\uFF08\u8D8A\u4E0A\u8D8A\u9760\u524D\uFF09" },
+            { nullptr, L"D / Delete", L"\u9009\u4E2D\u89C6\u89C9\u56FE\u5C42\u65F6\u5220\u9664\u8BE5\u56FE\u5C42" },
             { L"\u5386\u53F2", L"Ctrl+Z", L"\u64A4\u9500" },
             { nullptr, L"Ctrl+Y / Ctrl+Shift+Z", L"\u91CD\u505A" },
             { L"\u89C6\u56FE", L"+ / - / \u6EDA\u8F6E", L"\u653E\u5927 / \u7F29\u5C0F\u65F6\u95F4\u7EBF" },
@@ -3148,6 +3259,22 @@ namespace mortalsc::ui
         // v0.11 audio lanes
         cb.onAudioClipClicked = [this](const std::string& id, bool ctrl) { OnAudioClipClicked(id, ctrl); };
         cb.onAudioSplitAt = [this](int64_t t, const std::string& clipId) { OnAudioSplitAt(t, clipId); };
+        // v0.12 visual lanes
+        cb.onVisualClipClicked = [this](VisualLaneFamily family, const std::string& id, bool ctrl) { OnVisualClipClicked(family, id, ctrl); };
+        cb.onVisualLaneCreate = [this](VisualLaneFamily family, int64_t start, int64_t dur) { OnVisualLaneCreate(family, start, dur); };
+        cb.onVisualClipDrag = [this](VisualLaneFamily family, const std::string& id, int64_t start, int64_t dur, bool final)
+        {
+            OnVisualClipDrag(family, id, start, dur, final);
+        };
+        cb.onVisualLanesChanged = [this](double block)
+        {
+            if (!m_timelineHost) return;
+            const double h = static_cast<double>(m_timelineHost.ActualHeight());
+            if (h > 20.0)
+            {
+                m_timelineCtl.SetTrackHeight(h - 14.0 - te::kTeTrackTop - te::kTeMotionLanesBlock - te::kTeAudioLanesBlock - block);
+            }
+        };
         cb.onSplitAt = [this](int64_t t, const std::string& clipId)
         {
             if (!clipId.empty()) SplitClipAt(clipId, t);
@@ -3243,6 +3370,7 @@ namespace mortalsc::ui
             try { m_appWindow.MoveAndResize(rect); } catch (...) {}
         }
         m_timelineCtl.SetSnapEnabled(m_layout.snapEnabled);
+        m_timelineCtl.SetVisualLanesPinned(m_layout.visualLanesPinned);
         m_timelineCtl.SetZoom(m_layout.zoomPxPerSec);
         ApplyPaneWidths();
         UpdateToolbarState();
@@ -3348,6 +3476,10 @@ namespace mortalsc::ui
         m_pendingCamMotionSelId.clear();
         m_audioSelId.clear();
         m_pendingAudioSelId.clear();
+        m_visualSelId.clear();
+        m_pendingVisualSelId.clear();
+        m_visualDragging = false;
+        m_visualDragHandle = CropDragHandle::None;
         m_sceneLive = false;
         m_sceneLiveBase.reset();
         m_3dKeyframeIndex = 0;
@@ -3542,6 +3674,31 @@ namespace mortalsc::ui
         // The audio session cannot be hot-updated: bind the new snapshot at
         // the next play (or now while idle) and re-run the analysis.
         AudioPreviewReopen();
+        // v0.12 visual clip selection sync
+        if (!m_pendingVisualSelId.empty())
+        {
+            if (te_visual_ui::ClipExists(*m_timeline, m_pendingVisualSelId))
+            {
+                m_visualSelId = m_pendingVisualSelId;
+                m_motionSel.Clear();
+                m_camMotionSelId.clear();
+                m_timelineCtl.SetVisualSelection(m_visualSelId);
+                m_timelineCtl.SetCameraMotionSelection({});
+                m_timelineCtl.SetMotionSelection(m_motionSel.kind, std::string());
+                if (!m_selection.empty())
+                {
+                    m_selection.clear();
+                    m_timelineCtl.SetSelection({});
+                }
+                m_playhead100ns = te_visual_ui::StartOf(*m_timeline, m_visualSelId);
+            }
+            m_pendingVisualSelId.clear();
+        }
+        else if (!m_visualSelId.empty() && !te_visual_ui::ClipExists(*m_timeline, m_visualSelId))
+        {
+            m_visualSelId.clear();
+            m_timelineCtl.SetVisualSelection({});
+        }
         m_timelineCtl.SetPlayhead(m_playhead100ns);
         if (structureChanged) RebuildSourceList();
         RefreshTimelineControl();
@@ -4133,6 +4290,12 @@ namespace mortalsc::ui
         {
             m_audioSelId.clear();
             m_timelineCtl.SetAudioSelection(std::string());
+        }
+        // v0.12: a main-track selection also replaces the visual clip selection.
+        if (!ids.empty() && !m_visualSelId.empty())
+        {
+            m_visualSelId.clear();
+            m_timelineCtl.SetVisualSelection(std::string());
         }
         UpdateSelectionUi();
         UpdateSceneOverlays();
@@ -5205,6 +5368,8 @@ namespace mortalsc::ui
         UpdateSceneInspector();
         // v0.11 audio mix section (nested under the same guard).
         UpdateAudioInspector();
+        // v0.12 visual layers section (nested under the same guard).
+        UpdateVisualInspector();
     }
 
     inline void TimelineEditorWindow::UpdateMarkerList()
@@ -6191,6 +6356,7 @@ namespace mortalsc::ui
         m_lastFrameMotionSubframes = frame.motionSubframes;
         m_lastFrameMotionSupersample = frame.supersample;
         m_lastFrameSceneApplied = frame.sceneApplied;
+        m_lastFrameVisualApplied = frame.sceneApplied && m_timeline && !IsVisualIdentity(m_timeline->visual);
         for (const std::string& warning : frame.warnings)
         {
             LogWarn("[timeline-editor] preview frame: " + warning);
@@ -6768,9 +6934,10 @@ namespace mortalsc::ui
             return true;
         case 'D':
         case VK_DELETE:
-            // A selected motion / camera motion / audio clip takes precedence over the main-track clip.
+            // A selected motion, camera motion or visual clip takes precedence over the main-track clip.
             if (!m_motionSel.Empty()) RemoveMotionClipSelected();
             else if (!m_camMotionSelId.empty()) RemoveCameraMotionClipSelected();
+            else if (!m_visualSelId.empty()) RemoveVisualClipSelected();
             else if (!m_audioSelId.empty()) RemoveAudioClipSelected();
             else DeleteSelected();
             return true;
@@ -6989,6 +7156,12 @@ namespace mortalsc::ui
             m_timelineCtl.SetAudioSelection(std::string());
         }
         m_timelineCtl.SetMotionSelection(kind, id);
+        // v0.12: the visual clip selection is exclusive with the motion selection.
+        if (!m_visualSelId.empty())
+        {
+            m_visualSelId.clear();
+            m_timelineCtl.SetVisualSelection(std::string());
+        }
         int64_t start = 0;
         int64_t end = 0;
         if (kind == MotionClipKind::Zoom)
@@ -7008,6 +7181,7 @@ namespace mortalsc::ui
         UpdateInspector();
         UpdateToolbarState();
         UpdateFocusBoard();
+        UpdateVisualOverlays();
         return true;
     }
 
@@ -8713,3 +8887,4 @@ namespace mortalsc::ui
 
 #include "TimelineEditorSceneUi.h"
 #include "TimelineEditorAudioUi.h"
+#include "TimelineEditorVisualUi.h"

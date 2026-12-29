@@ -4,6 +4,7 @@
 #include "mortalsc/motion_track.h"
 #include "mortalsc/project.h"
 #include "mortalsc/scene_timeline.h"
+#include "mortalsc/visual_timeline.h"
 
 #include <atomic>
 #include <cstdint>
@@ -44,9 +45,14 @@ namespace mortalsc {
 //       effects). v1..v3 files load with an identity audio mix; the key is
 //       omitted when the mix is identity, so untouched projects stay
 //       byte-identical apart from the version number.
+//   5 - v0.12 adds the optional `visual` object (privacy blur / spotlight
+//       clips, multi-layer B-Roll overlay video, image stickers with
+//       animations, camera/overlay order). v1..v4 files load with an empty
+//       visual track; the key is omitted when the track is empty, so projects
+//       without visual clips stay byte-identical apart from the version number.
 // ---------------------------------------------------------------------------
 
-constexpr int kCurrentEditTimelineSchemaVersion = 4;
+constexpr int kCurrentEditTimelineSchemaVersion = 5;
 constexpr const char* kEditTimelineFileName = "edit_timeline.json";
 
 constexpr int64_t kEditTimeUnitsPerSecond = 10'000'000LL;
@@ -136,6 +142,10 @@ struct EditTimeline {
     // clips, sound synth). Identity for every v0.8..v0.10 project; ripple
     // edits remap unlocked audio clips together with the markers.
     AudioTrack audio;
+    // v0.12 visual overlays (privacy blur/spotlight, B-Roll overlays, stickers).
+    // Empty for v0.8-v0.10 projects; ripple edits remap every visual clip
+    // together with the main track so overlays stay on their content.
+    VisualTrack visual;
     // Runtime-only: true when synthesized from a package without edit_timeline.json.
     bool derivedFromLegacyProject = false;
 

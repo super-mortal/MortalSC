@@ -525,6 +525,8 @@ bool IsTimelineExportFastPathEligible(
     // v0.11: any audio setting (bus gain, denoise, clips, synth, ducking,
     // loudness, limiter) needs the mix engine; the v0.7 exporter has none.
     if (!IsAudioIdentity(timeline.audio)) return false;
+    // v0.12 visual overlays are rendered by the scene pipeline only.
+    if (!IsVisualIdentity(timeline.visual)) return false;
     const uint32_t sourceFps = static_cast<uint32_t>(std::lround(
         static_cast<double>(primaryFpsNum) / static_cast<double>(std::max(1u, primaryFpsDen))));
     return sourceFps == options.fps;
@@ -707,6 +709,10 @@ TimelineExportResult ExportEditTimelineToMp4(
             "（选择 HEVC 可保留原生超高像素）。");
     }
     const bool sceneActive = !IsSceneIdentity(timeline.scene);
+    // v0.12: privacy / overlay / sticker tracks are rendered by the scene
+    // pipeline, so a visual track forces it even when the scene is identity.
+    const bool visualActive = !IsVisualIdentity(timeline.visual);
+    const bool scenePath = sceneActive || visualActive;
     const int64_t totalDur100ns = range.Duration100ns();
     const uint64_t totalVideoFrames = static_cast<uint64_t>(
         (static_cast<uint64_t>(totalDur100ns) * opts.fps + static_cast<uint64_t>(kHnsPerSecond) - 1) /
@@ -870,7 +876,7 @@ TimelineExportResult ExportEditTimelineToMp4(
     ZeroPhaseSpringTrack cursorTrack;
     SharedFrameCompositor frameCompositor;
     bool compositorActive = false;
-    if (needsCompositing || motionActive || sceneActive) {
+    if (needsCompositing || motionActive || scenePath) {
         if (cursorOverlayWanted || clickOverlayWanted) {
             CursorCoordinateMapper mapper{};
             mapper.captureOriginX = (screenTrack && hasCaptureMetadata) ? screenTrack->captureOriginX : 0;
@@ -882,11 +888,11 @@ TimelineExportResult ExportEditTimelineToMp4(
                 mapper.captureWidth = screenTrack->width;
                 mapper.captureHeight = screenTrack->height;
             } else {
-                mapper.captureWidth = sceneActive && primaryW >= 2u ? primaryW : outW;
-                mapper.captureHeight = sceneActive && primaryH >= 2u ? primaryH : outH;
+                mapper.captureWidth = scenePath && primaryW >= 2u ? primaryW : outW;
+                mapper.captureHeight = scenePath && primaryH >= 2u ? primaryH : outH;
             }
-            mapper.outputWidth = sceneActive && primaryW >= 2u ? primaryW : outW;
-            mapper.outputHeight = sceneActive && primaryH >= 2u ? primaryH : outH;
+            mapper.outputWidth = scenePath && primaryW >= 2u ? primaryW : outW;
+            mapper.outputHeight = scenePath && primaryH >= 2u ? primaryH : outH;
             double sourceDurationSec = manifest.durationSec;
             if (primarySource && primarySource->duration100ns > 0) {
                 sourceDurationSec = std::max(sourceDurationSec, static_cast<double>(primarySource->duration100ns) / 1e7);
@@ -901,9 +907,9 @@ TimelineExportResult ExportEditTimelineToMp4(
         }
         ErrorInfo initErr = frameCompositor.Initialize(outW, outH);
         if (!initErr.Ok()) {
-            if (motionActive || sceneActive) {
+            if (motionActive || scenePath) {
                 res.error = ErrorInfo::Make(
-                    initErr.code, "运镜/场景导出需要 GPU 合成器，初始化失败：" + initErr.message);
+                    initErr.code, "运镜/场景/视觉图层导出需要 GPU 合成器，初始化失败：" + initErr.message);
                 return res;
             }
             res.warnings.push_back("GPU 共享帧合成器初始化失败，已降级为跳过光标与特效合成：" + initErr.message);
@@ -949,6 +955,7 @@ TimelineExportResult ExportEditTimelineToMp4(
     const CameraPostLayout legacyCamFallback = scene_pipeline::BuildLegacyCameraPostLayout(
         parsedCamPos, parsedCamSize, camMirror);
     scene_pipeline::WallpaperAssetCache wallpaperCache;
+    VisualAssetCache visualAssets;   // v0.12 sticker images + B-Roll overlay decoders
     uint64_t cameraPipFrames = 0;
     uint64_t motionFrames = 0;
     std::vector<uint8_t> cameraBgra; // GPU PiP upload buffer (motion/scene path)
@@ -1030,6 +1037,7 @@ TimelineExportResult ExportEditTimelineToMp4(
         for (auto& r : readers) r->reader.Reset();
         cameraReader.reader.Reset();
         wallpaperCache.Clear();
+        visualAssets.Clear();
         std::error_code rmEc;
         std::filesystem::remove(tempPath, rmEc);
         res.success = false;
@@ -1157,7 +1165,7 @@ TimelineExportResult ExportEditTimelineToMp4(
                         ErrorCode::MediaFoundationError,
                         "源视频 " + segSource->id + " 解码失败：" + rd->lastError));
                 }
-                if (sceneActive) {
+                if (scenePath) {
                     rawSceneSrcFrame = srcFrame;
                     rawSceneSrcW = rd->frameW;
                     rawSceneSrcH = rd->frameH;
@@ -1178,7 +1186,7 @@ TimelineExportResult ExportEditTimelineToMp4(
                             ErrorCode::MediaFoundationError,
                             "定格帧解码失败（" + segSource->id + "）：" + rd->lastError));
                     }
-                    if (sceneActive) {
+                    if (scenePath) {
                         freezeFrame = *srcFrame;
                     } else {
                         freezeFrame.resize(frameBytes);
@@ -1192,7 +1200,7 @@ TimelineExportResult ExportEditTimelineToMp4(
                     freezePlanIndex = seg.sourceIndex;
                     freezeSrcTime = seg.clip->sourceIn100ns;
                 }
-                if (sceneActive) {
+                if (scenePath) {
                     SourceVideoReader* rd = readersByPlanIndex[static_cast<size_t>(seg.sourceIndex)];
                     rawSceneSrcFrame = &freezeFrame;
                     rawSceneSrcW = rd->frameW;
@@ -1203,8 +1211,8 @@ TimelineExportResult ExportEditTimelineToMp4(
                 havePicture = true;
             }
             primarySegment = (segSource == primarySource);
-            if (!havePicture && !sceneActive) FillNv12Black(frame.data(), frameBytes, outW, outH);
-        } else if (!sceneActive) {
+            if (!havePicture && !scenePath) FillNv12Black(frame.data(), frameBytes, outW, outH);
+        } else if (!scenePath) {
             FillNv12Black(frame.data(), frameBytes, outW, outH);
         }
 
@@ -1227,7 +1235,7 @@ TimelineExportResult ExportEditTimelineToMp4(
         // Camera PiP: apply ±10s multi-anchor sync offset when v0.10 scene is active.
         const int64_t absTimelineT = range.start100ns + outTs;
         EvaluatedSceneFrameState prelimScene{};
-        if (sceneActive) {
+        if (scenePath) {
             prelimScene = EvaluateSceneFrame(
                 timeline, absTimelineT, outW, outH,
                 cameraReader.width > 0 ? cameraReader.width : 1920u,
@@ -1236,7 +1244,7 @@ TimelineExportResult ExportEditTimelineToMp4(
         }
         bool cameraFrameReady = false;
         if (hasCamera && !isBlack && primarySegment) {
-            const int64_t camTargetTs = sceneActive
+            const int64_t camTargetTs = scenePath
                 ? scene_pipeline::ResolveCameraTargetTimeWithSync100ns(
                       screenClock, cameraReader.clock, srcTime, absTimelineT, prelimScene.cameraSyncCurve)
                 : cameraReader.clock.InverseMapTrackTime100ns(
@@ -1245,7 +1253,7 @@ TimelineExportResult ExportEditTimelineToMp4(
             cameraFrameReady = cameraReader.latest.valid;
         }
 
-        if (sceneActive) {
+        if (scenePath) {
             motion_pipeline::MotionFramePlan plan{};
             if (motionActive && !isBlack && havePicture) {
                 const FittedRect letterbox = export_detail::LetterboxDstRect(rawSceneSrcW, rawSceneSrcH, outW, outH);
@@ -1275,6 +1283,56 @@ TimelineExportResult ExportEditTimelineToMp4(
             }
             if (evalScene.hasSecondaryBackground) {
                 wallpaperCache.Fetch(evalScene.secondaryBackground, timelineSec, wp2, wp2W, wp2H, opts.cancelFlag, &res.warnings);
+            }
+
+            // v0.12 visual overlays: one evaluation for preview and export; overlay
+            // frames are decoded with the same floor rule as the main track.
+            EvaluatedVisualFrame evalVisual = EvaluateVisualFrame(timeline, absTimelineT);
+            std::vector<VisualBitmapRef> overlayFrames;
+            std::vector<VisualBitmapRef> stickerImages;
+            overlayFrames.reserve(evalVisual.layers.size());
+            stickerImages.reserve(evalVisual.layers.size());
+            if (evalVisual.active) {
+                for (const EvaluatedVisualLayer& layer : evalVisual.layers) {
+                    if (layer.overlay) {
+                        const EditMediaSource* src = timeline.FindSource(layer.overlay->sourceId);
+                        if (!src) continue;
+                        auto sp = ResolveEditSourcePathUtf8(*src, packageDirUtf8);
+                        if (!sp.Ok()) continue;
+                        VisualAssetCache::OverlayFrame frame;
+                        ErrorInfo fErr = visualAssets.FetchOverlayFrame(
+                            sp.value, layer.overlay->SourceTimeAt(absTimelineT), frame, opts.cancelFlag);
+                        if (!fErr.Ok()) {
+                            if (fErr.code == ErrorCode::Cancelled) return cancelExport();
+                            return failExport(ErrorInfo::Make(fErr.code,
+                                "画中画视频 " + src->id + " 解码失败：" + fErr.message));
+                        }
+                        VisualBitmapRef ref{};
+                        ref.id = layer.id;
+                        ref.bgra = frame.bgra->data();
+                        ref.width = frame.width;
+                        ref.height = frame.height;
+                        // Co-own the buffer: two layers on the same source decode two
+                        // different frames, and both must survive until the composite.
+                        ref.keepAlive = frame.bgra;
+                        overlayFrames.push_back(std::move(ref));
+                    } else if (layer.sticker) {
+                        std::shared_ptr<const VisualImage> img;
+                        ErrorInfo sErr = visualAssets.FetchSticker(packageDirUtf8, layer.sticker->imagePath, img);
+                        if (!sErr.Ok()) {
+                            return failExport(ErrorInfo::Make(sErr.code, "贴纸图像加载失败：" + sErr.message, sErr.hresult));
+                        }
+                        VisualBitmapRef ref{};
+                        ref.id = layer.id;
+                        ref.bgra = img->bgra.data();
+                        ref.width = img->width;
+                        ref.height = img->height;
+                        ref.premultiplied = true;
+                        ref.serial = img->serial;
+                        ref.keepAlive = std::move(img);
+                        stickerImages.push_back(std::move(ref));
+                    }
+                }
             }
 
             SceneCompositeRequest sreq{};
@@ -1307,6 +1365,9 @@ TimelineExportResult ExportEditTimelineToMp4(
                 sreq.cameraWidth = cam.width;
                 sreq.cameraHeight = cam.height;
             }
+            sreq.visual = std::move(evalVisual);
+            sreq.overlayFrames = std::move(overlayFrames);
+            sreq.stickerImages = std::move(stickerImages);
             sreq.outNv12 = frame.data();
             sreq.outNv12Bytes = frameBytes;
             ErrorInfo sceneErr = frameCompositor.CompositeSceneFrame(sreq);
@@ -1417,6 +1478,7 @@ TimelineExportResult ExportEditTimelineToMp4(
     for (auto& r : readers) r->reader.Reset();
     cameraReader.reader.Reset();
     wallpaperCache.Clear();
+    visualAssets.Clear();
     if (FAILED(hr)) {
         std::filesystem::remove(tempPath, ec);
         res.error = ErrorInfo::Make(ErrorCode::MediaFoundationError, "导出 MP4 收尾失败：" + FormatHResult(hr), hr);
@@ -1464,6 +1526,7 @@ TimelineExportResult ExportEditTimelineToMp4(
     res.motionMaxSubframes = motionActive ? motionQuality.maxSubframes : 1;
     res.posterCaptured = posterCaptured;
     res.sceneApplied = sceneActive;
+    res.visualApplied = visualActive;
     res.clampedForCodec = outDims.clampedForCodec;
     res.videoFramesWritten = videoFramesWritten;
     res.audioFramesWritten = audioFramesFed;

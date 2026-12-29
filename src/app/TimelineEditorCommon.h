@@ -98,6 +98,10 @@ namespace mortalsc::ui::te
     constexpr double kTeMotionCreateDragPx = 4.0; // lane press becomes a range drag past this distance
     constexpr double kTeDefaultFreezeSec = 1.0;
     constexpr double kTeDefaultBlackSec = 1.0;
+    // v0.12 visual lanes below the camera lane. Rows appear on demand (one per
+    // layer track in use, at least one per family that has clips or is pinned).
+    enum class VisualLaneFamily { Privacy = 0, Visual = 1 };   // blur+spotlight / overlay+sticker
+    constexpr double kTeVisualMinClipSec = 0.1;                // shortest visual clip (s)
 
     inline double TeClamp(double v, double lo, double hi) noexcept
     {
