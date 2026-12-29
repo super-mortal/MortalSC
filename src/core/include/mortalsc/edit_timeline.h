@@ -401,6 +401,18 @@ Result<AudioImportOutcome> ImportAudioFile(
     const AudioImportRequest& request,
     const std::atomic<bool>* cancelFlag = nullptr);
 
+// Leading-silence trim of a recorded voice-over take from its per-chunk peak
+// envelope (one entry per mixer chunk of chunk100ns): the take is cut to
+// keepLead100ns before the first chunk whose peak reaches voicedPeak. A take
+// that never reaches the threshold (quiet throughout) is not trimmed at all
+// rather than cut down to its last few chunks. Returns 0 when nothing is
+// trimmed.
+int64_t VoiceoverLeadTrim100ns(
+    const std::vector<float>& peaks,
+    int64_t chunk100ns,
+    int64_t keepLead100ns,
+    float voicedPeak);
+
 // Adds a recorded voice-over WAV (normally written by the editor into
 // <package>/audio/) as a source plus a Voiceover clip starting at
 // start100ns (trimmed to the timeline end).

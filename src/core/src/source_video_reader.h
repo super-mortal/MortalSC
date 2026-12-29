@@ -244,9 +244,16 @@ struct SourceVideoReader {
                 lastError = "源视频未解码出任何视频帧：" + PathToUtf8(path);
                 return nullptr;
             }
-            const int64_t back = srcTime100ns - kVideoSeekGapThreshold100ns;
-            Seek(back > 0 ? back : 0);
-            backoff = back > 0 ? 1 : 2;
+            // Two-step backoff: two seconds back (covers any gap shorter than
+            // that in one pass), then the start of the file; never the same
+            // position twice.
+            if (backoff == 0 && srcTime100ns > kVideoSeekGapThreshold100ns) {
+                Seek(srcTime100ns - kVideoSeekGapThreshold100ns);
+                backoff = 1;
+            } else {
+                Seek(0);
+                backoff = 2;
+            }
         }
     }
 };

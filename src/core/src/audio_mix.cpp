@@ -474,6 +474,30 @@ bool SetAudioClipRange(AudioClip& clip, int64_t start100ns, int64_t end100ns) {
     return clip.duration100ns > 0;
 }
 
+// After a ripple remap an unlocked clip can land on a locked clip that stayed
+// put (same lane, overlapping range). Park it on the first lane whose range is
+// free; when every lane is taken in that range it stays and validation reports
+// the overlap, so the edit still fails loudly instead of silently.
+void RelocateOverlappingUnlockedClips(AudioTrack& audio) {
+    std::sort(audio.clips.begin(), audio.clips.end(), [](const AudioClip& a, const AudioClip& b) {
+        if (a.start100ns != b.start100ns) return a.start100ns < b.start100ns;
+        return a.id < b.id;
+    });
+    for (size_t i = 0; i < audio.clips.size(); ++i) {
+        AudioClip& c = audio.clips[i];
+        if (c.locked) continue;
+        bool clash = false;
+        for (size_t j = 0; j < audio.clips.size() && !clash; ++j) {
+            if (j == i) continue;
+            const AudioClip& o = audio.clips[j];
+            if (o.lane == c.lane && o.start100ns < c.End100ns() && c.start100ns < o.End100ns()) clash = true;
+        }
+        if (!clash) continue;
+        const int lane = audio.FirstFreeLane(c.start100ns, c.End100ns(), &c);
+        if (lane >= 0) c.lane = lane;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Ripple remapping
 // ---------------------------------------------------------------------------
@@ -548,6 +572,7 @@ void RemapAudioTrackRemoved(
     for (auto& t : tails) out.push_back(std::move(t));
     PruneAudioRemnants(out);
     audio.clips = std::move(out);
+    RelocateOverlappingUnlockedClips(audio);
     audio.Sort();
 }
 
@@ -564,6 +589,7 @@ void RemapAudioTrackInserted(AudioTrack& audio, int64_t pos100ns, int64_t dur100
         ResizeAudioClipTailTo(c, c.End100ns() + dur100ns, SourceDurationOf(audio, c));
     }
     PruneAudioRemnants(audio.clips);
+    RelocateOverlappingUnlockedClips(audio);
     audio.Sort();
 }
 
@@ -611,6 +637,7 @@ void RemapAudioTrackRescaled(AudioTrack& audio, int64_t a100ns, int64_t oldDur10
         ResizeAudioClipTailTo(c, ne, SourceDurationOf(audio, c));
     }
     PruneAudioRemnants(audio.clips);
+    RelocateOverlappingUnlockedClips(audio);
     audio.Sort();
 }
 
@@ -1145,6 +1172,9 @@ Result<EditTimeline> RemoveAudioClip(const EditTimeline& timeline, const std::st
     EditTimeline next = timeline;
     for (auto it = next.audio.clips.begin(); it != next.audio.clips.end(); ++it) {
         if (it->id == clipId) {
+            // Same protection as split / trim / move / gain / fades / speed /
+            // lane / kind: a locked clip is never edited in place.
+            if (it->locked) return Result<EditTimeline>::Failure(AudioClipLockedError(clipId));
             next.audio.clips.erase(it);
             return FinishAudio(std::move(next));
         }
@@ -1462,6 +1492,20 @@ Result<AudioImportOutcome> ImportAudioFile(
     outcome.clipId = clipId;
     outcome.probe = probe;
     return Result<AudioImportOutcome>::Success(std::move(outcome));
+}
+
+int64_t VoiceoverLeadTrim100ns(
+    const std::vector<float>& peaks,
+    int64_t chunk100ns,
+    int64_t keepLead100ns,
+    float voicedPeak) {
+    if (chunk100ns <= 0) return 0;
+    size_t first = 0;
+    // NaN peaks never count as voiced (the comparison is false for NaN).
+    while (first < peaks.size() && !(peaks[first] >= voicedPeak)) ++first;
+    if (first >= peaks.size()) return 0;
+    const int64_t voiced100ns = static_cast<int64_t>(first) * chunk100ns;
+    return std::max<int64_t>(0, voiced100ns - std::max<int64_t>(0, keepLead100ns));
 }
 
 Result<AudioImportOutcome> PlaceVoiceoverClip(

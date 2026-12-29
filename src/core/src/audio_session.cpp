@@ -102,7 +102,12 @@ bool TimelineAudioSession::ApplyAnalysis(const TimelineAudioAnalysis& analysis) 
     }
     if (analysis.loudnessApplied) {
         im.engine.SetLoudnessGainDb(
-            analysis.loudnessGainDb, analysis.integratedLufs, analysis.momentaryMaxLufs, analysis.shortTermMaxLufs);
+            analysis.loudnessGainDb,
+            analysis.integratedLufs,
+            analysis.momentaryMaxLufs,
+            analysis.shortTermMaxLufs,
+            analysis.samplePeakDbfs,
+            analysis.gated);
     }
     return true;
 }

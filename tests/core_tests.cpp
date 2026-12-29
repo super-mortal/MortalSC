@@ -5,6 +5,7 @@
 #include "mortalsc/audio_mix.h"
 #include "mortalsc/audio_mix_engine.h"
 #include "mortalsc/audio_mixer.h"
+#include "mortalsc/audio_player.h"
 #include "mortalsc/audio_session.h"
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
@@ -20092,6 +20093,7 @@ struct TestBusSource : IBusSource {
     // When non-empty the microphone tone is only audible inside these frame gates.
     std::vector<std::pair<int64_t, int64_t>> micGates;
     int64_t fetchCalls = 0;
+    int64_t micOnlyFetchCalls = 0;   // Fetch() calls with a null system pointer
 
     bool MicOn(int64_t f) const {
         if (micGates.empty()) return true;
@@ -20102,6 +20104,7 @@ struct TestBusSource : IBusSource {
     }
     uint32_t Fetch(int64_t startFrame, uint32_t frames, int16_t* system, int16_t* microphone) override {
         ++fetchCalls;
+        if (!system) ++micOnlyFetchCalls;
         for (uint32_t i = 0; i < frames; ++i) {
             const int64_t f = startFrame + static_cast<int64_t>(i);
             const bool inside = f >= 0 && f < totalFrames;
@@ -20112,10 +20115,14 @@ struct TestBusSource : IBusSource {
                 if (MicOn(f)) v += static_cast<double>(ToneSample(micHz, micAmp, f));
                 m = ToI16(v);
             }
-            system[i * 2] = s;
-            system[i * 2 + 1] = s;
-            microphone[i * 2] = m;
-            microphone[i * 2 + 1] = m;
+            if (system) {
+                system[i * 2] = s;
+                system[i * 2 + 1] = s;
+            }
+            if (microphone) {
+                microphone[i * 2] = m;
+                microphone[i * 2 + 1] = m;
+            }
         }
         return 3;
     }
@@ -22102,6 +22109,57 @@ void TestV11PackageMixAndExport() {
         fs::last_write_time(fx.systemWav, mtime - std::chrono::hours(1), ec);
         EXPECT_TRUE(BuildTimelineLoudnessCacheKey(tl, pkg, files) == key0);
     }
+    // Motion zooms (every zoom triggers a whoosh) and media sources (external
+    // media audio is decoded by the package bus source) are part of the key
+    {
+        EditTimeline tz = tl;
+        ZoomClip z{};
+        z.id = "zoom-1";
+        z.start100ns = kSec;
+        z.duration100ns = kSec;
+        tz.motion.zooms = {z};
+        const std::string keyZoom = BuildTimelineLoudnessCacheKey(tz, pkg, files);
+        EXPECT_TRUE(keyZoom != key0);
+        tz.motion.zooms[0].duration100ns = 2 * kSec;
+        EXPECT_TRUE(BuildTimelineLoudnessCacheKey(tz, pkg, files) != keyZoom);
+        tz.motion.zooms.clear();
+        EditMediaSource ext{};
+        ext.id = "ext-1";
+        ext.kind = EditSourceKind::External;
+        ext.external = true;
+        ext.path = PathToUtf8(fx.root / L"ext.mp4");
+        ext.duration100ns = 4 * kSec;
+        std::error_code ec;
+        fs::copy_file(fx.screenMp4, fx.root / L"ext.mp4", fs::copy_options::overwrite_existing, ec);
+        EXPECT_TRUE(!ec);
+        tz.sources.push_back(ext);
+        const std::string keyExt = BuildTimelineLoudnessCacheKey(tz, pkg, files);
+        EXPECT_TRUE(keyExt != key0);
+        // Relinking the source to another path changes the key as well
+        tz.sources.back().path = PathToUtf8(fx.root / L"ext2.mp4");
+        EXPECT_TRUE(BuildTimelineLoudnessCacheKey(tz, pkg, files) != keyExt);
+        tz.sources.back().path = ext.path;
+        // The external file is fingerprinted (listed + hashed by stats), with
+        // or without the caller's extra file list
+        const std::vector<std::string> filesExt = CollectTimelineAudioFingerprintFiles(tz, manifestRes.value, pkg);
+        bool hasExt = false;
+        for (const std::string& f : filesExt) {
+            if (f.find("ext.mp4") != std::string::npos) hasExt = true;
+        }
+        EXPECT_TRUE(hasExt);
+        EXPECT_TRUE(filesExt.size() == files.size() + 1);
+        // The source's stats are hashed by the key itself, so they count even
+        // when the caller passes no extra file list
+        const std::string keyExtNoList = BuildTimelineLoudnessCacheKey(tz, pkg, {});
+        EXPECT_TRUE(keyExtNoList != BuildTimelineLoudnessCacheKey(tl, pkg, {}));
+        fs::last_write_time(fx.root / L"ext.mp4", fs::last_write_time(fx.root / L"ext.mp4", ec) + std::chrono::hours(1), ec);
+        EXPECT_TRUE(!ec);
+        EXPECT_TRUE(BuildTimelineLoudnessCacheKey(tz, pkg, filesExt) != keyExt);
+        EXPECT_TRUE(BuildTimelineLoudnessCacheKey(tz, pkg, {}) != keyExtNoList);
+        fs::last_write_time(fx.root / L"ext.mp4", fs::last_write_time(fx.root / L"ext.mp4", ec) - std::chrono::hours(1), ec);
+        EXPECT_TRUE(BuildTimelineLoudnessCacheKey(tz, pkg, files) == keyExt);
+        EXPECT_TRUE(BuildTimelineLoudnessCacheKey(tz, pkg, {}) == keyExtNoList);
+    }
 
     // Analysis with the normalization off (measured for display)
     const TimelineAudioAnalysis a = AnalyzeTimelineAudioMix(pkg, tl, nullptr, true);
@@ -22144,6 +22202,11 @@ void TestV11PackageMixAndExport() {
     // The cached entry carries the momentary / short-term maxima of the measuring pass
     EXPECT_NEAR(a2.momentaryMaxLufs, a.momentaryMaxLufs, 1e-6);
     EXPECT_NEAR(a2.shortTermMaxLufs, a.shortTermMaxLufs, 1e-6);
+    // ... and its pre-gain sample peak and gating flag (not the engine defaults)
+    EXPECT_TRUE(a.gated);
+    EXPECT_NEAR(a2.samplePeakDbfs, a.samplePeakDbfs, 1e-6);
+    EXPECT_TRUE(a2.gated == a.gated);
+    EXPECT_TRUE(a2.samplePeakDbfs > -119.0);
     // Write / read round trip of the cache document
     {
         LoudnessCacheEntry w{};
@@ -22840,7 +22903,10 @@ void TestV11Cli() {
     EXPECT_TRUE(has("fromCache=0"));
     EXPECT_TRUE(has("duckingApplied=1"));
     EXPECT_TRUE(has("duckBlocks=376"));
-    EXPECT_TRUE(has("duckMinGain=0.00"));
+    // The microphone track is silent: no block is attenuated, so the minimum
+    // ducking gain is 1.00 (the envelope holds the attenuation amount, so the
+    // minimum gain is derived from its maximum, never from its minimum).
+    EXPECT_TRUE(has("duckMinGain=1.00"));
     EXPECT_TRUE(has("cacheDir="));
     EXPECT_TRUE(out.find(".mortalsc\\cache\\loudness") != std::string::npos);
     EXPECT_TRUE(has("Loudness:  integrated="));
@@ -22896,6 +22962,68 @@ void TestV11Cli() {
     EXPECT_TRUE(has("Audio Clips:"));
     EXPECT_TRUE(has("audioClips=1 audioSources=1 audioActive=1 synth=1"));
     EXPECT_TRUE(has("valid=1"));
+    // Review fixes: a locked clip is not removable; the speed of a clip
+    // applies before its fades; start + lane is a single move.
+    {
+        EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-lock", "1"}));
+        std::vector<uint8_t> saved;
+        EXPECT_TRUE(ReadFileBytes(tlPath, saved));
+        runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-remove"});
+        EXPECT_TRUE(has("已锁定"));
+        EXPECT_TRUE(ReadFileBytes(tlPath, after));
+        EXPECT_TRUE(saved == after);
+        EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-lock", "0"}));
+        // Slowing down (2.0 / 1.5 = 1.33 s -> 2.0 s) and lengthening the fade
+        // in one call: the fade is validated against the duration after the
+        // speed change, not before it.
+        EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-speed", "1", "--audio-clip-fade-in", "1.5"}));
+        EXPECT_TRUE(has("speed 1.00x | lane 0 | gain +0.00 dB | fade 1.500/0.000 s"));
+        {
+            const auto tl = LoadEditTimeline(pkg);
+            const AudioClip* c = tl.Ok() ? tl.value.audio.FindClip(clipId) : nullptr;
+            EXPECT_TRUE(c && c->speed == 1.0 && c->fadeIn100ns == S(1.5) && c->duration100ns == 2 * kSec);
+        }
+        // Speeding up clamps the fade to the shorter clip ...
+        EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-speed", "2"}));
+        EXPECT_TRUE(has("speed 2.00x | lane 0 | gain +0.00 dB | fade 1.000/0.000 s"));
+        // ... and an explicit fade longer than the new duration is still refused
+        runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-speed", "2", "--audio-clip-fade-in", "1.5"});
+        EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-speed", "2", "--audio-clip-fade-in", "0.9"}));
+        EXPECT_TRUE(has("fade 0.900/0.000 s"));
+        // start + lane in one move: the clip is only checked at its
+        // destination, so the occupied old start on the target lane does not
+        // matter (a lane change at the old start would overlap aclip-2).
+        EXPECT_TRUE(runOk({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--import-mode", "reference", "--at-sec", "0.5",
+                           "--audio-kind", "sfx", "--audio-lane", "1", "--duration", "1.0"}));
+        EXPECT_TRUE(has("[sfx] aclip-2 0.500 - 1.500 (1.000 s)"));
+        EXPECT_TRUE(has("audioClips=2 audioSources=2"));
+        runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-lane", "1"}); // old start overlaps aclip-2
+        EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-start", "2", "--audio-clip-lane", "1"}));
+        EXPECT_TRUE(has(clipId + " 2.000 - 3.000 (1.000 s) | asrc-1 in 0.000 out 2.000 speed 2.00x | lane 1"));
+        {
+            const auto tl = LoadEditTimeline(pkg);
+            const AudioClip* c = tl.Ok() ? tl.value.audio.FindClip(clipId) : nullptr;
+            EXPECT_TRUE(c && c->start100ns == 2 * kSec && c->lane == 1 && c->fadeIn100ns == S(0.9));
+            EXPECT_TRUE(ValidateEditTimeline(tl.value).empty());
+        }
+        // --audio-clip-start alone keeps the lane
+        EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-start", "3"}));
+        EXPECT_TRUE(has(clipId + " 3.000 - 4.000 (1.000 s) | asrc-1 in 0.000 out 2.000 speed 2.00x | lane 1"));
+    }
+    // A voiced microphone track: the minimum ducking gain is the configured
+    // depth (9 dB -> 10^(-9/20) = 0.35), from the envelope's maximum
+    // attenuation; the changed microphone file invalidates the cache.
+    {
+        EXPECT_TRUE(WriteToneWav(fx.micWav, 4.0, 220.0, 0.25));
+        EXPECT_TRUE(runOk({"--timeline-audio-loudness", pkg}));
+        EXPECT_TRUE(has("fromCache=0"));
+        EXPECT_TRUE(has("duckingApplied=1"));
+        EXPECT_TRUE(has("duckMinGain=0.35"));
+        EXPECT_TRUE(has("| minGain=0.35"));
+        EXPECT_TRUE(runOk({"--timeline-audio-loudness", pkg}));
+        EXPECT_TRUE(has("fromCache=1"));
+        EXPECT_TRUE(has("duckMinGain=0.35"));
+    }
     // Legacy package without edit_timeline.json: info still lists the default mix
     {
         Fixture fx2(L"mortalsc_v11_cli_legacy");
@@ -23096,6 +23224,662 @@ void TestV11TailSeekHoldsLastFrame() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v0.11 review fixes: one deterministic test per root cause found by the
+// independent review of the first v0.11 drop (PR #14).
+// ---------------------------------------------------------------------------
+
+// P0-1: the EOS backoff of SourceVideoReader::FrameAt never advanced past
+// "two seconds back" when the requested position was more than two seconds
+// past the last sample (the second pass landed in the same gap and computed
+// the same back-off again: an endless loop on a long tail gap or an empty
+// video). Media of 5.0 s declared as 8.0 s: a seek to 7.5 s needs both steps.
+void TestV11TailSeekLongGap() {
+    MfGuard mf;
+    EXPECT_TRUE(mf.mfStarted);
+    if (!mf.mfStarted) return;
+    Fixture fx(L"mortalsc_v11_tail_long_gap");
+    SynthMp4Spec spec;
+    spec.fps = 30;
+    spec.frameCount = 150; // 5.0 s of media
+    spec.fragmentedMp4 = true;
+    EXPECT_TRUE(fx.MakeScreenWithSpec(spec, 8.0));
+    if (!fx.ready) return;
+    const Mp4DurationFinalizeResult fin = FinalizeMp4ContainerDurations(PathToUtf8(fx.screenMp4), 8.0, false);
+    EXPECT_TRUE(fin.success && fin.patched);
+    const EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1 || tl.sources.size() != 1) return;
+    EXPECT_TRUE(tl.Duration100ns() == 8 * kSec);
+    const std::string pkg = PathToUtf8(fx.pkg);
+    SourceCodeMap codes;
+    EXPECT_TRUE(RegisterCodes(codes, tl.sources[0].id, fx.screenMp4, 0));
+    const SourceCodeMap::Entry* entry = codes.Find(tl.sources[0].id);
+    if (!entry || entry->ts100ns.size() != 150u) return;
+    const int64_t lastTs = entry->ts100ns.back();
+    EXPECT_TRUE(lastTs < 5 * kSec);
+    // 7.5 s: 2.5 s past the last sample. First back-off (5.5 s) is still in
+    // the gap, so the decoder must go on to the start of the file.
+    const int64_t farTail = S(7.5);
+    EXPECT_TRUE(farTail - 2 * kSec > lastTs + kSec / 30);
+    CompositorSettings off;
+    off.cursorEnabled = false;
+    off.clickEffect = ClickEffectStyle::None;
+    off.keyHintsVisible = false;
+    TimelinePreviewOpenOptions noCam;
+    noCam.includeCamera = false;
+    TimelinePreviewSession ref;
+    EXPECT_TRUE(ref.Open(pkg, tl, noCam).Ok());
+    const TimelinePreviewFrameResult last = ref.RenderFrame(lastTs, &off);
+    EXPECT_TRUE(last.success);
+    if (!last.success) return;
+    EXPECT_FALSE(last.blackFrame);
+    TimelinePreviewSession a;
+    EXPECT_TRUE(a.Open(pkg, tl, noCam).Ok());
+    // Bounded by the test runner: with the endless loop this call never returned.
+    const TimelinePreviewFrameResult r = a.RenderFrame(farTail, &off);
+    EXPECT_TRUE(r.success);
+    if (!r.success) std::cerr << "[v0.11] long tail gap seek failed: " << r.error.message << "\n";
+    EXPECT_FALSE(r.blackFrame);
+    EXPECT_TRUE(r.timeline100ns == farTail && r.source100ns == farTail);
+    EXPECT_TRUE(r.bgraPixels == last.bgraPixels);
+    // Anywhere else in the gap (also more than two seconds back) holds the frame too
+    const TimelinePreviewFrameResult midGap = a.RenderFrame(lastTs + 3 * kSec, &off);
+    EXPECT_TRUE(midGap.success && midGap.bgraPixels == last.bgraPixels);
+    // Ordinary positions still decode after the recovery, in both directions
+    const TimelinePreviewFrameResult backPos = a.RenderFrame(kSec, &off);
+    EXPECT_TRUE(backPos.success && backPos.source100ns == kSec && !(backPos.bgraPixels == last.bgraPixels));
+    const TimelinePreviewFrameResult again = a.RenderFrame(farTail, &off);
+    EXPECT_TRUE(again.success && again.bgraPixels == last.bgraPixels);
+    // Beyond the declared duration clamps to the last timeline position
+    const TimelinePreviewFrameResult clamped = a.RenderFrame(99 * kSec, &off);
+    EXPECT_TRUE(clamped.success);
+    EXPECT_TRUE(clamped.timeline100ns == tl.Duration100ns() - 1 && clamped.bgraPixels == last.bgraPixels);
+    // Export range that starts more than two seconds past the last sample
+    TimelineExportOptions o;
+    o.rangeStart100ns = S(7.4);
+    o.includeAudio = false;
+    EXPECT_TRUE(ValidateTimelineExportOptions(o, tl).Ok());
+    const fs::path out = fx.root / L"tail_long_range.mp4";
+    const TimelineExportResult er = ExportEditTimelineToMp4(pkg, tl, PathToUtf8(out), &o);
+    EXPECT_TRUE(er.success);
+    if (er.success) {
+        EXPECT_FALSE(er.usedFastPath);
+        DecodedVideo dv;
+        EXPECT_TRUE(DecodeMp4Frames(out, dv, 0));
+        EXPECT_TRUE(dv.frames.size() == 18u); // 0.6 s at 30 fps
+        for (const auto& f : dv.frames) EXPECT_EQ(f.encodedFrameIndex, 149);
+    }
+}
+
+// P0-2: the player's render loop accumulated its source position while the
+// queue was idle, so the next burst of frames was partly swallowed to "pay
+// back" the debt (audio missing / playhead jumping to the end). The position
+// state is the pure PcmResampler: a drained queue means silence and a reset,
+// never a debt.
+void TestV11PcmResampler() {
+    struct Que {
+        std::vector<std::pair<int16_t, int16_t>> frames;
+        size_t pos = 0;
+        bool pop(double& l, double& r) {
+            if (pos >= frames.size()) return false;
+            l = frames[pos].first;
+            r = frames[pos].second;
+            ++pos;
+            return true;
+        }
+        bool peek(double& l, double& r) const {
+            if (pos >= frames.size()) return false;
+            l = frames[pos].first;
+            r = frames[pos].second;
+            return true;
+        }
+    };
+    auto next = [](PcmResampler& rs, Que& q, double& l, double& r) { return rs.Next(
+        [&](double& a, double& b) { return q.pop(a, b); },
+        [&](double& a, double& b) { return q.peek(a, b); }, l, r); };
+    const auto frame = [](int v) { return std::make_pair(static_cast<int16_t>(v), static_cast<int16_t>(-v)); };
+    // Identity: every queued frame comes out once, in order; drained = silence
+    {
+        PcmResampler rs(1.0);
+        EXPECT_TRUE(rs.Idle());
+        Que q;
+        q.frames = {frame(1000), frame(2000), frame(3000)};
+        double l = 0.0, r = 0.0;
+        EXPECT_EQ(next(rs, q, l, r), 1);
+        EXPECT_TRUE(l == 1000.0 && r == -1000.0);
+        EXPECT_EQ(next(rs, q, l, r), 1);
+        EXPECT_TRUE(l == 2000.0);
+        EXPECT_EQ(next(rs, q, l, r), 1);
+        EXPECT_TRUE(l == 3000.0);
+        EXPECT_EQ(next(rs, q, l, r), 0);
+        EXPECT_TRUE(l == 0.0 && r == 0.0);
+        EXPECT_TRUE(rs.Idle());
+        EXPECT_EQ(next(rs, q, l, r), 0);
+        EXPECT_TRUE(l == 0.0 && r == 0.0);
+    }
+    // Idle for a long time, then a burst: the first queued frame is emitted as-is
+    {
+        PcmResampler rs(1.0);
+        Que q;
+        double l = -1.0, r = -1.0;
+        for (int i = 0; i < 10000; ++i) {
+            EXPECT_EQ(next(rs, q, l, r), 0);
+            EXPECT_TRUE(l == 0.0 && r == 0.0);
+        }
+        EXPECT_TRUE(rs.Idle());
+        q.frames = {frame(500), frame(600), frame(700)};
+        int consumed = 0;
+        double out[3][2] = {};
+        for (int i = 0; i < 3; ++i) {
+            consumed += next(rs, q, l, r);
+            out[i][0] = l;
+            out[i][1] = r;
+        }
+        EXPECT_EQ(consumed, 3);
+        EXPECT_TRUE(out[0][0] == 500.0 && out[0][1] == -500.0);
+        EXPECT_TRUE(out[1][0] == 600.0 && out[2][0] == 700.0);
+        EXPECT_EQ(next(rs, q, l, r), 0);
+        EXPECT_TRUE(l == 0.0);
+        EXPECT_EQ(q.pos, q.frames.size());
+    }
+    // Downsampling (2 source frames per output frame): every other frame is skipped,
+    // the consumed count never exceeds what was queued
+    {
+        PcmResampler rs(2.0);
+        Que q;
+        q.frames = {frame(100), frame(200), frame(300), frame(400), frame(500)};
+        double l = 0.0, r = 0.0;
+        int consumed = 0;
+        std::vector<double> got;
+        for (int i = 0; i < 12 && consumed < 5; ++i) {
+            consumed += next(rs, q, l, r);
+            got.push_back(l);
+        }
+        EXPECT_EQ(consumed, 5);
+        EXPECT_TRUE(got.size() >= 3);
+        EXPECT_TRUE(got[0] == 100.0 && got[1] == 300.0);
+        EXPECT_EQ(q.pos, q.frames.size());
+    }
+    // Upsampling (0.5 source frames per output frame): linear interpolation
+    // between neighbours, the last frame held once the queue ran dry
+    {
+        PcmResampler rs(0.5);
+        Que q;
+        q.frames = {frame(0), frame(1000)};
+        double l = 9.0, r = 9.0;
+        EXPECT_EQ(next(rs, q, l, r), 1);
+        EXPECT_TRUE(l == 0.0 && r == 0.0);
+        EXPECT_EQ(next(rs, q, l, r), 0);
+        EXPECT_TRUE(l == 500.0 && r == -500.0);
+        EXPECT_EQ(next(rs, q, l, r), 1);
+        EXPECT_TRUE(l == 1000.0 && r == -1000.0);
+        EXPECT_EQ(next(rs, q, l, r), 0);
+        EXPECT_TRUE(l == 1000.0 && r == -1000.0); // held
+        EXPECT_TRUE(rs.Idle());                    // then reset, no debt
+        EXPECT_EQ(next(rs, q, l, r), 0);
+        EXPECT_TRUE(l == 0.0 && r == 0.0);
+        // SetStep resets the interpolation state
+        q.frames = {frame(70)};
+        q.pos = 0;
+        EXPECT_EQ(next(rs, q, l, r), 1);
+        EXPECT_TRUE(l == 70.0);
+        rs.SetStep(1.0);
+        EXPECT_TRUE(rs.Step() == 1.0 && rs.Idle());
+        rs.SetStep(0.0);
+        EXPECT_TRUE(rs.Step() == 1.0); // invalid step falls back to identity
+        rs.SetStep(-3.0);
+        EXPECT_TRUE(rs.Step() == 1.0);
+    }
+    // Mid-interpolation drain: the frame being interpolated toward is held
+    // (never zeroed), then the state resets once the position is exhausted
+    {
+        PcmResampler rs(0.25);
+        Que q;
+        q.frames = {frame(800)};
+        double l = 0.0, r = 0.0;
+        EXPECT_EQ(next(rs, q, l, r), 1);
+        EXPECT_TRUE(l == 800.0 && r == -800.0);
+        for (int i = 0; i < 2; ++i) {
+            EXPECT_EQ(next(rs, q, l, r), 0);
+            EXPECT_TRUE(l == 800.0 && r == -800.0);
+            EXPECT_FALSE(rs.Idle());
+        }
+        // Third held output exhausts the position (3 x 0.25): reset afterwards
+        EXPECT_EQ(next(rs, q, l, r), 0);
+        EXPECT_TRUE(l == 800.0 && r == -800.0);
+        EXPECT_TRUE(rs.Idle());
+        EXPECT_EQ(next(rs, q, l, r), 0);
+        EXPECT_TRUE(l == 0.0 && r == 0.0);
+    }
+}
+
+// P1-3: an unlocked clip that a ripple remap shifts onto a locked clip of
+// the same lane is parked on the first lane whose range is free, so the
+// main-track edit no longer fails validation. When every lane is taken the
+// overlap stays and validation still reports it.
+void TestV11LockedOverlapRelocation() {
+    EditTimeline t = PaperTimeline3();
+    t = AddAudioSource(t, PaperSource("asrc-1", 10 * kSec)).value;
+    AudioClip locked = PaperClip("a-L", "asrc-1", 3.0, 0.0, 2.0, 0);
+    locked.locked = true;
+    t = AddAudioClip(t, locked).value;
+    t = AddAudioClip(t, PaperClip("a-U", "asrc-1", 5.0, 0.0, 2.0, 0)).value;
+    EXPECT_TRUE(ValidateEditTimeline(t).empty());
+    // Ripple delete [0, 2 s): the unlocked clip lands on the locked one
+    {
+        auto r = RippleDeleteRange(t, 0, S(2));
+        EXPECT_TRUE(r.Ok());
+        if (!r.Ok()) {
+            std::cerr << "[v0.11] ripple delete with locked overlap failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_TRUE(ValidateEditTimeline(r.value).empty());
+        const AudioClip* L = r.value.audio.FindClip("a-L");
+        const AudioClip* U = r.value.audio.FindClip("a-U");
+        EXPECT_TRUE(L && U);
+        if (L && U) {
+            EXPECT_TRUE(L->start100ns == S(3) && L->End100ns() == S(5) && L->lane == 0 && L->locked);
+            EXPECT_TRUE(U->start100ns == S(3) && U->End100ns() == S(5) && U->lane == 1 && !U->locked);
+            EXPECT_TRUE(U->sourceIn100ns == 0 && U->sourceOut100ns == S(2));
+        }
+        EXPECT_TRUE(r.value.Duration100ns() == 8 * kSec);
+        auto p = ParseEditTimelineJson(SerializeEditTimelineJson(r.value));
+        EXPECT_TRUE(p.Ok() && p.value.audio == r.value.audio);
+    }
+    // Lane 1 taken too: the clip goes to lane 2, never onto a locked clip
+    {
+        EditTimeline t2 = AddAudioClip(t, PaperClip("a-1", "asrc-1", 2.5, 0.0, 3.0, 1)).value;
+        auto r = RippleDeleteRange(t2, 0, S(2));
+        EXPECT_TRUE(r.Ok());
+        EXPECT_TRUE(ValidateEditTimeline(r.value).empty());
+        const AudioClip* U = r.value.audio.FindClip("a-U");
+        const AudioClip* a1 = r.value.audio.FindClip("a-1");
+        EXPECT_TRUE(U && a1);
+        if (U && a1) EXPECT_TRUE(U->lane == 2 && a1->lane == 1 && a1->start100ns == S(0.5));
+    }
+    // Insert 1 s at 1 s: the unlocked clip is pushed onto the locked one
+    {
+        EditTimeline t3 = PaperTimeline3();
+        t3 = AddAudioSource(t3, PaperSource("asrc-1", 10 * kSec)).value;
+        AudioClip l = PaperClip("a-L", "asrc-1", 3.0, 0.0, 2.0, 0);
+        l.locked = true;
+        t3 = AddAudioClip(t3, l).value;
+        t3 = AddAudioClip(t3, PaperClip("a-U", "asrc-1", 1.0, 0.0, 2.0, 0)).value;
+        EXPECT_TRUE(ValidateEditTimeline(t3).empty());
+        auto r = InsertBlack(t3, S(1), kSec);
+        EXPECT_TRUE(r.Ok());
+        EXPECT_TRUE(ValidateEditTimeline(r.value).empty());
+        const AudioClip* U = r.value.audio.FindClip("a-U");
+        const AudioClip* L = r.value.audio.FindClip("a-L");
+        EXPECT_TRUE(U && L);
+        if (U && L) EXPECT_TRUE(U->start100ns == S(2) && U->End100ns() == S(4) && U->lane == 1 && L->lane == 0);
+    }
+    // Every lane occupied at the destination: the overlap remains and the
+    // edit fails loudly (validation) instead of silently stacking clips
+    {
+        EditTimeline t8 = PaperTimeline3();
+        t8 = AddAudioSource(t8, PaperSource("asrc-1", 10 * kSec)).value;
+        for (int lane = 0; lane < 8; ++lane) {
+            AudioClip c = PaperClip(("a-L" + std::to_string(lane)).c_str(), "asrc-1", 3.0, 0.0, 2.0, lane);
+            c.locked = true;
+            t8 = AddAudioClip(t8, c).value;
+        }
+        t8 = AddAudioClip(t8, PaperClip("a-U", "asrc-1", 5.0, 0.0, 2.0, 0)).value;
+        EXPECT_TRUE(ValidateEditTimeline(t8).empty());
+        auto r = RippleDeleteRange(t8, 0, S(2));
+        EXPECT_FALSE(r.Ok());
+        EXPECT_EQ(r.error.code, ErrorCode::InvalidArgument);
+    }
+    // The locked clip itself never moves (relocation only touches unlocked clips)
+    {
+        EditTimeline t4 = PaperTimeline3();
+        t4 = AddAudioSource(t4, PaperSource("asrc-1", 10 * kSec)).value;
+        AudioClip l = PaperClip("a-L", "asrc-1", 5.0, 0.0, 2.0, 0);
+        l.locked = true;
+        t4 = AddAudioClip(t4, l).value;
+        t4 = AddAudioClip(t4, PaperClip("a-U", "asrc-1", 3.0, 0.0, 2.0, 1)).value;
+        auto r = InsertBlack(t4, S(4), kSec);
+        EXPECT_TRUE(r.Ok());
+        EXPECT_TRUE(ValidateEditTimeline(r.value).empty());
+        const AudioClip* L = r.value.audio.FindClip("a-L");
+        const AudioClip* U = r.value.audio.FindClip("a-U");
+        EXPECT_TRUE(L && U);
+        if (L && U) {
+            EXPECT_TRUE(L->start100ns == S(5) && L->lane == 0 && L->locked);
+            // The unlocked clip (straddling the insert) grew by 1 s and now
+            // overlaps the locked clip on lane 0 only if it were on lane 0.
+            EXPECT_TRUE(U->lane == 1 && U->End100ns() == S(6));
+        }
+    }
+}
+
+// P1-5: RemoveAudioClip refuses a locked clip like every other clip edit.
+void TestV11RemoveLockedClip() {
+    EditTimeline t = PaperTimeline3();
+    t = AddAudioSource(t, PaperSource("asrc-1", 10 * kSec)).value;
+    AudioClip c = PaperClip("a-lock", "asrc-1", 1.0, 0.0, 1.0, 0);
+    c.locked = true;
+    t = AddAudioClip(t, c).value;
+    t = AddAudioClip(t, PaperClip("a-free", "asrc-1", 2.0, 0.0, 1.0, 0)).value;
+    const auto r = RemoveAudioClip(t, "a-lock");
+    EXPECT_FALSE(r.Ok());
+    EXPECT_EQ(r.error.code, ErrorCode::InvalidArgument);
+    EXPECT_TRUE(r.error.message.find("a-lock") != std::string::npos);
+    // Unlocked: removed
+    const auto ok = RemoveAudioClip(t, "a-free");
+    EXPECT_TRUE(ok.Ok());
+    EXPECT_TRUE(ok.value.audio.FindClip("a-free") == nullptr && ok.value.audio.FindClip("a-lock") != nullptr);
+    // Unlocking first makes the same removal succeed
+    const auto unlocked = SetAudioClipLocked(t, "a-lock", false);
+    EXPECT_TRUE(unlocked.Ok());
+    const auto r2 = RemoveAudioClip(unlocked.value, "a-lock");
+    EXPECT_TRUE(r2.Ok() && r2.value.audio.FindClip("a-lock") == nullptr && r2.value.audio.clips.size() == 1u);
+    // Mute stays available on a locked clip (a mixing decision, not an edit)
+    const auto muted = SetAudioClipMuted(t, "a-lock", true);
+    EXPECT_TRUE(muted.Ok() && muted.value.audio.FindClip("a-lock")->muted);
+    // Every other clip edit refuses the locked clip the same way
+    EXPECT_FALSE(SetAudioClipGain(t, "a-lock", -3.0).Ok());
+    EXPECT_FALSE(SetAudioClipFades(t, "a-lock", 100000, 0).Ok());
+    EXPECT_FALSE(SetAudioClipSpeed(t, "a-lock", 1.5).Ok());
+    EXPECT_FALSE(SetAudioClipLane(t, "a-lock", 2).Ok());
+    EXPECT_FALSE(MoveAudioClip(t, "a-lock", S(4), -1).Ok());
+    EXPECT_FALSE(SplitAudioClip(t, "a-lock", S(1.5)).Ok());
+    EXPECT_FALSE(TrimAudioClip(t, "a-lock", EditTrimSide::Before, S(1.5)).Ok());
+}
+
+// P2-7: the ducking envelope holds the attenuation amount, so the minimum
+// gain is derived from its maximum (10^(-depth * max(d) / 20)), not its minimum.
+void TestV11DuckMinGain() {
+    EXPECT_NEAR(DuckMinLinearGain({0.0f, 0.5f, 1.0f, 0.25f}, true, 12.0), 0.251189, 1e-6);
+    EXPECT_NEAR(DuckMinLinearGain({0.0f, 0.0f, 0.0f}, true, 12.0), 1.0, 1e-12);
+    EXPECT_NEAR(DuckMinLinearGain({}, true, 12.0), 1.0, 1e-12);
+    EXPECT_NEAR(DuckMinLinearGain({1.0f, 1.0f}, false, 12.0), 1.0, 1e-12);
+    EXPECT_NEAR(DuckMinLinearGain({0.5f}, true, 0.0), 1.0, 1e-12);
+    EXPECT_NEAR(DuckMinLinearGain({1.0f}, true, 24.0), 0.063096, 1e-6);
+    // Half depth on the loudest block
+    EXPECT_NEAR(DuckMinLinearGain({0.1f, 0.9f}, true, 10.0), std::pow(10.0, -9.0 / 20.0), 1e-6);
+    // Out-of-range values clamp like the render path
+    EXPECT_NEAR(DuckMinLinearGain({2.0f}, true, 12.0), 0.251189, 1e-6);
+    EXPECT_NEAR(DuckMinLinearGain({-1.0f}, true, 12.0), 1.0, 1e-12);
+    // Engine envelope -> minimum gain matches the per-frame DuckGainAt minimum
+    EngineRig rig;
+    rig.buses.micHz = 440.0;
+    rig.buses.micAmp = 0.3;
+    rig.buses.micGates = {{48000, 96000}};
+    rig.buses.sysHz = 220.0;
+    rig.buses.sysAmp = 0.25;
+    AudioTrack track{};
+    track.ducking.enabled = true;
+    track.ducking.depthDb = 12.0;
+    EXPECT_TRUE(rig.Open(track, 2 * kSec).Ok());
+    const AudioMixLoudness l = rig.engine.AnalyzeLoudness(rig.buses, false);
+    EXPECT_TRUE(l.analyzed && rig.engine.HasDuckEnvelope());
+    const std::vector<float> env = rig.engine.DuckEnvelope();
+    double atMin = 1.0;
+    for (int64_t f = 0; f < 96000; f += 7) atMin = std::min(atMin, rig.engine.DuckGainAt(f));
+    EXPECT_TRUE(atMin < 0.26 && atMin > 0.24);
+    EXPECT_NEAR(DuckMinLinearGain(env, true, 12.0), atMin, 0.01);
+}
+
+// P2-9: a voice-over take that never reaches the voiced threshold is not
+// trimmed at all (before: it was cut down to its last few chunks).
+void TestV11VoiceoverLeadTrim() {
+    constexpr int64_t chunk = 200'000;    // 20 ms
+    constexpr int64_t keep = 800'000;     // 80 ms
+    constexpr float voiced = 0.02f;
+    // Quiet throughout: no trim
+    EXPECT_TRUE(VoiceoverLeadTrim100ns({0.001f, 0.005f, 0.019f, 0.01f, 0.0f}, chunk, keep, voiced) == 0);
+    EXPECT_TRUE(VoiceoverLeadTrim100ns({}, chunk, keep, voiced) == 0);
+    EXPECT_TRUE(VoiceoverLeadTrim100ns({0.0f, 0.0f, 0.0f}, chunk, keep, voiced) == 0);
+    // Voiced from the first chunk: nothing to trim either
+    EXPECT_TRUE(VoiceoverLeadTrim100ns({0.3f, 0.2f}, chunk, keep, voiced) == 0);
+    // 100 ms of silence then voice: trims to 80 ms before the voice (20 ms)
+    EXPECT_TRUE(VoiceoverLeadTrim100ns({0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.4f}, chunk, keep, voiced) == 200'000);
+    // 1.0 s of silence then voice: 1.0 s - 80 ms = 920 ms
+    EXPECT_TRUE(VoiceoverLeadTrim100ns(std::vector<float>(50, 0.0f), chunk, keep, voiced) == 0); // never voiced
+    {
+        std::vector<float> peaks(50, 0.0f);
+        peaks.push_back(0.5f);
+        EXPECT_TRUE(VoiceoverLeadTrim100ns(peaks, chunk, keep, voiced) == 9'200'000);
+    }
+    // Quiet tail after a voiced start keeps its position (only the lead is trimmed)
+    {
+        std::vector<float> peaks(20, 0.0f);
+        peaks.push_back(0.05f);
+        peaks.push_back(0.001f);
+        EXPECT_TRUE(VoiceoverLeadTrim100ns(peaks, chunk, keep, voiced) == 4'000'000 - 800'000);
+    }
+    // Threshold is inclusive, NaN never counts as voiced, invalid chunk = no trim
+    EXPECT_TRUE(VoiceoverLeadTrim100ns({0.0f, 0.02f}, chunk, keep, voiced) == 0);
+    EXPECT_TRUE(VoiceoverLeadTrim100ns({std::numeric_limits<float>::quiet_NaN(), 0.5f}, chunk, keep, voiced) == 0);
+    EXPECT_TRUE(VoiceoverLeadTrim100ns({0.0f, 0.0f, 0.0f, 0.5f}, 0, keep, voiced) == 0);
+    EXPECT_TRUE(VoiceoverLeadTrim100ns({0.0f, 0.0f, 0.0f, 0.5f}, chunk, -5, voiced) == 600'000);
+}
+
+// P2-10: momentary (400 ms) and short-term (3 s) maxima are only taken from
+// complete windows; head windows shorter than that are not measurements.
+void TestV11R128HeadWindows() {
+    // System bus: a tone inside [startFrame, endFrame), silence elsewhere.
+    struct BurstBus : IBusSource {
+        int64_t totalFrames = 0;
+        std::vector<std::pair<int64_t, int64_t>> bursts;
+        double hz = 220.0;
+        double amp = 0.25;
+        uint32_t Fetch(int64_t startFrame, uint32_t frames, int16_t* system, int16_t* microphone) override {
+            for (uint32_t i = 0; i < frames; ++i) {
+                const int64_t f = startFrame + static_cast<int64_t>(i);
+                bool on = f >= 0 && f < totalFrames;
+                if (on) {
+                    on = false;
+                    for (const auto& b : bursts) {
+                        if (f >= b.first && f < b.second) on = true;
+                    }
+                }
+                const int16_t s = on ? ToneSample(hz, amp, f) : 0;
+                if (system) {
+                    system[i * 2] = s;
+                    system[i * 2 + 1] = s;
+                }
+                if (microphone) {
+                    microphone[i * 2] = 0;
+                    microphone[i * 2 + 1] = 0;
+                }
+            }
+            return 3;
+        }
+    };
+    auto measure = [&](BurstBus& buses, AudioMixLoudness* out) {
+        AudioMixEngine engine;
+        AudioTrack track{};
+        track.loudness.enabled = true;
+        track.loudness.targetLufs = -16.0;
+        ErrorInfo e = engine.Open(track, 4 * kSec, [](const std::string&) -> IPcmSource* { return nullptr; }, {});
+        EXPECT_TRUE(e.Ok());
+        *out = engine.AnalyzeLoudness(buses, true);
+    };
+    // Reference level of the stereo 0.25 sine (220 Hz, channel-summed mean
+    // square 0.0625 -> -12.73 LUFS before the K-filter), measured on a
+    // continuous signal so the comparisons below are relative.
+    double kBurstLufs = 0.0;
+    {
+        BurstBus full;
+        full.totalFrames = 4 * 48000;
+        full.bursts = {{0, 4 * 48000}};
+        AudioMixLoudness l{};
+        measure(full, &l);
+        EXPECT_TRUE(l.gated);
+        kBurstLufs = l.momentaryMaxLufs;
+        EXPECT_NEAR(kBurstLufs, -12.73, 0.5);
+        EXPECT_NEAR(l.integratedLufs, kBurstLufs, 0.05);
+        EXPECT_NEAR(l.shortTermMaxLufs, kBurstLufs, 0.05);
+    }
+    // A 100 ms burst at t = 0. The first complete 400 ms window is [0, 400 ms),
+    // which holds a quarter of the burst: the momentary maximum is the burst
+    // diluted by 6.02 dB. Before the fix the 100 ms head window itself (not a
+    // 400 ms measurement) was taken as the maximum and reported -12.73.
+    {
+        BurstBus buses;
+        buses.totalFrames = 4 * 48000;
+        buses.bursts = {{0, 4800}};
+        AudioMixLoudness l{};
+        measure(buses, &l);
+        EXPECT_TRUE(l.analyzed && l.analyzedFrames == 192000);
+        EXPECT_TRUE(l.gated);
+        EXPECT_NEAR(l.momentaryMaxLufs, kBurstLufs - 6.02, 0.05);
+        EXPECT_TRUE(l.momentaryMaxLufs < kBurstLufs - 5.0);
+        // Only that one window is above the gate, so the integrated value is
+        // the same diluted level.
+        EXPECT_NEAR(l.integratedLufs, l.momentaryMaxLufs, 0.05);
+        EXPECT_NEAR(l.gainDb, -16.0 - l.integratedLufs, 1e-9);
+        // 3 s windows: the first complete one is [0, 3 s) with 100 ms of
+        // burst: diluted by 10*log10(3000/400) = 8.75 dB. Before the fix the
+        // 100 ms head window was reported as the short-term maximum too.
+        EXPECT_NEAR(l.shortTermMaxLufs, l.momentaryMaxLufs - 8.75, 0.05);
+        EXPECT_TRUE(l.shortTermMaxLufs < kBurstLufs - 5.0);
+    }
+    // A 400 ms burst at t = 100 ms: the window [100, 500 ms) lies inside it,
+    // so the momentary maximum is the undiluted burst level
+    {
+        BurstBus buses;
+        buses.totalFrames = 4 * 48000;
+        buses.bursts = {{4800, 24000}};
+        AudioMixLoudness l{};
+        measure(buses, &l);
+        EXPECT_TRUE(l.gated);
+        EXPECT_TRUE(l.momentaryMaxLufs > -70.0);
+        EXPECT_NEAR(l.momentaryMaxLufs, kBurstLufs, 0.05);
+        // The integrated value averages the gated windows (the burst
+        // diluted by 100 / 300 / 200 / 100 ms of its 400 ms).
+        EXPECT_TRUE(l.integratedLufs < l.momentaryMaxLufs - 1.5 && l.integratedLufs > l.momentaryMaxLufs - 2.6);
+        EXPECT_NEAR(l.gainDb, -16.0 - l.integratedLufs, 1e-9);
+        // Complete 3 s windows: [0, 3 s) holds the whole burst (400 ms / 3 s)
+        EXPECT_NEAR(l.shortTermMaxLufs, kBurstLufs - 8.75, 0.05);
+    }
+    // A 2.5 s burst at t = 0: the first complete 3 s window is [0, 3 s), so
+    // the short-term maximum is the burst diluted by its 0.5 s of silence
+    // (10*log10(2.5/3) = -0.79 dB); before the fix the partial head window
+    // [0, 2.5 s) reported the undiluted burst level.
+    {
+        BurstBus buses;
+        buses.totalFrames = 4 * 48000;
+        buses.bursts = {{0, 120000}};
+        AudioMixLoudness l{};
+        measure(buses, &l);
+        EXPECT_TRUE(l.gated && l.momentaryMaxLufs > -70.0 && l.shortTermMaxLufs > -70.0);
+        EXPECT_NEAR(l.shortTermMaxLufs, l.momentaryMaxLufs - 0.79, 0.03);
+        EXPECT_TRUE(l.shortTermMaxLufs < l.momentaryMaxLufs - 0.5);
+    }
+    // Shorter than one window (300 ms): the partial windows still measure
+    {
+        BurstBus buses;
+        buses.totalFrames = 300 * 48;
+        buses.bursts = {{0, 300 * 48}};
+        AudioMixEngine engine;
+        AudioTrack track{};
+        track.loudness.enabled = true;
+        ErrorInfo e = engine.Open(track, 300 * kMs, [](const std::string&) -> IPcmSource* { return nullptr; }, {});
+        EXPECT_TRUE(e.Ok());
+        const AudioMixLoudness l = engine.AnalyzeLoudness(buses, true);
+        EXPECT_TRUE(l.analyzed && l.gated);
+        EXPECT_TRUE(l.momentaryMaxLufs > -70.0 && l.shortTermMaxLufs > -70.0);
+        EXPECT_NEAR(l.momentaryMaxLufs, l.shortTermMaxLufs, 1e-9);
+    }
+}
+
+// P2-8: a cancelled analysis stops before opening the remaining clip sources
+// (every decoder open is slow with Media Foundation) and reports cancellation.
+void TestV11AnalysisCancel() {
+    MfGuard mf;
+    EXPECT_TRUE(mf.mfStarted);
+    if (!mf.mfStarted) return;
+    Fixture fx(L"mortalsc_v11_cancel");
+    EXPECT_TRUE(fx.MakeScreen(30, 30, 320, 180)); // 1.0 s
+    if (!fx.ready) return;
+    const std::string pkg = PathToUtf8(fx.pkg);
+    const fs::path wav = fx.root / L"sfx.wav";
+    EXPECT_TRUE(WriteToneWav(wav, 1.0, 880.0, 0.3));
+    auto tlRes = LoadEditTimeline(pkg);
+    EXPECT_TRUE(tlRes.Ok());
+    if (!tlRes.Ok()) return;
+    AudioImportRequest req{};
+    req.packageDirUtf8 = pkg;
+    req.mediaPathUtf8 = PathToUtf8(wav);
+    req.atTimeline100ns = S(0.2);
+    auto imported = ImportAudioFile(tlRes.value, req);
+    EXPECT_TRUE(imported.Ok());
+    if (!imported.Ok()) {
+        std::cerr << "[v0.11] cancel test import failed: " << imported.error.message << "\n";
+        return;
+    }
+    const EditTimeline& tl = imported.value.timeline;
+    EXPECT_TRUE(tl.audio.sources.size() == 1u);
+    // Flag already set: no reader is opened, the set reports the cancellation
+    {
+        std::atomic<bool> cancel{true};
+        const auto set = OpenTimelineAudioSources(tl.audio, pkg, &cancel);
+        EXPECT_TRUE(set && set->cancelled);
+        EXPECT_TRUE(set->warnings.empty());
+        EXPECT_TRUE(set->resolver(tl.audio.sources[0].id) == nullptr);
+    }
+    // Not cancelled: every source is opened
+    {
+        const auto set = OpenTimelineAudioSources(tl.audio, pkg, nullptr);
+        EXPECT_TRUE(set && !set->cancelled);
+        EXPECT_TRUE(set->resolver(tl.audio.sources[0].id) != nullptr);
+        std::atomic<bool> no{false};
+        const auto set2 = OpenTimelineAudioSources(tl.audio, pkg, &no);
+        EXPECT_TRUE(set2 && !set2->cancelled);
+    }
+    // Pre-set flag: the analysis reports cancellation (not a failure), also
+    // through the whole pipeline (the source-open loop is the first step)
+    {
+        std::atomic<bool> cancel{true};
+        const TimelineAudioAnalysis a = AnalyzeTimelineAudioMix(pkg, tl, &cancel, true);
+        EXPECT_FALSE(a.success);
+        EXPECT_TRUE(a.cancelled);
+        EXPECT_EQ(a.error.code, ErrorCode::Cancelled);
+    }
+    // Sanity: the same package analyses fine without the flag
+    {
+        EditTimeline tl2 = tl;
+        tl2.audio.loudness.enabled = true;
+        const TimelineAudioAnalysis ok = AnalyzeTimelineAudioMix(pkg, tl2, nullptr, true);
+        EXPECT_TRUE(ok.success && !ok.cancelled);
+    }
+}
+
+// P3-13: the denoiser pre-roll only fetches the microphone bus (null system
+// pointer) instead of decoding and discarding the system audio for every
+// history block; the output is unchanged.
+void TestV11MicOnlyFetch() {
+    EngineRig rig;
+    rig.buses.micNoise = true;
+    rig.buses.micNoiseAmp = 0.08;
+    rig.buses.micHz = 3000.0;
+    rig.buses.micAmp = 0.3;
+    rig.buses.sysHz = 220.0;
+    rig.buses.sysAmp = 0.25;
+    AudioTrack track{};
+    track.microphone.denoise = AudioDenoiseMode::Standard;
+    EXPECT_TRUE(rig.Open(track, 2 * kSec).Ok());
+    const int64_t micOnly0 = rig.buses.micOnlyFetchCalls;
+    std::vector<int16_t> pcm;
+    EXPECT_TRUE(rig.RenderAll(pcm));
+    EXPECT_TRUE(rig.buses.micOnlyFetchCalls > micOnly0);
+    // The same mix through a bus source that rejects null system pointers
+    // would be impossible; the system tone still arrives intact.
+    bool hasSystem = false;
+    for (size_t i = 0; i < pcm.size(); i += 2) {
+        if (std::abs(static_cast<int32_t>(pcm[i])) > 2000) hasSystem = true;
+    }
+    EXPECT_TRUE(hasSystem);
+    // The microphone-only fetch path is also what the measuring pass uses
+    const int64_t before = rig.buses.micOnlyFetchCalls;
+    const AudioMixLoudness l = rig.engine.AnalyzeLoudness(rig.buses, true);
+    EXPECT_TRUE(l.analyzed);
+    EXPECT_TRUE(rig.buses.micOnlyFetchCalls > before);
+}
+
 struct V11TestEntry {
     const char* name;
     void (*fn)();
@@ -23109,6 +23893,17 @@ const V11TestEntry kV11Tests[] = {
     {"mix_engine_dsp", TestV11MixEngineDsp},
     {"package_mix_export", TestV11PackageMixAndExport},
     {"tail_seek_hold", TestV11TailSeekHoldsLastFrame},
+    {"review_fixes", []() {
+         TestV11TailSeekLongGap();
+         TestV11PcmResampler();
+         TestV11LockedOverlapRelocation();
+         TestV11RemoveLockedClip();
+         TestV11DuckMinGain();
+         TestV11VoiceoverLeadTrim();
+         TestV11R128HeadWindows();
+         TestV11AnalysisCancel();
+         TestV11MicOnlyFetch();
+     }},
     {"cli", TestV11Cli},
 };
 

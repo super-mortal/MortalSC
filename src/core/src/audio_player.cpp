@@ -61,6 +61,7 @@ ErrorInfo PcmPlayer::Start(uint32_t sampleRate, uint16_t channels, uint32_t buff
         consumed_ = 0;
         latencyFrames_ = 0;
         underruns_ = 0;
+        flushGen_.store(0);
     }
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!event_) {
@@ -128,6 +129,10 @@ uint32_t PcmPlayer::Write(const int16_t* interleaved, uint32_t frames, int timeo
 void PcmPlayer::Flush() {
     std::lock_guard<std::mutex> lk(mutex_);
     head_ = tail_ = buffered_ = 0;
+    // The render loop resets its resampler on the next pass (it holds the
+    // lock while consuming, so the generation is observed together with the
+    // emptied ring).
+    flushGen_.fetch_add(1);
     spaceCv_.notify_all();
 }
 
@@ -286,10 +291,10 @@ void PcmPlayer::RenderLoop() {
 
     // Source-rate resampler state (identity when mixRate == srcRate). The
     // output sample interpolates between the last popped frame (prev) and the
-    // next queued frame at the fractional position srcPos.
-    double srcPos = 1.0;
-    double prevL = 0.0;
-    double prevR = 0.0;
+    // next queued frame at the fractional position srcPos; a drained queue
+    // resets it, so idle periods between plays never build up position debt.
+    PcmResampler resampler(step);
+    uint64_t seenFlushGen = flushGen_.load();
     const size_t bytesPerFrame = static_cast<size_t>(mixChannels) * ((isFloat ? 32u : mixBits) / 8u);
     const uint32_t minQueued = static_cast<uint32_t>(std::ceil(step));
 
@@ -307,27 +312,33 @@ void PcmPlayer::RenderLoop() {
         const double vol = muted_.load() ? 0.0 : volume_.load();
         {
             std::lock_guard<std::mutex> lk(mutex_);
-            if (buffered_ < minQueued) underruns_.fetch_add(1);
+            if (flushGen_.load() != seenFlushGen) {
+                // Flushed while frames were in flight: start the next burst
+                // from a clean state instead of blending into dropped audio.
+                seenFlushGen = flushGen_.load();
+                resampler.Reset();
+            }
+            const bool flowing = buffered_ > 0;
+            if (flowing && buffered_ < minQueued) underruns_.fetch_add(1);
+            int64_t usedTotal = 0;
+            auto pop = [&](double& l, double& r) -> bool {
+                if (buffered_ == 0) return false;
+                l = static_cast<double>(ring_[static_cast<size_t>(tail_) * 2]);
+                r = static_cast<double>(ring_[static_cast<size_t>(tail_) * 2 + 1]);
+                tail_ = (tail_ + 1) % capacity_;
+                --buffered_;
+                return true;
+            };
+            auto peek = [&](double& l, double& r) -> bool {
+                if (buffered_ == 0) return false;
+                l = static_cast<double>(ring_[static_cast<size_t>(tail_) * 2]);
+                r = static_cast<double>(ring_[static_cast<size_t>(tail_) * 2 + 1]);
+                return true;
+            };
             for (UINT32 n = 0; n < toWrite; ++n) {
-                // Pop whole source frames the position has moved past.
-                while (srcPos >= 1.0 && buffered_ > 0) {
-                    prevL = static_cast<double>(ring_[static_cast<size_t>(tail_) * 2]);
-                    prevR = static_cast<double>(ring_[static_cast<size_t>(tail_) * 2 + 1]);
-                    tail_ = (tail_ + 1) % capacity_;
-                    --buffered_;
-                    srcPos -= 1.0;
-                }
                 double l = 0.0;
                 double r = 0.0;
-                if (buffered_ > 0) {
-                    const double nl = static_cast<double>(ring_[static_cast<size_t>(tail_) * 2]);
-                    const double nr = static_cast<double>(ring_[static_cast<size_t>(tail_) * 2 + 1]);
-                    const double f = std::clamp(srcPos, 0.0, 1.0);
-                    l = prevL + (nl - prevL) * f;
-                    r = prevR + (nr - prevR) * f;
-                } else {
-                    prevL = prevR = 0.0;
-                }
+                usedTotal += resampler.Next(pop, peek, l, r);
                 l *= vol;
                 r *= vol;
                 BYTE* frame = data + static_cast<size_t>(n) * bytesPerFrame;
@@ -344,9 +355,12 @@ void PcmPlayer::RenderLoop() {
                         o[c] = static_cast<int16_t>(std::clamp<long>(std::lround(v), -32768L, 32767L));
                     }
                 }
-                srcPos += step;
             }
-            consumed_.fetch_add(static_cast<int64_t>(std::llround(static_cast<double>(toWrite) * step)));
+            // Only frames actually taken from the queue count as presented:
+            // the playhead follows the audio, not the device clock, so an idle
+            // device between plays does not advance the position.
+            consumed_.fetch_add(usedTotal);
+            if (flowing && buffered_ == 0) underruns_.fetch_add(1);
         }
         spaceCv_.notify_all();
         if (FAILED(render->ReleaseBuffer(toWrite, 0))) break;

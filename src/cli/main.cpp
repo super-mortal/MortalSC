@@ -1,5 +1,6 @@
 #include "mortalsc/app_paths.h"
 #include "mortalsc/audio_loudness_cache.h"
+#include "mortalsc/audio_mix_engine.h"
 #include "mortalsc/camera_capture.h"
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
@@ -3496,16 +3497,27 @@ int RunTimelineAudioCommand(const AudioArgs& aa) {
             // unlocks or locks in the same invocation.
             if (aa.clipLocked && !*aa.clipLocked) apply([&](const EditTimeline& t) { return SetAudioClipLocked(t, id, false); });
             if (aa.clipGainDb) apply([&](const EditTimeline& t) { return SetAudioClipGain(t, id, *aa.clipGainDb); });
+            // Speed before fades: it resizes the clip, and the fades are
+            // validated against the resulting duration (slowing the clip down
+            // and lengthening its fade in one call must not fail on the old
+            // duration). An unspecified fade keeps the value after the resize.
+            if (aa.clipSpeed) apply([&](const EditTimeline& t) { return SetAudioClipSpeed(t, id, *aa.clipSpeed); });
             if (aa.clipFadeIn100ns || aa.clipFadeOut100ns) {
-                const int64_t fadeIn = aa.clipFadeIn100ns ? *aa.clipFadeIn100ns : clip->fadeIn100ns;
-                const int64_t fadeOut = aa.clipFadeOut100ns ? *aa.clipFadeOut100ns : clip->fadeOut100ns;
+                const AudioClip& cur = *next.value.audio.FindClip(id);
+                const int64_t fadeIn = aa.clipFadeIn100ns ? *aa.clipFadeIn100ns : cur.fadeIn100ns;
+                const int64_t fadeOut = aa.clipFadeOut100ns ? *aa.clipFadeOut100ns : cur.fadeOut100ns;
                 apply([&](const EditTimeline& t) { return SetAudioClipFades(t, id, fadeIn, fadeOut); });
             }
-            if (aa.clipSpeed) apply([&](const EditTimeline& t) { return SetAudioClipSpeed(t, id, *aa.clipSpeed); });
             if (aa.clipMuted) apply([&](const EditTimeline& t) { return SetAudioClipMuted(t, id, *aa.clipMuted); });
             if (aa.clipKind) apply([&](const EditTimeline& t) { return SetAudioClipKind(t, id, *aa.clipKind); });
-            if (aa.clipLane) apply([&](const EditTimeline& t) { return SetAudioClipLane(t, id, *aa.clipLane); });
-            if (aa.clipStart100ns) apply([&](const EditTimeline& t) { return MoveAudioClip(t, id, *aa.clipStart100ns, -1); });
+            // start + lane in one move: the clip is only checked for a free
+            // range at its destination, not at the old start on the new lane.
+            if (aa.clipStart100ns || aa.clipLane) {
+                const AudioClip& cur = *next.value.audio.FindClip(id);
+                const int64_t start = aa.clipStart100ns ? *aa.clipStart100ns : cur.start100ns;
+                const int lane = aa.clipLane ? *aa.clipLane : cur.lane;
+                apply([&](const EditTimeline& t) { return MoveAudioClip(t, id, start, lane); });
+            }
             if (aa.clipLocked && *aa.clipLocked) apply([&](const EditTimeline& t) { return SetAudioClipLocked(t, id, true); });
             detail = " edited=" + id;
         }
@@ -3567,8 +3579,9 @@ int RunTimelineAudioLoudness(const std::string& packagePath) {
                   << " [" << ToString(a.error.code) << "]: " << a.error.message << "\n";
         return a.cancelled ? 4 : 1;
     }
-    float duckMin = 1.0f;
-    for (float g : a.duckEnvelope) duckMin = std::min(duckMin, g);
+    // The envelope holds the attenuation amount (1 = full depth), so the
+    // minimum gain is at max(d), not min(d).
+    const double duckMin = DuckMinLinearGain(a.duckEnvelope, tl.value.audio.ducking.enabled, tl.value.audio.ducking.depthDb);
     const bool duckOn = tl.value.audio.ducking.enabled;
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "Loudness:  integrated=" << a.integratedLufs << " LUFS | momentaryMax=" << a.momentaryMaxLufs

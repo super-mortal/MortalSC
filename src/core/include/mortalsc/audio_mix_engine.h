@@ -48,7 +48,9 @@ inline int64_t AudioTimeToFrame(int64_t t100ns) noexcept {
 
 // System / microphone bus input of the mix engine. Fetch() fills `frames`
 // interleaved stereo frames of both buses starting at absolute 48 kHz frame
-// `startFrame`; frames before 0 / past the end are silent. Returns a bitmask
+// `startFrame`; frames before 0 / past the end are silent. `system` may be
+// null when the caller only needs the microphone bus (the denoiser pre-roll),
+// in which case the implementation skips the system decode. Returns a bitmask
 // (1 = system bus available, 2 = microphone bus available).
 class IBusSource {
 public:
@@ -105,13 +107,16 @@ public:
         const std::atomic<bool>* cancelFlag = nullptr);
 
     // Uses a cached gain (loudness cache) instead of measuring. The cached
-    // momentary / short-term maxima are carried along so a cache hit reports
-    // the same numbers as the measuring pass that produced the entry.
+    // momentary / short-term maxima, pre-gain sample peak and gating flag are
+    // carried along so a cache hit reports the same numbers as the measuring
+    // pass that produced the entry.
     void SetLoudnessGainDb(
         double gainDb,
         double integratedLufs,
         double momentaryMaxLufs = -70.0,
-        double shortTermMaxLufs = -70.0);
+        double shortTermMaxLufs = -70.0,
+        double samplePeakDbfs = -120.0,
+        bool gated = true);
     const AudioMixLoudness& Loudness() const noexcept;
 
     // Ducking envelope transfer between two engines opened for the same
@@ -153,6 +158,13 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Minimum linear gain the ducking applies to the system bus over a whole
+// envelope. The envelope holds the attenuation amount d in [0, 1] per block
+// (0 = no attenuation, 1 = the full depthDb), so the lowest gain is reached
+// at max(d): 10^(-depthDb * max(d) / 20). 1.0 when ducking is off or the
+// envelope never ducks.
+double DuckMinLinearGain(const std::vector<float>& duckEnvelope, bool duckingOn, double depthDb);
+
 // ---------------------------------------------------------------------------
 // Package bus source: system = package system_audio tracks + external media
 // audio, microphone = package microphone tracks, mapped exactly like the
@@ -185,14 +197,19 @@ private:
 };
 
 // Opens every audio clip source of `track` relative to `packageDirUtf8`
-// (kept alive by the returned shared_ptr holder).
+// (kept alive by the returned shared_ptr holder). Each decoder is opened on
+// the calling thread; the flag is checked before every open so a cancelled
+// analysis does not keep opening the remaining sources (`cancelled` is set
+// on the returned set, whose resolver then only covers what was opened).
 struct AudioSourceSet {
     std::vector<std::string> warnings;
     AudioSourceResolver resolver; // valid while the set is alive
+    bool cancelled = false;
 };
 std::shared_ptr<AudioSourceSet> OpenTimelineAudioSources(
     const AudioTrack& track,
-    const std::string& packageDirUtf8);
+    const std::string& packageDirUtf8,
+    const std::atomic<bool>* cancelFlag = nullptr);
 
 // Sound-synth onsets of a timeline on the output clock: key events (already
 // on the source clock) are remapped like the overlays, mouse clicks follow

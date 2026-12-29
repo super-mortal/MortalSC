@@ -158,9 +158,13 @@ struct TimelineAudioPipeline {
         std::vector<std::string>* warnings,
         const std::atomic<bool>* cancelFlag,
         bool measureAlways = false) {
-        sources = OpenTimelineAudioSources(timeline.audio, packageDirUtf8);
+        sources = OpenTimelineAudioSources(timeline.audio, packageDirUtf8, cancelFlag);
         if (warnings) {
             for (auto& w : sources->warnings) warnings->push_back(w);
+        }
+        if (sources->cancelled) {
+            cancelled = true;
+            return ErrorInfo::Make(ErrorCode::Cancelled, "音频分析已取消。");
         }
         ErrorInfo err = engine.Open(
             timeline.audio, timeline.Duration100ns(), sources->resolver,
@@ -181,7 +185,12 @@ struct TimelineAudioPipeline {
             LoudnessCacheEntry entry;
             if (TryReadLoudnessCache(loudnessCacheKey, timeline.audio.loudness.targetLufs, entry)) {
                 engine.SetLoudnessGainDb(
-                    entry.gainDb, entry.integratedLufs, entry.momentaryMaxLufs, entry.shortTermMaxLufs);
+                    entry.gainDb,
+                    entry.integratedLufs,
+                    entry.momentaryMaxLufs,
+                    entry.shortTermMaxLufs,
+                    entry.samplePeakDbfs,
+                    entry.gated);
                 loudnessFromCache = true;
                 measure = false;
             }

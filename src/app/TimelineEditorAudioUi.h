@@ -1326,7 +1326,9 @@ namespace mortalsc::ui
             if (ui.clipKindCombo) ui.clipKindCombo.IsEnabled(!clip->locked && !vo && !busy);
             if (ui.clipLaneCombo) ui.clipLaneCombo.IsEnabled(!clip->locked && !vo && !busy);
             if (ui.clipLabelBox) ui.clipLabelBox.IsEnabled(!clip->locked && !vo && !busy);
-            setEnabled(ui.clipGainSlider, !vo && !busy);
+            // Gain is refused for locked clips by SetAudioClipGain: keep the
+            // slider consistent with the other locked-protected controls.
+            setEnabled(ui.clipGainSlider, !clip->locked && !vo && !busy);
             setEnabled(ui.clipFadeInSlider, !clip->locked && !vo && !busy);
             setEnabled(ui.clipFadeOutSlider, !clip->locked && !vo && !busy);
             setEnabled(ui.clipSpeedSlider, !clip->locked && !vo && !busy);
@@ -1745,6 +1747,81 @@ namespace mortalsc::ui
         m_audioAnalysisTimer.Start();
     }
 
+    // -----------------------------------------------------------------------
+    // Background loudness / ducking analysis worker
+    // -----------------------------------------------------------------------
+
+    inline void TimelineEditorWindow::StartAudioAnalysisThread()
+    {
+        if (m_audioAnalysisThreadRunning.load() || m_closed || m_closingStarted) return;
+        if (m_audioAnalysisThread.joinable() && m_audioAnalysisThread.get_id() != std::this_thread::get_id()) m_audioAnalysisThread.join();
+        m_audioAnalysisStop.store(false);
+        m_audioAnalysisThreadRunning.store(true);
+        // WinRT / shared state is captured here, on the UI thread.
+        auto weak = weak_from_this();
+        auto alive = m_alive;
+        auto dq = m_dq;
+        m_audioAnalysisThread = std::thread([this, weak, alive, dq]() { AudioAnalysisThreadMain(weak, alive, dq); });
+    }
+
+    inline void TimelineEditorWindow::StopAudioAnalysisThread()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_audioAnalysisMutex);
+            CancelAudioAnalysisJobs();
+            m_audioAnalysisJob.reset();
+            m_audioAnalysisStop.store(true);
+        }
+        m_audioAnalysisCv.notify_all();
+        if (m_audioAnalysisThread.joinable() && m_audioAnalysisThread.get_id() != std::this_thread::get_id()) m_audioAnalysisThread.join();
+        m_audioAnalysisThreadRunning.store(false);
+    }
+
+    // Caller holds m_audioAnalysisMutex.
+    inline void TimelineEditorWindow::CancelAudioAnalysisJobs()
+    {
+        for (const std::shared_ptr<AudioAnalysisJob>& j : { m_audioAnalysisJob, m_audioAnalysisRunning })
+        {
+            if (j && j->cancel) j->cancel->store(true);
+        }
+    }
+
+    inline void TimelineEditorWindow::AudioAnalysisThreadMain(const std::weak_ptr<TimelineEditorWindow>& weak,
+        const std::shared_ptr<te_detail::AliveToken>& alive, const te::dqns::DispatcherQueue& dq)
+    {
+        for (;;)
+        {
+            std::shared_ptr<AudioAnalysisJob> job;
+            {
+                std::unique_lock<std::mutex> lock(m_audioAnalysisMutex);
+                m_audioAnalysisRunning.reset();
+                m_audioAnalysisCv.wait(lock, [this]() {
+                    return m_audioAnalysisStop.load() || m_audioAnalysisJob != nullptr;
+                });
+                if (m_audioAnalysisStop.load()) break;
+                job = std::move(m_audioAnalysisJob);
+                m_audioAnalysisJob.reset();
+                m_audioAnalysisRunning = job;
+            }
+            // Superseded while queued: its result would be discarded anyway.
+            if (job->cancel->load()) continue;
+            TimelineAudioAnalysis result = AnalyzeTimelineAudioMix(
+                job->packageDirUtf8, *job->timeline, job->cancel.get(), /*measureLoudness*/ true);
+            if (!dq || !alive->alive.load()) continue;
+            auto shared = std::make_shared<TimelineAudioAnalysis>(std::move(result));
+            const uint64_t gen = job->generation;
+            std::shared_ptr<const EditTimeline> timeline = job->timeline;
+            dq.TryEnqueue([weak, alive, gen, shared, timeline]()
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed) return;
+                self->OnAudioAnalysisFinished(gen, shared, timeline);
+            });
+        }
+        std::lock_guard<std::mutex> lock(m_audioAnalysisMutex);
+        m_audioAnalysisRunning.reset();
+    }
+
     inline void TimelineEditorWindow::RunAudioAnalysis()
     {
         if (m_closingStarted || m_closed || !m_timeline) return;
@@ -1755,30 +1832,21 @@ namespace mortalsc::ui
             UpdateStatusBar();
             return;
         }
-        // Cancel + join the previous pass (it checks the flag between blocks).
-        if (m_audioAnalysisCancel) m_audioAnalysisCancel->store(true);
-        if (m_audioAnalysisThread.joinable() && m_audioAnalysisThread.get_id() != std::this_thread::get_id()) m_audioAnalysisThread.join();
-        auto cancel = std::make_shared<std::atomic<bool>>(false);
-        m_audioAnalysisCancel = cancel;
-        const uint64_t gen = m_audioAnalysisGen.fetch_add(1) + 1;
-        m_audioAnalysisState.store(1);
-        std::shared_ptr<const EditTimeline> timeline = m_timeline;
-        const std::string pkg = m_packageDirUtf8;
-        auto weak = weak_from_this();
-        auto alive = m_alive;
-        auto dq = m_dq;
-        m_audioAnalysisThread = std::thread([cancel, timeline, pkg, gen, weak, alive, dq]()
+        // Latest-job slot: cancel the pass in flight / queued and publish the
+        // new snapshot. Nothing is joined here, so edits keep the UI responsive
+        // while a slow previous pass winds down.
+        auto job = std::make_shared<AudioAnalysisJob>();
+        job->timeline = m_timeline;
+        job->packageDirUtf8 = m_packageDirUtf8;
+        job->generation = m_audioAnalysisGen.fetch_add(1) + 1;
+        job->cancel = std::make_shared<std::atomic<bool>>(false);
         {
-            TimelineAudioAnalysis result = AnalyzeTimelineAudioMix(pkg, *timeline, cancel.get(), /*measureLoudness*/ true);
-            if (!dq || !alive->alive.load()) return;
-            auto shared = std::make_shared<TimelineAudioAnalysis>(std::move(result));
-            dq.TryEnqueue([weak, alive, gen, shared, timeline]()
-            {
-                auto self = weak.lock();
-                if (!self || !alive->alive.load() || self->m_closed) return;
-                self->OnAudioAnalysisFinished(gen, shared, timeline);
-            });
-        });
+            std::lock_guard<std::mutex> lock(m_audioAnalysisMutex);
+            CancelAudioAnalysisJobs();
+            m_audioAnalysisJob = std::move(job);
+        }
+        m_audioAnalysisCv.notify_all();
+        m_audioAnalysisState.store(1);
         UpdateStatusBar();
         UpdateAudioInspector();
     }
@@ -1990,11 +2058,8 @@ namespace mortalsc::ui
             std::lock_guard<std::mutex> lock(job->mutex);
             micStatus = job->micStatus;
             warnings = job->warnings;
-            size_t first = 0;
-            while (first < job->peaks.size() && job->peaks[first] < te_audio_ui::kVoVoicedPeak) ++first;
-            const int64_t leadFrames = te_audio_ui::Hun100nsToFrames(static_cast<int64_t>(first) * te_audio_ui::kChunk100ns) -
-                te_audio_ui::Hun100nsToFrames(te_audio_ui::kVoKeepLead100ns);
-            if (leadFrames > 0) leadTrim100ns = te_audio_ui::FramesTo100ns(leadFrames);
+            leadTrim100ns = VoiceoverLeadTrim100ns(
+                job->peaks, te_audio_ui::kChunk100ns, te_audio_ui::kVoKeepLead100ns, te_audio_ui::kVoVoicedPeak);
         }
         for (const std::string& warning : warnings)
         {
@@ -2416,8 +2481,13 @@ namespace mortalsc::ui
         if (m_playing) StopPlayback();
         AudioPreviewSetMuted(false);
         if (m_voJob) FinishVoiceover(false);
-        if (m_audioAnalysisCancel) m_audioAnalysisCancel->store(true);
-        if (m_audioAnalysisThread.joinable() && m_audioAnalysisThread.get_id() != std::this_thread::get_id()) m_audioAnalysisThread.join();
+        // The worker keeps running (it only waits on its slot); the pass in
+        // flight is cancelled and its result discarded by the generation.
+        {
+            std::lock_guard<std::mutex> lock(m_audioAnalysisMutex);
+            CancelAudioAnalysisJobs();
+            m_audioAnalysisJob.reset();
+        }
         ++m_audioAnalysisGen;
         m_audioAnalysis.reset();
         m_audioAnalysisTimeline.reset();
@@ -2441,8 +2511,7 @@ namespace mortalsc::ui
         if (m_playing) StopPlayback();
         AudioPreviewSetMuted(false);
         if (m_voJob) FinishVoiceover(false);
-        if (m_audioAnalysisCancel) m_audioAnalysisCancel->store(true);
-        if (m_audioAnalysisThread.joinable() && m_audioAnalysisThread.get_id() != std::this_thread::get_id()) m_audioAnalysisThread.join();
+        StopAudioAnalysisThread();
         CancelAudioExportInternal(true);
         StopAudioThread();
     }

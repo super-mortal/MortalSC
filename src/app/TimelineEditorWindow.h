@@ -1061,6 +1061,11 @@ namespace mortalsc::ui
         // Background whole-timeline loudness / ducking analysis.
         void ScheduleAudioAnalysis();
         void RunAudioAnalysis();
+        void StartAudioAnalysisThread();
+        void StopAudioAnalysisThread();
+        void AudioAnalysisThreadMain(const std::weak_ptr<TimelineEditorWindow>& weak,
+            const std::shared_ptr<te_detail::AliveToken>& alive, const te::dqns::DispatcherQueue& dq);
+        void CancelAudioAnalysisJobs();
         void OnAudioAnalysisFinished(uint64_t generation, std::shared_ptr<TimelineAudioAnalysis> result,
             std::shared_ptr<const EditTimeline> timeline);
         // Voice-over recording through AudioCaptureMixer (microphone only).
@@ -1377,8 +1382,23 @@ namespace mortalsc::ui
         std::shared_ptr<const EditTimeline> m_audioCmdAnalysisTimeline;   // snapshot m_audioCmdAnalysis was made for
         // loudness / ducking analysis (background)
         te::dqns::DispatcherQueueTimer m_audioAnalysisTimer{ nullptr };
+        // One worker for every pass. `RunAudioAnalysis` only drops the latest
+        // snapshot into the slot and cancels the pass in flight (flag checked
+        // between blocks and between source opens); the UI thread never joins
+        // the worker, so a slow previous pass never blocks an edit.
+        struct AudioAnalysisJob {
+            std::shared_ptr<const EditTimeline> timeline;
+            std::string packageDirUtf8;
+            uint64_t generation = 0;
+            std::shared_ptr<std::atomic<bool>> cancel;
+        };
         std::thread m_audioAnalysisThread;
-        std::shared_ptr<std::atomic<bool>> m_audioAnalysisCancel;
+        std::mutex m_audioAnalysisMutex;
+        std::condition_variable m_audioAnalysisCv;
+        std::shared_ptr<AudioAnalysisJob> m_audioAnalysisJob;      // latest queued, not started
+        std::shared_ptr<AudioAnalysisJob> m_audioAnalysisRunning;  // being analyzed by the worker
+        std::atomic<bool> m_audioAnalysisStop{ false };
+        std::atomic<bool> m_audioAnalysisThreadRunning{ false };
         std::atomic<uint64_t> m_audioAnalysisGen{ 0 };
         std::atomic<int> m_audioAnalysisState{ 0 };
         std::shared_ptr<TimelineAudioAnalysis> m_audioAnalysis;
@@ -1600,6 +1620,7 @@ namespace mortalsc::ui
         ShowOverlays();
         StartPreviewWorker();
         StartAudioThread();
+        StartAudioAnalysisThread();
         m_window.Activate();
         // The window handle / AppWindow may only be materialised on first activation.
         RefreshWindowHandle();

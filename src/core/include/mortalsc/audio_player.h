@@ -19,6 +19,73 @@
 
 namespace mortalsc {
 
+// Linear-interpolating source-rate -> endpoint-rate resampler state for the
+// player's render loop. Pure logic (no device) so the idle / flush behaviour
+// is unit-tested: `step` is source frames per output frame.
+//
+// Invariants: the position never accumulates across idle periods. When the
+// queue is drained the state resets, so the first frame queued later is
+// emitted as-is and nothing is swallowed to "pay back" a position debt.
+class PcmResampler {
+public:
+    explicit PcmResampler(double step = 1.0) noexcept { SetStep(step); }
+
+    void SetStep(double step) noexcept {
+        step_ = (step > 0.0 && step < 1e6) ? step : 1.0;
+        Reset();
+    }
+    double Step() const noexcept { return step_; }
+
+    // Forgets the interpolation state: the next queued frame is emitted as-is.
+    void Reset() noexcept {
+        srcPos_ = 1.0;
+        prevL_ = 0.0;
+        prevR_ = 0.0;
+    }
+
+    // True while no frame is being interpolated (idle / freshly reset).
+    bool Idle() const noexcept { return srcPos_ >= 1.0; }
+
+    // Produces one output frame. `pop` takes the next queued frame (returns
+    // false when the queue is empty), `peek` exposes the queued frame without
+    // taking it (returns false when empty). Returns the number of source
+    // frames consumed. A drained queue yields silence and resets the state.
+    template <class Pop, class Peek>
+    int Next(Pop&& pop, Peek&& peek, double& l, double& r) {
+        int used = 0;
+        while (srcPos_ >= 1.0 && pop(prevL_, prevR_)) {
+            ++used;
+            srcPos_ -= 1.0;
+        }
+        if (used == 0 && srcPos_ >= 1.0) {
+            // Nothing queued and nothing in progress: silence, no debt.
+            Reset();
+            l = 0.0;
+            r = 0.0;
+            return 0;
+        }
+        double nl = prevL_;
+        double nr = prevR_;
+        peek(nl, nr); // frame being interpolated toward (held once the queue ran dry)
+        const double f = srcPos_ < 1.0 ? srcPos_ : 0.0;
+        l = prevL_ + (nl - prevL_) * f;
+        r = prevR_ + (nr - prevR_) * f;
+        srcPos_ += step_;
+        if (srcPos_ >= 1.0 && !peek(nl, nr)) {
+            // The current frame is exhausted and nothing follows: do not
+            // carry a partial position into the next burst.
+            Reset();
+        }
+        return used;
+    }
+
+private:
+    double step_ = 1.0;
+    double srcPos_ = 1.0;
+    double prevL_ = 0.0;
+    double prevR_ = 0.0;
+};
+
 class PcmPlayer {
 public:
     PcmPlayer();
@@ -75,6 +142,8 @@ private:
     std::atomic<uint64_t> underruns_{0};
     std::atomic<double> volume_{1.0};
     std::atomic<bool> muted_{false};
+    // Bumped by Flush() so the render loop drops its interpolation state.
+    std::atomic<uint64_t> flushGen_{0};
     void* event_ = nullptr;            // HANDLE
 };
 

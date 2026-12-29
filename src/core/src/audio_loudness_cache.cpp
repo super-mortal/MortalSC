@@ -104,6 +104,13 @@ std::vector<std::string> CollectTimelineAudioFingerprintFiles(
         auto p = ResolveAudioSourcePathUtf8(src, packageDirUtf8);
         if (p.Ok()) add(p.value);
     }
+    // External media audio: the package bus source decodes it straight from
+    // the referenced file, so the file's stats belong to the fingerprint.
+    for (const EditMediaSource& src : timeline.sources) {
+        if (!src.external) continue;
+        auto p = ResolveEditSourcePathUtf8(src, packageDirUtf8);
+        if (p.Ok()) add(p.value);
+    }
     add(PathToUtf8(packageDir / PathFromUtf8(kProjectManifestFileName)));
     return files;
 }
@@ -176,6 +183,25 @@ std::string BuildTimelineLoudnessCacheKey(
         fnv.I64(c.fadeIn100ns);
         fnv.I64(c.fadeOut100ns);
         fnv.Bool(c.muted);
+    }
+    // Motion zooms: every zoom interval triggers a procedural whoosh.
+    fnv.U64(static_cast<uint64_t>(timeline.motion.zooms.size()));
+    for (const ZoomClip& z : timeline.motion.zooms) {
+        fnv.I64(z.start100ns);
+        fnv.I64(z.duration100ns);
+    }
+    // Media sources: external media audio is part of the mix through the
+    // package bus source, so a relink or an in-place change of the file must
+    // invalidate the entry (same identity + file-stats treatment as the
+    // audio sources above).
+    fnv.U64(static_cast<uint64_t>(timeline.sources.size()));
+    for (const EditMediaSource& src : timeline.sources) {
+        fnv.Text(src.id);
+        fnv.Text(src.path);
+        fnv.Bool(src.external);
+        fnv.I64(src.duration100ns);
+        auto p = ResolveEditSourcePathUtf8(src, packageDirUtf8);
+        if (p.Ok()) HashFileStats(fnv, p.value);
     }
     for (const std::string& f : extraFilesUtf8) HashFileStats(fnv, f);
     return fnv.Hex();

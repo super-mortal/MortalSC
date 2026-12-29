@@ -474,6 +474,7 @@ struct AudioMixEngine::Impl {
     // scratch
     std::vector<int16_t> scratchSys;
     std::vector<int16_t> scratchMic;
+    std::vector<int16_t> scratchMicOnly;   // microphone-only fetches (denoiser pre-roll)
     std::vector<double> sysD;
     std::vector<double> micD;
     std::vector<ActiveClip> active;
@@ -491,6 +492,8 @@ struct AudioMixEngine::Impl {
     }
 
     // Gained microphone frames [s, s + n) as interleaved doubles (zero outside).
+    // Only the microphone bus is fetched (null system pointer) into a reused
+    // buffer: the denoiser pre-roll calls this for every history block.
     void FetchMicGained(IBusSource& buses, int64_t s, uint32_t n, double* out) {
         std::memset(out, 0, static_cast<size_t>(n) * 2 * sizeof(double));
         if (s + static_cast<int64_t>(n) <= 0) return;
@@ -498,14 +501,13 @@ struct AudioMixEngine::Impl {
         const int64_t b = std::min<int64_t>(totalFrames, s + static_cast<int64_t>(n));
         if (b <= a) return;
         const uint32_t c = static_cast<uint32_t>(b - a);
-        std::vector<int16_t> sys(static_cast<size_t>(c) * 2);
-        std::vector<int16_t> mic(static_cast<size_t>(c) * 2);
-        buses.Fetch(a, c, sys.data(), mic.data());
+        scratchMicOnly.assign(static_cast<size_t>(c) * 2, 0);
+        buses.Fetch(a, c, nullptr, scratchMicOnly.data());
         const double g = micMuted ? 0.0 : micGain;
         double* dst = out + static_cast<size_t>(a - s) * 2;
         for (uint32_t i = 0; i < c; ++i) {
-            dst[static_cast<size_t>(i) * 2] = static_cast<double>(mic[static_cast<size_t>(i) * 2]) * g;
-            dst[static_cast<size_t>(i) * 2 + 1] = static_cast<double>(mic[static_cast<size_t>(i) * 2 + 1]) * g;
+            dst[static_cast<size_t>(i) * 2] = static_cast<double>(scratchMicOnly[static_cast<size_t>(i) * 2]) * g;
+            dst[static_cast<size_t>(i) * 2 + 1] = static_cast<double>(scratchMicOnly[static_cast<size_t>(i) * 2 + 1]) * g;
         }
     }
 
@@ -891,14 +893,28 @@ AudioMixLoudness AudioMixEngine::AnalyzeLoudness(
     if (measureLoudness) {
         meter.Flush();
         const int hopCount = static_cast<int>(meter.hops.size());
+        // Full windows only. A momentary value needs kLoudMomentaryHops hops
+        // (400 ms) and a short-term value kLoudShortTermHops hops (3 s); the
+        // head windows shorter than that are not measurements and are skipped
+        // (otherwise a click in the first 100 ms counts as a momentary
+        // maximum). A signal shorter than one window still measures over what
+        // exists, so very short clips are not reported as silent.
+        const int firstMomentary = (hopCount >= kLoudMomentaryHops) ? (kLoudMomentaryHops - 1) : 0;
         double maxMomentary = 0.0;
         double maxShortTerm = 0.0;
-        std::vector<double> momentary(static_cast<size_t>(std::max(0, hopCount)), 0.0);
-        for (int i = 0; i < hopCount; ++i) {
+        std::vector<double> momentary(static_cast<size_t>(std::max(0, hopCount - firstMomentary)), 0.0);
+        for (int i = firstMomentary; i < hopCount; ++i) {
             const double ms = meter.MeanSquare(i - (kLoudMomentaryHops - 1), i);
-            momentary[static_cast<size_t>(i)] = ms;
+            momentary[static_cast<size_t>(i - firstMomentary)] = ms;
             maxMomentary = std::max(maxMomentary, ms);
-            maxShortTerm = std::max(maxShortTerm, meter.MeanSquare(i - (kLoudShortTermHops - 1), i));
+        }
+        if (hopCount >= kLoudShortTermHops) {
+            for (int i = kLoudShortTermHops - 1; i < hopCount; ++i) {
+                maxShortTerm = std::max(maxShortTerm, meter.MeanSquare(i - (kLoudShortTermHops - 1), i));
+            }
+        } else {
+            // Shorter than one short-term window: the whole signal is the window.
+            maxShortTerm = meter.MeanSquare(0, hopCount - 1);
         }
         im.loud.momentaryMaxLufs = LoudnessMeter::Loudness(maxMomentary);
         im.loud.shortTermMaxLufs = LoudnessMeter::Loudness(maxShortTerm);
@@ -957,14 +973,17 @@ void AudioMixEngine::SetLoudnessGainDb(
     double gainDb,
     double integratedLufs,
     double momentaryMaxLufs,
-    double shortTermMaxLufs) {
+    double shortTermMaxLufs,
+    double samplePeakDbfs,
+    bool gated) {
     Impl& im = *impl_;
     im.loud.gainDb = std::clamp(gainDb, kLoudGainMinDb, kLoudGainMaxDb);
     im.loud.integratedLufs = integratedLufs;
     im.loud.momentaryMaxLufs = momentaryMaxLufs;
     im.loud.shortTermMaxLufs = shortTermMaxLufs;
+    im.loud.samplePeakDbfs = std::isfinite(samplePeakDbfs) ? samplePeakDbfs : -120.0;
+    im.loud.gated = gated;
     im.loud.gainFromCache = true;
-    im.loud.gated = true;
     im.loud.analyzed = true;
     im.UpdateMasterGain();
 }
@@ -990,6 +1009,16 @@ void AudioMixEngine::SetDuckEnvelope(std::vector<float> envelope) {
 
 bool AudioMixEngine::HasDuckEnvelope() const noexcept {
     return impl_->hasDuck;
+}
+
+double DuckMinLinearGain(const std::vector<float>& duckEnvelope, bool duckingOn, double depthDb) {
+    if (!duckingOn) return 1.0;
+    float maxD = 0.0f;
+    for (float d : duckEnvelope) {
+        if (d > maxD) maxD = d;
+    }
+    const double depth = std::isfinite(depthDb) ? std::max(0.0, depthDb) : 0.0;
+    return std::pow(10.0, -depth * std::clamp(static_cast<double>(maxD), 0.0, 1.0) / 20.0);
 }
 
 double AudioMixEngine::DuckGainAt(int64_t frame) const noexcept {
@@ -1232,8 +1261,8 @@ void PackageAudioBusSource::Open(
 uint32_t PackageAudioBusSource::Fetch(int64_t startFrame, uint32_t frames, int16_t* system, int16_t* microphone) {
     Impl& im = *impl_;
     const size_t cnt = static_cast<size_t>(frames) * 2;
-    std::memset(system, 0, cnt * sizeof(int16_t));
-    std::memset(microphone, 0, cnt * sizeof(int16_t));
+    if (system) std::memset(system, 0, cnt * sizeof(int16_t));
+    if (microphone) std::memset(microphone, 0, cnt * sizeof(int16_t));
     if (im.segments.empty()) return 0;
     for (uint32_t n = 0; n < frames; ++n) {
         const int64_t t = AudioFrameTime100ns(startFrame + static_cast<int64_t>(n));
@@ -1251,6 +1280,7 @@ uint32_t PackageAudioBusSource::Fetch(int64_t startFrame, uint32_t frames, int16
             const int64_t ref100ns = sa->screenClock.MapTrackTime100ns(srcT);
             int32_t accSysL = 0, accSysR = 0, accMicL = 0, accMicR = 0;
             for (auto& track : sa->wavTracks) {
+                if (!system && !track.microphone) continue;   // microphone-only fetch
                 const int64_t track100ns = track.reader.clock.InverseMapTrackTime100ns(ref100ns);
                 const double pos = static_cast<double>(track100ns) * static_cast<double>(track.reader.sampleRate) / 1e7;
                 if (track.reader.Sample(pos, l, r)) {
@@ -1263,11 +1293,16 @@ uint32_t PackageAudioBusSource::Fetch(int64_t startFrame, uint32_t frames, int16
                     }
                 }
             }
-            system[n * 2] = static_cast<int16_t>(std::clamp(accSysL, -32768, 32767));
-            system[n * 2 + 1] = static_cast<int16_t>(std::clamp(accSysR, -32768, 32767));
-            microphone[n * 2] = static_cast<int16_t>(std::clamp(accMicL, -32768, 32767));
-            microphone[n * 2 + 1] = static_cast<int16_t>(std::clamp(accMicR, -32768, 32767));
-        } else if (sa->mp4) {
+            if (system) {
+                system[n * 2] = static_cast<int16_t>(std::clamp(accSysL, -32768, 32767));
+                system[n * 2 + 1] = static_cast<int16_t>(std::clamp(accSysR, -32768, 32767));
+            }
+            if (microphone) {
+                microphone[n * 2] = static_cast<int16_t>(std::clamp(accMicL, -32768, 32767));
+                microphone[n * 2 + 1] = static_cast<int16_t>(std::clamp(accMicR, -32768, 32767));
+            }
+        } else if (sa->mp4 && system) {
+            // External media audio only feeds the system bus.
             const double pos = static_cast<double>(srcT) * static_cast<double>(kPcmSourceSampleRate) / 1e7;
             if (sa->mp4->Sample(pos, l, r)) {
                 system[n * 2] = l;
@@ -1284,7 +1319,8 @@ uint32_t PackageAudioBusSource::Fetch(int64_t startFrame, uint32_t frames, int16
 
 std::shared_ptr<AudioSourceSet> OpenTimelineAudioSources(
     const AudioTrack& track,
-    const std::string& packageDirUtf8) {
+    const std::string& packageDirUtf8,
+    const std::atomic<bool>* cancelFlag) {
     // Media Foundation must be started on the calling thread (the export
     // thread's ScopedMfInit covers this); the readers stay alive through the
     // resolver closure.
@@ -1295,6 +1331,10 @@ std::shared_ptr<AudioSourceSet> OpenTimelineAudioSources(
     auto set = std::make_shared<AudioSourceSet>();
     auto holder = std::make_shared<Holder>();
     for (const AudioFileSource& src : track.sources) {
+        if (cancelFlag && cancelFlag->load()) {
+            set->cancelled = true;
+            break;
+        }
         const std::string label = src.displayName.empty() ? src.path : src.displayName;
         auto p = ResolveAudioSourcePathUtf8(src, packageDirUtf8);
         if (!p.Ok()) {
