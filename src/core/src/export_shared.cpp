@@ -806,15 +806,16 @@ struct LetterboxMap {
     bool identity = false;
 };
 
-LetterboxMap BuildLetterboxMap(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
-    LetterboxMap m{};
+// The destination rectangle rule shared by ScaleNv12Letterbox and
+// LetterboxDstRect(): aspect-fit, even-aligned, centred, never below 2x2.
+void ComputeLetterboxDst(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
+                         uint32_t& dstX, uint32_t& dstY, uint32_t& dstW, uint32_t& dstH) {
     if (sw == dw && sh == dh) {
-        m.identity = true;
-        m.dstX = 0;
-        m.dstY = 0;
-        m.dstW = dw;
-        m.dstH = dh;
-        return m;
+        dstX = 0;
+        dstY = 0;
+        dstW = dw;
+        dstH = dh;
+        return;
     }
     const double srcAspect = static_cast<double>(sw) / static_cast<double>(sh);
     const double dstAspect = static_cast<double>(dw) / static_cast<double>(dh);
@@ -833,22 +834,46 @@ LetterboxMap BuildLetterboxMap(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t d
     fitH &= ~1u;
     if (fitW < 2) fitW = 2;
     if (fitH < 2) fitH = 2;
-    m.dstW = fitW;
-    m.dstH = fitH;
-    m.dstX = (dw - fitW) / 2u & ~1u;
-    m.dstY = (dh - fitH) / 2u & ~1u;
-    m.sx.resize(fitW);
-    m.sy.resize(fitH);
-    for (uint32_t x = 0; x < fitW; ++x) {
-        m.sx[x] = (static_cast<double>(x) + 0.5) * static_cast<double>(sw) / static_cast<double>(fitW) - 0.5;
+    dstW = fitW;
+    dstH = fitH;
+    dstX = (dw - fitW) / 2u & ~1u;
+    dstY = (dh - fitH) / 2u & ~1u;
+}
+
+LetterboxMap BuildLetterboxMap(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
+    LetterboxMap m{};
+    ComputeLetterboxDst(sw, sh, dw, dh, m.dstX, m.dstY, m.dstW, m.dstH);
+    if (sw == dw && sh == dh) {
+        m.identity = true;
+        return m;
     }
-    for (uint32_t y = 0; y < fitH; ++y) {
-        m.sy[y] = (static_cast<double>(y) + 0.5) * static_cast<double>(sh) / static_cast<double>(fitH) - 0.5;
+    m.sx.resize(m.dstW);
+    m.sy.resize(m.dstH);
+    for (uint32_t x = 0; x < m.dstW; ++x) {
+        m.sx[x] = (static_cast<double>(x) + 0.5) * static_cast<double>(sw) / static_cast<double>(m.dstW) - 0.5;
+    }
+    for (uint32_t y = 0; y < m.dstH; ++y) {
+        m.sy[y] = (static_cast<double>(y) + 0.5) * static_cast<double>(sh) / static_cast<double>(m.dstH) - 0.5;
     }
     return m;
 }
 
 } // namespace
+
+FittedRect LetterboxDstRect(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) noexcept {
+    FittedRect r{};
+    if (sw < 2 || sh < 2 || dw < 2 || dh < 2) return r;
+    uint32_t x = 0;
+    uint32_t y = 0;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    ComputeLetterboxDst(sw, sh, dw, dh, x, y, w, h);
+    r.left = static_cast<int32_t>(x);
+    r.top = static_cast<int32_t>(y);
+    r.right = static_cast<int32_t>(x + w);
+    r.bottom = static_cast<int32_t>(y + h);
+    return r;
+}
 
 void FillNv12Black(uint8_t* dst, size_t dstBytes, uint32_t width, uint32_t height) {
     if (!dst || width < 2 || height < 2) return;

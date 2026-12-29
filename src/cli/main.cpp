@@ -118,6 +118,54 @@ void PrintUsage() {
         << "  --dry-run                       Apply the edit and print the result without saving edit_timeline.json\n"
         << "  Time values accept seconds (1.5), mm:ss (01:30.5) or hh:mm:ss (01:02:03.5).\n\n"
 
+        << "v0.9 Camera Motion (edits edit_timeline.json like the v0.8 commands; --dry-run applies):\n"
+        << "  mortalsc-cli --timeline-auto-zoom <project.mortalsc> [options]\n"
+        << "      Replaces the automatic zoom clips with clips generated from the recorded left clicks of\n"
+        << "      the primary screen (clusters of clicks, dead-zone debounce, hold after the last click).\n"
+        << "      Manual zoom clips are kept. exit 0 = applied / saved; 1 = invalid arguments or failure.\n"
+        << "  --auto-zoom-clear                Remove every automatic zoom clip instead of generating\n"
+        << "  --auto-zoom-zoom <1-6>           Zoom factor of the generated clips (default: 2.5)\n"
+        << "  --auto-zoom-gap <ms>             Cluster gap: a later click starts a new cluster (default: 800)\n"
+        << "  --auto-zoom-deadzone <px>        Canvas pixels below which a click is absorbed as debounce (default: 48)\n"
+        << "  --auto-zoom-hold <ms>            How long the zoom holds after the last click (default: 1200)\n"
+        << "  --auto-zoom-easing <easing>      linear | quad | cubic | quint | spring | bezier (default: spring)\n"
+        << "  --auto-zoom-hold-mode <mode>     hold | slowpush (default: hold)\n"
+        << "  mortalsc-cli --timeline-motion <project.mortalsc> (--motion-add-zoom | --motion-add-3d |\n"
+        << "      --motion-remove <id> | --motion-copy <zoom|3d>:<id> (--motion-paste-at <sec> | --motion-paste-attrs <zoom|3d>:<id>) |\n"
+        << "      --motion-settings) [options] [--dry-run]\n"
+        << "  --motion-add-zoom                Add a manual zoom clip at --at-sec (default: 0) with --duration (default: 2 s)\n"
+        << "  --motion-add-3d                  Add a 3D perspective clip (flat -> pose) at --at-sec with --duration\n"
+        << "  --motion-zoom <1-6 | 0.5-4>      Zoom factor (Auto-Zoom clip / 3D clip, see the command)\n"
+        << "  --motion-focus <x,y>             Focus anchor in source-normalized coordinates 0..1 (default: 0.5,0.5)\n"
+        << "  --motion-easing <easing>         linear | quad | cubic | quint | spring | bezier\n"
+        << "  --motion-hold-mode <mode>        hold | slowpush (zoom clips)\n"
+        << "  --motion-push-zoom <1-1.5>       SlowPush end multiplier (default: 1.12)\n"
+        << "  --motion-pitch <deg>             3D pitch, -45..45 (positive: top edge tilts away)\n"
+        << "  --motion-yaw <deg>               3D yaw, -45..45 (positive: right edge tilts away)\n"
+        << "  --motion-roll <deg>              3D roll, -45..45 (positive: clockwise)\n"
+        << "  --motion-perspective <0-1>       3D perspective strength (0 = orthographic, default: 0.5)\n"
+        << "  --motion-offset <x,y>            3D viewport offset, -1..1 of the viewport size (default: 0,0)\n"
+        << "  --motion-settings                Apply the track-wide effect options given on the command line\n"
+        << "  --motion-parallax <0|1>          Mouse-follow micro-parallax on/off\n"
+        << "  --motion-parallax-strength <deg> Maximum parallax tilt at the picture corners, 0-15 (default: 6)\n"
+        << "  --motion-vignette <0|1>          Vignette on/off\n"
+        << "  --motion-vignette-strength <0-1> Vignette strength (default: 0.35)\n"
+        << "  --motion-blur <0|1>              Multi-subframe motion blur on/off\n"
+        << "  --motion-blur-subframes <2-8>    Motion blur samples per frame (default: 4; bounded by the GPU tier)\n"
+        << "  --motion-blur-shutter <0-1>      Shutter: fraction of the frame interval (default: 0.5)\n"
+        << "  --motion-dof <0|1>               Shallow depth of field on/off (hardware GPU only)\n"
+        << "  --motion-dof-strength <0-1>      Depth of field strength (default: 0.5)\n"
+        << "  --motion-edge-inset <0-0.25>     Edge-safe focus inset of min(source w, h) (default: 0.02)\n"
+        << "  mortalsc-cli --timeline-opening <project.mortalsc> (--opening-preset | --opening-duration | --opening-stagger |\n"
+        << "      --opening-screen | --opening-camera | --opening-poster) [options] [--dry-run]\n"
+        << "  --opening-preset <preset>        none | gather | slide | light3d (default: keep; none = no opening)\n"
+        << "  --opening-duration <sec>         Total opening duration, 0-10 s (0 = no opening)\n"
+        << "  --opening-stagger <sec>          Camera delay after the screen, 0-10 s (default: keep)\n"
+        << "  --opening-screen <0|1>           Animate the screen picture (default: 1)\n"
+        << "  --opening-camera <0|1>           Animate the camera picture-in-picture (default: 1)\n"
+        << "  --opening-poster <0|1>           First-frame poster decal of the screen (default: 0)\n"
+        << "  Output lines: TIMELINE_AUTO_ZOOM / TIMELINE_MOTION / TIMELINE_OPENING ok=1 saved=<0|1> ...\n\n"
+
         << "v0.8 Timeline Export (--timeline-export <project.mortalsc> <output.mp4> [options]; compositor options apply):\n"
         << "  --export-resolution <preset>    original | 1080p | 1440p | 4k (default: original)\n"
         << "  --export-fps <30|60>            Output frame rate (default: 30)\n"
@@ -127,6 +175,7 @@ void PrintUsage() {
         << "  --export-range <start>-<end>    Export only this output range in seconds (either end may be omitted)\n"
         << "  --export-audio <0|1>            Include audio (default: 1)\n"
         << "  --export-camera <0|1>           Include camera picture-in-picture (default: 1)\n"
+        << "  --export-motion <0|1>           Render the v0.9 camera motion track; 0 exports the flat v0.8 look (default: 1)\n"
         << "  --estimate-only                 Print the size estimate only; no media is opened or written\n\n"
 
         << "v0.8 Media Analysis (waveform / thumbnails, cached under <profile>\\.mortalsc\\cache):\n"
@@ -227,6 +276,15 @@ bool ParseUInt32Strict(const std::string& val, uint32_t& out) {
     return true;
 }
 
+// "x,y" with two strict finite decimals (e.g. "--motion-focus 0.5,0.5").
+bool ParseDoublePair(const std::string& val, double& outX, double& outY) {
+    const size_t comma = val.find(',');
+    if (comma == std::string::npos) {
+        return false;
+    }
+    return ParseDoubleStrict(val.substr(0, comma), outX) && ParseDoubleStrict(val.substr(comma + 1), outY);
+}
+
 // Accepts seconds ("90", "1.5"), mm:ss ("01:30.5") or hh:mm:ss ("01:02:03.5").
 bool ParseTimestampSec(const std::string& val, double& out) {
     std::vector<std::string> fields;
@@ -297,6 +355,18 @@ std::string FormatSec3(double sec) {
     std::ostringstream os;
     os << std::fixed << std::setprecision(3) << sec;
     return os.str();
+}
+
+// Compact number for CLI messages / detail lines (3 decimals, trailing zeros trimmed).
+std::string FormatNum(double v) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(3) << v;
+    std::string s = os.str();
+    if (s.find('.') != std::string::npos) {
+        while (!s.empty() && s.back() == '0') s.pop_back();
+        if (!s.empty() && s.back() == '.') s.pop_back();
+    }
+    return s;
 }
 
 int PrintDisplays() {
@@ -593,7 +663,17 @@ std::string TimelineInfoLine(const EditTimeline& tl, const std::vector<ErrorInfo
        << " derivedFromProject=" << (tl.derivedFromLegacyProject ? 1 : 0)
        << " editTimelineFile=" << (filePresent ? 1 : 0)
        << " valid=" << (problems.empty() ? 1 : 0)
-       << " missingFiles=" << fileProblems.size();
+       << " missingFiles=" << fileProblems.size()
+       // v0.9 camera motion (appended; earlier fields keep their positions)
+       << " motionZooms=" << tl.motion.zooms.size()
+       << " motionAuto=" << [&] {
+              size_t n = 0;
+              for (const auto& z : tl.motion.zooms) n += z.automatic ? 1 : 0;
+              return n;
+          }()
+       << " motion3d=" << tl.motion.clips3d.size()
+       << " opening=" << ToString(tl.motion.opening.preset)
+       << " motionActive=" << (IsMotionIdentity(tl.motion) ? 0 : 1);
     return os.str();
 }
 
@@ -652,6 +732,55 @@ bool PrintTimelineInfo(const std::string& packageDirUtf8, const EditTimeline& tl
                       << (m.label.empty() ? "" : " '" + m.label + "'")
                       << (m.color.empty() ? "" : " " + m.color) << "\n";
         }
+    }
+    // v0.9 camera motion track
+    std::cout << "Motion:         " << FormatMotionSummary(tl.motion) << "\n";
+    if (!tl.motion.zooms.empty()) {
+        std::cout << "Zoom Clips:\n";
+        for (const auto& z : tl.motion.zooms) {
+            std::cout << "  " << z.id << " " << FormatSec3(static_cast<double>(z.start100ns) / 1e7) << " - "
+                      << FormatSec3(static_cast<double>(z.End100ns()) / 1e7)
+                      << " (" << FormatSec3(static_cast<double>(z.duration100ns) / 1e7) << " s)"
+                      << std::setprecision(2)
+                      << " | zoom " << z.zoom << "x focus (" << z.focusX << ", " << z.focusY << ")"
+                      << " | " << ToString(z.easing)
+                      << (z.easing == MotionEasing::Spring
+                          ? " d=" + std::to_string(z.easingParams.springDampingRatio)
+                          : (z.easing == MotionEasing::Bezier
+                              ? " (" + std::to_string(z.easingParams.bezierX1) + "," + std::to_string(z.easingParams.bezierY1) +
+                                "," + std::to_string(z.easingParams.bezierX2) + "," + std::to_string(z.easingParams.bezierY2) + ")"
+                              : std::string()))
+                      << " | " << ToString(z.holdMode)
+                      << (z.holdMode == ZoomHoldMode::SlowPush ? " x" + std::to_string(z.pushZoom) : std::string())
+                      << " | in " << FormatSec3(static_cast<double>(z.transitionIn100ns) / 1e7)
+                      << " s out " << FormatSec3(static_cast<double>(z.transitionOut100ns) / 1e7) << " s"
+                      << (z.automatic ? " | automatic" : " | manual")
+                      << (z.label.empty() ? "" : " | '" + z.label + "'") << std::setprecision(3) << "\n";
+        }
+    }
+    if (!tl.motion.clips3d.empty()) {
+        std::cout << "3D Clips:\n";
+        for (const auto& c : tl.motion.clips3d) {
+            std::cout << "  " << c.id << " " << FormatSec3(static_cast<double>(c.start100ns) / 1e7) << " - "
+                      << FormatSec3(static_cast<double>(c.End100ns()) / 1e7)
+                      << " (" << FormatSec3(static_cast<double>(c.duration100ns) / 1e7) << " s)"
+                      << " | " << c.keyframes.size() << " keyframes"
+                      << " | in " << FormatSec3(static_cast<double>(c.transitionIn100ns) / 1e7)
+                      << " s out " << FormatSec3(static_cast<double>(c.transitionOut100ns) / 1e7) << " s";
+            for (const auto& k : c.keyframes) {
+                std::cout << std::setprecision(1)
+                          << "\n      @" << FormatSec3(static_cast<double>(k.time100ns) / 1e7) << " s"
+                          << " pitch " << k.values.pitchDeg << " yaw " << k.values.yawDeg
+                          << " roll " << k.values.rollDeg << " persp " << k.values.perspective
+                          << " zoom " << k.values.zoom
+                          << " offset (" << k.values.offsetX << ", " << k.values.offsetY << ")"
+                          << " -> " << ToString(k.easing);
+            }
+            std::cout << std::setprecision(3) << (c.label.empty() ? "" : " | '" + c.label + "'") << "\n";
+        }
+    }
+    if (IsMotionIdentity(tl.motion)) {
+        std::cout << "              (none; v0.8 flat look)\n";
     }
     if (!fileProblems.empty()) {
         std::cout << "Source Files:\n";
@@ -817,6 +946,741 @@ int RunTimelineEditCommand(const TimelineEditArgs& ed) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// v0.9 camera motion commands: Auto-Zoom from the recorded clicks, motion clip
+// copy / paste / remove / settings and the opening sequence. All of them edit
+// edit_timeline.json with the same contract as the v0.8 edit commands (pure
+// core operation -> listing -> atomic save, or --dry-run).
+// ---------------------------------------------------------------------------
+
+struct AutoZoomArgs {
+    std::string packagePath;
+    bool clear = false;
+    double zoom = 2.5;
+    double gapMs = 800.0;
+    double deadzonePx = 48.0;
+    double holdMs = 1200.0;
+    MotionEasing easing = MotionEasing::Spring;
+    ZoomHoldMode holdMode = ZoomHoldMode::Hold;
+    bool dryRun = false;
+};
+
+// Loads the mouse event track of the package and remaps it onto the output
+// clock (the same events the exporter's click overlay uses). A missing track
+// or file yields no events; false only when the file cannot be read.
+bool LoadOutputClockMouseEvents(
+    const std::string& dir,
+    const ProjectManifest& manifest,
+    const EditTimeline& tl,
+    std::vector<MouseEventRecord>& out)
+{
+    const ProjectTrack* mouseTrack = FindProjectTrack(manifest, ProjectTrackType::MouseEvents);
+    if (mouseTrack && !mouseTrack->enabled) return true;
+    const std::filesystem::path mousePath = PathFromUtf8(dir) / PathFromUtf8(
+        (mouseTrack && !mouseTrack->path.empty()) ? mouseTrack->path : std::string("events/mouse.jsonl"));
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(mousePath, ec)) return true;
+    Result<std::vector<MouseEventRecord>> ev = LoadMouseEventsJsonl(PathToUtf8(mousePath), &g_stopRequested);
+    if (!ev.Ok()) {
+        std::cerr << "Mouse events load failed [" << ToString(ev.error.code) << "]: " << ev.error.message << "\n";
+        return false;
+    }
+    out = RemapMouseEventsToOutputClock(tl, ev.value);
+    return true;
+}
+
+// Validates the edited timeline and prints the listing. Returns 0 when the
+// result may be saved, otherwise 1 (problems already reported).
+int ReportEditedTimeline(const std::string& dir, const EditTimeline& result) {
+    const std::vector<ErrorInfo> problems = ValidateEditTimeline(result);
+    for (const auto& p : problems) {
+        std::cerr << "Error: edit result is invalid [" << ToString(p.code) << "]: " << p.message << "\n";
+    }
+    if (!problems.empty()) return 1;
+    PrintTimelineInfo(dir, result);
+    return 0;
+}
+
+int RunTimelineAutoZoomCommand(const AutoZoomArgs& az) {
+    const std::string dir = ResolvePackageDirUtf8(az.packagePath);
+    Result<EditTimeline> loaded = LoadEditTimeline(dir);
+    if (!loaded.Ok()) {
+        std::cerr << "Timeline load failed [" << ToString(loaded.error.code) << "]: " << loaded.error.message << "\n";
+        return 1;
+    }
+    EditTimeline result = loaded.value;
+    std::string detail;
+
+    if (az.clear) {
+        size_t removed = 0;
+        std::vector<ZoomClip> kept;
+        kept.reserve(result.motion.zooms.size());
+        for (const ZoomClip& z : result.motion.zooms) {
+            if (z.automatic) ++removed;
+            else kept.push_back(z);
+        }
+        result.motion.zooms = std::move(kept);
+        detail = " cleared=" + std::to_string(removed);
+    } else {
+        const EditMediaSource* primary = result.PrimaryScreenSource();
+        if (!primary) {
+            std::cerr << "Error: --timeline-auto-zoom: the timeline has no screen source to focus on.\n";
+            return 1;
+        }
+        // Focus anchors are canvas -> source-normalized through the geometry of
+        // the default export (original resolution, exporter letterbox rule).
+        const Dimensions dims = ResolveTimelineExportDimensions(
+            primary->width, primary->height, TimelineExportResolution::Original);
+        const FittedRect letterbox = TimelineExportLetterboxRect(
+            primary->width, primary->height, dims.width, dims.height);
+        CursorCoordinateMapper mapper{};
+        Result<ProjectManifest> m = ReadProjectManifest(dir);
+        if (!m.Ok()) {
+            std::cerr << "Project manifest read failed [" << ToString(m.error.code) << "]: " << m.error.message << "\n";
+            return 1;
+        }
+        const ProjectTrack* screenTrack = FindProjectTrack(m.value, ProjectTrackType::Screen);
+        if (screenTrack && screenTrack->hasCaptureMetadata) {
+            mapper.captureOriginX = screenTrack->captureOriginX;
+            mapper.captureOriginY = screenTrack->captureOriginY;
+            mapper.captureWidth = screenTrack->captureWidth;
+            mapper.captureHeight = screenTrack->captureHeight;
+        } else if (screenTrack && screenTrack->width > 0 && screenTrack->height > 0) {
+            mapper.captureWidth = screenTrack->width;
+            mapper.captureHeight = screenTrack->height;
+        } else {
+            mapper.captureWidth = primary->width;
+            mapper.captureHeight = primary->height;
+        }
+        mapper.outputWidth = dims.width;
+        mapper.outputHeight = dims.height;
+
+        std::vector<MouseEventRecord> events;
+        if (!LoadOutputClockMouseEvents(dir, m.value, result, events)) return 1;
+
+        AutoZoomOptions options{};
+        options.zoom = az.zoom;
+        options.clusterGap100ns = static_cast<int64_t>(std::llround(az.gapMs * 10'000.0));
+        options.deadzonePx = az.deadzonePx;
+        options.hold100ns = static_cast<int64_t>(std::llround(az.holdMs * 10'000.0));
+        options.easing = az.easing;
+        options.holdMode = az.holdMode;
+        AutoZoomStats stats{};
+        Result<EditTimeline> gen = GenerateAutoZoomClips(result, events, options, mapper, letterbox, &stats);
+        if (!gen.Ok()) {
+            std::cerr << "Auto-Zoom generation failed [" << ToString(gen.error.code) << "]: " << gen.error.message << "\n";
+            return 1;
+        }
+        result = gen.value;
+        detail = " clicks=" + std::to_string(stats.clicks) + " clusters=" + std::to_string(stats.clusters) +
+                 " added=" + std::to_string(stats.clipsAdded) + " dropped=" + std::to_string(stats.clipsDropped) +
+                 " outputClockEvents=" + std::to_string(events.size());
+    }
+
+    if (!az.dryRun) result.derivedFromLegacyProject = false;
+    if (ReportEditedTimeline(dir, result) != 0) return 1;
+    if (az.dryRun) {
+        std::cout << "TIMELINE_AUTO_ZOOM ok=1 saved=0 (dry run)" << detail << "\n";
+        return 0;
+    }
+    ErrorInfo saveErr = SaveEditTimeline(dir, result);
+    if (!saveErr.Ok()) {
+        std::cerr << "Save edit_timeline.json failed [" << ToString(saveErr.code) << "]: " << saveErr.message << "\n";
+        return 1;
+    }
+    std::cout << "TIMELINE_AUTO_ZOOM ok=1 saved=1 file=" << EditTimelinePathUtf8(dir) << detail << "\n";
+    return 0;
+}
+
+struct MotionArgs {
+    std::string packagePath;
+    std::string op;                 // add-zoom | add-3d | remove | copy | settings
+    std::string pasteOp;            // paste-at | paste-attrs (together with --motion-copy)
+    std::string removeId;
+    std::string copyRef;            // "<zoom|3d>:<id>"
+    std::string pasteAttrsRef;      // "<zoom|3d>:<id>"
+    bool hasAt = false;
+    double atSec = 0.0;
+    bool hasDuration = false;
+    double durationSec = 2.0;
+    bool hasZoom = false;
+    double zoom = 2.0;              // Auto-Zoom clip factor, or the 3D clip zoom
+    bool hasFocus = false;
+    double focusX = 0.5;
+    double focusY = 0.5;
+    MotionEasing easing = MotionEasing::Spring;
+    bool hasHoldMode = false;
+    ZoomHoldMode holdMode = ZoomHoldMode::Hold;
+    double pushZoom = 1.12;
+    double pitchDeg = 0.0;
+    double yawDeg = 0.0;
+    double rollDeg = 0.0;
+    double perspective = 0.5;
+    bool hasOffset = false;
+    double offsetX = 0.0;
+    double offsetY = 0.0;
+    // --motion-settings: unset = keep the stored value
+    std::optional<bool> parallax;
+    std::optional<double> parallaxStrength;
+    std::optional<bool> vignette;
+    std::optional<double> vignetteStrength;
+    std::optional<bool> blur;
+    std::optional<int> blurSubframes;
+    std::optional<double> blurShutter;
+    std::optional<bool> dof;
+    std::optional<double> dofStrength;
+    std::optional<double> edgeInset;
+    bool dryRun = false;
+};
+
+// Splits "<zoom|3d>:<id>" into its parts.
+bool ParseMotionClipRef(const std::string& ref, MotionClipKind& kind, std::string& id) {
+    const size_t colon = ref.find(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= ref.size()) {
+        std::cerr << "Error: expected <zoom|3d>:<id> but got '" << ref << "'.\n";
+        return false;
+    }
+    if (!ParseMotionClipKind(ref.substr(0, colon), kind)) {
+        std::cerr << "Error: unknown motion clip kind in '" << ref << "' (expected zoom|3d).\n";
+        return false;
+    }
+    id = ref.substr(colon + 1);
+    return true;
+}
+
+// The clip of `kind` that starts at `at100ns` in `tl` (the clip a paste created).
+std::string MotionClipIdAt(const EditTimeline& tl, MotionClipKind kind, int64_t at100ns) {
+    if (kind == MotionClipKind::Zoom) {
+        for (auto it = tl.motion.zooms.rbegin(); it != tl.motion.zooms.rend(); ++it) {
+            if (it->start100ns == at100ns) return it->id;
+        }
+    } else {
+        for (auto it = tl.motion.clips3d.rbegin(); it != tl.motion.clips3d.rend(); ++it) {
+            if (it->start100ns == at100ns) return it->id;
+        }
+    }
+    return std::string();
+}
+
+int RunTimelineMotionCommand(const MotionArgs& ma) {
+    auto require = [](bool ok, const std::string& message) {
+        if (!ok) std::cerr << "Error: " << message << "\n";
+        return ok;
+    };
+    const int64_t duration100ns = SecTo100ns(ma.durationSec);
+    if ((ma.op == "add-zoom" || ma.op == "add-3d") &&
+        !require(std::isfinite(ma.durationSec) && duration100ns >= kMotionMinClipDuration100ns &&
+                 duration100ns <= kMotionMaxClipDuration100ns,
+                 "Invalid --duration for --motion-" + ma.op + " (expected a positive length up to 12 h): " + FormatSec3(ma.durationSec))) {
+        return 1;
+    }
+    if (ma.op == "add-zoom") {
+        if (ma.hasZoom && !require(ma.zoom >= kMotionMinZoom && ma.zoom <= kMotionMaxZoom,
+                                   "Invalid --motion-zoom for a zoom clip (expected 1-6): " + FormatNum(ma.zoom))) return 1;
+        if (!require(ma.pushZoom >= 1.0 && ma.pushZoom <= 1.5, "Invalid --motion-push-zoom (expected 1-1.5).")) return 1;
+        if (!require(ma.focusX >= 0.0 && ma.focusX <= 1.0 && ma.focusY >= 0.0 && ma.focusY <= 1.0,
+                     "Invalid --motion-focus (expected x,y in 0..1).")) return 1;
+    }
+    if (ma.op == "add-3d") {
+        if (ma.hasZoom && !require(ma.zoom >= kMotionMin3dZoom && ma.zoom <= kMotionMax3dZoom,
+                                   "Invalid --motion-zoom for a 3D clip (expected 0.5-4): " + FormatNum(ma.zoom))) return 1;
+        const bool anglesOk = std::abs(ma.pitchDeg) <= kMotionMaxAngleDeg && std::abs(ma.yawDeg) <= kMotionMaxAngleDeg &&
+                              std::abs(ma.rollDeg) <= kMotionMaxAngleDeg;
+        if (!require(anglesOk && ma.perspective >= 0.0 && ma.perspective <= 1.0 &&
+                     std::abs(ma.offsetX) <= kMotionMaxOffset && std::abs(ma.offsetY) <= kMotionMaxOffset,
+                     "Invalid 3D pose (pitch/yaw/roll -45..45, --motion-perspective 0-1, --motion-offset -1..1).")) return 1;
+    }
+    if (!require(!ma.op.empty(),
+                  "--timeline-motion requires one operation: --motion-add-zoom | --motion-add-3d | --motion-remove <id> | "
+                  "--motion-copy <zoom|3d>:<id> | --motion-settings.")) {
+        return 1;
+    }
+    if (ma.op == "remove" && !require(!ma.removeId.empty(), "--motion-remove requires <id>.")) return 1;
+    if (ma.pasteOp == "paste-at" && !require(ma.hasAt, "--motion-paste-at requires <sec>.")) return 1;
+    if (ma.pasteOp == "paste-attrs" && !require(!ma.pasteAttrsRef.empty(), "--motion-paste-attrs requires <zoom|3d>:<id>.")) return 1;
+    if (ma.op == "copy") {
+        if (!require(!ma.copyRef.empty(), "--motion-copy requires <zoom|3d>:<id>.")) return 1;
+        if (!require(!ma.pasteOp.empty(), "--motion-copy needs --motion-paste-at <sec> or --motion-paste-attrs <zoom|3d>:<id>.")) return 1;
+    } else if (!ma.pasteOp.empty()) {
+        if (!require(false, "--motion-" + ma.pasteOp + " requires --motion-copy <zoom|3d>:<id>.")) return 1;
+    }
+
+    const std::string dir = ResolvePackageDirUtf8(ma.packagePath);
+    Result<EditTimeline> loaded = LoadEditTimeline(dir);
+    if (!loaded.Ok()) {
+        std::cerr << "Timeline load failed [" << ToString(loaded.error.code) << "]: " << loaded.error.message << "\n";
+        return 1;
+    }
+    EditTimeline result = loaded.value;
+    std::string detail;
+    auto fail = [&](const Result<EditTimeline>& r) {
+        std::cerr << "Motion edit (--motion-" << ma.op << ") failed [" << ToString(r.error.code) << "]: " << r.error.message << "\n";
+        return 1;
+    };
+
+    if (ma.op == "add-zoom") {
+        // A new manual clip = pasting a default clip with the requested look at
+        // the requested position (the paste API assigns the fresh id).
+        MotionClipboard cb{};
+        cb.kind = MotionClipKind::Zoom;
+        cb.zoom.id = "zoom-new";
+        cb.zoom.zoom = ma.hasZoom ? ma.zoom : 2.0;
+        cb.zoom.focusX = ma.focusX;
+        cb.zoom.focusY = ma.focusY;
+        cb.zoom.easing = ma.easing;
+        cb.zoom.holdMode = ma.holdMode;
+        cb.zoom.pushZoom = ma.pushZoom;
+        cb.zoom.duration100ns = duration100ns;
+        Result<EditTimeline> p = PasteMotionClip(result, cb, SecTo100ns(ma.atSec));
+        if (!p.Ok()) return fail(p);
+        detail = " newClip=" + MotionClipIdAt(p.value, MotionClipKind::Zoom, SecTo100ns(ma.atSec)) + " at=" + FormatSec3(ma.atSec);
+        result = p.value;
+    } else if (ma.op == "add-3d") {
+        MotionClipboard cb{};
+        cb.kind = MotionClipKind::ThreeD;
+        Motion3dClip c{};
+        c.id = "clip3d-new";
+        c.duration100ns = duration100ns;
+        c.transitionOut100ns = kMotionDefaultTransitionOut100ns;
+        Motion3dKeyframe k0{};   // flat at the clip start
+        k0.time100ns = 0;
+        k0.easing = ma.easing;
+        Motion3dKeyframe k1{};   // the requested pose at the clip end
+        k1.time100ns = duration100ns;
+        k1.values.pitchDeg = ma.pitchDeg;
+        k1.values.yawDeg = ma.yawDeg;
+        k1.values.rollDeg = ma.rollDeg;
+        k1.values.perspective = ma.perspective;
+        k1.values.zoom = ma.hasZoom ? ma.zoom : 1.0;
+        k1.values.offsetX = ma.offsetX;
+        k1.values.offsetY = ma.offsetY;
+        k1.easing = ma.easing;
+        c.keyframes = {k0, k1};
+        cb.clip3d = c;
+        Result<EditTimeline> p = PasteMotionClip(result, cb, SecTo100ns(ma.atSec));
+        if (!p.Ok()) return fail(p);
+        detail = " newClip=" + MotionClipIdAt(p.value, MotionClipKind::ThreeD, SecTo100ns(ma.atSec)) + " at=" + FormatSec3(ma.atSec);
+        result = p.value;
+    } else if (ma.op == "remove") {
+        Result<EditTimeline> r = RemoveMotionClip(result, ma.removeId);
+        if (!r.Ok()) return fail(r);
+        result = r.value;
+        detail = " removed=" + ma.removeId;
+    } else if (ma.op == "copy") {
+        MotionClipKind kind = MotionClipKind::Zoom;
+        std::string srcId;
+        if (!ParseMotionClipRef(ma.copyRef, kind, srcId)) return 1;
+        Result<MotionClipboard> cb = CopyMotionClip(result, kind, srcId);
+        if (!cb.Ok()) {
+            std::cerr << "Motion copy failed [" << ToString(cb.error.code) << "]: " << cb.error.message << "\n";
+            return 1;
+        }
+        if (ma.pasteOp == "paste-at") {
+            Result<EditTimeline> p = PasteMotionClip(result, cb.value, SecTo100ns(ma.atSec));
+            if (!p.Ok()) return fail(p);
+            detail = " copied=" + ma.copyRef + " pasted=" + MotionClipIdAt(p.value, kind, SecTo100ns(ma.atSec)) +
+                     " at=" + FormatSec3(ma.atSec);
+            result = p.value;
+        } else {
+            MotionClipKind targetKind = MotionClipKind::Zoom;
+            std::string targetId;
+            if (!ParseMotionClipRef(ma.pasteAttrsRef, targetKind, targetId)) return 1;
+            Result<EditTimeline> p = PasteMotionAttributesOnly(result, cb.value, targetKind, targetId);
+            if (!p.Ok()) return fail(p);
+            result = p.value;
+            detail = " copied=" + ma.copyRef + " attributesTo=" + ma.pasteAttrsRef;
+        }
+    } else if (ma.op == "settings") {
+        MotionTrack& mt = result.motion;
+        std::vector<std::string> applied;
+        auto applyFlag = [&](const char* name, bool& member, const std::optional<bool>& v) {
+            if (!v) return;
+            member = *v;
+            applied.push_back(std::string(name) + "=" + (*v ? "1" : "0"));
+        };
+        auto applyNum = [&](const char* name, double& member, const std::optional<double>& v) {
+            if (!v) return;
+            member = *v;
+            applied.push_back(std::string(name) + "=" + FormatNum(*v));
+        };
+        applyFlag("parallax", mt.parallax.enabled, ma.parallax);
+        applyNum("parallaxStrength", mt.parallax.strengthDeg, ma.parallaxStrength);
+        applyFlag("vignette", mt.vignette.enabled, ma.vignette);
+        applyNum("vignetteStrength", mt.vignette.strength, ma.vignetteStrength);
+        applyFlag("blur", mt.motionBlur.enabled, ma.blur);
+        if (ma.blurSubframes) {
+            mt.motionBlur.subframes = *ma.blurSubframes;
+            applied.push_back("blurSubframes=" + std::to_string(*ma.blurSubframes));
+        }
+        applyNum("blurShutter", mt.motionBlur.shutter, ma.blurShutter);
+        applyFlag("dof", mt.dof.enabled, ma.dof);
+        applyNum("dofStrength", mt.dof.strength, ma.dofStrength);
+        applyNum("edgeInset", mt.edgeSafeInset, ma.edgeInset);
+        if (!require(!applied.empty(), "--motion-settings requires at least one --motion-parallax / -vignette / -blur / -dof / -edge-inset option.")) return 1;
+        for (const std::string& a : applied) detail += " " + a;
+    }
+
+    if (!ma.dryRun) result.derivedFromLegacyProject = false;
+    if (ReportEditedTimeline(dir, result) != 0) return 1;
+    if (ma.dryRun) {
+        std::cout << "TIMELINE_MOTION op=" << ma.op << (ma.pasteOp.empty() ? "" : "+" + ma.pasteOp)
+                  << " ok=1 saved=0 (dry run)" << detail << "\n";
+        return 0;
+    }
+    ErrorInfo saveErr = SaveEditTimeline(dir, result);
+    if (!saveErr.Ok()) {
+        std::cerr << "Save edit_timeline.json failed [" << ToString(saveErr.code) << "]: " << saveErr.message << "\n";
+        return 1;
+    }
+    std::cout << "TIMELINE_MOTION op=" << ma.op << (ma.pasteOp.empty() ? "" : "+" + ma.pasteOp)
+              << " ok=1 saved=1" << detail << " file=" << EditTimelinePathUtf8(dir) << "\n";
+    return 0;
+}
+
+struct OpeningArgs {
+    std::string packagePath;
+    bool hasPreset = false;
+    OpeningPreset preset = OpeningPreset::None;
+    bool hasDuration = false;
+    double durationSec = 0.0;
+    bool hasStagger = false;
+    double staggerSec = 0.0;
+    std::optional<bool> animateScreen;
+    std::optional<bool> animateCamera;
+    std::optional<bool> showPoster;
+    bool dryRun = false;
+};
+
+int RunTimelineOpeningCommand(const OpeningArgs& oa) {
+    auto require = [](bool ok, const std::string& message) {
+        if (!ok) std::cerr << "Error: " << message << "\n";
+        return ok;
+    };
+    // Like --timeline-motion, the command needs an explicit change: without
+    // any --opening-* option it would only rewrite edit_timeline.json with
+    // the loaded (unchanged) settings.
+    const bool anyOption = oa.hasPreset || oa.hasDuration || oa.hasStagger ||
+        oa.animateScreen.has_value() || oa.animateCamera.has_value() || oa.showPoster.has_value();
+    if (!require(anyOption,
+                  "--timeline-opening requires at least one of --opening-preset | --opening-duration | --opening-stagger | "
+                  "--opening-screen | --opening-camera | --opening-poster.")) return 1;
+    const int64_t duration100ns = SecTo100ns(oa.durationSec);
+    const int64_t stagger100ns = SecTo100ns(oa.staggerSec);
+    if (oa.hasDuration &&
+        !require(std::isfinite(oa.durationSec) && oa.durationSec >= 0.0 && duration100ns <= kMotionMaxOpeningDuration100ns,
+                 "Invalid --opening-duration (expected 0-10 s): " + FormatSec3(oa.durationSec))) return 1;
+    if (oa.hasStagger &&
+        !require(std::isfinite(oa.staggerSec) && oa.staggerSec >= 0.0 && stagger100ns <= kMotionMaxOpeningDuration100ns,
+                 "Invalid --opening-stagger (expected 0-10 s): " + FormatSec3(oa.staggerSec))) return 1;
+
+    const std::string dir = ResolvePackageDirUtf8(oa.packagePath);
+    Result<EditTimeline> loaded = LoadEditTimeline(dir);
+    if (!loaded.Ok()) {
+        std::cerr << "Timeline load failed [" << ToString(loaded.error.code) << "]: " << loaded.error.message << "\n";
+        return 1;
+    }
+    EditTimeline result = loaded.value;
+    OpeningSettings& o = result.motion.opening;
+    if (oa.hasPreset) o.preset = oa.preset;
+    if (oa.hasDuration) o.duration100ns = duration100ns;
+    if (oa.hasStagger) o.stagger100ns = stagger100ns;
+    if (oa.animateScreen) o.animateScreen = *oa.animateScreen;
+    if (oa.animateCamera) o.animateCamera = *oa.animateCamera;
+    if (oa.showPoster) o.showPoster = *oa.showPoster;
+    // Preset none / duration 0 means "no opening": nothing else is animated.
+    if (o.preset == OpeningPreset::None || o.duration100ns == 0) {
+        o.stagger100ns = 0;
+        o.showPoster = false;
+    }
+
+    if (!oa.dryRun) result.derivedFromLegacyProject = false;
+    if (ReportEditedTimeline(dir, result) != 0) return 1;
+    std::ostringstream os;
+    os << " preset=" << ToString(o.preset) << " durationSec=" << FormatSec3(static_cast<double>(o.duration100ns) / 1e7)
+       << " staggerSec=" << FormatSec3(static_cast<double>(o.stagger100ns) / 1e7)
+       << " screen=" << (o.animateScreen ? 1 : 0) << " camera=" << (o.animateCamera ? 1 : 0)
+       << " poster=" << (o.showPoster ? 1 : 0);
+    const std::string state = os.str();
+    if (oa.dryRun) {
+        std::cout << "TIMELINE_OPENING ok=1 saved=0 (dry run)" << state << "\n";
+        return 0;
+    }
+    ErrorInfo saveErr = SaveEditTimeline(dir, result);
+    if (!saveErr.Ok()) {
+        std::cerr << "Save edit_timeline.json failed [" << ToString(saveErr.code) << "]: " << saveErr.message << "\n";
+        return 1;
+    }
+    std::cout << "TIMELINE_OPENING ok=1 saved=1" << state << " file=" << EditTimelinePathUtf8(dir) << "\n";
+    return 0;
+}
+
+enum class ArgParse { NotHandled, Ok, Error };
+
+// v0.9 camera motion command-line options: the three commands, their
+// sub-options and --export-motion. A separate parser (called from the main
+// argument loop) so the loop's option chain stays within the compiler's
+// nesting limit. `i` advances past consumed values.
+ArgParse ParseMotionArgs(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    size_t& i,
+    AutoZoomArgs& az,
+    MotionArgs& ma,
+    OpeningArgs& oa,
+    std::vector<std::string>& autoZoomOnlyOptions,
+    std::vector<std::string>& motionOnlyOptions,
+    std::vector<std::string>& openingOnlyOptions,
+    TimelineExportOptions& exportOpts,
+    bool& exportOptsSet,
+    std::vector<std::string>& exportOnlyOptions)
+{
+    std::string val;
+    auto needVal = [&](std::string& out) -> bool {
+        if (i + 1 >= args.size()) {
+            std::cerr << "Missing value for option: " << a << "\n";
+            return false;
+        }
+        out = args[++i];
+        return true;
+    };
+    auto needValTmp = [&]() -> bool { return needVal(val); };
+    auto boolFlag = [&](bool& out) -> bool {
+        if (!needValTmp() || !ParseBoolFlag(val, out)) {
+            std::cerr << "Invalid " << a << " flag (expected 0|1)\n";
+            return false;
+        }
+        return true;
+    };
+    auto motionOp = [&](const char* op) -> bool {
+        if (!ma.op.empty() && ma.op != op) {
+            std::cerr << "Error: only one --timeline-motion operation per invocation (already have --motion-"
+                      << ma.op << ").\n";
+            return false;
+        }
+        ma.op = op;
+        return true;
+    };
+
+    if (a == "--timeline-auto-zoom") {
+        return needVal(az.packagePath) ? ArgParse::Ok : ArgParse::Error;
+    }
+    if (a == "--timeline-motion") {
+        return needVal(ma.packagePath) ? ArgParse::Ok : ArgParse::Error;
+    }
+    if (a == "--timeline-opening") {
+        return needVal(oa.packagePath) ? ArgParse::Ok : ArgParse::Error;
+    }
+    if (a == "--export-motion") {
+        bool flag = true;
+        if (!boolFlag(flag)) return ArgParse::Error;
+        exportOpts.disableMotion = !flag;
+        exportOptsSet = true;
+        exportOnlyOptions.push_back(a);
+        return ArgParse::Ok;
+    }
+
+    // ---- Auto-Zoom sub-options ----
+    if (a.rfind("--auto-zoom-", 0) == 0) {
+        const std::string sub = a.substr(std::string("--auto-zoom-").size());
+        if (sub == "clear") {
+            az.clear = true;
+        } else if (sub == "zoom") {
+            if (!needValTmp() || !ParseDoubleStrict(val, az.zoom) || az.zoom < kMotionMinZoom || az.zoom > kMotionMaxZoom) {
+                std::cerr << "Invalid --auto-zoom-zoom value (expected 1-6): " << val << "\n";
+                return ArgParse::Error;
+            }
+        } else if (sub == "gap") {
+            if (!needValTmp() || !ParseDoubleStrict(val, az.gapMs) || az.gapMs < 0.0 || az.gapMs > 60000.0) {
+                std::cerr << "Invalid --auto-zoom-gap value (expected 0-60000 ms): " << val << "\n";
+                return ArgParse::Error;
+            }
+        } else if (sub == "deadzone") {
+            if (!needValTmp() || !ParseDoubleStrict(val, az.deadzonePx) || az.deadzonePx < 0.0 || az.deadzonePx > 10000.0) {
+                std::cerr << "Invalid --auto-zoom-deadzone value (expected 0-10000 px): " << val << "\n";
+                return ArgParse::Error;
+            }
+        } else if (sub == "hold") {
+            if (!needValTmp() || !ParseDoubleStrict(val, az.holdMs) || az.holdMs < 0.0 || az.holdMs > 60000.0) {
+                std::cerr << "Invalid --auto-zoom-hold value (expected 0-60000 ms): " << val << "\n";
+                return ArgParse::Error;
+            }
+        } else if (sub == "hold-mode") {
+            if (!needValTmp() || !ParseZoomHoldMode(val, az.holdMode)) {
+                std::cerr << "Invalid --auto-zoom-hold-mode (expected hold|slowpush): " << val << "\n";
+                return ArgParse::Error;
+            }
+        } else if (sub == "easing") {
+            if (!needValTmp() || !ParseMotionEasing(val, az.easing)) {
+                std::cerr << "Invalid --auto-zoom-easing (expected linear|quad|cubic|quint|spring|bezier): " << val << "\n";
+                return ArgParse::Error;
+            }
+        } else {
+            return ArgParse::NotHandled;
+        }
+        autoZoomOnlyOptions.push_back(a);
+        return ArgParse::Ok;
+    }
+
+    // ---- opening sub-options ----
+    if (a.rfind("--opening-", 0) == 0) {
+        const std::string sub = a.substr(std::string("--opening-").size());
+        if (sub == "preset") {
+            if (!needValTmp() || !ParseOpeningPreset(val, oa.preset)) {
+                std::cerr << "Invalid --opening-preset (expected none|gather|slide|light3d): " << val << "\n";
+                return ArgParse::Error;
+            }
+            oa.hasPreset = true;
+        } else if (sub == "duration" || sub == "stagger") {
+            double sec = 0.0;
+            if (!needValTmp() || !ParseDoubleStrict(val, sec) || sec < 0.0 ||
+                SecTo100ns(sec) > kMotionMaxOpeningDuration100ns) {
+                std::cerr << "Invalid " << a << " value (expected 0-10 s): " << val << "\n";
+                return ArgParse::Error;
+            }
+            if (sub == "duration") {
+                oa.durationSec = sec;
+                oa.hasDuration = true;
+            } else {
+                oa.staggerSec = sec;
+                oa.hasStagger = true;
+            }
+        } else if (sub == "screen" || sub == "camera" || sub == "poster") {
+            bool flag = true;
+            if (!boolFlag(flag)) return ArgParse::Error;
+            if (sub == "screen") oa.animateScreen = flag;
+            else if (sub == "camera") oa.animateCamera = flag;
+            else oa.showPoster = flag;
+        } else {
+            return ArgParse::NotHandled;
+        }
+        openingOnlyOptions.push_back(a);
+        return ArgParse::Ok;
+    }
+
+    // ---- motion clip / settings sub-options ----
+    if (a.rfind("--motion-", 0) != 0) return ArgParse::NotHandled;
+    const std::string sub = a.substr(std::string("--motion-").size());
+
+    if (sub == "add-zoom" || sub == "add-3d" || sub == "settings") {
+        if (!motionOp(sub.c_str())) return ArgParse::Error;
+    } else if (sub == "remove") {
+        if (!motionOp("remove") || !needVal(ma.removeId)) return ArgParse::Error;
+    } else if (sub == "copy") {
+        if (!motionOp("copy") || !needVal(ma.copyRef)) return ArgParse::Error;
+    } else if (sub == "paste-at" || sub == "paste-attrs") {
+        if (sub == "paste-at") {
+            if (!needValTmp() || !ParseTimestampSec(val, ma.atSec)) {
+                std::cerr << "Invalid --motion-paste-at value (expected seconds, mm:ss or hh:mm:ss): " << val << "\n";
+                return ArgParse::Error;
+            }
+            ma.hasAt = true;
+        } else if (!needVal(ma.pasteAttrsRef)) {
+            return ArgParse::Error;
+        }
+        if (!ma.pasteOp.empty() && ma.pasteOp != sub) {
+            std::cerr << "Error: --motion-" << sub << " cannot be combined with --motion-" << ma.pasteOp << ".\n";
+            return ArgParse::Error;
+        }
+        ma.pasteOp = sub;
+    } else if (sub == "zoom") {
+        if (!needValTmp() || !ParseDoubleStrict(val, ma.zoom) || !(ma.zoom > 0.0) || !std::isfinite(ma.zoom)) {
+            std::cerr << "Invalid --motion-zoom value (expected a positive number): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ma.hasZoom = true;
+    } else if (sub == "focus" || sub == "offset") {
+        double x = 0.0;
+        double y = 0.0;
+        // Focus is source-normalized [0, 1] on both axes (negative values are
+        // refused here, not only by the add-zoom command); 3D offset is ±1.
+        const double lo = (sub == "focus") ? 0.0 : -kMotionMaxOffset;
+        const double hi = (sub == "focus") ? 1.0 : kMotionMaxOffset;
+        if (!needValTmp() || !ParseDoublePair(val, x, y) || x < lo || x > hi || y < lo || y > hi) {
+            std::cerr << "Invalid " << a << " value (expected x,y in " << (sub == "focus" ? "0..1" : "-1..1") << "): " << val << "\n";
+            return ArgParse::Error;
+        }
+        if (sub == "focus") {
+            ma.focusX = x;
+            ma.focusY = y;
+            ma.hasFocus = true;
+        } else {
+            ma.offsetX = x;
+            ma.offsetY = y;
+            ma.hasOffset = true;
+        }
+    } else if (sub == "easing") {
+        if (!needValTmp() || !ParseMotionEasing(val, ma.easing)) {
+            std::cerr << "Invalid --motion-easing (expected linear|quad|cubic|quint|spring|bezier): " << val << "\n";
+            return ArgParse::Error;
+        }
+    } else if (sub == "hold-mode") {
+        if (!needValTmp() || !ParseZoomHoldMode(val, ma.holdMode)) {
+            std::cerr << "Invalid --motion-hold-mode (expected hold|slowpush): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ma.hasHoldMode = true;
+    } else if (sub == "push-zoom") {
+        if (!needValTmp() || !ParseDoubleStrict(val, ma.pushZoom) || ma.pushZoom < 1.0 || ma.pushZoom > 1.5) {
+            std::cerr << "Invalid --motion-push-zoom value (expected 1-1.5): " << val << "\n";
+            return ArgParse::Error;
+        }
+    } else if (sub == "pitch" || sub == "yaw" || sub == "roll") {
+        double deg = 0.0;
+        if (!needValTmp() || !ParseDoubleStrict(val, deg) || std::abs(deg) > kMotionMaxAngleDeg) {
+            std::cerr << "Invalid " << a << " value (expected -45..45 degrees): " << val << "\n";
+            return ArgParse::Error;
+        }
+        if (sub == "pitch") ma.pitchDeg = deg;
+        else if (sub == "yaw") ma.yawDeg = deg;
+        else ma.rollDeg = deg;
+    } else if (sub == "perspective") {
+        if (!needValTmp() || !ParseDoubleStrict(val, ma.perspective) || ma.perspective < 0.0 || ma.perspective > 1.0) {
+            std::cerr << "Invalid --motion-perspective value (expected 0-1): " << val << "\n";
+            return ArgParse::Error;
+        }
+    } else if (sub == "parallax" || sub == "vignette" || sub == "blur" || sub == "dof") {
+        bool flag = true;
+        if (!boolFlag(flag)) return ArgParse::Error;
+        if (sub == "parallax") ma.parallax = flag;
+        else if (sub == "vignette") ma.vignette = flag;
+        else if (sub == "blur") ma.blur = flag;
+        else ma.dof = flag;
+    } else if (sub == "parallax-strength" || sub == "vignette-strength" || sub == "blur-shutter" ||
+               sub == "dof-strength" || sub == "edge-inset") {
+        double num = 0.0;
+        bool ok = needValTmp() && ParseDoubleStrict(val, num) && num >= 0.0;
+        if (ok) {
+            if (sub == "parallax-strength") ok = num <= kMotionMaxParallaxDeg;
+            else if (sub == "blur-shutter") ok = num > 0.0 && num <= 1.0;
+            else if (sub == "dof-strength") ok = num > 0.0 && num <= 1.0;
+            else if (sub == "edge-inset") ok = num <= kMotionMaxEdgeSafeInset;
+            else ok = num <= 1.0; // vignette strength
+        }
+        if (!ok) {
+            std::cerr << "Invalid " << a << " value: " << val << "\n";
+            return ArgParse::Error;
+        }
+        if (sub == "parallax-strength") ma.parallaxStrength = num;
+        else if (sub == "vignette-strength") ma.vignetteStrength = num;
+        else if (sub == "blur-shutter") ma.blurShutter = num;
+        else if (sub == "dof-strength") ma.dofStrength = num;
+        else ma.edgeInset = num;
+    } else if (sub == "blur-subframes") {
+        uint32_t n = 0;
+        if (!needValTmp() || !ParseUInt32Strict(val, n) ||
+            n < static_cast<uint32_t>(kMotionMinMotionBlurSubframes) ||
+            n > static_cast<uint32_t>(kMotionMaxMotionBlurSubframes)) {
+            std::cerr << "Invalid --motion-blur-subframes value (expected 2-8): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ma.blurSubframes = static_cast<int>(n);
+    } else {
+        return ArgParse::NotHandled;
+    }
+    motionOnlyOptions.push_back(a);
+    return ArgParse::Ok;
+}
+
 int RunTimelineExportCommand(
     const std::string& packagePath,
     const std::string& outputPath,
@@ -879,7 +1743,8 @@ int RunTimelineExportCommand(
                   << " codec=" << ToString(e.codec) << " quality=" << ToString(e.quality)
                   << " videoBitrateMbps=" << e.videoBitrateMbps << " audioKbps=" << e.audioKbps
                   << " estimatedSizeBytes=" << e.estimatedSizeBytes
-                  << " hevcSpaceSaving=" << (e.hevcSpaceSaving ? 1 : 0) << "\n";
+                  << " hevcSpaceSaving=" << (e.hevcSpaceSaving ? 1 : 0)
+                   << " motion=" << ((!opts.disableMotion && !IsMotionIdentity(tl.value.motion)) ? 1 : 0) << "\n";
         return 0;
     }
 
@@ -916,6 +1781,12 @@ int RunTimelineExportCommand(
     std::cout << "Frames:    video=" << r.videoFramesWritten << " audio=" << r.audioFramesWritten
               << " | fastPath=" << (r.usedFastPath ? 1 : 0)
               << " | composited=" << (r.compositorApplied ? 1 : 0) << "\n";
+    if (r.motionApplied) {
+        std::cout << "Motion:    applied=1 frames=" << r.motionFrames
+                  << " | supersample=" << r.motionSupersample << "x"
+                  << " | maxSubframes=" << r.motionMaxSubframes
+                  << " | poster=" << (r.posterCaptured ? 1 : 0) << "\n";
+    }
     std::cout << "TIMELINE_EXPORT success=1 path=" << r.outputPath
               << " size=" << r.fileSizeBytes
               << " durationSec=" << FormatSec3(static_cast<double>(r.estimate.duration100ns) / 1e7)
@@ -925,7 +1796,12 @@ int RunTimelineExportCommand(
               << " videoBitrateMbps=" << r.estimate.videoBitrateMbps
               << " videoFrames=" << r.videoFramesWritten << " audioFrames=" << r.audioFramesWritten
               << " fastPath=" << (r.usedFastPath ? 1 : 0)
-              << " composited=" << (r.compositorApplied ? 1 : 0) << "\n";
+              << " composited=" << (r.compositorApplied ? 1 : 0)
+              << " motion=" << (r.motionApplied ? 1 : 0)
+              << " motionFrames=" << r.motionFrames
+              << " supersample=" << r.motionSupersample
+              << " maxSubframes=" << r.motionMaxSubframes
+              << " poster=" << (r.posterCaptured ? 1 : 0) << "\n";
     return 0;
 }
 
@@ -1097,6 +1973,14 @@ int wmain(int argc, wchar_t* argv[]) {
     // v0.8 timeline / export / media analysis arguments
     std::string timelineInfoPath;
     TimelineEditArgs editArgs;
+    // v0.9 camera motion arguments (Auto-Zoom / motion clips / opening)
+    AutoZoomArgs autoZoomArgs;
+    MotionArgs motionArgs;
+    OpeningArgs openingArgs;
+    std::vector<std::string> autoZoomOnlyOptions;  // given without --timeline-auto-zoom
+    std::vector<std::string> motionOnlyOptions;    // given without --timeline-motion
+    std::vector<std::string> openingOnlyOptions;   // given without --timeline-opening
+    bool dryRunSeen = false;
     std::string timelineExportPath;
     std::string timelineExportMp4;
     TimelineExportOptions exportOpts{};
@@ -1366,7 +2250,27 @@ int wmain(int argc, wchar_t* argv[]) {
             editOnlyOptions.push_back(a);
         } else if (a == "--dry-run") {
             editArgs.dryRun = true;
-            editOnlyOptions.push_back(a);
+            autoZoomArgs.dryRun = true;
+            motionArgs.dryRun = true;
+            openingArgs.dryRun = true;
+            dryRunSeen = true;
+        } else if (a == "--timeline-auto-zoom" || a == "--timeline-motion" || a == "--timeline-opening" ||
+                   a == "--export-motion" || a.rfind("--auto-zoom-", 0) == 0 ||
+                   a.rfind("--motion-", 0) == 0 || a.rfind("--opening-", 0) == 0) {
+            // v0.9 camera motion options live in their own parser so this
+            // chain stays within the compiler's nesting limit. An unknown
+            // sub-option is refused like any other unknown option instead of
+            // being dropped (a dropped option would fall through to the
+            // default recording).
+            const ArgParse r = ParseMotionArgs(a, args, i, autoZoomArgs, motionArgs, openingArgs,
+                                               autoZoomOnlyOptions, motionOnlyOptions, openingOnlyOptions,
+                                               exportOpts, exportOptsSet, exportOnlyOptions);
+            if (r == ArgParse::Error) return 1;
+            if (r == ArgParse::NotHandled) {
+                std::cerr << "Unknown option: " << a << "\n";
+                PrintUsage();
+                return 1;
+            }
         } else if (a == "--timeline-export") {
             if (!needVal(timelineExportPath)) return 1;
             // The output path is optional with --estimate-only (it may follow later on the command line).
@@ -1738,11 +2642,33 @@ int wmain(int argc, wchar_t* argv[]) {
         std::cerr << "Error: " << opts[0] << " requires " << command << ".\n";
         return true;
     };
-    if (editArgs.op.empty() && reportOrphans(editOnlyOptions, "a --timeline-* edit command")) return 1;
+    if (editArgs.op.empty() && autoZoomArgs.packagePath.empty() && motionArgs.packagePath.empty() &&
+        openingArgs.packagePath.empty() && reportOrphans(editOnlyOptions, "a --timeline-* edit command")) return 1;
+    if (autoZoomArgs.packagePath.empty() && reportOrphans(autoZoomOnlyOptions, "--timeline-auto-zoom")) return 1;
+    if (motionArgs.packagePath.empty() && reportOrphans(motionOnlyOptions, "--timeline-motion")) return 1;
+    if (openingArgs.packagePath.empty() && reportOrphans(openingOnlyOptions, "--timeline-opening")) return 1;
+    if (dryRunSeen && editArgs.op.empty() && autoZoomArgs.packagePath.empty() &&
+        motionArgs.packagePath.empty() && openingArgs.packagePath.empty()) {
+        std::cerr << "Error: --dry-run requires a --timeline-* edit command.\n";
+        return 1;
+    }
     if (timelineExportPath.empty() && reportOrphans(exportOnlyOptions, "--timeline-export")) return 1;
     if (waveformMedia.empty() && reportOrphans(waveformOnlyOptions, "--waveform")) return 1;
     if (thumbnailsMedia.empty() && reportOrphans(thumbnailsOnlyOptions, "--thumbnails")) return 1;
     if (!timelineInfoPath.empty()) return RunTimelineInfoCommand(timelineInfoPath);
+    if (!autoZoomArgs.packagePath.empty()) return RunTimelineAutoZoomCommand(autoZoomArgs);
+    if (!motionArgs.packagePath.empty()) {
+        // --at-sec positions add-zoom / add-3d; --motion-paste-at carries its
+        // own position (already stored in motionArgs) and wins when both are given.
+        if (hasAtSec && motionArgs.pasteOp != "paste-at") {
+            motionArgs.hasAt = true;
+            motionArgs.atSec = atSec;
+        }
+        motionArgs.hasDuration = hasDurationArg;
+        motionArgs.durationSec = hasDurationArg ? durationSec : 2.0;
+        return RunTimelineMotionCommand(motionArgs);
+    }
+    if (!openingArgs.packagePath.empty()) return RunTimelineOpeningCommand(openingArgs);
     if (!editArgs.op.empty()) {
         editArgs.hasAt = hasAtSec;
         editArgs.atSec = atSec;

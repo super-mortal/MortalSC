@@ -54,6 +54,9 @@ struct TimelineExportOptions {
     uint32_t bitrateMbpsOverride = 0; // 0 = automatic from quality / size / fps
     bool includeAudio = true;
     bool includeCamera = true;
+    // v0.9: render the camera-motion track (Auto-Zoom, 3D, opening). true
+    // forces the v0.8 look (motion clips are ignored) for A/B comparison.
+    bool disableMotion = false;
     // Optional v0.7 compositor override (same semantics as ProjectExportOptions).
     bool useCompositorOverride = false;
     CompositorSettings compositorOverride{};
@@ -89,6 +92,14 @@ struct TimelineExportResult {
     // delegated to ExportProjectToMp4 (byte-identical to v0.7 output).
     bool usedFastPath = false;
     bool compositorApplied = false;
+    // v0.9 camera motion: frames that went through the GPU warp, the quality
+    // tier used (supersampling / max sub-frames) and whether the opening
+    // poster decal was captured.
+    bool motionApplied = false;
+    uint64_t motionFrames = 0;
+    int motionSupersample = 1;
+    int motionMaxSubframes = 1;
+    bool posterCaptured = false;
     TimelineExportEstimate estimate{};
     uint64_t videoFramesWritten = 0;
     uint64_t audioFramesWritten = 0;
@@ -129,6 +140,17 @@ Result<TimelineExportEstimate> EstimateTimelineExport(
 
 // Resolution preset box (1920x1080, 2560x1440, 3840x2160); Original returns {0, 0}.
 Dimensions TimelineExportResolutionBox(TimelineExportResolution resolution) noexcept;
+
+// Destination rect (canvas pixels) of the letterboxed picture of a source of
+// the given size inside an output frame: aspect-fit, even-aligned, centred,
+// never below 2x2. This is the exact rule the exporter and the preview apply
+// per frame; exposed so the Auto-Zoom focus anchors (source-normalized) are
+// derived from the same geometry the rendered frames use.
+FittedRect TimelineExportLetterboxRect(
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    uint32_t outputWidth,
+    uint32_t outputHeight) noexcept;
 
 // Exports the timeline of the .mortalsc package at packageDirUtf8.
 TimelineExportResult ExportEditTimelineToMp4(

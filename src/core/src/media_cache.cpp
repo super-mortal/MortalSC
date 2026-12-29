@@ -410,11 +410,31 @@ bool DownscaleNv12ToBgra(
 constexpr uint32_t kReadPollMs = 50;
 constexpr uint32_t kDefaultReadTimeoutMs = 10'000;
 constexpr int kMaxReaderRebuilds = 2;
+// A refused seek (MF_E_INVALIDREQUEST from the asynchronous reader although no
+// read is in flight) is transient: retry with this backoff, rebuilding the
+// reader before the third and fifth attempt. The wait polls the cancel flag
+// in fixed steps so a cancelled job leaves the backoff within one step.
+constexpr int kMaxSeekAttempts = 6;
+constexpr DWORD kSeekRetryDelayMs[kMaxSeekAttempts - 1] = {25, 50, 100, 200, 200};
+constexpr DWORD kSeekRetryPollMs = 50;
 constexpr int kShutdownWaitSec = 5;
+
+// Sleeps `ms` in kSeekRetryPollMs steps; false when the job was cancelled.
+bool SleepSeekRetry(DWORD ms, const std::atomic<bool>* cancelFlag) noexcept {
+    DWORD waited = 0;
+    for (;;) {
+        if (IsCancelled(cancelFlag)) return false;
+        const DWORD step = (std::min)(kSeekRetryPollMs, ms - waited);
+        Sleep(step);
+        waited += step;
+        if (waited >= ms) return !IsCancelled(cancelFlag);
+    }
+}
 
 // Test seams (0 = production behaviour).
 std::atomic<uint32_t> g_readTimeoutMsForTest{0};
 std::atomic<uint32_t> g_stallNextReads{0};
+std::atomic<uint32_t> g_failNextSeeks{0};
 
 // Timeout of a stalled read (test seam; 0 = the normal per-read timeout).
 uint32_t StallReadTimeoutMs() noexcept {
@@ -1048,6 +1068,23 @@ Result<ThumbnailStrip> ExtractThumbnails(
     std::vector<uint8_t> png;
     int rebuilds = 0;
 
+    // Positions the reader. Test seam: a pending token refuses the seek like
+    // an asynchronous reader that rejects SetCurrentPosition.
+    auto seekTo = [&](int64_t pos100ns) -> HRESULT {
+        uint32_t refused = g_failNextSeeks.load(std::memory_order_relaxed);
+        while (refused > 0 &&
+               !g_failNextSeeks.compare_exchange_weak(refused, refused - 1, std::memory_order_relaxed)) {
+        }
+        if (refused > 0) return MF_E_INVALIDREQUEST;
+        PROPVARIANT pos;
+        PropVariantInit(&pos);
+        pos.vt = VT_I8;
+        pos.hVal.QuadPart = pos100ns;
+        const HRESULT hr = reader->SetCurrentPosition(GUID_NULL, pos);
+        PropVariantClear(&pos);
+        return hr;
+    };
+
     for (uint32_t i = 0; i < req.count; ++i) {
         if (IsCancelled(cancelFlag)) return Result<ThumbnailStrip>::Failure(CancelledError("缩略图提取"));
         const int64_t target = static_cast<int64_t>(static_cast<int64_t>(i) * duration / req.count);
@@ -1056,12 +1093,18 @@ Result<ThumbnailStrip> ExtractThumbnails(
         bool redo = false;
         do {
             redo = false;
-            PROPVARIANT pos;
-            PropVariantInit(&pos);
-            pos.vt = VT_I8;
-            pos.hVal.QuadPart = target;
-            HRESULT hr = reader->SetCurrentPosition(GUID_NULL, pos);
-            PropVariantClear(&pos);
+            HRESULT hr = seekTo(target);
+            for (int attempt = 1; FAILED(hr) && hr == MF_E_INVALIDREQUEST && attempt < kMaxSeekAttempts; ++attempt) {
+                if (!SleepSeekRetry(kSeekRetryDelayMs[attempt - 1], cancelFlag)) {
+                    return Result<ThumbnailStrip>::Failure(CancelledError("缩略图提取"));
+                }
+                if ((attempt == 2 || attempt == 4) && rebuilds < kMaxReaderRebuilds) {
+                    ++rebuilds;
+                    ErrorInfo openErr = openReader();
+                    if (!openErr.Ok()) return Result<ThumbnailStrip>::Failure(openErr);
+                }
+                hr = seekTo(target);
+            }
             if (FAILED(hr)) {
                 return Result<ThumbnailStrip>::Failure(ErrorCode::MediaFoundationError, "视频定位失败：" + FormatHResult(hr), hr);
             }
@@ -1881,6 +1924,10 @@ void MediaCache::SetReadStallTimeoutMsForTest(uint32_t timeoutMs) noexcept {
 
 void MediaCache::StallNextReadsForTest(uint32_t count) noexcept {
     g_stallNextReads.store(count, std::memory_order_relaxed);
+}
+
+void MediaCache::FailNextSeeksForTest(uint32_t count) noexcept {
+    g_failNextSeeks.store(count, std::memory_order_relaxed);
 }
 
 void MediaCache::SetMemoryCacheLimit(size_t maxEntries) {

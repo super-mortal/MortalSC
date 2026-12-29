@@ -1234,6 +1234,413 @@ ErrorInfo Nv12ScrubDecoder::Decode(double timeSec, Frame& out, const std::atomic
 // SharedFrameCompositor::Impl
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// v0.9 camera-motion math (CPU, double precision)
+//
+// Conventions: every homography maps *pixel-centre* coordinates (output pixel
+// centre -> input texel centre). All matrices are row-major 3x3 acting on
+// column vectors (x, y, 1). The GPU warp uploads the inverse of the forward
+// pose, so the composition below is described in drawing order while the
+// shader performs the per-output-pixel lookup.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct Mat3 {
+    double m[9];
+};
+
+Mat3 Mat3Identity() noexcept {
+    return Mat3{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+}
+
+Mat3 Mat3Mul(const Mat3& a, const Mat3& b) noexcept {
+    Mat3 r{};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            r.m[i * 3 + j] = a.m[i * 3] * b.m[j] + a.m[i * 3 + 1] * b.m[3 + j] + a.m[i * 3 + 2] * b.m[6 + j];
+        }
+    }
+    return r;
+}
+
+Mat3 Mat3Translate(double tx, double ty) noexcept {
+    return Mat3{1.0, 0.0, tx, 0.0, 1.0, ty, 0.0, 0.0, 1.0};
+}
+
+Mat3 Mat3Scale(double s) noexcept {
+    return Mat3{s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 1.0};
+}
+
+bool Mat3Invert(const Mat3& a, Mat3& out) noexcept {
+    const double det = a.m[0] * (a.m[4] * a.m[8] - a.m[5] * a.m[7])
+                     - a.m[1] * (a.m[3] * a.m[8] - a.m[5] * a.m[6])
+                     + a.m[2] * (a.m[3] * a.m[7] - a.m[4] * a.m[6]);
+    if (!std::isfinite(det) || std::fabs(det) < 1e-15) return false;
+    const double inv = 1.0 / det;
+    out.m[0] = (a.m[4] * a.m[8] - a.m[5] * a.m[7]) * inv;
+    out.m[1] = (a.m[2] * a.m[7] - a.m[1] * a.m[8]) * inv;
+    out.m[2] = (a.m[1] * a.m[5] - a.m[2] * a.m[4]) * inv;
+    out.m[3] = (a.m[5] * a.m[6] - a.m[3] * a.m[8]) * inv;
+    out.m[4] = (a.m[0] * a.m[8] - a.m[2] * a.m[6]) * inv;
+    out.m[5] = (a.m[2] * a.m[3] - a.m[0] * a.m[5]) * inv;
+    out.m[6] = (a.m[3] * a.m[7] - a.m[4] * a.m[6]) * inv;
+    out.m[7] = (a.m[1] * a.m[6] - a.m[0] * a.m[7]) * inv;
+    out.m[8] = (a.m[0] * a.m[4] - a.m[1] * a.m[3]) * inv;
+    return true;
+}
+
+bool Mat3Apply(const Mat3& a, double x, double y, double& outX, double& outY) noexcept {
+    const double w = a.m[6] * x + a.m[7] * y + a.m[8];
+    if (!std::isfinite(w) || std::fabs(w) < 1e-12) return false;
+    const double iw = 1.0 / w;
+    outX = (a.m[0] * x + a.m[1] * y + a.m[2]) * iw;
+    outY = (a.m[3] * x + a.m[4] * y + a.m[5]) * iw;
+    return std::isfinite(outX) && std::isfinite(outY);
+}
+
+Mat3 ToMat3(const MotionHomography& h) noexcept {
+    Mat3 a{};
+    for (int i = 0; i < 9; ++i) a.m[i] = h.m[i];
+    return a;
+}
+
+MotionHomography ToMotionHomography(const Mat3& a) noexcept {
+    MotionHomography h{};
+    for (int i = 0; i < 9; ++i) h.m[i] = a.m[i];
+    return h;
+}
+
+constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+
+// R = Rz(-roll) * Rx(-pitch) * Ry(yaw) in a y-up right-handed frame with the
+// camera on +z: positive pitch tilts the top edge away, positive yaw the right
+// edge, positive roll turns the picture clockwise.
+Mat3 RotationMatrix(double pitchDeg, double yawDeg, double rollDeg) noexcept {
+    const double p = -pitchDeg * kDegToRad;
+    const double y = yawDeg * kDegToRad;
+    const double r = -rollDeg * kDegToRad;
+    const double cp = std::cos(p), sp = std::sin(p);
+    const double cy = std::cos(y), sy = std::sin(y);
+    const double cr = std::cos(r), sr = std::sin(r);
+    const Mat3 rx{1.0, 0.0, 0.0, 0.0, cp, -sp, 0.0, sp, cp};
+    const Mat3 ry{cy, 0.0, sy, 0.0, 1.0, 0.0, -sy, 0.0, cy};
+    const Mat3 rz{cr, -sr, 0.0, sr, cr, 0.0, 0.0, 0.0, 1.0};
+    return Mat3Mul(rz, Mat3Mul(rx, ry));
+}
+
+// Perspective pose of the z = 0 plane about the origin, expressed in canvas
+// (y-down) pixel coordinates: the linear part is the y-conjugated rotation
+// and the projective row encodes the distance from a camera at focal length
+// 1.6 * canvasWidth / perspective. Identity for zero angles; affine when the
+// perspective strength is zero.
+Mat3 PoseHomography(const Mat3& R, double perspective, uint32_t canvasWidth) noexcept {
+    Mat3 h = Mat3Identity();
+    h.m[0] = R.m[0];
+    h.m[1] = -R.m[1];
+    h.m[3] = -R.m[3];
+    h.m[4] = R.m[4];
+    if (perspective > 1e-9 && canvasWidth > 0) {
+        const double f = 1.6 * static_cast<double>(canvasWidth) / perspective;
+        h.m[6] = -R.m[6] / f;
+        h.m[7] = R.m[7] / f;
+    }
+    return h;
+}
+
+bool IsNeutralPose(double pitchDeg, double yawDeg, double rollDeg, double perspective) noexcept {
+    return std::fabs(pitchDeg) < 1e-9 && std::fabs(yawDeg) < 1e-9 && std::fabs(rollDeg) < 1e-9
+        && perspective < 1e-9;
+}
+
+// True when the quad transformed by `forward` still contains the four canvas
+// corners (i.e. the warped picture exposes no uncovered canvas).
+bool QuadCoversCanvas(const Mat3& forward, double w, double h) noexcept {
+    Mat3 inv{};
+    if (!Mat3Invert(forward, inv)) return false;
+    const double tol = 1e-6;
+    const double corners[4][2] = {{0.0, 0.0}, {w, 0.0}, {0.0, h}, {w, h}};
+    for (const auto& c : corners) {
+        double px = 0.0;
+        double py = 0.0;
+        if (!Mat3Apply(inv, c[0], c[1], px, py)) return false;
+        if (px < -tol || px > w + tol || py < -tol || py > h + tol) return false;
+    }
+    return true;
+}
+
+// Screen quad pose about the canvas centre (cx, cy): T(C) * S(scale) * core * T(-C).
+Mat3 CenteredPose(const Mat3& core, double scale, double cx, double cy) noexcept {
+    return Mat3Mul(
+        Mat3Translate(cx, cy),
+        Mat3Mul(Mat3Scale(scale), Mat3Mul(core, Mat3Translate(-cx, -cy))));
+}
+
+// Smallest uniform coverage scale in [1, 64] so the posed quad covers the
+// whole canvas (bisection; 1 when the pose already covers it).
+Mat3 PoseWithOverscan(
+    const Mat3& core,
+    double cx,
+    double cy,
+    double w,
+    double h,
+    double& outOverscan) noexcept {
+    outOverscan = 1.0;
+    const Mat3 centered = CenteredPose(core, 1.0, cx, cy);
+    if (QuadCoversCanvas(centered, w, h)) return centered;
+    double lo = 1.0;
+    double hi = 64.0;
+    for (int i = 0; i < 40; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        if (QuadCoversCanvas(CenteredPose(core, mid, cx, cy), w, h)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    outOverscan = hi;
+    return CenteredPose(core, hi, cx, cy);
+}
+
+// Forward pose of the screen quad for one view state (drawing order):
+// zoom viewport -> 3D pose (with overscan) -> opening pose (no overscan).
+Mat3 BuildScreenPose(
+    const MotionHomographyInput& input,
+    double* outOverscan) noexcept {
+    const double w = static_cast<double>(input.canvasWidth);
+    const double h = static_cast<double>(input.canvasHeight);
+    const double cx = w * 0.5;
+    const double cy = h * 0.5;
+
+    // Zoom: the viewport (letterbox aspect) is scaled uniformly about its
+    // centre and centred on the canvas, so it never stretches the picture.
+    double vw = input.viewport.width;
+    double vh = input.viewport.height;
+    double vcx = input.viewport.x + vw * 0.5;
+    double vcy = input.viewport.y + vh * 0.5;
+    if (!(vw > 0.0) || !(vh > 0.0) || !std::isfinite(vw) || !std::isfinite(vh)) {
+        vw = w;
+        vh = h;
+        vcx = cx;
+        vcy = cy;
+    }
+    if (!std::isfinite(vcx) || !std::isfinite(vcy)) {
+        vcx = cx;
+        vcy = cy;
+    }
+    const double fit = std::min(w / vw, h / vh);
+    Mat3 pose = Mat3Mul(
+        Mat3Translate(cx, cy),
+        Mat3Mul(Mat3Scale(fit), Mat3Translate(-vcx, -vcy)));
+
+    if (!IsNeutralPose(input.pitchDeg, input.yawDeg, input.rollDeg, input.perspective)) {
+        const Mat3 R = RotationMatrix(input.pitchDeg, input.yawDeg, input.rollDeg);
+        const Mat3 core = PoseHomography(R, input.perspective, input.canvasWidth);
+        double overscan = 1.0;
+        const Mat3 posed = PoseWithOverscan(core, cx, cy, w, h, overscan);
+        if (outOverscan) *outOverscan = overscan;
+        pose = Mat3Mul(posed, pose);
+    } else if (outOverscan) {
+        *outOverscan = 1.0;
+    }
+
+    const bool openingActive =
+        std::fabs(input.screenScale - 1.0) > 1e-9
+        || std::fabs(input.screenOffsetX) > 1e-9
+        || std::fabs(input.screenOffsetY) > 1e-9
+        || !IsNeutralPose(input.screenPitchDeg, input.screenYawDeg, input.screenRollDeg, input.screenPerspective);
+    if (openingActive) {
+        Mat3 open = Mat3Mul(
+            Mat3Translate(input.screenOffsetX * w, input.screenOffsetY * h),
+            Mat3Translate(cx, cy));
+        open = Mat3Mul(open, Mat3Scale(std::max(1e-6, input.screenScale)));
+        if (!IsNeutralPose(input.screenPitchDeg, input.screenYawDeg, input.screenRollDeg, input.screenPerspective)) {
+            const Mat3 R = RotationMatrix(input.screenPitchDeg, input.screenYawDeg, input.screenRollDeg);
+            open = Mat3Mul(open, PoseHomography(R, input.screenPerspective, input.canvasWidth));
+        }
+        open = Mat3Mul(open, Mat3Translate(-cx, -cy));
+        pose = Mat3Mul(open, pose);
+    }
+    return pose;
+}
+
+// ---------------------------------------------------------------------------
+// GPU warp: shaders are compiled at run time through d3dcompiler_47.dll so
+// the core library keeps its link dependencies unchanged (no d3dcompiler.lib).
+// ---------------------------------------------------------------------------
+
+constexpr char kMotionShaderSource[] = R"HLSL(
+cbuffer MotionCB : register(b0) {
+    float4 gH[24];    // up to 8 inverse homographies, 3 rows each (.w of row 0 = coverage alpha)
+    float4 gSize;     // (1 / inputWidth, 1 / inputHeight, supersample, subframeCount)
+    float4 gParams;   // (vignette strength, depth-of-field strength, max blur radius in texels, 1 = decal pass)
+    float4 gCanvas;   // (canvasWidth, canvasHeight, focusX, focusY) in canvas pixels
+};
+Texture2D gInput : register(t0);
+SamplerState gLinear : register(s0);
+
+static const float2 kRingA[4] = { float2(1.0, 0.0), float2(0.0, 1.0), float2(-1.0, 0.0), float2(0.0, -1.0) };
+static const float2 kRingB[4] = { float2(0.70710678, 0.70710678), float2(-0.70710678, 0.70710678),
+                                  float2(-0.70710678, -0.70710678), float2(0.70710678, -0.70710678) };
+
+float3 SamplePicture(float2 p, float radius, float2 texel) {
+    // p: input texel-centre coordinates; texel: (1 / width, 1 / height).
+    float2 uv = p * texel;
+    if (radius < 0.35) {
+        return gInput.SampleLevel(gLinear, uv, 0).rgb;
+    }
+    // Shallow depth of field: centre + two 4-tap rings (9 taps, weights 0.2 +
+    // 8 x 0.1 = 1 so the blur never brightens the picture).
+    float3 c = gInput.SampleLevel(gLinear, uv, 0).rgb * 0.2;
+    [unroll]
+    for (int i = 0; i < 4; ++i) {
+        c += gInput.SampleLevel(gLinear, (p + kRingA[i] * radius) * texel, 0).rgb * 0.1;
+        c += gInput.SampleLevel(gLinear, (p + kRingB[i] * radius * 0.70710678) * texel, 0).rgb * 0.1;
+    }
+    return c;
+}
+
+struct VsOut {
+    float4 pos : SV_Position;
+};
+
+VsOut FullscreenVs(uint id : SV_VertexID) {
+    VsOut o;
+    float2 uv = float2(((id << 1) & 2), (id & 2));
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+
+float4 WarpPs(VsOut input) : SV_Target {
+    float ss = gSize.z;
+    float2 canvas = input.pos.xy / ss;    // canvas pixel centres
+    float2 texel = gSize.xy;
+    float2 pictureSize = 1.0 / texel;
+    float n = max(1.0, gSize.w);
+    float dof = gParams.y;
+    float radius = 0.0;
+    if (dof > 0.0) {
+        float2 d = (canvas - gCanvas.zw) / (0.5 * gCanvas.xy * 1.41421356);
+        float dn = saturate(length(d));
+        radius = dof * gParams.z * dn * dn;
+    }
+    float3 acc = float3(0.0, 0.0, 0.0);
+    float covSum = 0.0;
+    [loop]
+    for (int k = 0; k < 8; ++k) {
+        if ((float)k >= n) break;
+        float4 r0 = gH[k * 3];
+        float4 r1 = gH[k * 3 + 1];
+        float4 r2 = gH[k * 3 + 2];
+        float3 q = float3(canvas, 1.0);
+        float w = dot(r2.xyz, q);
+        if (w < 1e-6) continue;
+        float2 p = float2(dot(r0.xyz, q), dot(r1.xyz, q)) / w;
+        // Coverage: 1 inside the picture ([0, size] in texel-centre
+        // coordinates), fading to 0 one texel outside either border.
+        float edge = min(min(p.x + 0.5, pictureSize.x + 0.5 - p.x),
+                         min(p.y + 0.5, pictureSize.y + 0.5 - p.y));
+        float cov = saturate(edge + 0.5) * r0.w;
+        if (cov <= 0.0) continue;
+        acc += SamplePicture(p, radius, texel) * cov;
+        covSum += cov;
+    }
+    acc *= 1.0 / n;
+    float2 nd = (canvas - 0.5 * gCanvas.xy) / (0.5 * gCanvas.xy * 1.41421356);
+    float vignette = 1.0 - gParams.x * smoothstep(0.35, 1.0, length(nd));
+    // Decal pass (gParams.w = 1): premultiplied colour with coverage alpha so
+    // the picture below shows through. Screen pass: opaque canvas.
+    float outAlpha = (gParams.w > 0.5) ? covSum / n : 1.0;
+    return float4(acc * vignette, outAlpha);
+}
+
+float4 DownsamplePs(VsOut input) : SV_Target {
+    // 2x2 box filter: the four supersampled pixel centres of each canvas pixel.
+    float ss = gSize.z;
+    float2 base = input.pos.xy * ss;
+    float2 texel = gSize.xy;
+    float3 c = gInput.SampleLevel(gLinear, (base + float2(-0.5, -0.5)) * texel, 0).rgb
+             + gInput.SampleLevel(gLinear, (base + float2( 0.5, -0.5)) * texel, 0).rgb
+             + gInput.SampleLevel(gLinear, (base + float2(-0.5,  0.5)) * texel, 0).rgb
+             + gInput.SampleLevel(gLinear, (base + float2( 0.5,  0.5)) * texel, 0).rgb;
+    return float4(c * 0.25, 1.0);
+}
+)HLSL";
+
+typedef HRESULT(WINAPI* D3DCompileFn)(
+    LPCSTR pSrcData,
+    SIZE_T SrcDataSize,
+    LPCSTR pSourceName,
+    const D3D_SHADER_MACRO* pDefines,
+    ID3DInclude* pInclude,
+    LPCSTR pEntrypoint,
+    LPCSTR pTarget,
+    UINT Flags1,
+    UINT Flags2,
+    ID3DBlob** ppCode,
+    ID3DBlob** ppErrorMsgs);
+
+constexpr UINT kCompileStrictness = 0x800u;          // D3DCOMPILE_ENABLE_STRICTNESS
+constexpr UINT kCompileOptimizationLevel3 = 3u << 14; // D3DCOMPILE_OPTIMIZATION_LEVEL3
+
+// Loads d3dcompiler_47.dll lazily; the handle is kept for the process
+// lifetime (the DLL is a system component, never unloaded).
+D3DCompileFn LoadD3DCompile() noexcept {
+    static D3DCompileFn fn = nullptr;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        HMODULE mod = LoadLibraryW(L"d3dcompiler_47.dll");
+        if (!mod) mod = LoadLibraryW(L"d3dcompiler_43.dll");
+        if (mod) {
+            fn = reinterpret_cast<D3DCompileFn>(
+                reinterpret_cast<void*>(GetProcAddress(mod, "D3DCompile")));
+        }
+    });
+    return fn;
+}
+
+HRESULT CompileMotionShader(
+    const char* entryPoint,
+    const char* target,
+    ComPtr<ID3DBlob>& outCode)
+{
+    D3DCompileFn compile = LoadD3DCompile();
+    if (!compile) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    ComPtr<ID3DBlob> code;
+    ComPtr<ID3DBlob> errors;
+    const SIZE_T len = sizeof(kMotionShaderSource) - 1;
+    const HRESULT hr = compile(
+        kMotionShaderSource,
+        len,
+        "motion_warp.hlsl",
+        nullptr,
+        nullptr,
+        entryPoint,
+        target,
+        kCompileStrictness | kCompileOptimizationLevel3,
+        0,
+        &code,
+        &errors);
+    if (FAILED(hr) || !code) return FAILED(hr) ? hr : E_FAIL;
+    outCode = code;
+    return S_OK;
+}
+
+// Constant buffer layout mirrored by the shader (float4 rows).
+struct MotionConstantBuffer {
+    float h[24][4];   // [subframe * 3 + row]: (h0, h1, h2, alpha) for row 0
+    float size[4];    // (1 / inputW, 1 / inputH, supersample, subframes)
+    float params[4];  // (vignette, dof, dofMaxRadius, 0)
+    float canvas[4];  // (canvasW, canvasH, focusX, focusY)
+};
+static_assert(sizeof(MotionConstantBuffer) == 432, "motion constant buffer layout");
+
+// Depth-of-field disc radius (input texels) at the canvas corners for
+// strength 1; the radius falls off quadratically towards the focus centre.
+constexpr float kDofMaxRadiusTexels = 10.0f;
+
+} // namespace
+
 struct SharedFrameCompositor::Impl {
     bool initialized = false;
     bool hardwareAccelerated = false;
@@ -1253,6 +1660,47 @@ struct SharedFrameCompositor::Impl {
     ComPtr<ID2D1Bitmap1> sourceBitmap;
 
     std::vector<uint8_t> scratchBgra;
+
+    // v0.9 motion pipeline (created lazily by EnsureMotionResources).
+    ComPtr<ID3D11Texture2D> motionInputTex;      // 1x picture (+ source-aligned overlays)
+    ComPtr<ID3D11Texture2D> posterTex;           // first-frame poster decal
+    ComPtr<ID3D11Texture2D> motionSsTex;         // 2x supersampled warp target
+    ComPtr<ID3D11ShaderResourceView> motionInputSrv;
+    ComPtr<ID3D11ShaderResourceView> posterSrv;
+    ComPtr<ID3D11ShaderResourceView> motionSsSrv;
+    ComPtr<ID3D11RenderTargetView> motionSsRtv;
+    ComPtr<ID3D11RenderTargetView> renderTargetView;
+    ComPtr<ID3D11VertexShader> motionVs;
+    ComPtr<ID3D11PixelShader> warpPs;
+    ComPtr<ID3D11PixelShader> downsamplePs;
+    ComPtr<ID3D11Buffer> motionCb;
+    ComPtr<ID3D11SamplerState> motionSampler;
+    ComPtr<ID3D11RasterizerState> motionRasterizer;
+    ComPtr<ID3D11BlendState> blendOpaque;
+    ComPtr<ID3D11BlendState> blendPremultiplied;
+    ComPtr<ID2D1Bitmap1> cameraBitmap;
+    uint32_t cameraW = 0;
+    uint32_t cameraH = 0;
+    std::vector<uint8_t> cameraScratch;
+    int motionSs = 0;          // supersample factor of motionSsTex (0 = none)
+    bool motionReady = false;  // shaders / states compiled
+    bool hasPoster = false;
+
+    void ResetMotionResources() {
+        motionInputSrv.Reset();
+        posterSrv.Reset();
+        motionSsSrv.Reset();
+        motionSsRtv.Reset();
+        renderTargetView.Reset();
+        motionInputTex.Reset();
+        posterTex.Reset();
+        motionSsTex.Reset();
+        cameraBitmap.Reset();
+        cameraW = 0;
+        cameraH = 0;
+        motionSs = 0;
+        hasPoster = false;
+    }
 
     ErrorInfo EnsureDevice() {
         if (d3dDevice && d2dContext && dwriteFactory) {
@@ -1356,6 +1804,7 @@ struct SharedFrameCompositor::Impl {
         sourceBitmap.Reset();
         renderTargetTex.Reset();
         stagingReadbackTex.Reset();
+        ResetMotionResources();
 
         D3D11_TEXTURE2D_DESC rtDesc{};
         rtDesc.Width = w;
@@ -1474,6 +1923,512 @@ struct SharedFrameCompositor::Impl {
         d3dContext->Unmap(stagingReadbackTex.Get(), 0);
         return ErrorInfo::Success();
     }
+
+    // Copies renderTargetTex into the staging texture and reads the rows
+    // back into a tight B8G8R8A8 buffer.
+    ErrorInfo ReadbackBgra(std::vector<uint8_t>& outBgra) {
+        d3dContext->CopyResource(stagingReadbackTex.Get(), renderTargetTex.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        HRESULT hr = d3dContext->Map(stagingReadbackTex.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hr) || !mapped.pData) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "映射 GPU 合成回读纹理失败：" + FormatHResult(hr), hr);
+        }
+        const size_t rowBytes = static_cast<size_t>(width) * 4u;
+        outBgra.resize(rowBytes * height);
+        const uint8_t* srcBase = static_cast<const uint8_t*>(mapped.pData);
+        for (uint32_t y = 0; y < height; ++y) {
+            std::memcpy(
+                outBgra.data() + static_cast<size_t>(y) * rowBytes,
+                srcBase + static_cast<size_t>(y) * mapped.RowPitch,
+                rowBytes);
+        }
+        d3dContext->Unmap(stagingReadbackTex.Get(), 0);
+        return ErrorInfo::Success();
+    }
+
+    // Compiles the warp shaders and creates the immutable pipeline state once,
+    // then the size dependent textures (motion input / poster / optional 2x
+    // supersampled target) for the current canvas size.
+    ErrorInfo EnsureMotionResources(int supersample) {
+        if (!initialized) {
+            return ErrorInfo::Make(ErrorCode::InvalidState, "合成器尚未初始化。");
+        }
+        if (!motionReady) {
+            ComPtr<ID3DBlob> vsCode;
+            ComPtr<ID3DBlob> warpCode;
+            ComPtr<ID3DBlob> dsCode;
+            HRESULT hr = CompileMotionShader("FullscreenVs", "vs_4_0", vsCode);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "编译运镜顶点着色器失败：" + FormatHResult(hr), hr);
+            }
+            hr = CompileMotionShader("WarpPs", "ps_4_0", warpCode);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "编译运镜像素着色器失败：" + FormatHResult(hr), hr);
+            }
+            hr = CompileMotionShader("DownsamplePs", "ps_4_0", dsCode);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "编译超采样像素着色器失败：" + FormatHResult(hr), hr);
+            }
+            hr = d3dDevice->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &motionVs);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建运镜顶点着色器失败：" + FormatHResult(hr), hr);
+            }
+            hr = d3dDevice->CreatePixelShader(warpCode->GetBufferPointer(), warpCode->GetBufferSize(), nullptr, &warpPs);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建运镜像素着色器失败：" + FormatHResult(hr), hr);
+            }
+            hr = d3dDevice->CreatePixelShader(dsCode->GetBufferPointer(), dsCode->GetBufferSize(), nullptr, &downsamplePs);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建超采样像素着色器失败：" + FormatHResult(hr), hr);
+            }
+
+            D3D11_BUFFER_DESC cbDesc{};
+            cbDesc.ByteWidth = sizeof(MotionConstantBuffer);
+            cbDesc.Usage = D3D11_USAGE_DEFAULT;
+            cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            hr = d3dDevice->CreateBuffer(&cbDesc, nullptr, &motionCb);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建运镜常量缓冲失败：" + FormatHResult(hr), hr);
+            }
+
+            D3D11_SAMPLER_DESC sd{};
+            sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+            sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.MaxAnisotropy = 1;
+            sd.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
+            sd.MaxLOD = D3D11_FLOAT32_MAX;
+            hr = d3dDevice->CreateSamplerState(&sd, &motionSampler);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建运镜采样器失败：" + FormatHResult(hr), hr);
+            }
+
+            D3D11_RASTERIZER_DESC rd{};
+            rd.FillMode = D3D11_FILL_SOLID;
+            rd.CullMode = D3D11_CULL_NONE;
+            rd.DepthClipEnable = TRUE;
+            hr = d3dDevice->CreateRasterizerState(&rd, &motionRasterizer);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建运镜光栅化状态失败：" + FormatHResult(hr), hr);
+            }
+
+            D3D11_BLEND_DESC bd{};
+            bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            hr = d3dDevice->CreateBlendState(&bd, &blendOpaque);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建运镜混合状态失败：" + FormatHResult(hr), hr);
+            }
+            D3D11_BLEND_DESC pbd = bd;
+            pbd.RenderTarget[0].BlendEnable = TRUE;
+            pbd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+            pbd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+            pbd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+            pbd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+            pbd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+            pbd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            hr = d3dDevice->CreateBlendState(&pbd, &blendPremultiplied);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建贴图混合状态失败：" + FormatHResult(hr), hr);
+            }
+            motionReady = true;
+        }
+
+        if (!motionInputTex || !posterTex || !renderTargetView) {
+            motionInputSrv.Reset();
+            posterSrv.Reset();
+            motionInputTex.Reset();
+            posterTex.Reset();
+            renderTargetView.Reset();
+            hasPoster = false;
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = width;
+            desc.Height = height;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            HRESULT hr = d3dDevice->CreateTexture2D(&desc, nullptr, &motionInputTex);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建运镜输入纹理失败：" + FormatHResult(hr), hr);
+            }
+            hr = d3dDevice->CreateShaderResourceView(motionInputTex.Get(), nullptr, &motionInputSrv);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建运镜输入视图失败：" + FormatHResult(hr), hr);
+            }
+            hr = d3dDevice->CreateTexture2D(&desc, nullptr, &posterTex);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建首帧贴图纹理失败：" + FormatHResult(hr), hr);
+            }
+            hr = d3dDevice->CreateShaderResourceView(posterTex.Get(), nullptr, &posterSrv);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建首帧贴图视图失败：" + FormatHResult(hr), hr);
+            }
+            hr = d3dDevice->CreateRenderTargetView(renderTargetTex.Get(), nullptr, &renderTargetView);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建合成渲染目标视图失败：" + FormatHResult(hr), hr);
+            }
+        }
+
+        const int ss = (supersample == 2) ? 2 : 1;
+        if (ss == 2 && motionSs != 2) {
+            motionSsSrv.Reset();
+            motionSsRtv.Reset();
+            motionSsTex.Reset();
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = width * 2u;
+            desc.Height = height * 2u;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            HRESULT hr = d3dDevice->CreateTexture2D(&desc, nullptr, &motionSsTex);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建超采样渲染目标失败：" + FormatHResult(hr), hr);
+            }
+            hr = d3dDevice->CreateShaderResourceView(motionSsTex.Get(), nullptr, &motionSsSrv);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建超采样视图失败：" + FormatHResult(hr), hr);
+            }
+            hr = d3dDevice->CreateRenderTargetView(motionSsTex.Get(), nullptr, &motionSsRtv);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建超采样渲染视图失败：" + FormatHResult(hr), hr);
+            }
+            motionSs = 2;
+        }
+        return ErrorInfo::Success();
+    }
+
+    // Uploads the camera frame into the D2D bitmap (recreated when the size
+    // changes). Mirror is applied on the CPU (horizontal flip) so the draw
+    // call keeps a plain scale / translate transform.
+    ErrorInfo EnsureCameraBitmap(const uint8_t* bgra, uint32_t cw, uint32_t ch, bool mirror) {
+        if (!cameraBitmap || cameraW != cw || cameraH != ch) {
+            cameraBitmap.Reset();
+            D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                96.0f, 96.0f);
+            HRESULT hr = d2dContext->CreateBitmap(D2D1::SizeU(cw, ch), nullptr, 0, &bp, &cameraBitmap);
+            if (FAILED(hr) || !cameraBitmap) {
+                cameraW = 0;
+                cameraH = 0;
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建摄像头位图失败：" + FormatHResult(hr), hr);
+            }
+            cameraW = cw;
+            cameraH = ch;
+        }
+        const D2D1_RECT_U copyRect = D2D1::RectU(0, 0, cw, ch);
+        HRESULT hr = S_OK;
+        if (mirror) {
+            cameraScratch.resize(static_cast<size_t>(cw) * ch * 4u);
+            for (uint32_t y = 0; y < ch; ++y) {
+                const uint8_t* srcRow = bgra + static_cast<size_t>(y) * cw * 4u;
+                uint8_t* dstRow = cameraScratch.data() + static_cast<size_t>(y) * cw * 4u;
+                for (uint32_t x = 0; x < cw; ++x) {
+                    const uint8_t* s = srcRow + static_cast<size_t>(cw - 1u - x) * 4u;
+                    uint8_t* d = dstRow + static_cast<size_t>(x) * 4u;
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                    d[3] = 255;
+                }
+            }
+            hr = cameraBitmap->CopyFromMemory(&copyRect, cameraScratch.data(), cw * 4u);
+        } else {
+            hr = cameraBitmap->CopyFromMemory(&copyRect, bgra, cw * 4u);
+        }
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "上传摄像头帧至 GPU 失败：" + FormatHResult(hr), hr);
+        }
+        return ErrorInfo::Success();
+    }
+
+    // GPU camera PiP: circular mask (radius min(w, h) / 2), cover-cropped
+    // camera picture, opacity / scale / offset from the opening sequence.
+    void DrawCameraPip(const MotionCompositeRequest& req) {
+        const PipLayout& pip = req.pip;
+        if (!cameraBitmap || pip.width < 8 || pip.height < 8) return;
+        const float w = static_cast<float>(width);
+        const float h = static_cast<float>(height);
+        const OpeningElementState& cam = req.motion.camera;
+        const float scale = std::clamp(static_cast<float>(cam.scale), 0.01f, 4.0f);
+        const float pipCx = static_cast<float>(pip.x) + static_cast<float>(pip.width) * 0.5f;
+        const float pipCy = static_cast<float>(pip.y) + static_cast<float>(pip.height) * 0.5f;
+        const float offX = std::clamp(static_cast<float>(cam.offsetX), -2.0f, 2.0f) * w;
+        const float offY = std::clamp(static_cast<float>(cam.offsetY), -2.0f, 2.0f) * h;
+        const float radius = std::min(static_cast<float>(pip.width), static_cast<float>(pip.height)) * 0.5f * scale;
+        const float opacity = std::clamp(static_cast<float>(cam.alpha), 0.0f, 1.0f);
+        if (radius < 1.0f || opacity <= 0.0f) return;
+
+        ComPtr<ID2D1EllipseGeometry> geom;
+        HRESULT hr = d2dFactory->CreateEllipseGeometry(
+            D2D1::Ellipse(D2D1::Point2F(pipCx + offX, pipCy + offY), radius, radius), &geom);
+        if (FAILED(hr) || !geom) return;
+
+        D2D1_LAYER_PARAMETERS1 lp{};
+        lp.contentBounds = D2D1::InfiniteRect();
+        lp.geometricMask = geom.Get();
+        lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+        lp.maskTransform = D2D1::Matrix3x2F::Identity();
+        lp.opacity = 1.0f;
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->PushLayer(lp, nullptr);
+
+        const D2D1_POINT_2F centre = D2D1::Point2F(pipCx, pipCy);
+        d2dContext->SetTransform(
+            D2D1::Matrix3x2F::Scale(scale, scale, centre)
+            * D2D1::Matrix3x2F::Translation(offX, offY));
+
+        const CropRectF cover = ComputeCoverCropRect(cameraW, cameraH, pip.width, pip.height);
+        const D2D1_RECT_F dest = D2D1::RectF(
+            static_cast<float>(pip.x), static_cast<float>(pip.y),
+            static_cast<float>(pip.x + pip.width), static_cast<float>(pip.y + pip.height));
+        const D2D1_RECT_F src = D2D1::RectF(cover.x, cover.y, cover.x + cover.width, cover.y + cover.height);
+        d2dContext->DrawBitmap(
+            cameraBitmap.Get(),
+            dest,
+            opacity,
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            &src,
+            nullptr);
+
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->PopLayer();
+    }
+
+    // v0.9 motion frame: 1x picture + source-aligned overlays -> GPU warp
+    // per sub-frame (zoom viewport / 3D pose / opening, vignette, DoF) ->
+    // poster decal -> GPU camera PiP + canvas-aligned key hints -> readback.
+    ErrorInfo RenderMotionFrame(const MotionCompositeRequest& req) {
+        const uint32_t w = req.width;
+        const uint32_t h = req.height;
+        ErrorInfo szErr = EnsureSize(w, h);
+        if (!szErr.Ok()) return szErr;
+        const int ss = (req.supersample == 2) ? 2 : 1;
+        ErrorInfo mrErr = EnsureMotionResources(ss);
+        if (!mrErr.Ok()) return mrErr;
+
+        const size_t frameCount = req.motion.subframes.size();
+        const int n = static_cast<int>(std::max<size_t>(1, std::min<size_t>(8, frameCount)));
+
+        ConvertNv12ToBgraBt709(req.nv12Data, w, h, scratchBgra);
+
+        // 1. Base picture with the source-aligned overlays (cursor, clicks).
+        const D2D1_RECT_U copyRect = D2D1::RectU(0, 0, w, h);
+        HRESULT hr = sourceBitmap->CopyFromMemory(&copyRect, scratchBgra.data(), w * 4u);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "上传底帧至 GPU 位图失败：" + FormatHResult(hr), hr);
+        }
+        d2dContext->SetTarget(targetBitmap.Get());
+        d2dContext->SetDpi(96.0f, 96.0f);
+        d2dContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        d2dContext->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->BeginDraw();
+        d2dContext->DrawBitmap(
+            sourceBitmap.Get(),
+            D2D1::RectF(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)));
+        DrawClickEffects(d2dContext.Get(), req.frame.cursor.activeClicks);
+        DrawVectorCursor(d2dFactory.Get(), d2dContext.Get(), req.frame.cursor);
+        hr = d2dContext->EndDraw();
+        d2dContext->SetTarget(nullptr);
+        d3dContext->OMSetRenderTargets(0, nullptr, nullptr);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "运镜底帧渲染失败：" + FormatHResult(hr), hr);
+        }
+
+        // 2. Snapshot the 1x picture as the warp input (and the poster).
+        d3dContext->CopyResource(motionInputTex.Get(), renderTargetTex.Get());
+        if (req.capturePoster) {
+            d3dContext->CopyResource(posterTex.Get(), renderTargetTex.Get());
+            hasPoster = true;
+        }
+
+        // 3. Inverse homographies of every sub-frame (output -> input).
+        MotionEvalContext viewCtx{};
+        viewCtx.canvasWidth = w;
+        viewCtx.canvasHeight = h;
+        viewCtx.letterbox = req.letterbox;
+        MotionConstantBuffer cb{};
+        double vignette = 0.0;
+        double dof = 0.0;
+        for (int k = 0; k < n; ++k) {
+            const MotionViewState& view = req.motion.subframes[static_cast<size_t>(
+                std::min<int>(k, static_cast<int>(frameCount) - 1))];
+            MotionHomographyInput in{};
+            in.canvasWidth = w;
+            in.canvasHeight = h;
+            in.viewport = ComputeMotionViewport(view, viewCtx);
+            in.pitchDeg = view.pitchDeg;
+            in.yawDeg = view.yawDeg;
+            in.rollDeg = view.rollDeg;
+            in.perspective = view.perspective;
+            in.screenScale = view.screenScale;
+            in.screenOffsetX = view.screenOffsetX;
+            in.screenOffsetY = view.screenOffsetY;
+            in.screenPitchDeg = view.screenPitchDeg;
+            in.screenYawDeg = view.screenYawDeg;
+            in.screenRollDeg = view.screenRollDeg;
+            in.screenPerspective = view.screenPerspective;
+            const Mat3 forward = BuildScreenPose(in, nullptr);
+            Mat3 inverse{};
+            if (!Mat3Invert(forward, inverse)) inverse = Mat3Identity();
+            const float alpha = static_cast<float>(std::clamp(view.screenAlpha, 0.0, 1.0));
+            for (int r = 0; r < 3; ++r) {
+                cb.h[k * 3 + r][0] = static_cast<float>(inverse.m[r * 3 + 0]);
+                cb.h[k * 3 + r][1] = static_cast<float>(inverse.m[r * 3 + 1]);
+                cb.h[k * 3 + r][2] = static_cast<float>(inverse.m[r * 3 + 2]);
+                cb.h[k * 3 + r][3] = (r == 0) ? alpha : 0.0f;
+            }
+            vignette = std::max(vignette, view.vignette);
+            dof = std::max(dof, view.dof);
+        }
+        // Software rasterizers skip the disc blur (documented degradation
+        // rule, see ResolveMotionQuality).
+        if (!hardwareAccelerated) dof = 0.0;
+
+        const float invW = 1.0f / static_cast<float>(w);
+        const float invH = 1.0f / static_cast<float>(h);
+        cb.size[0] = invW;
+        cb.size[1] = invH;
+        cb.size[2] = static_cast<float>(ss);
+        cb.size[3] = static_cast<float>(n);
+        cb.params[0] = static_cast<float>(std::clamp(vignette, 0.0, 1.0));
+        cb.params[1] = static_cast<float>(std::clamp(dof, 0.0, 1.0));
+        cb.params[2] = kDofMaxRadiusTexels;
+        cb.params[3] = 0.0f;
+        cb.canvas[0] = static_cast<float>(w);
+        cb.canvas[1] = static_cast<float>(h);
+        cb.canvas[2] = static_cast<float>(w) * 0.5f;
+        cb.canvas[3] = static_cast<float>(h) * 0.5f;
+        d3dContext->UpdateSubresource(motionCb.Get(), 0, nullptr, &cb, 0, 0);
+
+        d3dContext->IASetInputLayout(nullptr);
+        d3dContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d3dContext->VSSetShader(motionVs.Get(), nullptr, 0);
+        ID3D11Buffer* cbPtr = motionCb.Get();
+        d3dContext->VSSetConstantBuffers(0, 1, &cbPtr);
+        d3dContext->PSSetShader(warpPs.Get(), nullptr, 0);
+        d3dContext->PSSetConstantBuffers(0, 1, &cbPtr);
+        ID3D11SamplerState* samplerPtr = motionSampler.Get();
+        d3dContext->PSSetSamplers(0, 1, &samplerPtr);
+        d3dContext->RSSetState(motionRasterizer.Get());
+        ID3D11ShaderResourceView* inputSrv = motionInputSrv.Get();
+        d3dContext->PSSetShaderResources(0, 1, &inputSrv);
+        d3dContext->OMSetBlendState(blendOpaque.Get(), nullptr, 0xffffffffu);
+
+        if (ss == 2) {
+            D3D11_VIEWPORT vp{};
+            vp.Width = static_cast<FLOAT>(w) * 2.0f;
+            vp.Height = static_cast<FLOAT>(h) * 2.0f;
+            vp.MaxDepth = 1.0f;
+            d3dContext->RSSetViewports(1, &vp);
+            ID3D11RenderTargetView* ssRtv = motionSsRtv.Get();
+            d3dContext->OMSetRenderTargets(1, &ssRtv, nullptr);
+            d3dContext->Draw(3, 0);
+
+            // Unbind the supersampled target before using it as an input: a
+            // resource bound as output cannot be bound as a shader resource
+            // (the runtime would null the slot and the downsample would read
+            // nothing).
+            d3dContext->OMSetRenderTargets(0, nullptr, nullptr);
+
+            // 2x2 box downsample onto the canvas-sized render target.
+            ID3D11ShaderResourceView* ssSrv = motionSsSrv.Get();
+            d3dContext->PSSetShaderResources(0, 1, &ssSrv);
+            d3dContext->PSSetShader(downsamplePs.Get(), nullptr, 0);
+            cb.size[0] = 0.5f * invW;
+            cb.size[1] = 0.5f * invH;
+            cb.size[2] = 2.0f;
+            cb.size[3] = 1.0f;
+            d3dContext->UpdateSubresource(motionCb.Get(), 0, nullptr, &cb, 0, 0);
+            vp.Width = static_cast<FLOAT>(w);
+            vp.Height = static_cast<FLOAT>(h);
+            d3dContext->RSSetViewports(1, &vp);
+        } else {
+            D3D11_VIEWPORT vp{};
+            vp.Width = static_cast<FLOAT>(w);
+            vp.Height = static_cast<FLOAT>(h);
+            vp.MaxDepth = 1.0f;
+            d3dContext->RSSetViewports(1, &vp);
+        }
+        ID3D11RenderTargetView* rtv = renderTargetView.Get();
+        d3dContext->OMSetRenderTargets(1, &rtv, nullptr);
+        d3dContext->Draw(3, 0);
+
+        // 4. First-frame poster decal of the opening (premultiplied over).
+        if (req.motion.poster.enabled && hasPoster && req.motion.poster.alpha > 0.0) {
+            const MotionHomography hp = ComputePosterHomography(w, h, req.motion.poster);
+            std::memset(cb.h, 0, sizeof(cb.h));
+            for (int r = 0; r < 3; ++r) {
+                cb.h[r][0] = static_cast<float>(hp.m[r * 3 + 0]);
+                cb.h[r][1] = static_cast<float>(hp.m[r * 3 + 1]);
+                cb.h[r][2] = static_cast<float>(hp.m[r * 3 + 2]);
+            }
+            cb.h[0][3] = static_cast<float>(std::clamp(req.motion.poster.alpha, 0.0, 1.0));
+            cb.size[0] = invW;
+            cb.size[1] = invH;
+            cb.size[2] = 1.0f;
+            cb.size[3] = 1.0f;
+            cb.params[0] = 0.0f;
+            cb.params[1] = 0.0f;
+            cb.params[2] = 0.0f;
+            cb.params[3] = 1.0f;
+            d3dContext->UpdateSubresource(motionCb.Get(), 0, nullptr, &cb, 0, 0);
+            ID3D11ShaderResourceView* posterSrvPtr = posterSrv.Get();
+            d3dContext->PSSetShaderResources(0, 1, &posterSrvPtr);
+            d3dContext->PSSetShader(warpPs.Get(), nullptr, 0);
+            d3dContext->OMSetBlendState(blendPremultiplied.Get(), nullptr, 0xffffffffu);
+            d3dContext->Draw(3, 0);
+        }
+
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        d3dContext->PSSetShaderResources(0, 1, &nullSrv);
+        d3dContext->OMSetRenderTargets(0, nullptr, nullptr);
+
+        // 5. Canvas-aligned elements on top: GPU camera PiP + key hints.
+        d2dContext->SetTarget(targetBitmap.Get());
+        d2dContext->SetDpi(96.0f, 96.0f);
+        d2dContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        d2dContext->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->BeginDraw();
+        if (req.drawCameraPip && req.cameraBgra && req.cameraWidth >= 2 && req.cameraHeight >= 2) {
+            ErrorInfo camErr = EnsureCameraBitmap(
+                req.cameraBgra, req.cameraWidth, req.cameraHeight, req.cameraMirror);
+            if (!camErr.Ok()) {
+                d2dContext->EndDraw();
+                d2dContext->SetTarget(nullptr);
+                return camErr;
+            }
+            DrawCameraPip(req);
+        }
+        DrawKeyHintCapsules(d2dContext.Get(), dwriteFactory.Get(), w, h, req.frame.keyHints, req.settings);
+        hr = d2dContext->EndDraw();
+        d2dContext->SetTarget(nullptr);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "运镜画面元素渲染失败：" + FormatHResult(hr), hr);
+        }
+
+        // 6. Readback and colour-space conversion.
+        if (req.writeNv12InPlace) {
+            ErrorInfo rbErr = ReadbackBgra(scratchBgra);
+            if (!rbErr.Ok()) return rbErr;
+            ConvertBgraToNv12Bt709(scratchBgra.data(), w, h, req.nv12Data);
+        } else {
+            if (!req.outBgra) {
+                return ErrorInfo::Make(ErrorCode::InvalidArgument, "运镜输出缓冲为空。");
+            }
+            ErrorInfo rbErr = ReadbackBgra(*req.outBgra);
+            if (!rbErr.Ok()) return rbErr;
+        }
+        return ErrorInfo::Success();
+    }
 };
 
 SharedFrameCompositor::SharedFrameCompositor() : impl_(std::make_unique<Impl>()) {}
@@ -1528,6 +2483,125 @@ ErrorInfo SharedFrameCompositor::CompositeNv12FrameInPlace(
     if (!err.Ok()) return err;
     ConvertBgraToNv12Bt709(impl_->scratchBgra.data(), width, height, nv12Data);
     return ErrorInfo::Success();
+}
+
+// ---------------------------------------------------------------------------
+// v0.9 camera-motion compositing
+// ---------------------------------------------------------------------------
+
+MotionQuality ResolveMotionQuality(bool hardwareAccelerated, const MotionTrack& track) noexcept {
+    MotionQuality q{};
+    if (hardwareAccelerated) {
+        // 2x supersampling only when neither multi-sample effect is on (they
+        // average several samples per pixel already); 4 sub-frames with DoF.
+        const bool blur = track.motionBlur.enabled;
+        const bool dof = track.dof.enabled;
+        q.supersample = (!blur && !dof) ? 2 : 1;
+        q.maxSubframes = dof ? 4 : kMotionMaxMotionBlurSubframes;
+        q.allowDof = true;
+    } else {
+        // WARP: no supersampling, at most 2 sub-frames, no depth of field.
+        q.supersample = 1;
+        q.maxSubframes = 2;
+        q.allowDof = false;
+    }
+    return q;
+}
+
+bool MotionHomography::Apply(double x, double y, double& outX, double& outY) const noexcept {
+    return Mat3Apply(ToMat3(*this), x, y, outX, outY);
+}
+
+MotionHomography MotionHomography::Inverse() const noexcept {
+    Mat3 inv{};
+    if (!Mat3Invert(ToMat3(*this), inv)) return MotionHomography{};
+    return ToMotionHomography(inv);
+}
+
+MotionHomography ComputeMotionHomography(
+    const MotionHomographyInput& input,
+    double* outOverscan) noexcept {
+    const Mat3 forward = BuildScreenPose(input, outOverscan);
+    Mat3 inverse{};
+    if (!Mat3Invert(forward, inverse)) return MotionHomography{};
+    return ToMotionHomography(inverse);
+}
+
+MotionHomography ComputePosterHomography(
+    uint32_t canvasWidth,
+    uint32_t canvasHeight,
+    const PosterElementState& poster) noexcept {
+    const double w = static_cast<double>(canvasWidth);
+    const double h = static_cast<double>(canvasHeight);
+    const double cx = w * 0.5;
+    const double cy = h * 0.5;
+    Mat3 forward = Mat3Mul(
+        Mat3Translate(poster.offsetX * w, poster.offsetY * h),
+        Mat3Translate(cx, cy));
+    forward = Mat3Mul(forward, Mat3Scale(std::max(1e-6, poster.scale)));
+    if (!IsNeutralPose(poster.pitchDeg, poster.yawDeg, 0.0, poster.perspective)) {
+        const Mat3 R = RotationMatrix(poster.pitchDeg, poster.yawDeg, 0.0);
+        forward = Mat3Mul(forward, PoseHomography(R, poster.perspective, canvasWidth));
+    }
+    forward = Mat3Mul(forward, Mat3Translate(-cx, -cy));
+    Mat3 inverse{};
+    if (!Mat3Invert(forward, inverse)) return MotionHomography{};
+    return ToMotionHomography(inverse);
+}
+
+void ConvertPlanarNv12ToBgraBt709(
+    const uint8_t* yPlane,
+    const uint8_t* uvPlane,
+    uint32_t width,
+    uint32_t height,
+    std::vector<uint8_t>& outBgra)
+{
+    outBgra.clear();
+    if (!yPlane || !uvPlane || width < 2 || height < 2) return;
+    outBgra.resize(static_cast<size_t>(width) * height * 4u);
+    uint8_t* dst = outBgra.data();
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t* yRow = yPlane + static_cast<size_t>(y) * width;
+        const uint8_t* uvRow = uvPlane + static_cast<size_t>(y / 2) * width;
+        uint8_t* dstRow = dst + static_cast<size_t>(y) * width * 4u;
+        for (uint32_t x = 0; x < width; ++x) {
+            const int Y = static_cast<int>(yRow[x]) - 16;
+            const int U = static_cast<int>(uvRow[(x & ~1u)]) - 128;
+            const int V = static_cast<int>(uvRow[(x & ~1u) + 1u]) - 128;
+            // BT.709: R = 1.164*Y + 1.793*V; G = 1.164*Y - 0.213*U - 0.533*V; B = 1.164*Y + 2.112*U
+            const int c = Y * 298;
+            const int r = (c + 459 * V + 128) >> 8;
+            const int g = (c - 55 * U - 136 * V + 128) >> 8;
+            const int b = (c + 541 * U + 128) >> 8;
+            dstRow[x * 4u + 0u] = ClampByte(b);
+            dstRow[x * 4u + 1u] = ClampByte(g);
+            dstRow[x * 4u + 2u] = ClampByte(r);
+            dstRow[x * 4u + 3u] = 255;
+        }
+    }
+}
+
+ErrorInfo SharedFrameCompositor::CompositeMotionFrame(const MotionCompositeRequest& request) {
+    if (!request.nv12Data || request.width < 2 || request.height < 2
+        || (request.width & 1u) != 0 || (request.height & 1u) != 0) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "运镜输入 NV12 帧无效。");
+    }
+    const uint64_t needed = static_cast<uint64_t>(request.width) * request.height
+                          + static_cast<uint64_t>(request.width) * (request.height / 2u);
+    if (static_cast<uint64_t>(request.nv12Bytes) < needed) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "运镜输入 NV12 缓冲长度不足。");
+    }
+    if (request.motion.subframes.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "运镜帧状态为空。");
+    }
+    if (request.drawCameraPip && request.cameraBgra && (request.cameraWidth & 1u) != 0) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "摄像头帧宽度必须为偶数。");
+    }
+    return impl_->RenderMotionFrame(request);
+}
+
+bool SharedFrameCompositor::HasPoster() const noexcept {
+    return impl_->hasPoster;
 }
 
 // ---------------------------------------------------------------------------
