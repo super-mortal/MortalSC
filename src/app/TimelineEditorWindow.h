@@ -32,10 +32,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdlib>
+#include <cwchar>
 #include <filesystem>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -43,6 +47,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #pragma comment(lib, "winmm.lib")
@@ -361,6 +366,55 @@ namespace mortalsc::ui
         bool LastFrameComposited() const noexcept { return m_lastFrameComposited; }
         bool LastFrameHasPip() const noexcept { return m_lastFrameHasPip; }
 
+        // ---- v0.9 camera motion (all recorded in EditHistory) ------------
+        // One-click Auto-Zoom from the recorded clicks (replaces the automatic
+        // clips). False when no clip could be generated (status says why).
+        bool GenerateAutoZoom();
+        bool ClearAutoZoom();
+        int AutoZoomClipCount() const noexcept;
+        // New manual clip at an exact position (duration in seconds). When the
+        // slot is taken / runs past the end the paste slot rule applies.
+        bool AddZoomClipAt(int64_t start100ns, double durationSec);
+        bool Add3dClipAt(int64_t start100ns, double durationSec);
+        std::string AddZoomClipAtId(int64_t start100ns, double durationSec);
+        std::string Add3dClipAtId(int64_t start100ns, double durationSec);
+        bool SelectMotionClip(MotionClipKind kind, const std::string& id);
+        void ClearMotionSelection();
+        bool MotionClipSelected() const noexcept { return !m_motionSel.Empty(); }
+        MotionClipKind SelectedMotionClipKind() const noexcept { return m_motionSel.kind; }
+        std::string SelectedMotionClipId() const noexcept { return m_motionSel.id; }
+        int MotionClipCount(MotionClipKind kind) const noexcept;
+        // Selected-clip edits (true on success; status line explains failures).
+        bool SetZoomClipProps(const ZoomClip& props);
+        bool SetZoomClipTiming(int64_t start100ns, int64_t duration100ns);
+        bool Set3dClipTiming(int64_t start100ns, int64_t duration100ns);
+        bool SetZoomClipFocus(double focusX, double focusY);
+        bool ToggleZoomAutomatic();
+        bool RemoveMotionClipSelected();
+        bool Set3dKeyframeValues(size_t index, const Motion3dValues& values);
+        bool Set3dKeyframeEasing(size_t index, MotionEasing easing, const MotionEasingParams& params);
+        bool Add3dKeyframeAtPlayhead();
+        bool Remove3dKeyframe(size_t index);
+        int Selected3dKeyframeIndex() const noexcept { return m_3dKeyframeIndex; }
+        size_t Selected3dKeyframeCount() const noexcept;
+        bool SetMotionSettings(const te_motion::SettingsEdit& edit);
+        bool SetOpening(const te_motion::OpeningEdit& edit);
+        bool CopyMotionClipSelected();
+        // Full paste at the playhead (or right after a selected clip of the
+        // same kind) through the paste slot rule; attributes-only keeps the
+        // target's timing.
+        bool PasteMotionClip(bool attributesOnly);
+        bool HasMotionClipboard() const noexcept { return m_motionClipboard.has_value(); }
+        std::string MotionSummaryUtf8() const;
+        std::string MotionQualityHintUtf8() const;
+        bool LastFrameMotionApplied() const noexcept { return m_lastFrameMotionApplied; }
+        int LastFrameMotionSubframes() const noexcept { return m_lastFrameMotionSubframes; }
+        int LastFrameMotionSupersample() const noexcept { return m_lastFrameMotionSupersample; }
+        int FocusBoardOverlayVisible() const noexcept { return m_focusOverlayShown; }
+        // The accelerator command path used by OnKeyDown (Ctrl+C / V /
+        // Shift+V included). Returns true when the key was consumed.
+        bool ProcessAccelerator(int vk, bool ctrl, bool shift, bool alt);
+
     private:
         friend struct te_detail::AliveToken;
 
@@ -388,6 +442,7 @@ namespace mortalsc::ui
             uint32_t height = 0;
             uint64_t epoch = 0;
             bool reopen = false;
+            double fps = 30.0;                 // export frame rate (motion-blur sub-frame interval)
             std::shared_ptr<std::atomic<bool>> cancel;
         };
 
@@ -417,6 +472,8 @@ namespace mortalsc::ui
             uint64_t generation = 0;
             std::string title;
             std::string clipIdToSelect;          // filled by the worker
+            MotionClipKind motionKind = MotionClipKind::Zoom;
+            std::string motionIdToSelect;        // v0.9: motion clip to select after applying
             std::string successMessage;
             std::string failurePrefix;
             bool copied = false;
@@ -556,6 +613,112 @@ namespace mortalsc::ui
         // ---- close ---------------------------------------------------------
         void OnClosing(bool force, bool& cancel);
         void HandleClosed();
+
+        // ---- v0.9 camera motion --------------------------------------------
+        // Inspector section (selected zoom / 3D clip + track settings + opening)
+        // and the focus-board overlays (monitor + inspector thumbnail).
+        struct MotionSlider
+        {
+            te::ctl::Slider slider{ nullptr };
+            te::ctl::TextBlock value{ nullptr };
+            int decimals = 2;
+            std::wstring suffix;        // value label suffix ("×", "°", " ms"...)
+            double min = 0.0;
+            double max = 1.0;
+        };
+        struct FocusOverlay
+        {
+            te::ctl::Canvas canvas{ nullptr };
+            te::shp::Rectangle reach{ nullptr };      // focus-centre range (edge-safe inset included)
+            te::shp::Rectangle picture{ nullptr };    // letterboxed source as composited
+            te::shp::Ellipse anchor{ nullptr };       // focus point
+            te::shp::Line crossH{ nullptr };
+            te::shp::Line crossV{ nullptr };
+            te::ctl::Border tag{ nullptr };          // "3D 运镜" / "开场姿态" caption (scrim)
+            te::ctl::TextBlock tagText{ nullptr };
+        };
+        struct MotionInspectorUi
+        {
+            te::ctl::StackPanel section{ nullptr };
+            te::ctl::TextBlock info{ nullptr };
+            te::ctl::Button autoZoomBtn{ nullptr };
+            te::ctl::Button clearAutoBtn{ nullptr };
+            // focus board (thumbnail)
+            te::ctl::Border focusCard{ nullptr };
+            te::ctl::Grid focusHost{ nullptr };
+            te::ctl::Image focusImage{ nullptr };
+            FocusOverlay focusOverlay;
+            te::ctl::TextBlock focusHint{ nullptr };
+            // zoom clip
+            te::ctl::Border zoomCard{ nullptr };
+            te::prim::ToggleButton autoToggle{ nullptr };
+            te::ctl::TextBox startBox{ nullptr };
+            te::ctl::TextBox endBox{ nullptr };
+            te::ctl::ComboBox holdCombo{ nullptr };
+            te::ctl::ComboBox easingCombo{ nullptr };
+            te::xaml::UIElement springRow{ nullptr };
+            te::ctl::StackPanel bezierRows{ nullptr };
+            MotionSlider zoom, push, focusX, focusY, transIn, transOut, springDamping, bezierX1, bezierY1, bezierX2, bezierY2;
+            te::ctl::Button copyBtn{ nullptr };
+            te::ctl::Button pasteBtn{ nullptr };
+            te::ctl::Button pasteAttrsBtn{ nullptr };
+            te::ctl::Button deleteBtn{ nullptr };
+            // 3D clip
+            te::ctl::Border d3Card{ nullptr };
+            te::ctl::ComboBox keyframeCombo{ nullptr };
+            te::ctl::Button addKeyBtn{ nullptr };
+            te::ctl::Button removeKeyBtn{ nullptr };
+            te::ctl::ComboBox d3EasingCombo{ nullptr };
+            MotionSlider pitch, yaw, roll, perspective, d3Zoom, offsetX, offsetY;
+            te::ctl::TextBox d3StartBox{ nullptr };
+            te::ctl::TextBox d3EndBox{ nullptr };
+            te::ctl::Button d3CopyBtn{ nullptr };
+            te::ctl::Button d3PasteBtn{ nullptr };
+            te::ctl::Button d3PasteAttrsBtn{ nullptr };
+            te::ctl::Button d3DeleteBtn{ nullptr };
+            // track-wide settings
+            te::ctl::Border settingsCard{ nullptr };
+            te::ctl::CheckBox parallaxToggle{ nullptr };
+            te::ctl::CheckBox vignetteToggle{ nullptr };
+            te::ctl::CheckBox blurToggle{ nullptr };
+            te::ctl::CheckBox dofToggle{ nullptr };
+            MotionSlider parallax, vignette, subframes, shutter, dof, inset;
+            te::ctl::TextBlock qualityText{ nullptr };
+            // opening
+            te::ctl::Border openingCard{ nullptr };
+            te::ctl::ComboBox presetCombo{ nullptr };
+            te::ctl::CheckBox screenToggle{ nullptr };
+            te::ctl::CheckBox cameraToggle{ nullptr };
+            te::ctl::CheckBox posterToggle{ nullptr };
+            MotionSlider openDuration, openStagger;
+            std::wstring keyframeKey;           // labels of the keyframe combo (rebuild only on change)
+        };
+        void BuildMotionInspector(te::ctl::StackPanel& body);
+        void UpdateMotionInspector();
+        te::xaml::UIElement MakeMotionSliderRow(const std::wstring& caption, MotionSlider& out, double min, double max, double step,
+            int decimals, std::function<void(double)> onChanged);
+        void HookSecondsBox(const te::ctl::TextBox& box, const std::function<bool(double)>& applySec);
+        // Focus board (monitor overlay + inspector thumbnail share the geometry).
+        void UpdateFocusBoard();
+        void UpdateMonitorOverlaySize();
+        void BuildFocusOverlay(FocusOverlay& overlay);
+        void DrawFocusOverlay(FocusOverlay& overlay, const te_motion::BoardGeometry& g, double markerPx, bool draggable,
+            const wchar_t* tagText, bool isMonitor);
+        void FocusDragStart(te::xaml::UIElement const& source, te::wf::Rect board, te::inp::PointerRoutedEventArgs const& e);
+        void FocusDragMove(te::xaml::UIElement const& source, te::inp::PointerRoutedEventArgs const& e, te::wf::Rect board);
+        void FocusDragEnd();
+        bool ZoomClipDraggable() const noexcept;
+        // Live edits (one history entry per gesture, like the speed slider).
+        bool ApplyMotionLive(Result<EditTimeline> next, const char* failureStatus);
+        void SetMotionLiveStatus(const char* status);
+        void CommitMotionLive();
+        void OnMotionClipClicked(MotionClipKind kind, const std::string& id, bool ctrl);
+        void OnMotionLaneCreate(MotionClipKind kind, int64_t start100ns, int64_t duration100ns);
+        void OnMotionClipDrag(MotionClipKind kind, const std::string& id, int64_t start100ns, int64_t duration100ns, bool final);
+        const ZoomClip* SelectedZoom() const noexcept;
+        const Motion3dClip* Selected3d() const noexcept;
+        bool SelectNewMotionClip(const EditTimeline& tl, MotionClipKind kind, int64_t at100ns);
+        bool AddMotionClip(MotionClipKind kind, int64_t start100ns, double durationSec, std::string* outId);
 
     private:
         // identity / host
@@ -722,6 +885,7 @@ namespace mortalsc::ui
         te::dqns::DispatcherQueueTimer m_saveTimer{ nullptr };
         te::dqns::DispatcherQueueTimer m_layoutTimer{ nullptr };
         te::dqns::DispatcherQueueTimer m_speedCommitTimer{ nullptr };
+        te::dqns::DispatcherQueueTimer m_motionCommitTimer{ nullptr };
 
         // preview worker
         std::thread m_previewThread;
@@ -776,6 +940,34 @@ namespace mortalsc::ui
         int m_expFpsIndex = 0;
         int m_expCodecIndex = 0;
         int m_expQualityIndex = 1;
+        te::ctl::TextBlock m_expMotionText{ nullptr };       // export panel: motion summary + quality hint
+
+        // v0.9 camera motion
+        te::ctl::Button m_autoZoomBtn{ nullptr };
+        te::ctl::Button m_addZoomBtn{ nullptr };
+        te::ctl::Button m_add3dBtn{ nullptr };
+        te::ctl::Button m_motionSettingsBtn{ nullptr };
+        te::ctl::Grid m_monitorFrame{ nullptr };             // wraps the monitor image + overlay (fitted size)
+        FocusOverlay m_monitorOverlay;                       // focus board over the latest composited frame
+        MotionInspectorUi m_motionUi;
+        te_motion::Selection m_motionSel;
+        te_motion::Selection m_pendingMotionSel;
+        std::optional<MotionClipboard> m_motionClipboard;
+        bool m_motionLive = false;
+        std::shared_ptr<const EditTimeline> m_motionLiveBase;
+        std::string m_motionLiveStatus;
+        bool m_focusDragging = false;
+        te_motion::Pt m_focusDragOffset;                     // pointer - anchor (board DIPs) at drag start
+        te_motion::BoardGeometry m_focusDragGeom;            // drag-start geometry (frozen mapping)
+        bool m_focusDragMoved = false;
+        te_motion::BoardGeometry m_focusGeom;                // latest board geometry (monitor space)
+        int m_focusOverlayShown = 0;                         // 0 hidden, 1 anchor + reach, 2 annotated (3D / opening)
+        int m_3dKeyframeIndex = 0;
+        bool m_lastFrameMotionApplied = false;
+        int m_lastFrameMotionSubframes = 1;
+        int m_lastFrameMotionSupersample = 1;
+        double m_monitorFrameW = 0.0;
+        double m_monitorFrameH = 0.0;
 
         // splitters
         int m_splitterDrag = 0;          // 0 none, 1 media bin, 2 inspector, 3 timeline
@@ -863,6 +1055,10 @@ namespace mortalsc::ui
         m_speedCommitTimer.Interval(std::chrono::milliseconds(700));
         m_speedCommitTimer.IsRepeating(false);
         m_speedCommitTimer.Tick([this](auto&&, auto&&) { CommitLiveSpeed(); });
+        m_motionCommitTimer = m_dq.CreateTimer();
+        m_motionCommitTimer.Interval(std::chrono::milliseconds(700));
+        m_motionCommitTimer.IsRepeating(false);
+        m_motionCommitTimer.Tick([this](auto&&, auto&&) { CommitMotionLive(); });
 
         BuildUi();
         m_window.Content(m_root);
@@ -1114,6 +1310,26 @@ namespace mortalsc::ui
         bar.Children().Append(m_markerBtn);
         bar.Children().Append(separator());
 
+        // v0.9 camera motion: one-click Auto-Zoom from the recorded clicks, new
+        // manual zoom / 3D clips at the playhead, and the motion inspector.
+        m_autoZoomBtn = MakeToolButton(L"\uE8A3", L"自动缩放", L"按录制的鼠标点击一键生成自动缩放（替换现有自动片段，可撤销）");
+        hook(m_autoZoomBtn, [this]() { GenerateAutoZoom(); });
+        bar.Children().Append(m_autoZoomBtn);
+        m_addZoomBtn = MakeToolButton(L"\uE710", L"新建缩放", L"在播放头新建缩放片段（也可在缩放轨道空白处点击 / 拖拽新建）");
+        hook(m_addZoomBtn, [this]() { AddZoomClipAt(m_playhead100ns, te_motion::kDefaultZoomDurationSec); });
+        bar.Children().Append(m_addZoomBtn);
+        m_add3dBtn = MakeToolButton(L"\uE710", L"新建 3D", L"在播放头新建 3D 运镜片段（也可在 3D 轨道空白处点击 / 拖拽新建）");
+        hook(m_add3dBtn, [this]() { Add3dClipAt(m_playhead100ns, te_motion::kDefault3dDurationSec); });
+        bar.Children().Append(m_add3dBtn);
+        m_motionSettingsBtn = MakeToolButton(L"\uE713", L"运镜", L"运镜属性：缩放 / 3D 片段、全局视差 / 模糊 / 景深、开场");
+        hook(m_motionSettingsBtn, [this]()
+        {
+            SetInspectorVisible(true);
+            if (m_motionUi.section) m_motionUi.section.StartBringIntoView();
+        });
+        bar.Children().Append(m_motionSettingsBtn);
+        bar.Children().Append(separator());
+
         m_fitBtn = MakeToolButton(L"\uE9A6", L"适应", L"适应整个时间线 (Ctrl+0)");
         hook(m_fitBtn, [this]() { ZoomToFit(); });
         bar.Children().Append(m_fitBtn);
@@ -1349,12 +1565,50 @@ namespace mortalsc::ui
         m_monitorGrid.RowDefinitions().Append(te::TeRowStar());
         m_monitorGrid.RowDefinitions().Append(te::TeRowAuto());
 
+        // v0.9: the image sits in a frame that carries the focus-board overlay
+        // canvas; the frame is sized to the fitted picture (UpdateMonitorOverlaySize).
+        m_monitorFrame = c::Grid{};
+        m_monitorFrame.HorizontalAlignment(x::HorizontalAlignment::Center);
+        m_monitorFrame.VerticalAlignment(x::VerticalAlignment::Center);
         m_monitorImage = c::Image{};
         m_monitorImage.Stretch(m::Stretch::Uniform);
-        m_monitorImage.HorizontalAlignment(x::HorizontalAlignment::Center);
-        m_monitorImage.VerticalAlignment(x::VerticalAlignment::Center);
+        m_monitorImage.HorizontalAlignment(x::HorizontalAlignment::Stretch);
+        m_monitorImage.VerticalAlignment(x::VerticalAlignment::Stretch);
         m_monitorImage.Visibility(x::Visibility::Collapsed);
-        m_monitorGrid.Children().Append(m_monitorImage);
+        m_monitorFrame.Children().Append(m_monitorImage);
+        BuildFocusOverlay(m_monitorOverlay);
+        m_monitorOverlay.canvas.IsHitTestVisible(false);
+        m_monitorOverlay.canvas.Visibility(x::Visibility::Collapsed);
+        m_monitorFrame.Children().Append(m_monitorOverlay.canvas);
+        m_monitorGrid.Children().Append(m_monitorFrame);
+
+        // Focus-board drag on the monitor overlay (the frozen board is the
+        // overlay canvas itself, which fills the fitted picture frame).
+        m_monitorOverlay.canvas.PointerPressed([this](te::wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
+        {
+            FocusDragStart(m_monitorOverlay.canvas, te::wf::Rect{ 0.0f, 0.0f,
+                static_cast<float>(m_monitorOverlay.canvas.ActualWidth()), static_cast<float>(m_monitorOverlay.canvas.ActualHeight()) }, e);
+        });
+        m_monitorOverlay.canvas.PointerMoved([this](te::wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
+        {
+            if (!m_focusDragging) return;
+            FocusDragMove(m_monitorOverlay.canvas, e, te::wf::Rect{ 0.0f, 0.0f,
+                static_cast<float>(m_monitorOverlay.canvas.ActualWidth()), static_cast<float>(m_monitorOverlay.canvas.ActualHeight()) });
+            e.Handled(true);
+        });
+        auto endFocus = [this](te::wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
+        {
+            if (!m_focusDragging) return;
+            try { m_monitorOverlay.canvas.ReleasePointerCapture(e.Pointer()); } catch (...) {}
+            FocusDragEnd();
+            e.Handled(true);
+        };
+        m_monitorOverlay.canvas.PointerReleased(endFocus);
+        m_monitorOverlay.canvas.PointerCanceled(endFocus);
+        m_monitorOverlay.canvas.PointerCaptureLost([this](te::wf::IInspectable const&, te::wf::IInspectable const&)
+        {
+            if (m_focusDragging) FocusDragEnd();
+        });
 
         m_monitorEmpty = te::TeText(m_theme, L"正在打开预览…", 13.0, true);
         m_monitorEmpty.HorizontalAlignment(x::HorizontalAlignment::Center);
@@ -1365,6 +1619,7 @@ namespace mortalsc::ui
         m_monitorGrid.SizeChanged([this](te::wf::IInspectable const&, x::SizeChangedEventArgs const&)
         {
             ComputePreviewSize();
+            UpdateMonitorOverlaySize();
         });
 
         m_transportBar = te::TeCard(m_theme, 8.0, x::Thickness{ 10, 4, 10, 4 });
@@ -1460,6 +1715,9 @@ namespace mortalsc::ui
         m_mergeAllBtn.HorizontalAlignment(x::HorizontalAlignment::Stretch);
         m_mergeAllBtn.Margin(x::Thickness{ 0, 2, 0, 0 });
         body.Children().Append(m_mergeAllBtn);
+
+        // v0.9 camera motion: selected zoom / 3D clip, focus board, track settings, opening.
+        BuildMotionInspector(body);
 
         body.Children().Append(MakeSectionTitle(L"标记"));
         m_markerEmpty = te::TeText(m_theme, L"没有标记。双击标尺或在播放头按 M 添加。", 11.0, true);
@@ -1592,7 +1850,8 @@ namespace mortalsc::ui
         auto host = c::Grid{};
         host.SizeChanged([this](te::wf::IInspectable const&, x::SizeChangedEventArgs const& e)
         {
-            m_timelineCtl.SetTrackHeight(static_cast<double>(e.NewSize().Height) - 14.0 - te::kTeTrackTop);
+            // The control's total height = track + the two motion lanes.
+            m_timelineCtl.SetTrackHeight(static_cast<double>(e.NewSize().Height) - 14.0 - te::kTeTrackTop - te::kTeMotionLanesBlock);
         });
         auto controlRoot = m_timelineCtl.Root();
         controlRoot.VerticalAlignment(x::VerticalAlignment::Top);
@@ -1787,6 +2046,11 @@ namespace mortalsc::ui
         m_expEstimateText = te::TeText(m_theme, L"", 11.5, true);
         m_expEstimateText.TextWrapping(x::TextWrapping::Wrap);
         body.Children().Append(m_expEstimateText);
+        // v0.9: motion summary + hardware / software quality hint (text only;
+        // the export reuses the v0.8 panel and the shared motion pipeline).
+        m_expMotionText = te::TeText(m_theme, L"", 11.0, true);
+        m_expMotionText.TextWrapping(x::TextWrapping::Wrap);
+        body.Children().Append(m_expMotionText);
 
         auto buttons = te::TeStack(c::Orientation::Horizontal, 8);
         buttons.HorizontalAlignment(x::HorizontalAlignment::Right);
@@ -1860,11 +2124,17 @@ namespace mortalsc::ui
             { L"编辑", L"S", L"在播放头分割片段" },
             { nullptr, L"Alt+\u70B9\u51FB\u7247\u6BB5", L"\u5728\u70B9\u51FB\u4F4D\u7F6E\u5206\u5272" },
             { nullptr, L"Q / W", L"\u6CE2\u7EB9\u4FEE\u526A\u64AD\u653E\u5934\u4E4B\u524D / \u4E4B\u540E" },
-            { nullptr, L"D / Delete", L"\u5220\u9664\u6240\u9009\u7247\u6BB5\uFF08\u540E\u7EED\u524D\u79FB\uFF09" },
+            { nullptr, L"D / Delete", L"\u5220\u9664\u6240\u9009\u7247\u6BB5\uFF08\u540E\u7EED\u524D\u79FB\uFF09\uFF1B\u9009\u4E2D\u8FD0\u955C\u7247\u6BB5\u65F6\u5220\u9664\u8BE5\u8FD0\u955C\u7247\u6BB5" },
             { nullptr, L"F", L"\u63D2\u5165\u51BB\u7ED3\u5E27" },
             { nullptr, L"B", L"\u63D2\u5165\u9ED1\u573A" },
             { nullptr, L"M / \u53CC\u51FB\u6807\u5C3A", L"\u6DFB\u52A0 / \u79FB\u9664\u6807\u8BB0" },
             { nullptr, L"\u60AC\u505C\u5207\u53E3\u5904", L"\u5408\u5E76\u76F8\u90BB\u540C\u6E90\u7247\u6BB5" },
+            { L"\u8FD0\u955C", L"Ctrl+C", L"\u590D\u5236\u9009\u4E2D\u7684\u7F29\u653E / 3D \u8FD0\u955C\u7247\u6BB5" },
+            { nullptr, L"Ctrl+V", L"\u7C98\u8D34\u8FD0\u955C\u7247\u6BB5\uFF1A\u7C98\u5230\u6240\u9009\u540C\u7C7B\u7247\u6BB5\u4E4B\u540E\uFF0C\u5426\u5219\u5230\u64AD\u653E\u5934\uFF1B\u4F4D\u7F6E\u88AB\u5360\u7528\u65F6\u987A\u5EF6\u5230\u7A7A\u4F4D" },
+            { nullptr, L"Ctrl+Shift+V", L"\u4EC5\u7C98\u8D34\u8FD0\u955C\u5C5E\u6027\uFF08\u7F29\u653E / \u7126\u70B9 / \u7F13\u52A8\u7B49\uFF09\uFF0C\u4FDD\u7559\u76EE\u6807\u7247\u6BB5\u7684\u65F6\u673A" },
+            { nullptr, L"\u70B9\u51FB / \u62D6\u62FD\u7F29\u653E\u30013D \u8F68\u9053\u7A7A\u767D\u5904", L"\u65B0\u5EFA\u8FD0\u955C\u7247\u6BB5\uFF08\u62D6\u62FD\u5B9A\u4E49\u65F6\u673A\uFF09" },
+            { nullptr, L"\u62D6\u52A8\u8FD0\u955C\u7247\u6BB5\u8FB9\u7F18", L"\u8C03\u6574\u8FD0\u955C\u5F00\u59CB / \u7ED3\u675F\u65F6\u673A\uFF08\u53EF\u64A4\u9500\uFF09" },
+            { nullptr, L"\u62D6\u52A8\u76D1\u89C6\u5668\u7126\u70B9\u6807\u8BB0", L"\u8C03\u6574\u7F29\u653E\u7126\u70B9\uFF08\u8FB9\u754C\u5B89\u5168\u533A\u5185\uFF09" },
             { L"\u5386\u53F2", L"Ctrl+Z", L"\u64A4\u9500" },
             { nullptr, L"Ctrl+Y / Ctrl+Shift+Z", L"\u91CD\u505A" },
             { L"\u89C6\u56FE", L"+ / - / \u6EDA\u8F6E", L"\u653E\u5927 / \u7F29\u5C0F\u65F6\u95F4\u7EBF" },
@@ -2161,6 +2431,13 @@ namespace mortalsc::ui
         auto& cb = m_timelineCtl.callbacks;
         cb.onPlayheadChanged = [this](int64_t t) { OnTimelinePlayheadChanged(t); };
         cb.onHoverTime = [this](int64_t t) { OnTimelineHover(t); };
+        // v0.9 motion lanes
+        cb.onMotionClipClicked = [this](MotionClipKind kind, const std::string& id, bool ctrl) { OnMotionClipClicked(kind, id, ctrl); };
+        cb.onMotionLaneCreate = [this](MotionClipKind kind, int64_t start, int64_t dur) { OnMotionLaneCreate(kind, start, dur); };
+        cb.onMotionClipDrag = [this](MotionClipKind kind, const std::string& id, int64_t start, int64_t dur, bool final)
+        {
+            OnMotionClipDrag(kind, id, start, dur, final);
+        };
         cb.onSplitAt = [this](int64_t t, const std::string& clipId)
         {
             if (!clipId.empty()) SplitClipAt(clipId, t);
@@ -2352,6 +2629,11 @@ namespace mortalsc::ui
         m_pendingSelection.clear();
         m_speedLive = false;
         m_speedLiveBase.reset();
+        m_motionSel.Clear();
+        m_pendingMotionSel.Clear();
+        m_motionLive = false;
+        m_motionLiveBase.reset();
+        m_3dKeyframeIndex = 0;
         m_previewError.clear();
         m_playhead100ns = previousPlayhead;
         if (m_playhead100ns > Duration100ns()) m_playhead100ns = 0;
@@ -2367,6 +2649,7 @@ namespace mortalsc::ui
         if (packageDirUtf8 == m_packageDirUtf8) return;
         StopPlayback();
         CommitLiveSpeed();
+        CommitMotionLive();
         if (m_dirty) FlushSave();
         CancelExportInternal(true);
         ++m_exportGen;   // stale completion callbacks of the old project are ignored
@@ -2414,6 +2697,7 @@ namespace mortalsc::ui
     {
         if (!next) return;
         if (m_speedLive) CommitLiveSpeed();
+        if (m_motionLive) CommitMotionLive();
         if (record) m_history.Push(next);
         else if (!m_history.HasState()) m_history.Reset(next);
         m_timeline = next;
@@ -2458,6 +2742,34 @@ namespace mortalsc::ui
             }
         }
         if (m_playhead100ns > Duration100ns()) m_playhead100ns = Duration100ns();
+        // v0.9: motion selection follows the same rules (pending first, then prune).
+        if (!m_pendingMotionSel.Empty())
+        {
+            if (te_motion::ClipExists(*m_timeline, m_pendingMotionSel.kind, m_pendingMotionSel.id))
+            {
+                m_motionSel = m_pendingMotionSel;
+                m_timelineCtl.SetMotionSelection(m_motionSel.kind, m_motionSel.id);
+                m_3dKeyframeIndex = 0;
+                // The main-track selection and the motion selection are
+                // exclusive (the inspector shows exactly one of them).
+                if (!m_selection.empty())
+                {
+                    m_selection.clear();
+                    m_timelineCtl.SetSelection({});
+                }
+                // Bring the playhead into the newly selected clip so the
+                // monitor / focus board show it.
+                int64_t start = 0;
+                if (m_motionSel.kind == MotionClipKind::Zoom) start = te_motion::FindZoom(*m_timeline, m_motionSel.id)->start100ns;
+                else start = te_motion::Find3d(*m_timeline, m_motionSel.id)->start100ns;
+                m_playhead100ns = start;
+            }
+            m_pendingMotionSel.Clear();
+        }
+        else if (!m_motionSel.Empty() && !te_motion::ClipExists(*m_timeline, m_motionSel.kind, m_motionSel.id))
+        {
+            m_motionSel.Clear();
+        }
         m_timelineCtl.SetPlayhead(m_playhead100ns);
         if (structureChanged) RebuildSourceList();
         RefreshTimelineControl();
@@ -2469,6 +2781,7 @@ namespace mortalsc::ui
         UpdateTitle();
         UpdateTimeDisplay();
         UpdateExportPanelUi();
+        UpdateFocusBoard();
         // Edits only rebind the preview session (SetTimeline); a real reopen is
         // requested by RebuildSourceList when the source set changed.
         RequestPreviewFrame(m_hover100ns >= 0 ? m_hover100ns : m_playhead100ns, false);
@@ -2522,6 +2835,7 @@ namespace mortalsc::ui
     inline bool TimelineEditorWindow::SaveNow()
     {
         CommitLiveSpeed();
+        CommitMotionLive();
         if (m_dirty)
         {
             FlushSave();
@@ -2601,6 +2915,7 @@ namespace mortalsc::ui
     inline void TimelineEditorWindow::Undo()
     {
         CommitLiveSpeed();
+        CommitMotionLive();
         if (!m_history.Undo())
         {
             SetStatus("没有可撤销的操作");
@@ -2616,6 +2931,7 @@ namespace mortalsc::ui
     inline void TimelineEditorWindow::Redo()
     {
         CommitLiveSpeed();
+        CommitMotionLive();
         if (!m_history.Redo())
         {
             SetStatus("没有可重做的操作");
@@ -3003,9 +3319,19 @@ namespace mortalsc::ui
     inline void TimelineEditorWindow::OnTimelineSelectionChanged(const std::vector<std::string>& ids)
     {
         m_selection = ids;
+        // A main-track clip selection replaces the motion selection (the
+        // inspector shows one of the two). Clearing the main selection from
+        // SelectMotionClip arrives here as an empty list and keeps the motion clip.
+        if (!ids.empty() && !m_motionSel.Empty())
+        {
+            m_motionSel.Clear();
+            m_3dKeyframeIndex = 0;
+            m_timelineCtl.SetMotionSelection(MotionClipKind::Zoom, std::string());
+        }
         UpdateSelectionUi();
         UpdateInspector();
         UpdateToolbarState();
+        UpdateFocusBoard();
     }
 
     inline void TimelineEditorWindow::OnSourceDropped(int64_t at100ns, const TimelineEditorDragPayload& payload)
@@ -3144,7 +3470,9 @@ namespace mortalsc::ui
         if (job->timeline)
         {
             m_pendingSelection.clear();
+            m_pendingMotionSel.Clear();
             if (!job->clipIdToSelect.empty()) m_pendingSelection.push_back(job->clipIdToSelect);
+            if (!job->motionIdToSelect.empty()) m_pendingMotionSel.Set(job->motionKind, job->motionIdToSelect);
             ApplyTimeline(job->timeline, true, job->successMessage.c_str());
             if (!job->clipIdToSelect.empty() && m_timeline)
             {
@@ -3264,11 +3592,13 @@ namespace mortalsc::ui
         UnhookAppWindowEvents();
         StopPlayback();
         CommitLiveSpeed();
+        CommitMotionLive();
         if (m_dirty) FlushSave();
         PersistLayout();
         if (m_saveTimer) m_saveTimer.Stop();
         if (m_layoutTimer) m_layoutTimer.Stop();
         if (m_speedCommitTimer) m_speedCommitTimer.Stop();
+        if (m_motionCommitTimer) m_motionCommitTimer.Stop();
         // Background edit: cooperative cancel + bounded wait on the worker's own
         // `done` flag (the UI thread cannot pump the completion callback here).
         if (m_bgJob)
@@ -3309,6 +3639,7 @@ namespace mortalsc::ui
     {
         if (m_closingStarted) return;
         CommitLiveSpeed();
+        CommitMotionLive();
         if (!force && !m_host.automation && m_exportState == ExportState::Running)
         {
             cancel = true;
@@ -3947,8 +4278,9 @@ namespace mortalsc::ui
         struct UiGuard
         {
             bool& flag;
-            explicit UiGuard(bool& f) : flag(f) { flag = true; }
-            ~UiGuard() { flag = false; }
+            bool previous;
+            explicit UiGuard(bool& f) : flag(f), previous(f) { flag = true; }
+            ~UiGuard() { flag = previous; }   // nested refreshes keep the outer guard
         } guard(m_updatingUi);
 
         const EditClip* clip = ClipForEdit();
@@ -4028,8 +4360,14 @@ namespace mortalsc::ui
             info += m_dirty ? L"\n\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539" : (TimelineFileExists() ? L"\n\u5DF2\u4FDD\u5B58" : L"\n\u5C1A\u672A\u5199\u5165 edit_timeline.json");
             if (m_previewError.empty()) info += L"\n\u7F13\u5B58\u76EE\u5F55\uFF1A<\u7528\u6237\u76EE\u5F55>\\.mortalsc\\cache";
             else info += L"\n\u9884\u89C8\uFF1A" + mortalsc::Utf8ToWide(m_previewError);
+            if (m_timeline && m_timeline->schemaVersion > 0)
+            {
+                info += L"\n\u65F6\u95F4\u7EBF\u7ED3\u6784 v" + std::to_wstring(m_timeline->schemaVersion);
+            }
             m_projectInfoText.Text(winrt::hstring(info));
         }
+        // v0.9 motion section (nested under the same guard).
+        UpdateMotionInspector();
     }
 
     inline void TimelineEditorWindow::UpdateMarkerList()
@@ -4103,8 +4441,9 @@ namespace mortalsc::ui
         struct UiGuard
         {
             bool& flag;
-            explicit UiGuard(bool& f) : flag(f) { flag = true; }
-            ~UiGuard() { flag = false; }
+            bool previous;
+            explicit UiGuard(bool& f) : flag(f), previous(f) { flag = true; }
+            ~UiGuard() { flag = previous; }   // nested refreshes keep the outer guard
         } guard(m_updatingUi);
         const bool hasClips = m_timeline && !m_timeline->clips.empty();
         const bool busy = m_exportState == ExportState::Running;
@@ -4116,6 +4455,19 @@ namespace mortalsc::ui
         if (m_blackBtn) m_blackBtn.IsEnabled(hasClips && !busy);
         if (m_markerBtn) m_markerBtn.IsEnabled(hasClips && !busy);
         if (m_fitBtn) m_fitBtn.IsEnabled(hasClips);
+        // v0.9 motion
+        const bool motionBusy = busy || m_bgRunning.load();
+        if (m_autoZoomBtn) m_autoZoomBtn.IsEnabled(hasClips && !motionBusy);
+        if (m_addZoomBtn) m_addZoomBtn.IsEnabled(hasClips && !busy);
+        if (m_add3dBtn) m_add3dBtn.IsEnabled(hasClips && !busy);
+        if (m_motionSettingsBtn) m_motionSettingsBtn.IsEnabled(true);
+        if (m_motionUi.autoZoomBtn) m_motionUi.autoZoomBtn.IsEnabled(hasClips && !motionBusy);
+        if (m_motionUi.clearAutoBtn)
+        {
+            const bool anyAuto = m_timeline && te_motion::CountAutoZoomClips(*m_timeline) > 0;
+            m_motionUi.clearAutoBtn.IsEnabled(anyAuto && !busy);
+            m_motionUi.clearAutoBtn.Visibility(anyAuto ? te::xaml::Visibility::Visible : te::xaml::Visibility::Collapsed);
+        }
         te_detail::TeSetToggle(m_snapBtn, m_layout.snapEnabled);
         te_detail::TeSetToggle(m_snapToggleBtn, m_layout.snapEnabled);
         te_detail::TeSetToggle(m_lowResBtn, m_layout.lowResPreview);
@@ -4147,6 +4499,13 @@ namespace mortalsc::ui
             }
             if (m_lastFrameUsedGpu) stats += L" \u00B7 GPU";
             stats += m_layout.snapEnabled ? L" \u00B7 \u5438\u9644\u5F00" : L" \u00B7 \u5438\u9644\u5173";
+            if (m_timeline && te_motion::HasMotion(*m_timeline))
+            {
+                stats += L" \u00B7 \u8FD0\u955C";
+                if (m_lastFrameMotionApplied) stats += m_lastFrameMotionSubframes > 1
+                    ? L" \u00B7 " + std::to_wstring(m_lastFrameMotionSubframes) + L" \u5B50\u5E27"
+                    : std::wstring();
+            }
             if (m_bgRunning.load()) stats += L" \u00B7 \u540E\u53F0\u4EFB\u52A1\u4E2D";
             if (m_exportState == ExportState::Running) stats += L" \u00B7 \u5BFC\u51FA\u4E2D";
             if (stats.empty()) stats = L"\u5C31\u7EEA";
@@ -4246,8 +4605,12 @@ namespace mortalsc::ui
 
     inline void TimelineEditorWindow::UpdateExportPanelUi()
     {
+        const int fpsBefore = m_expFpsIndex;
         if (m_expResolutionCombo && m_expResolutionCombo.SelectedIndex() >= 0) m_expResolutionIndex = m_expResolutionCombo.SelectedIndex();
         if (m_expFpsCombo && m_expFpsCombo.SelectedIndex() >= 0) m_expFpsIndex = m_expFpsCombo.SelectedIndex();
+        // The preview samples motion-blur sub-frames over the export frame interval:
+        // a frame-rate change reopens the session with the new interval.
+        if (m_expFpsIndex != fpsBefore && m_timeline && !m_timeline->clips.empty()) RequestPreviewFrame(m_playhead100ns, true);
         if (m_expCodecCombo && m_expCodecCombo.SelectedIndex() >= 0) m_expCodecIndex = m_expCodecCombo.SelectedIndex();
         if (m_expQualityCombo && m_expQualityCombo.SelectedIndex() >= 0) m_expQualityIndex = m_expQualityCombo.SelectedIndex();
         int64_t start100ns = 0;
@@ -4281,6 +4644,7 @@ namespace mortalsc::ui
         if (!m_timeline || m_timeline->clips.empty())
         {
             m_expEstimateText.Text(winrt::hstring(L"\u65F6\u95F4\u7EBF\u4E3A\u7A7A\uFF0C\u65E0\u6CD5\u5BFC\u51FA\u3002"));
+            if (m_expMotionText) m_expMotionText.Text(winrt::hstring(L""));
             return;
         }
         EnsureHevcCapability();
@@ -4317,6 +4681,11 @@ namespace mortalsc::ui
             text += L"\n\u6CE8\u610F\uFF1A\u672A\u68C0\u6D4B\u5230\u53EF\u7528\u7684 HEVC \u786C\u4EF6\u7F16\u7801\u5668\uFF0C\u5BFC\u51FA\u53EF\u80FD\u5931\u8D25\u3002";
         }
         m_expEstimateText.Text(winrt::hstring(text));
+        if (m_expMotionText)
+        {
+            const std::string summary = MotionSummaryUtf8();
+            m_expMotionText.Text(winrt::hstring(summary.empty() ? std::wstring() : L"\u8FD0\u955C\uFF1A" + mortalsc::Utf8ToWide(summary)));
+        }
     }
 
     inline void TimelineEditorWindow::UpdateExportStrip()
@@ -4612,6 +4981,7 @@ namespace mortalsc::ui
             request.height = m_layout.lowResPreview ? 540u : 1080u;
         }
         request.reopen = reopen;
+        request.fps = m_expFpsIndex == 1 ? 60.0 : 30.0;
         request.cancel = std::make_shared<std::atomic<bool>>(false);
         request.epoch = ++m_renderEpoch;
         m_previewPending = std::move(request);
@@ -4696,6 +5066,8 @@ namespace mortalsc::ui
                     options.width = request.width;
                     options.height = request.height;
                     options.includeCamera = true;
+                    // The motion-blur sub-frames are sampled over the export frame interval.
+                    options.fps = request.fps;
                     ErrorInfo err = session.Open(request.packageDirUtf8, *request.timeline, options, request.cancel.get());
                     if (!alive->alive.load()) break;
                     if (cancelRequested()) { session.Close(); continue; }
@@ -4847,6 +5219,7 @@ namespace mortalsc::ui
             ComputePreviewSize();
             UpdateInspector();
             RefreshExportEstimate();
+            UpdateFocusBoard();
         }
         UpdateMonitorHint();
         UpdateStatusBar();
@@ -4868,24 +5241,37 @@ namespace mortalsc::ui
             if (m_monitorImage && m_monitorBitmap)
             {
                 m_monitorImage.Source(m_monitorBitmap);
+                // The image starts collapsed (BuildMonitor) and was never made
+                // visible in v0.8, so the monitor showed only the "opening"
+                // hint; show it with the first frame.
+                m_monitorImage.Visibility(te::xaml::Visibility::Visible);
                 m_shown100ns = frame.timeline100ns;
                 m_framesRendered.fetch_add(1);
             }
+            const bool sizeChanged = frame.width != m_previewW || frame.height != m_previewH;
             m_previewW = frame.width;
             m_previewH = frame.height;
+            if (sizeChanged) UpdateMonitorOverlaySize();
         }
         m_previewError.clear();
         m_framePending = false;
+        const bool gpuBefore = m_lastFrameUsedGpu;
         m_lastFrameUsedGpu = frame.usedHardwareGpu;
         m_lastFrameComposited = frame.compositorApplied;
         m_lastFrameHasPip = frame.cameraPipApplied;
         m_lastFrameClipIndex = frame.clipIndex;
         m_lastFrameKind = frame.clipKind;
+        m_lastFrameMotionApplied = frame.motionApplied;
+        m_lastFrameMotionSubframes = frame.motionSubframes;
+        m_lastFrameMotionSupersample = frame.supersample;
         for (const std::string& warning : frame.warnings)
         {
             LogWarn("[timeline-editor] preview frame: " + warning);
         }
         UpdateMonitorHint();
+        UpdateFocusBoard();
+        // The hardware / software quality hint depends on the renderer.
+        if (gpuBefore != m_lastFrameUsedGpu && m_timeline && te_motion::HasMotion(*m_timeline)) UpdateMotionInspector();
         if (m_framesRendered.load() % 10u == 0u) UpdateStatusBar();
     }
 
@@ -5283,14 +5669,17 @@ namespace mortalsc::ui
         const bool alt = te_detail::IsKeyDown(VK_MENU);
 
         // Text-entry controls keep their own keys (typing, caret movement, Enter
-        // to commit); Esc always leaves the control / overlay.
+        // to commit); Esc always leaves the control / overlay. Sliders are not
+        // text entry: they handle their own arrow keys (marked handled), so the
+        // command keys (Space, Ctrl+Z, ...) keep working after a slider drag —
+        // the v0.9 inspector holds a dozen motion sliders.
         bool inTextEntry = false;
         {
             x::DependencyObject node = e.OriginalSource().try_as<x::DependencyObject>();
             int depth = 0;
             while (node && depth < 16)
             {
-                if (node.try_as<c::TextBox>() || node.try_as<c::ComboBox>() || node.try_as<c::Slider>() ||
+                if (node.try_as<c::TextBox>() || node.try_as<c::ComboBox>() ||
                     node.try_as<c::PasswordBox>() || node.try_as<c::NumberBox>())
                 {
                     inTextEntry = true;
@@ -5329,16 +5718,25 @@ namespace mortalsc::ui
             return;
         }
         if (inTextEntry) return;
+        if (ProcessAccelerator(vk, ctrl, shift, alt))
+        {
+            e.Handled(true);
+            FocusRoot();
+        }
+    }
 
-        auto done = [&]() { e.Handled(true); FocusRoot(); };
-
-        // Ctrl+/ (OEM 2 = 191 on US layouts; Divide = numpad).
-        const bool slash = vk == 191 || key == VirtualKey::Divide;
+    // The accelerator command path (shared by OnKeyDown and the automation
+    // smoke, which drives the real command path instead of synthesizing
+    // keystrokes). Returns true when the key was consumed. v0.8 bindings are
+    // unchanged; v0.9 adds Ctrl+C / Ctrl+V / Ctrl+Shift+V for motion clips.
+    inline bool TimelineEditorWindow::ProcessAccelerator(int vk, bool ctrl, bool shift, bool alt)
+    {
+        using te::ws::VirtualKey;
+        const bool slash = vk == 191 || vk == static_cast<int>(VirtualKey::Divide);   // OEM 2 / numpad Divide
         if (ctrl && slash && !alt)
         {
             SetShortcutSheetVisible(!m_shortcutSheetVisible);
-            done();
-            return;
+            return true;
         }
         if (ctrl && !alt)
         {
@@ -5346,127 +5744,1854 @@ namespace mortalsc::ui
             {
             case 'Z':
                 if (shift) Redo(); else Undo();
-                done();
-                return;
+                return true;
             case 'Y':
                 Redo();
-                done();
-                return;
+                return true;
             case 'S':
                 SaveNow();   // sets its own status line
-                done();
-                return;
+                return true;
             case 'E':
                 SetExportPanelVisible(true, false);
-                done();
-                return;
+                return true;
+            case 'C':
+                CopyMotionClipSelected();
+                return true;
+            case 'V':
+                PasteMotionClip(shift);
+                return true;
             case '0':
             case VK_NUMPAD0:
                 ZoomToFit();
-                done();
-                return;
+                return true;
             default:
                 break;
             }
-            return;
+            return false;
         }
         if (alt)
         {
             if (vk == 'X')
             {
                 SetExportPanelVisible(true, true);
-                done();
+                return true;
             }
-            return;
+            return false;
         }
         if (m_exportPanelVisible)
         {
-            if (key == VirtualKey::Enter)
+            if (vk == static_cast<int>(VirtualKey::Enter))
             {
                 StartExport(m_expRangeOnly);
-                done();
+                return true;
             }
-            return;
+            return false;
         }
         if (m_shortcutSheetVisible)
         {
-            if (key == VirtualKey::Enter || key == VirtualKey::Space)
+            if (vk == static_cast<int>(VirtualKey::Enter) || vk == VK_SPACE)
             {
                 SetShortcutSheetVisible(false);
-                done();
+                return true;
             }
-            return;
+            return false;
         }
 
         switch (vk)
         {
         case VK_SPACE:
             SetPlaying(!m_playing);
-            done();
-            return;
+            return true;
         case VK_LEFT:
             StepPlayhead(-(shift ? 5 : 1) * FrameStep100ns());
             m_timelineCtl.ScrollToPlayhead();
-            done();
-            return;
+            return true;
         case VK_RIGHT:
             StepPlayhead((shift ? 5 : 1) * FrameStep100ns());
             m_timelineCtl.ScrollToPlayhead();
-            done();
-            return;
+            return true;
         case VK_HOME:
             SetPlayhead100ns(0);
             m_timelineCtl.ScrollToPlayhead();
-            done();
-            return;
+            return true;
         case VK_END:
             SetPlayhead100ns(Duration100ns());
             m_timelineCtl.ScrollToPlayhead();
-            done();
-            return;
+            return true;
         case 'S':
             SplitAtPlayhead();
-            done();
-            return;
+            return true;
         case 'D':
         case VK_DELETE:
-            DeleteSelected();
-            done();
-            return;
+            // A selected motion clip takes precedence over the main-track clip
+            // under the playhead (the inspector shows the motion clip).
+            if (!m_motionSel.Empty()) RemoveMotionClipSelected();
+            else DeleteSelected();
+            return true;
         case 'Q':
             RippleTrimAtPlayhead(EditTrimSide::Before);
-            done();
-            return;
+            return true;
         case 'W':
             RippleTrimAtPlayhead(EditTrimSide::After);
-            done();
-            return;
+            return true;
         case 'F':
             InsertFreezeAtPlayhead(te::kTeDefaultFreezeSec);
-            done();
-            return;
+            return true;
         case 'B':
             InsertBlackAtPlayhead(te::kTeDefaultBlackSec);
-            done();
-            return;
+            return true;
         case 'M':
             ToggleMarkerAtPlayhead();
-            done();
-            return;
+            return true;
         case VK_ADD:
         case 187:   // OEM plus on US layouts
             m_timelineCtl.ZoomBy(1.5);
-            done();
-            return;
+            return true;
         case VK_SUBTRACT:
         case 189:   // OEM minus on US layouts
             m_timelineCtl.ZoomBy(1.0 / 1.5);
-            done();
-            return;
+            return true;
         default:
             break;
         }
+        return false;
     }
     // ==== TE_DEFINITIONS_END ====
+    // =======================================================================
+    // v0.9 camera motion — definitions
+    //
+    // Every motion edit goes through te_motion (pure functions over the
+    // immutable EditTimeline) and lands in the window through the same
+    // ApplyTimeline / EditHistory funnel as the v0.8 clip edits, so undo /
+    // redo, autosave and the schema-2 file come for free. Slider, focus-board
+    // and lane drags are "live" edits: the model is updated immediately and
+    // one history entry is recorded when the gesture ends (commit timer or the
+    // next command that needs a settled history) — the speed-slider pattern.
+    // =======================================================================
+
+    namespace te_motion_ui
+    {
+        inline te::ctl::ComboBox MakeCombo(const std::vector<std::wstring>& items, double fontSize = 12.0)
+        {
+            te::ctl::ComboBox combo;
+            combo.HorizontalAlignment(te::xaml::HorizontalAlignment::Stretch);
+            combo.FontSize(fontSize);
+            for (const auto& it : items) combo.Items().Append(winrt::box_value(winrt::hstring(it)));
+            return combo;
+        }
+
+        inline te::ctl::CheckBox MakeCheck(const std::wstring& text, double fontSize = 12.0)
+        {
+            te::ctl::CheckBox box;
+            box.Content(winrt::box_value(winrt::hstring(text)));
+            box.FontSize(fontSize);
+            box.VerticalAlignment(te::xaml::VerticalAlignment::Center);
+            return box;
+        }
+
+        inline std::wstring FormatValue(double v, int decimals, const std::wstring& suffix)
+        {
+            wchar_t buf[64]{};
+            swprintf_s(buf, L"%.*f%s", decimals, v, suffix.c_str());
+            return buf;
+        }
+
+        inline std::wstring SecondsText(int64_t t100ns)
+        {
+            wchar_t buf[32]{};
+            swprintf_s(buf, L"%.3f", static_cast<double>(t100ns) / static_cast<double>(te::kTeSec));
+            return buf;
+        }
+
+        // Clip of the kind starting exactly at `at` (ids are minted by the core,
+        // so a fresh paste is found by its position).
+        inline std::string MotionIdAtStart(const EditTimeline& tl, MotionClipKind kind, int64_t at)
+        {
+            if (kind == MotionClipKind::Zoom)
+            {
+                for (const auto& z : tl.motion.zooms) if (z.start100ns == at) return z.id;
+            }
+            else
+            {
+                for (const auto& c : tl.motion.clips3d) if (c.start100ns == at) return c.id;
+            }
+            return {};
+        }
+
+        inline int KeyframeIndexOfTime(const Motion3dClip& c, int64_t rel100ns) noexcept
+        {
+            for (size_t i = 0; i < c.keyframes.size(); ++i)
+            {
+                if (c.keyframes[i].time100ns == rel100ns) return static_cast<int>(i);
+            }
+            return -1;
+        }
+
+        // Hand cursor while the focus anchor can be dragged (ProtectedCursor
+        // lives on the protected UIElement interface).
+        inline void SetHandCursor(const te::xaml::UIElement& element, bool hand) noexcept
+        {
+            if (!element) return;
+            try
+            {
+                te::xaml::IUIElementProtected protectedElement = element.as<te::xaml::IUIElementProtected>();
+                if (hand) protectedElement.ProtectedCursor(te::mi::InputSystemCursor::Create(te::mi::InputSystemCursorShape::Hand));
+                else protectedElement.ProtectedCursor(te::mi::InputCursor{ nullptr });
+            }
+            catch (...) {}
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Selection lookups
+    // -----------------------------------------------------------------------
+
+    inline const ZoomClip* TimelineEditorWindow::SelectedZoom() const noexcept
+    {
+        if (!m_timeline || m_motionSel.kind != MotionClipKind::Zoom) return nullptr;
+        return te_motion::FindZoom(*m_timeline, m_motionSel.id);
+    }
+
+    inline const Motion3dClip* TimelineEditorWindow::Selected3d() const noexcept
+    {
+        if (!m_timeline || m_motionSel.kind != MotionClipKind::ThreeD) return nullptr;
+        return te_motion::Find3d(*m_timeline, m_motionSel.id);
+    }
+
+    // The anchor is draggable only while the shown frame sits inside the
+    // selected zoom clip and no 3D / opening pose warps the picture (a warped
+    // quad has no single focus point to drag).
+    inline bool TimelineEditorWindow::ZoomClipDraggable() const noexcept
+    {
+        const ZoomClip* z = SelectedZoom();
+        return z && m_shown100ns >= z->start100ns && m_shown100ns < z->End100ns()
+            && m_focusGeom.valid && !m_focusGeom.threeDActive;
+    }
+
+    // -----------------------------------------------------------------------
+    // Live edits
+    // -----------------------------------------------------------------------
+
+    inline void TimelineEditorWindow::SetMotionLiveStatus(const char* status)
+    {
+        m_motionLiveStatus = status ? std::string(status) : std::string();
+    }
+
+    inline bool TimelineEditorWindow::ApplyMotionLive(Result<EditTimeline> next, const char* failureStatus)
+    {
+        if (!m_timeline) return false;
+        if (!next.Ok())
+        {
+            if (failureStatus) SetStatus(std::string(failureStatus) + next.error.message);
+            return false;
+        }
+        if (!m_motionLive)
+        {
+            m_motionLive = true;
+            m_motionLiveBase = m_timeline;
+        }
+        m_timeline = std::make_shared<EditTimeline>(std::move(next.value));
+        m_dirty = true;
+        AfterTimelineChanged(false);
+        if (m_motionCommitTimer)
+        {
+            m_motionCommitTimer.Stop();
+            m_motionCommitTimer.Start();
+        }
+        return true;
+    }
+
+    inline void TimelineEditorWindow::CommitMotionLive()
+    {
+        if (m_motionCommitTimer) m_motionCommitTimer.Stop();
+        if (!m_motionLive) return;
+        m_motionLive = false;
+        const std::string status = m_motionLiveStatus;
+        m_motionLiveStatus.clear();
+        if (m_timeline && m_motionLiveBase && m_timeline != m_motionLiveBase)
+        {
+            m_history.Push(m_timeline);
+            m_dirty = true;
+            ScheduleSave();
+            SetStatus(status.empty() ? std::string("已更新运镜") : status);
+        }
+        m_motionLiveBase.reset();
+        UpdateToolbarState();
+    }
+
+    // -----------------------------------------------------------------------
+    // Motion selection / lane interaction
+    // -----------------------------------------------------------------------
+
+    inline bool TimelineEditorWindow::SelectMotionClip(MotionClipKind kind, const std::string& id)
+    {
+        if (!m_timeline || !te_motion::ClipExists(*m_timeline, kind, id)) return false;
+        m_motionSel.Set(kind, id);
+        m_3dKeyframeIndex = 0;
+        // The main-track selection and the motion selection are exclusive: the
+        // inspector shows exactly one of them.
+        m_pendingSelection.clear();
+        if (!m_selection.empty())
+        {
+            m_selection.clear();
+            m_timelineCtl.SetSelection({});
+        }
+        m_timelineCtl.SetMotionSelection(kind, id);
+        int64_t start = 0;
+        int64_t end = 0;
+        if (kind == MotionClipKind::Zoom)
+        {
+            const ZoomClip* z = te_motion::FindZoom(*m_timeline, id);
+            start = z->start100ns;
+            end = z->End100ns();
+        }
+        else
+        {
+            const Motion3dClip* c = te_motion::Find3d(*m_timeline, id);
+            start = c->start100ns;
+            end = c->End100ns();
+        }
+        // Bring the playhead into the clip unless it already shows a frame of it.
+        if (m_playhead100ns < start || m_playhead100ns >= end) SetPlayhead100ns(start);
+        UpdateInspector();
+        UpdateToolbarState();
+        UpdateFocusBoard();
+        return true;
+    }
+
+    inline void TimelineEditorWindow::ClearMotionSelection()
+    {
+        if (m_motionSel.Empty()) return;
+        m_motionSel.Clear();
+        m_3dKeyframeIndex = 0;
+        m_focusDragging = false;
+        m_timelineCtl.SetMotionSelection(MotionClipKind::Zoom, std::string());
+        UpdateInspector();
+        UpdateToolbarState();
+        UpdateFocusBoard();
+    }
+
+    inline void TimelineEditorWindow::OnMotionClipClicked(MotionClipKind kind, const std::string& id, bool ctrl)
+    {
+        if (ctrl && m_motionSel.Is(kind, id)) ClearMotionSelection();
+        else SelectMotionClip(kind, id);
+    }
+
+    inline void TimelineEditorWindow::OnMotionLaneCreate(MotionClipKind kind, int64_t start100ns, int64_t duration100ns)
+    {
+        const double durSec = duration100ns > 0
+            ? te_motion::ToSec(duration100ns)
+            : (kind == MotionClipKind::Zoom ? te_motion::kDefaultZoomDurationSec : te_motion::kDefault3dDurationSec);
+        AddMotionClip(kind, start100ns, durSec, nullptr);
+    }
+
+    inline void TimelineEditorWindow::OnMotionClipDrag(MotionClipKind kind, const std::string& id, int64_t start100ns, int64_t duration100ns, bool final)
+    {
+        if (!m_timeline) return;
+        const Result<EditTimeline> r = kind == MotionClipKind::Zoom
+            ? te_motion::SetZoomTiming(*m_timeline, id, start100ns, duration100ns)
+            : te_motion::Set3dTiming(*m_timeline, id, start100ns, duration100ns);
+        if (!r.Ok()) return;   // an intermediate drag state the core rejects is simply not shown
+        if (!m_motionLive)
+        {
+            m_motionLive = true;
+            m_motionLiveBase = m_timeline;
+        }
+        m_timeline = std::make_shared<EditTimeline>(std::move(r.value));
+        m_dirty = true;
+        if (final)
+        {
+            SetMotionLiveStatus("已调整运镜片段时机");
+            AfterTimelineChanged(false);
+            CommitMotionLive();
+            return;
+        }
+        // Light live path: rebind the lanes, the focus board and the preview;
+        // the full inspector refresh happens once at the end of the gesture.
+        m_timelineCtl.SetTimeline(m_timeline);
+        m_timelineCtl.SetMotionSelection(kind, id);
+        UpdateFocusBoard();
+        RequestPreviewFrame(m_playhead100ns, false);
+    }
+
+    inline bool TimelineEditorWindow::SelectNewMotionClip(const EditTimeline& tl, MotionClipKind kind, int64_t at100ns)
+    {
+        const std::string id = te_motion_ui::MotionIdAtStart(tl, kind, at100ns);
+        if (id.empty()) return false;
+        m_pendingMotionSel.Set(kind, id);
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Public motion API
+    // -----------------------------------------------------------------------
+
+    inline bool TimelineEditorWindow::AddMotionClip(MotionClipKind kind, int64_t start100ns, double durationSec, std::string* outId)
+    {
+        if (!m_timeline) return false;
+        const int64_t total = Duration100ns();
+        if (total <= 0)
+        {
+            SetStatus("时间线为空，无法新建运镜片段");
+            return false;
+        }
+        int64_t dur = te_motion::SecTo100(durationSec);
+        dur = std::clamp<int64_t>(dur, kMotionMinClipDuration100ns, total);
+        const int64_t anchor = std::clamp<int64_t>(start100ns, 0, total);
+        const MotionClipboard cb = kind == MotionClipKind::Zoom
+            ? te_motion::MakeZoomClipboard(anchor, dur)
+            : te_motion::Make3dClipboard(anchor, dur);
+        int64_t at = anchor;
+        Result<EditTimeline> r = te_motion::PasteAtNextFreeSlot(*m_timeline, cb, anchor, &at);
+        if (!r.Ok())
+        {
+            SetStatus(std::string("新建失败：") + r.error.message);
+            return false;
+        }
+        if (!SelectNewMotionClip(r.value, kind, at))
+        {
+            SetStatus("新建失败：未找到新建的运镜片段");
+            return false;
+        }
+        std::string id = m_pendingMotionSel.id;
+        m_3dKeyframeIndex = 0;
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
+            kind == MotionClipKind::Zoom ? "已新建缩放片段（可拖动监视器上的锚点调整焦点）" : "已新建 3D 运镜片段");
+        if (outId) *outId = id;
+        return true;
+    }
+
+    inline bool TimelineEditorWindow::AddZoomClipAt(int64_t start100ns, double durationSec)
+    {
+        return AddMotionClip(MotionClipKind::Zoom, start100ns, durationSec, nullptr);
+    }
+
+    inline bool TimelineEditorWindow::Add3dClipAt(int64_t start100ns, double durationSec)
+    {
+        return AddMotionClip(MotionClipKind::ThreeD, start100ns, durationSec, nullptr);
+    }
+
+    inline std::string TimelineEditorWindow::AddZoomClipAtId(int64_t start100ns, double durationSec)
+    {
+        std::string id;
+        AddMotionClip(MotionClipKind::Zoom, start100ns, durationSec, &id);
+        return id;
+    }
+
+    inline std::string TimelineEditorWindow::Add3dClipAtId(int64_t start100ns, double durationSec)
+    {
+        std::string id;
+        AddMotionClip(MotionClipKind::ThreeD, start100ns, durationSec, &id);
+        return id;
+    }
+
+    inline int TimelineEditorWindow::AutoZoomClipCount() const noexcept
+    {
+        return m_timeline ? te_motion::CountAutoZoomClips(*m_timeline) : 0;
+    }
+
+    inline int TimelineEditorWindow::MotionClipCount(MotionClipKind kind) const noexcept
+    {
+        if (!m_timeline) return 0;
+        return kind == MotionClipKind::Zoom
+            ? static_cast<int>(m_timeline->motion.zooms.size())
+            : static_cast<int>(m_timeline->motion.clips3d.size());
+    }
+
+    // One-click Auto-Zoom: same inputs as the CLI --timeline-auto-zoom command
+    // (project manifest + mouse event track -> output-clock clicks ->
+    // GenerateAutoZoomClips with the exporter letterbox geometry), run on the
+    // background edit thread so the UI stays responsive.
+    inline bool TimelineEditorWindow::GenerateAutoZoom()
+    {
+        if (!m_timeline || m_timeline->clips.empty())
+        {
+            SetStatus("时间线为空，无法生成自动缩放");
+            return false;
+        }
+        if (m_bgRunning.load())
+        {
+            SetStatus("上一个后台任务尚未完成，请稍候");
+            return false;
+        }
+        auto job = std::make_shared<BgEditJob>();
+        job->title = "正在按录制的鼠标点击生成自动缩放";
+        job->failurePrefix = "自动缩放失败：";
+        job->motionKind = MotionClipKind::Zoom;
+        std::shared_ptr<const EditTimeline> base = m_timeline;
+        const std::string packageDir = m_packageDirUtf8;
+        job->work = [base, packageDir](BgEditJob& j) -> bool
+        {
+            const te_motion::AutoZoomRequest request{};
+            Result<te_motion::AutoZoomOutcome> r = te_motion::GenerateAutoZoom(*base, packageDir, request, &j.cancel);
+            if (!r.Ok())
+            {
+                j.error = r.error.message;
+                return false;
+            }
+            if (r.value.stats.clipsAdded == 0)
+            {
+                j.error = "没有从录制的鼠标点击生成片段（需要工程内 events/mouse.jsonl 中的左键点击）";
+                return false;
+            }
+            for (const ZoomClip& z : r.value.timeline.motion.zooms)
+            {
+                if (z.automatic)
+                {
+                    j.motionIdToSelect = z.id;
+                    break;
+                }
+            }
+            j.successMessage = "已生成自动缩放：" + std::to_string(r.value.stats.clipsAdded) + " 个片段（" +
+                std::to_string(r.value.stats.clicks) + " 次点击）";
+            j.timeline = std::make_shared<EditTimeline>(std::move(r.value.timeline));
+            return true;
+        };
+        RunBackgroundEdit(job);
+        return m_bgRunning.load();
+    }
+
+    inline bool TimelineEditorWindow::ClearAutoZoom()
+    {
+        if (!m_timeline) return false;
+        if (te_motion::CountAutoZoomClips(*m_timeline) == 0)
+        {
+            SetStatus("没有自动缩放片段");
+            return false;
+        }
+        const int removed = te_motion::CountAutoZoomClips(*m_timeline);
+        Result<EditTimeline> r = te_motion::ClearAutoZoom(*m_timeline);
+        if (!r.Ok())
+        {
+            SetStatus("清除失败：" + r.error.message);
+            return false;
+        }
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
+            ("已清除 " + std::to_string(removed) + " 个自动缩放片段").c_str());
+        return true;
+    }
+
+    inline bool TimelineEditorWindow::SetZoomClipProps(const ZoomClip& props)
+    {
+        const ZoomClip* z = SelectedZoom();
+        if (!z)
+        {
+            SetStatus("请先选中一个缩放片段");
+            return false;
+        }
+        Result<EditTimeline> r = te_motion::MutateZoom(*m_timeline, z->id, [&props](ZoomClip& t)
+        {
+            t.zoom = props.zoom;
+            t.focusX = props.focusX;
+            t.focusY = props.focusY;
+            t.easing = props.easing;
+            t.easingParams = props.easingParams;
+            t.holdMode = props.holdMode;
+            t.pushZoom = props.pushZoom;
+            t.transitionIn100ns = props.transitionIn100ns;
+            t.transitionOut100ns = props.transitionOut100ns;
+            t.label = props.label;
+        });
+        if (!r.Ok())
+        {
+            SetStatus("设置失败：" + r.error.message);
+            return false;
+        }
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已更新缩放片段");
+        return true;
+    }
+
+    inline bool TimelineEditorWindow::SetZoomClipTiming(int64_t start100ns, int64_t duration100ns)
+    {
+        const ZoomClip* z = SelectedZoom();
+        if (!z)
+        {
+            SetStatus("请先选中一个缩放片段");
+            return false;
+        }
+        Result<EditTimeline> r = te_motion::SetZoomTiming(*m_timeline, z->id, start100ns, duration100ns);
+        if (!r.Ok())
+        {
+            SetStatus("设置时机失败：" + r.error.message);
+            return false;
+        }
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已调整缩放片段时机");
+        return true;
+    }
+
+    inline bool TimelineEditorWindow::Set3dClipTiming(int64_t start100ns, int64_t duration100ns)
+    {
+        const Motion3dClip* c = Selected3d();
+        if (!c)
+        {
+            SetStatus("请先选中一个 3D 运镜片段");
+            return false;
+        }
+        Result<EditTimeline> r = te_motion::Set3dTiming(*m_timeline, c->id, start100ns, duration100ns);
+        if (!r.Ok())
+        {
+            SetStatus("设置时机失败：" + r.error.message);
+            return false;
+        }
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已调整 3D 运镜片段时机");
+        return true;
+    }
+
+    inline bool TimelineEditorWindow::SetZoomClipFocus(double focusX, double focusY)
+    {
+        const ZoomClip* z = SelectedZoom();
+        if (!z) return false;
+        if (std::abs(z->focusX - focusX) < 1e-9 && std::abs(z->focusY - focusY) < 1e-9) return true;
+        SetMotionLiveStatus("已调整焦点");
+        return ApplyMotionLive(te_motion::MutateZoom(*m_timeline, z->id, [focusX, focusY](ZoomClip& t)
+        {
+            t.focusX = focusX;
+            t.focusY = focusY;
+        }), "设置焦点失败：");
+    }
+
+    inline bool TimelineEditorWindow::ToggleZoomAutomatic()
+    {
+        const ZoomClip* z = SelectedZoom();
+        if (!z)
+        {
+            SetStatus("请先选中一个缩放片段");
+            return false;
+        }
+        const bool automatic = !z->automatic;
+        Result<EditTimeline> r = te_motion::SetZoomAutomaticFlag(*m_timeline, z->id, automatic);
+        if (!r.Ok())
+        {
+            SetStatus("设置失败：" + r.error.message);
+            return false;
+        }
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
+            automatic ? "已标记为自动缩放片段" : "已取消自动标记（「清除自动」不再移除它）");
+        return true;
+    }
+
+    inline bool TimelineEditorWindow::RemoveMotionClipSelected()
+    {
+        if (!m_timeline || m_motionSel.Empty())
+        {
+            SetStatus("没有选中的运镜片段");
+            return false;
+        }
+        Result<EditTimeline> r = mortalsc::RemoveMotionClip(*m_timeline, m_motionSel.id);
+        if (!r.Ok())
+        {
+            SetStatus("删除失败：" + r.error.message);
+            return false;
+        }
+        const MotionClipKind kind = m_motionSel.kind;
+        m_motionSel.Clear();
+        m_focusDragging = false;
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
+            kind == MotionClipKind::Zoom ? "已删除缩放片段" : "已删除 3D 运镜片段");
+        return true;
+    }
+
+    inline bool TimelineEditorWindow::Set3dKeyframeValues(size_t index, const Motion3dValues& values)
+    {
+        const Motion3dClip* c = Selected3d();
+        if (!c)
+        {
+            SetStatus("请先选中一个 3D 运镜片段");
+            return false;
+        }
+        te_motion::KeyframeEdit edit{};
+        edit.values = values;
+        SetMotionLiveStatus("已更新 3D 关键帧");
+        return ApplyMotionLive(te_motion::Update3dKeyframe(*m_timeline, c->id, index, edit), "设置失败：");
+    }
+
+    inline bool TimelineEditorWindow::Set3dKeyframeEasing(size_t index, MotionEasing easing, const MotionEasingParams& params)
+    {
+        const Motion3dClip* c = Selected3d();
+        if (!c)
+        {
+            SetStatus("请先选中一个 3D 运镜片段");
+            return false;
+        }
+        te_motion::KeyframeEdit edit{};
+        edit.easing = easing;
+        edit.easingParams = params;
+        Result<EditTimeline> r = te_motion::Update3dKeyframe(*m_timeline, c->id, index, edit);
+        if (!r.Ok())
+        {
+            SetStatus("设置失败：" + r.error.message);
+            return false;
+        }
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已更新关键帧缓动");
+        return true;
+    }
+
+    inline bool TimelineEditorWindow::Add3dKeyframeAtPlayhead()
+    {
+        const Motion3dClip* c = Selected3d();
+        if (!c)
+        {
+            SetStatus("请先选中一个 3D 运镜片段");
+            return false;
+        }
+        const int64_t rel = std::clamp<int64_t>(m_playhead100ns - c->start100ns, 0, c->duration100ns);
+        Result<EditTimeline> r = te_motion::Add3dKeyframeAt(*m_timeline, c->id, rel);
+        if (!r.Ok())
+        {
+            SetStatus("添加关键帧失败：" + r.error.message + "（把播放头移到片段内其他位置）");
+            return false;
+        }
+        if (const Motion3dClip* updated = te_motion::Find3d(r.value, c->id))
+        {
+            const int index = te_motion_ui::KeyframeIndexOfTime(*updated, rel);
+            if (index >= 0) m_3dKeyframeIndex = index;
+        }
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已添加 3D 关键帧");
+        return true;
+    }
+
+    inline bool TimelineEditorWindow::Remove3dKeyframe(size_t index)
+    {
+        const Motion3dClip* c = Selected3d();
+        if (!c)
+        {
+            SetStatus("请先选中一个 3D 运镜片段");
+            return false;
+        }
+        if (c->keyframes.size() <= 1)
+        {
+            SetStatus("至少保留一个关键帧");
+            return false;
+        }
+        Result<EditTimeline> r = te_motion::Remove3dKeyframeAt(*m_timeline, c->id, index);
+        if (!r.Ok())
+        {
+            SetStatus("删除关键帧失败：" + r.error.message);
+            return false;
+        }
+        m_3dKeyframeIndex = static_cast<int>(std::min<size_t>(index, c->keyframes.size() - 2));
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已删除 3D 关键帧");
+        return true;
+    }
+
+    inline size_t TimelineEditorWindow::Selected3dKeyframeCount() const noexcept
+    {
+        const Motion3dClip* c = Selected3d();
+        return c ? c->keyframes.size() : 0;
+    }
+
+    inline bool TimelineEditorWindow::SetMotionSettings(const te_motion::SettingsEdit& edit)
+    {
+        if (!m_timeline) return false;
+        SetMotionLiveStatus("已更新运镜设置");
+        return ApplyMotionLive(te_motion::ApplySettings(*m_timeline, edit), "设置失败：");
+    }
+
+    inline bool TimelineEditorWindow::SetOpening(const te_motion::OpeningEdit& edit)
+    {
+        if (!m_timeline) return false;
+        SetMotionLiveStatus("已更新开场");
+        return ApplyMotionLive(te_motion::ApplyOpening(*m_timeline, edit), "设置失败：");
+    }
+
+    inline bool TimelineEditorWindow::CopyMotionClipSelected()
+    {
+        if (!m_timeline || m_motionSel.Empty())
+        {
+            SetStatus("请先选中一个缩放 / 3D 运镜片段");
+            return false;
+        }
+        Result<MotionClipboard> r = mortalsc::CopyMotionClip(*m_timeline, m_motionSel.kind, m_motionSel.id);
+        if (!r.Ok())
+        {
+            SetStatus("复制失败：" + r.error.message);
+            return false;
+        }
+        m_motionClipboard = std::move(r.value);
+        SetStatus(m_motionSel.kind == MotionClipKind::Zoom
+            ? "已复制缩放片段（Ctrl+V 粘贴到播放头之后，Ctrl+Shift+V 仅粘贴属性）"
+            : "已复制 3D 运镜片段（Ctrl+V 粘贴到播放头之后，Ctrl+Shift+V 仅粘贴属性）");
+        UpdateInspector();
+        return true;
+    }
+
+    // Full paste: right after a selected clip of the same kind, else at the
+    // playhead; the paste slot rule moves it past an overlapping clip.
+    inline bool TimelineEditorWindow::PasteMotionClip(bool attributesOnly)
+    {
+        if (!m_timeline || !m_motionClipboard)
+        {
+            SetStatus("剪贴板中没有运镜片段（先选中缩放 / 3D 片段按 Ctrl+C）");
+            return false;
+        }
+        const MotionClipboard& cb = *m_motionClipboard;
+        const bool sameKindAsSelection = !m_motionSel.Empty() && (cb.kind == MotionClipKind::Zoom) == (m_motionSel.kind == MotionClipKind::Zoom);
+        if (attributesOnly)
+        {
+            if (!sameKindAsSelection)
+            {
+                SetStatus("仅粘贴属性需要先选中一个同类的运镜片段");
+                return false;
+            }
+            Result<EditTimeline> r = mortalsc::PasteMotionAttributesOnly(*m_timeline, cb, m_motionSel.kind, m_motionSel.id);
+            if (!r.Ok())
+            {
+                SetStatus("粘贴属性失败：" + r.error.message);
+                return false;
+            }
+            ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已粘贴运镜属性（时机保持不变）");
+            return true;
+        }
+        int64_t anchor = m_playhead100ns;
+        if (sameKindAsSelection)
+        {
+            if (const ZoomClip* z = SelectedZoom()) anchor = z->End100ns();
+            else if (const Motion3dClip* c = Selected3d()) anchor = c->End100ns();
+        }
+        int64_t at = anchor;
+        Result<EditTimeline> r = te_motion::PasteAtNextFreeSlot(*m_timeline, cb, anchor, &at);
+        if (!r.Ok())
+        {
+            SetStatus("粘贴失败：" + r.error.message);
+            return false;
+        }
+        if (!SelectNewMotionClip(r.value, cb.kind, at))
+        {
+            SetStatus("粘贴失败：未找到粘贴的运镜片段");
+            return false;
+        }
+        m_3dKeyframeIndex = 0;
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
+            cb.kind == MotionClipKind::Zoom ? "已粘贴缩放片段" : "已粘贴 3D 运镜片段");
+        return true;
+    }
+
+    inline std::string TimelineEditorWindow::MotionSummaryUtf8() const
+    {
+        if (!m_timeline || !te_motion::HasMotion(*m_timeline)) return {};
+        const MotionTrack& m = m_timeline->motion;
+        std::wstring s;
+        if (!m.zooms.empty()) s += L"缩放 " + std::to_wstring(m.zooms.size()) + L" 个";
+        if (!m.clips3d.empty())
+        {
+            if (!s.empty()) s += L" · ";
+            s += L"3D " + std::to_wstring(m.clips3d.size()) + L" 个";
+        }
+        if (m.opening.duration100ns > 0 && m.opening.preset != OpeningPreset::None)
+        {
+            if (!s.empty()) s += L" · ";
+            s += L"开场 ";
+            s += te_motion::PresetLabel(m.opening.preset);
+        }
+        if (m.parallax.enabled) s += L" · 视差";
+        if (m.vignette.enabled) s += L" · 暗角";
+        if (m.motionBlur.enabled) s += L" · 运动模糊 " + std::to_wstring(m.motionBlur.subframes) + L" 子帧";
+        if (m.dof.enabled) s += L" · 景深";
+        return WideToUtf8(s);
+    }
+
+    inline std::string TimelineEditorWindow::MotionQualityHintUtf8() const
+    {
+        if (!m_timeline || !te_motion::HasMotion(*m_timeline)) return {};
+        if (m_framesRendered.load() == 0) return "首帧渲染后显示硬件 / 软件质量档位";
+        return WideToUtf8(te_motion::QualityHint(m_lastFrameUsedGpu, m_timeline->motion));
+    }
+
+    // -----------------------------------------------------------------------
+    // Inspector widgets
+    // -----------------------------------------------------------------------
+
+    inline te::xaml::UIElement TimelineEditorWindow::MakeMotionSliderRow(const std::wstring& caption, MotionSlider& out,
+        double min, double max, double step, int decimals, std::function<void(double)> onChanged)
+    {
+        namespace x = te::xaml;
+        auto row = te::ctl::Grid{};
+        row.ColumnDefinitions().Append(te::TeColumn(84.0));
+        row.ColumnDefinitions().Append(te::TeColumnStar());
+        row.ColumnDefinitions().Append(te::TeColumnAuto());
+        auto label = te::TeText(m_theme, caption, 11.5, true);
+        label.VerticalAlignment(x::VerticalAlignment::Center);
+        te::ctl::Grid::SetColumn(label, 0);
+        row.Children().Append(label);
+        out.decimals = decimals;
+        out.min = min;
+        out.max = max;
+        out.slider = te::ctl::Slider{};
+        out.slider.Minimum(min);
+        out.slider.Maximum(max);
+        out.slider.StepFrequency(step);
+        out.slider.VerticalAlignment(x::VerticalAlignment::Center);
+        out.value = te::TeText(m_theme, L"", 11.0, false, true);
+        out.value.MinWidth(58);
+        out.value.Margin(x::Thickness{ 8, 0, 0, 0 });
+        te::ctl::Grid::SetColumn(out.slider, 1);
+        row.Children().Append(out.slider);
+        te::ctl::Grid::SetColumn(out.value, 2);
+        row.Children().Append(out.value);
+        MotionSlider* s = &out;
+        out.slider.ValueChanged([this, s, onChanged = std::move(onChanged)](te::wf::IInspectable const&,
+            te::prim::RangeBaseValueChangedEventArgs const& e)
+        {
+            if (s->value) s->value.Text(winrt::hstring(te_motion_ui::FormatValue(e.NewValue(), s->decimals, s->suffix)));
+            if (m_updatingUi) return;
+            if (onChanged) onChanged(e.NewValue());
+        });
+        return row;
+    }
+
+    // Seconds text box: Enter commits, focus loss commits, garbage restores.
+    inline void TimelineEditorWindow::HookSecondsBox(const te::ctl::TextBox& box, const std::function<bool(double)>& applySec)
+    {
+        namespace x = te::xaml;
+        box.FontSize(12.0);
+        box.Width(88.0);
+        box.PlaceholderText(winrt::hstring(L"0.000"));
+        auto commit = [this, box, applySec]()
+        {
+            if (m_updatingUi) return;
+            const std::wstring text(box.Text().c_str());
+            wchar_t* end = nullptr;
+            const double v = std::wcstod(text.c_str(), &end);
+            if (text.empty() || end == text.c_str() || !std::isfinite(v) || v < 0.0)
+            {
+                SetStatus("请输入非负秒数，例如 1.250");
+                UpdateInspector();
+                return;
+            }
+            if (!applySec(v)) UpdateInspector();
+        };
+        box.KeyDown([this, commit](te::wf::IInspectable const&, te::inp::KeyRoutedEventArgs const& e)
+        {
+            if (e.Key() == te::ws::VirtualKey::Enter && !te_detail::IsKeyDown(VK_SHIFT))
+            {
+                commit();
+                FocusRoot();
+                e.Handled(true);
+            }
+        });
+        box.LostFocus([commit](te::wf::IInspectable const&, x::RoutedEventArgs const&) { commit(); });
+    }
+
+    inline void TimelineEditorWindow::BuildFocusOverlay(FocusOverlay& o)
+    {
+        namespace x = te::xaml;
+        namespace s = te::shp;
+        o.canvas = te::ctl::Canvas{};
+        o.canvas.IsHitTestVisible(false);
+        o.canvas.Visibility(x::Visibility::Collapsed);
+        const auto dashed = [this](s::Shape const& shape, const te::med::Brush& brush, double thickness)
+        {
+            shape.Stroke(brush);
+            shape.StrokeThickness(thickness);
+            shape.IsHitTestVisible(false);
+            shape.Visibility(x::Visibility::Collapsed);
+            try
+            {
+                shape.StrokeDashArray().Append(4.0f);
+                shape.StrokeDashArray().Append(3.0f);
+            }
+            catch (...) {}
+        };
+        o.picture = s::Rectangle{};
+        dashed(o.picture, m_theme.textMuted, 1.0);
+        o.reach = s::Rectangle{};
+        dashed(o.reach, m_theme.cyan, 1.0);
+        const te::med::Brush crossBrush = te::TeBrush(te::TeWithAlpha(m_theme.cyanColor, 110));
+        o.crossH = s::Line{};
+        o.crossH.Stroke(crossBrush);
+        o.crossH.StrokeThickness(1.0);
+        o.crossH.IsHitTestVisible(false);
+        o.crossH.Visibility(x::Visibility::Collapsed);
+        o.crossV = s::Line{};
+        o.crossV.Stroke(crossBrush);
+        o.crossV.StrokeThickness(1.0);
+        o.crossV.IsHitTestVisible(false);
+        o.crossV.Visibility(x::Visibility::Collapsed);
+        o.anchor = s::Ellipse{};
+        o.anchor.Fill(te::TeBrush(te::TeWithAlpha(m_theme.cyanColor, 190)));
+        o.anchor.Stroke(m_theme.textPrimary);
+        o.anchor.StrokeThickness(1.5);
+        o.anchor.IsHitTestVisible(false);
+        o.anchor.Visibility(x::Visibility::Collapsed);
+        // TextBlock exposes no Background in this projection: the caption is a
+        // scrim Border wrapping a TextBlock.
+        o.tag = te::ctl::Border{};
+        o.tag.Background(m_theme.labelScrim);
+        o.tag.CornerRadius(x::CornerRadius{ 4, 4, 4, 4 });
+        o.tag.Padding(x::Thickness{ 6, 2, 6, 2 });
+        o.tag.IsHitTestVisible(false);
+        o.tag.Visibility(x::Visibility::Collapsed);
+        o.tagText = te::TeText(m_theme, L"", 10.5, false);
+        o.tagText.Foreground(m_theme.textPrimary);
+        o.tag.Child(o.tagText);
+        o.canvas.Children().Append(o.picture);
+        o.canvas.Children().Append(o.reach);
+        o.canvas.Children().Append(o.crossH);
+        o.canvas.Children().Append(o.crossV);
+        o.canvas.Children().Append(o.anchor);
+        o.canvas.Children().Append(o.tag);
+    }
+
+    inline void TimelineEditorWindow::BuildMotionInspector(te::ctl::StackPanel& body)
+    {
+        namespace x = te::xaml;
+        namespace c = te::ctl;
+        namespace wf = te::wf;
+        auto& ui = m_motionUi;
+
+        // ---- shared hooks -------------------------------------------------
+        auto hookCombo = [this](c::ComboBox& combo, std::function<void(int)> apply)
+        {
+            combo.SelectionChanged([this, apply = std::move(apply)](wf::IInspectable const& sender, c::SelectionChangedEventArgs const&)
+            {
+                if (m_updatingUi || !m_timeline) return;
+                const c::ComboBox box = sender.try_as<c::ComboBox>();
+                const int index = box ? box.SelectedIndex() : -1;
+                if (index < 0) return;
+                apply(index);
+            });
+        };
+        auto hookCheck = [this](c::CheckBox& box, std::function<void(bool)> apply)
+        {
+            box.Checked([this, apply](wf::IInspectable const&, x::RoutedEventArgs const&) { if (!m_updatingUi && m_timeline) apply(true); });
+            box.Unchecked([this, apply](wf::IInspectable const&, x::RoutedEventArgs const&) { if (!m_updatingUi && m_timeline) apply(false); });
+        };
+        auto sliderRow = [this](const std::wstring& caption, MotionSlider& s, double min, double max, double step, int decimals,
+            const wchar_t* suffix, std::function<void(double)> onChanged) -> x::UIElement
+        {
+            s.suffix = suffix ? suffix : L"";
+            return MakeMotionSliderRow(caption, s, min, max, step, decimals, std::move(onChanged));
+        };
+        auto comboRow = [this](const std::wstring& caption, c::ComboBox& combo, std::vector<std::wstring> items) -> c::Grid
+        {
+            auto row = c::Grid{};
+            row.ColumnDefinitions().Append(te::TeColumn(84.0));
+            row.ColumnDefinitions().Append(te::TeColumnStar());
+            auto label = te::TeText(m_theme, caption, 11.5, true);
+            label.VerticalAlignment(x::VerticalAlignment::Center);
+            c::Grid::SetColumn(label, 0);
+            row.Children().Append(label);
+            combo = te_motion_ui::MakeCombo(items);
+            c::Grid::SetColumn(combo, 1);
+            row.Children().Append(combo);
+            return row;
+        };
+        auto smallButton = [this](const wchar_t* text, const wchar_t* tooltip, x::Style style, std::function<void()> action) -> c::Button
+        {
+            c::Button b = te::TeButton(m_theme, text, style, 11.0);
+            b.Padding(x::Thickness{ 8, 3, 8, 3 });
+            b.VerticalAlignment(x::VerticalAlignment::Center);
+            te::ctl::ToolTipService::SetToolTip(b, winrt::box_value(winrt::hstring(tooltip)));
+            b.Click([this, action = std::move(action)](wf::IInspectable const&, x::RoutedEventArgs const&) { action(); FocusRoot(); });
+            return b;
+        };
+        // Copy / paste / delete row; the buttons are handed back to the caller
+        // so UpdateMotionInspector can enable each of them individually.
+        auto buttonRow = [&smallButton](std::vector<std::tuple<const wchar_t*, const wchar_t*, std::function<void()>>> items,
+            std::vector<c::Button*> out) -> c::StackPanel
+        {
+            auto row = te::TeStack(c::Orientation::Horizontal, 4);
+            row.Margin(x::Thickness{ 0, 2, 0, 0 });
+            size_t index = 0;
+            for (auto& [text, tooltip, action] : items)
+            {
+                c::Button b = smallButton(text, tooltip, nullptr, std::move(action));
+                if (index < out.size()) *out[index] = b;
+                row.Children().Append(b);
+                ++index;
+            }
+            return row;
+        };
+        auto cardTitle = [this](const std::wstring& text) -> c::TextBlock
+        {
+            auto tb = te::TeText(m_theme, text, 12.0, false);
+            tb.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+            return tb;
+        };
+        auto copyAction = [this]() { CopyMotionClipSelected(); };
+        auto pasteAction = [this]() { PasteMotionClip(false); };
+        auto pasteAttrsAction = [this]() { PasteMotionClip(true); };
+        auto deleteAction = [this]() { RemoveMotionClipSelected(); };
+        // Timing row: "起点 [box]  终点 [box]".
+        auto timingRow = [&](c::TextBox& startBox, c::TextBox& endBox, const std::function<bool(double)>& applyStart,
+            const std::function<bool(double)>& applyEnd) -> c::Grid
+        {
+            auto row = c::Grid{};
+            row.ColumnDefinitions().Append(te::TeColumnAuto());
+            row.ColumnDefinitions().Append(te::TeColumnAuto());
+            row.ColumnDefinitions().Append(te::TeColumnAuto());
+            row.ColumnDefinitions().Append(te::TeColumnAuto());
+            auto startLabel = te::TeText(m_theme, L"起点", 11.5, true);
+            startLabel.VerticalAlignment(x::VerticalAlignment::Center);
+            row.Children().Append(startLabel);
+            startBox = c::TextBox{};
+            startBox.Margin(x::Thickness{ 6, 0, 0, 0 });
+            HookSecondsBox(startBox, applyStart);
+            c::Grid::SetColumn(startBox, 1);
+            row.Children().Append(startBox);
+            auto endLabel = te::TeText(m_theme, L"终点", 11.5, true);
+            endLabel.Margin(x::Thickness{ 10, 0, 0, 0 });
+            endLabel.VerticalAlignment(x::VerticalAlignment::Center);
+            c::Grid::SetColumn(endLabel, 2);
+            row.Children().Append(endLabel);
+            endBox = c::TextBox{};
+            endBox.Margin(x::Thickness{ 6, 0, 0, 0 });
+            HookSecondsBox(endBox, applyEnd);
+            c::Grid::SetColumn(endBox, 3);
+            row.Children().Append(endBox);
+            return row;
+        };
+
+        ui.section = te::TeStack(c::Orientation::Vertical, 8);
+        ui.section.Children().Append(MakeSectionTitle(L"运镜"));
+
+        ui.info = te::TeText(m_theme, L"", 11.0, true);
+        ui.info.TextWrapping(x::TextWrapping::Wrap);
+        ui.section.Children().Append(ui.info);
+
+        // ---- Auto-Zoom ------------------------------------------------------
+        auto autoRow = te::TeStack(c::Orientation::Horizontal, 6);
+        ui.autoZoomBtn = te::TeButton(m_theme, L"自动缩放（按录制的点击）", m_theme.secondaryStyle, 11.5);
+        ui.autoZoomBtn.HorizontalAlignment(x::HorizontalAlignment::Stretch);
+        ui.autoZoomBtn.Click([this](wf::IInspectable const&, x::RoutedEventArgs const&) { GenerateAutoZoom(); FocusRoot(); });
+        autoRow.Children().Append(ui.autoZoomBtn);
+        ui.clearAutoBtn = te::TeButton(m_theme, L"清除自动", m_theme.ghostStyle, 11.5);
+        ui.clearAutoBtn.Click([this](wf::IInspectable const&, x::RoutedEventArgs const&) { ClearAutoZoom(); FocusRoot(); });
+        ui.clearAutoBtn.Visibility(x::Visibility::Collapsed);
+        autoRow.Children().Append(ui.clearAutoBtn);
+        ui.section.Children().Append(autoRow);
+
+        // ---- focus board (thumbnail of the latest frame + anchor) -----------
+        auto focusDragHooks = [this](c::Canvas const& canvas)
+        {
+            auto board = [canvas]() -> wf::Rect
+            {
+                return wf::Rect{ 0.0f, 0.0f, static_cast<float>(canvas.ActualWidth()), static_cast<float>(canvas.ActualHeight()) };
+            };
+            canvas.PointerPressed([this, canvas, board](wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
+            {
+                FocusDragStart(canvas, board(), e);
+            });
+            canvas.PointerMoved([this, canvas, board](wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
+            {
+                if (!m_focusDragging) return;
+                FocusDragMove(canvas, e, board());
+                e.Handled(true);
+            });
+            auto end = [this, canvas](wf::IInspectable const&, te::inp::PointerRoutedEventArgs const& e)
+            {
+                if (!m_focusDragging) return;
+                try { canvas.ReleasePointerCapture(e.Pointer()); } catch (...) {}
+                FocusDragEnd();
+                e.Handled(true);
+            };
+            canvas.PointerReleased(end);
+            canvas.PointerCanceled(end);
+            canvas.PointerCaptureLost([this](wf::IInspectable const&, wf::IInspectable const&)
+            {
+                if (m_focusDragging) FocusDragEnd();
+            });
+        };
+        ui.focusCard = te::TeCard(m_theme);
+        auto focusBody = te::TeStack(c::Orientation::Vertical, 6);
+        focusBody.Children().Append(te::TeText(m_theme, L"焦点板 · 显示最近一帧与焦点锚点", 11.5, true));
+        ui.focusHost = c::Grid{};
+        ui.focusHost.Height(150);
+        ui.focusHost.Background(m_theme.stage);
+        ui.focusImage = c::Image{};
+        ui.focusImage.Stretch(te::med::Stretch::Uniform);
+        ui.focusHost.Children().Append(ui.focusImage);
+        BuildFocusOverlay(ui.focusOverlay);
+        focusDragHooks(ui.focusOverlay.canvas);
+        ui.focusHost.Children().Append(ui.focusOverlay.canvas);
+        ui.focusHost.SizeChanged([this, &ui](wf::IInspectable const&, x::SizeChangedEventArgs const& e)
+        {
+            double aspect = 9.0 / 16.0;
+            if (m_previewW > 0 && m_previewH > 0) aspect = static_cast<double>(m_previewH) / static_cast<double>(m_previewW);
+            else if (m_primaryW > 0 && m_primaryH > 0) aspect = static_cast<double>(m_primaryH) / static_cast<double>(m_primaryW);
+            const double h = std::round(e.NewSize().Width * aspect);
+            if (h >= 24.0 && std::abs(ui.focusHost.Height() - h) > 0.5) ui.focusHost.Height(h);
+            UpdateFocusBoard();
+        });
+        focusBody.Children().Append(ui.focusHost);
+        ui.focusHint = te::TeText(m_theme, L"", 10.5, true);
+        ui.focusHint.TextWrapping(x::TextWrapping::Wrap);
+        focusBody.Children().Append(ui.focusHint);
+        ui.focusCard.Child(focusBody);
+        ui.section.Children().Append(ui.focusCard);
+
+        // ---- zoom clip -------------------------------------------------------
+        ui.zoomCard = te::TeCard(m_theme);
+        auto zoomBody = te::TeStack(c::Orientation::Vertical, 6);
+        auto zoomHead = te::TeStack(c::Orientation::Horizontal, 6);
+        zoomHead.Children().Append(cardTitle(L"缩放片段"));
+        ui.autoToggle = te::prim::ToggleButton{};
+        ui.autoToggle.Content(winrt::box_value(winrt::hstring(L"自动")));
+        ui.autoToggle.FontSize(10.5);
+        ui.autoToggle.Padding(x::Thickness{ 8, 2, 8, 2 });
+        ui.autoToggle.VerticalAlignment(x::VerticalAlignment::Center);
+        te::ctl::ToolTipService::SetToolTip(ui.autoToggle, winrt::box_value(winrt::hstring(
+            L"自动生成标记：「自动缩放」会替换、 「清除自动」会移除所有自动片段；手动片段不受影响")));
+        ui.autoToggle.Checked([this](wf::IInspectable const&, x::RoutedEventArgs const&) { if (!m_updatingUi) ToggleZoomAutomatic(); });
+        ui.autoToggle.Unchecked([this](wf::IInspectable const&, x::RoutedEventArgs const&) { if (!m_updatingUi) ToggleZoomAutomatic(); });
+        zoomHead.Children().Append(ui.autoToggle);
+        zoomBody.Children().Append(zoomHead);
+        zoomBody.Children().Append(timingRow(ui.startBox, ui.endBox,
+            [this](double sec)
+            {
+                const ZoomClip* z = SelectedZoom();
+                return z && SetZoomClipTiming(te_motion::SecTo100(sec), z->duration100ns);
+            },
+            [this](double sec)
+            {
+                const ZoomClip* z = SelectedZoom();
+                return z && SetZoomClipTiming(z->start100ns, std::max<int64_t>(kMotionMinClipDuration100ns,
+                    te_motion::SecTo100(sec) - z->start100ns));
+            }));
+        const auto mutateZoomLive = [this](const char* status, auto&& fn) -> bool
+        {
+            const ZoomClip* z = SelectedZoom();
+            if (!z) return false;
+            SetMotionLiveStatus(status);
+            return ApplyMotionLive(te_motion::MutateZoom(*m_timeline, z->id, std::forward<decltype(fn)>(fn)), "设置失败：");
+        };
+        zoomBody.Children().Append(sliderRow(L"缩放", ui.zoom, kMotionMinZoom, kMotionMaxZoom, 0.05, 2, L"\u00D7",
+            [mutateZoomLive](double v) { mutateZoomLive("已调整缩放", [v](ZoomClip& t) { t.zoom = v; }); }));
+        zoomBody.Children().Append(comboRow(L"保持方式", ui.holdCombo, { L"保持", L"慢推" }));
+        hookCombo(ui.holdCombo, [this](int index)
+        {
+            ZoomClip props{};
+            if (const ZoomClip* z = SelectedZoom()) { props = *z; props.holdMode = index == 1 ? ZoomHoldMode::SlowPush : ZoomHoldMode::Hold; SetZoomClipProps(props); }
+        });
+        zoomBody.Children().Append(sliderRow(L"慢推", ui.push, 1.0, 1.5, 0.01, 2, L"\u00D7",
+            [mutateZoomLive](double v) { mutateZoomLive("已调整慢推", [v](ZoomClip& t) { t.pushZoom = v; }); }));
+        zoomBody.Children().Append(sliderRow(L"焦点 X", ui.focusX, 0.0, 1.0, 0.005, 3, L"",
+            [this](double v) { if (const ZoomClip* z = SelectedZoom()) SetZoomClipFocus(v, z->focusY); }));
+        zoomBody.Children().Append(sliderRow(L"焦点 Y", ui.focusY, 0.0, 1.0, 0.005, 3, L"",
+            [this](double v) { if (const ZoomClip* z = SelectedZoom()) SetZoomClipFocus(z->focusX, v); }));
+        zoomBody.Children().Append(comboRow(L"缓动", ui.easingCombo,
+            { te_motion::EasingLabel(MotionEasing::Linear), te_motion::EasingLabel(MotionEasing::Quad), te_motion::EasingLabel(MotionEasing::Cubic),
+              te_motion::EasingLabel(MotionEasing::Quint), te_motion::EasingLabel(MotionEasing::Spring), te_motion::EasingLabel(MotionEasing::Bezier) }));
+        hookCombo(ui.easingCombo, [this](int index)
+        {
+            ZoomClip props{};
+            if (const ZoomClip* z = SelectedZoom()) { props = *z; props.easing = te_motion::EasingFromIndex(index); SetZoomClipProps(props); }
+        });
+        ui.springRow = sliderRow(L"阻尼", ui.springDamping, 0.5, 2.0, 0.01, 2, L"",
+            [mutateZoomLive](double v) { mutateZoomLive("已调整弹簧阻尼", [v](ZoomClip& t) { t.easingParams.springDampingRatio = v; }); });
+        zoomBody.Children().Append(ui.springRow);
+        ui.bezierRows = te::TeStack(c::Orientation::Vertical, 6);
+        ui.bezierRows.Children().Append(sliderRow(L"X1", ui.bezierX1, 0.0, 1.0, 0.005, 3, L"",
+            [mutateZoomLive](double v) { mutateZoomLive("已调整贝塞尔曲线", [v](ZoomClip& t) { t.easingParams.bezierX1 = v; }); }));
+        ui.bezierRows.Children().Append(sliderRow(L"Y1", ui.bezierY1, -1.0, 2.0, 0.005, 3, L"",
+            [mutateZoomLive](double v) { mutateZoomLive("已调整贝塞尔曲线", [v](ZoomClip& t) { t.easingParams.bezierY1 = v; }); }));
+        ui.bezierRows.Children().Append(sliderRow(L"X2", ui.bezierX2, 0.0, 1.0, 0.005, 3, L"",
+            [mutateZoomLive](double v) { mutateZoomLive("已调整贝塞尔曲线", [v](ZoomClip& t) { t.easingParams.bezierX2 = v; }); }));
+        ui.bezierRows.Children().Append(sliderRow(L"Y2", ui.bezierY2, -1.0, 2.0, 0.005, 3, L"",
+            [mutateZoomLive](double v) { mutateZoomLive("已调整贝塞尔曲线", [v](ZoomClip& t) { t.easingParams.bezierY2 = v; }); }));
+        zoomBody.Children().Append(ui.bezierRows);
+        zoomBody.Children().Append(sliderRow(L"入场", ui.transIn, 0.0, 1000.0, 10.0, 0, L" ms",
+            [mutateZoomLive](double v) { mutateZoomLive("已调整入场过渡", [v](ZoomClip& t) { t.transitionIn100ns = te_motion::MsTo100(v); }); }));
+        zoomBody.Children().Append(sliderRow(L"出场", ui.transOut, 0.0, 1000.0, 10.0, 0, L" ms",
+            [mutateZoomLive](double v) { mutateZoomLive("已调整出场过渡", [v](ZoomClip& t) { t.transitionOut100ns = te_motion::MsTo100(v); }); }));
+        zoomBody.Children().Append(buttonRow({
+            { L"复制", L"复制所选缩放片段 (Ctrl+C)", copyAction },
+            { L"粘贴", L"在所选片段之后 / 播放头粘贴完整片段 (Ctrl+V)", pasteAction },
+            { L"粘贴属性", L"把剪贴板中的缩放 / 焦点 / 缓动应用到所选片段 (Ctrl+Shift+V)", pasteAttrsAction },
+            { L"删除", L"删除所选缩放片段 (D / Delete)", deleteAction } },
+            { &ui.copyBtn, &ui.pasteBtn, &ui.pasteAttrsBtn, &ui.deleteBtn }));
+        ui.zoomCard.Child(zoomBody);
+        ui.section.Children().Append(ui.zoomCard);
+
+        // ---- 3D clip ---------------------------------------------------------
+        ui.d3Card = te::TeCard(m_theme);
+        auto d3Body = te::TeStack(c::Orientation::Vertical, 6);
+        d3Body.Children().Append(cardTitle(L"3D 运镜片段"));
+        d3Body.Children().Append(timingRow(ui.d3StartBox, ui.d3EndBox,
+            [this](double sec)
+            {
+                const Motion3dClip* c = Selected3d();
+                return c && Set3dClipTiming(te_motion::SecTo100(sec), c->duration100ns);
+            },
+            [this](double sec)
+            {
+                const Motion3dClip* c = Selected3d();
+                return c && Set3dClipTiming(c->start100ns, std::max<int64_t>(kMotionMinClipDuration100ns,
+                    te_motion::SecTo100(sec) - c->start100ns));
+            }));
+        auto keyRow = c::Grid{};
+        keyRow.ColumnDefinitions().Append(te::TeColumnStar());
+        keyRow.ColumnDefinitions().Append(te::TeColumnAuto());
+        keyRow.ColumnDefinitions().Append(te::TeColumnAuto());
+        ui.keyframeCombo = te_motion_ui::MakeCombo({});
+        ui.keyframeCombo.HorizontalAlignment(x::HorizontalAlignment::Stretch);
+        keyRow.Children().Append(ui.keyframeCombo);
+        ui.addKeyBtn = smallButton(L"+帧", L"在播放头位置添加关键帧 (最多 16 个)", m_theme.ghostStyle, [this]() { Add3dKeyframeAtPlayhead(); });
+        ui.addKeyBtn.Margin(x::Thickness{ 6, 0, 0, 0 });
+        c::Grid::SetColumn(ui.addKeyBtn, 1);
+        keyRow.Children().Append(ui.addKeyBtn);
+        ui.removeKeyBtn = smallButton(L"\u2212帧", L"移除所选关键帧 (至少保留一个)", m_theme.ghostStyle, [this]() { Remove3dKeyframe(static_cast<size_t>(m_3dKeyframeIndex)); });
+        ui.removeKeyBtn.Margin(x::Thickness{ 4, 0, 0, 0 });
+        c::Grid::SetColumn(ui.removeKeyBtn, 2);
+        keyRow.Children().Append(ui.removeKeyBtn);
+        d3Body.Children().Append(keyRow);
+        hookCombo(ui.keyframeCombo, [this](int index) { m_3dKeyframeIndex = index; UpdateMotionInspector(); });
+        const auto set3d = [this](double Motion3dValues::* member, double v) -> bool
+        {
+            const Motion3dClip* c = Selected3d();
+            if (!c || c->keyframes.empty()) return false;
+            const size_t idx = static_cast<size_t>(std::clamp<int>(m_3dKeyframeIndex, 0, static_cast<int>(c->keyframes.size()) - 1));
+            Motion3dValues values = c->keyframes[idx].values;
+            values.*member = v;
+            return Set3dKeyframeValues(idx, values);
+        };
+        d3Body.Children().Append(sliderRow(L"俯仰", ui.pitch, -kMotionMaxAngleDeg, kMotionMaxAngleDeg, 0.5, 1, L"\u00B0",
+            [set3d](double v) { set3d(&Motion3dValues::pitchDeg, v); }));
+        d3Body.Children().Append(sliderRow(L"偏航", ui.yaw, -kMotionMaxAngleDeg, kMotionMaxAngleDeg, 0.5, 1, L"\u00B0",
+            [set3d](double v) { set3d(&Motion3dValues::yawDeg, v); }));
+        d3Body.Children().Append(sliderRow(L"滚转", ui.roll, -kMotionMaxAngleDeg, kMotionMaxAngleDeg, 0.5, 1, L"\u00B0",
+            [set3d](double v) { set3d(&Motion3dValues::rollDeg, v); }));
+        d3Body.Children().Append(sliderRow(L"透视", ui.perspective, 0.0, 1.0, 0.01, 2, L"",
+            [set3d](double v) { set3d(&Motion3dValues::perspective, v); }));
+        d3Body.Children().Append(sliderRow(L"缩放", ui.d3Zoom, kMotionMin3dZoom, kMotionMax3dZoom, 0.05, 2, L"\u00D7",
+            [set3d](double v) { set3d(&Motion3dValues::zoom, v); }));
+        d3Body.Children().Append(sliderRow(L"偏移 X", ui.offsetX, -kMotionMaxOffset, kMotionMaxOffset, 0.01, 2, L"",
+            [set3d](double v) { set3d(&Motion3dValues::offsetX, v); }));
+        d3Body.Children().Append(sliderRow(L"偏移 Y", ui.offsetY, -kMotionMaxOffset, kMotionMaxOffset, 0.01, 2, L"",
+            [set3d](double v) { set3d(&Motion3dValues::offsetY, v); }));
+        d3Body.Children().Append(comboRow(L"缓动至下一帧", ui.d3EasingCombo,
+            { te_motion::EasingLabel(MotionEasing::Linear), te_motion::EasingLabel(MotionEasing::Quad), te_motion::EasingLabel(MotionEasing::Cubic),
+              te_motion::EasingLabel(MotionEasing::Quint), te_motion::EasingLabel(MotionEasing::Spring), te_motion::EasingLabel(MotionEasing::Bezier) }));
+        hookCombo(ui.d3EasingCombo, [this](int index)
+        {
+            const Motion3dClip* c = Selected3d();
+            if (!c || c->keyframes.empty()) return;
+            const size_t idx = static_cast<size_t>(std::clamp<int>(m_3dKeyframeIndex, 0, static_cast<int>(c->keyframes.size()) - 1));
+            Set3dKeyframeEasing(idx, te_motion::EasingFromIndex(index), c->keyframes[idx].easingParams);
+        });
+        d3Body.Children().Append(buttonRow({
+            { L"复制", L"复制所选 3D 运镜片段 (Ctrl+C)", copyAction },
+            { L"粘贴", L"在所选片段之后 / 播放头粘贴完整片段 (Ctrl+V)", pasteAction },
+            { L"粘贴属性", L"把剪贴板中的关键帧姿态 / 缓动应用到所选片段 (Ctrl+Shift+V)", pasteAttrsAction },
+            { L"删除", L"删除所选 3D 运镜片段 (D / Delete)", deleteAction } },
+            { &ui.d3CopyBtn, &ui.d3PasteBtn, &ui.d3PasteAttrsBtn, &ui.d3DeleteBtn }));
+        ui.d3Card.Child(d3Body);
+        ui.section.Children().Append(ui.d3Card);
+
+        // ---- track-wide settings -----------------------------------------------
+        ui.settingsCard = te::TeCard(m_theme);
+        auto settingsBody = te::TeStack(c::Orientation::Vertical, 6);
+        settingsBody.Children().Append(cardTitle(L"全局运镜"));
+        ui.parallaxToggle = te_motion_ui::MakeCheck(L"鼠标跟随视差（推荐 6°–8°）");
+        hookCheck(ui.parallaxToggle, [this](bool on) { te_motion::SettingsEdit e{}; e.parallaxEnabled = on; SetMotionSettings(e); });
+        settingsBody.Children().Append(ui.parallaxToggle);
+        settingsBody.Children().Append(sliderRow(L"视差强度", ui.parallax, 0.0, kMotionMaxParallaxDeg, 0.5, 1, L"\u00B0",
+            [this](double v) { te_motion::SettingsEdit e{}; e.parallaxStrength = v; SetMotionSettings(e); }));
+        ui.vignetteToggle = te_motion_ui::MakeCheck(L"暗角");
+        hookCheck(ui.vignetteToggle, [this](bool on) { te_motion::SettingsEdit e{}; e.vignetteEnabled = on; SetMotionSettings(e); });
+        settingsBody.Children().Append(ui.vignetteToggle);
+        settingsBody.Children().Append(sliderRow(L"暗角强度", ui.vignette, 0.0, 1.0, 0.01, 2, L"",
+            [this](double v) { te_motion::SettingsEdit e{}; e.vignetteStrength = v; SetMotionSettings(e); }));
+        ui.blurToggle = te_motion_ui::MakeCheck(L"多子帧运动模糊");
+        hookCheck(ui.blurToggle, [this](bool on) { te_motion::SettingsEdit e{}; e.blurEnabled = on; SetMotionSettings(e); });
+        settingsBody.Children().Append(ui.blurToggle);
+        settingsBody.Children().Append(sliderRow(L"子帧数", ui.subframes,
+            static_cast<double>(kMotionMinMotionBlurSubframes), static_cast<double>(kMotionMaxMotionBlurSubframes), 1.0, 0, L"",
+            [this](double v) { te_motion::SettingsEdit e{}; e.blurSubframes = static_cast<int>(std::lround(v)); SetMotionSettings(e); }));
+        settingsBody.Children().Append(sliderRow(L"快门", ui.shutter, 0.01, 1.0, 0.01, 2, L"",
+            [this](double v) { te_motion::SettingsEdit e{}; e.blurShutter = v; SetMotionSettings(e); }));
+        ui.dofToggle = te_motion_ui::MakeCheck(L"景深（硬件 GPU；软件渲染自动降级关闭）");
+        hookCheck(ui.dofToggle, [this](bool on) { te_motion::SettingsEdit e{}; e.dofEnabled = on; SetMotionSettings(e); });
+        settingsBody.Children().Append(ui.dofToggle);
+        settingsBody.Children().Append(sliderRow(L"景深强度", ui.dof, 0.01, 1.0, 0.01, 2, L"",
+            [this](double v) { te_motion::SettingsEdit e{}; e.dofStrength = v; SetMotionSettings(e); }));
+        settingsBody.Children().Append(sliderRow(L"边缘内缩", ui.inset, 0.0, kMotionMaxEdgeSafeInset, 0.005, 3, L"",
+            [this](double v) { te_motion::SettingsEdit e{}; e.edgeInset = v; SetMotionSettings(e); }));
+        ui.qualityText = te::TeText(m_theme, L"", 10.5, true);
+        ui.qualityText.TextWrapping(x::TextWrapping::Wrap);
+        settingsBody.Children().Append(ui.qualityText);
+        ui.settingsCard.Child(settingsBody);
+        ui.section.Children().Append(ui.settingsCard);
+
+        // ---- opening --------------------------------------------------------------
+        ui.openingCard = te::TeCard(m_theme);
+        auto openingBody = te::TeStack(c::Orientation::Vertical, 6);
+        openingBody.Children().Append(cardTitle(L"开场"));
+        openingBody.Children().Append(comboRow(L"预设", ui.presetCombo,
+            { te_motion::PresetLabel(OpeningPreset::None), te_motion::PresetLabel(OpeningPreset::Gather),
+              te_motion::PresetLabel(OpeningPreset::Slide), te_motion::PresetLabel(OpeningPreset::Light3d) }));
+        hookCombo(ui.presetCombo, [this](int index)
+        {
+            te_motion::OpeningEdit e{};
+            e.preset = te_motion::PresetFromIndex(index);
+            // Picking a preset on a closed opening gives it a default length;
+            // closing it clears duration / stagger (the core does that too).
+            if (*e.preset != OpeningPreset::None && m_timeline && m_timeline->motion.opening.duration100ns <= 0)
+            {
+                e.duration100ns = std::min<int64_t>(te_motion::SecTo100(1.5), Duration100ns());
+            }
+            SetOpening(e);
+        });
+        auto elementRow = te::TeStack(c::Orientation::Horizontal, 12);
+        ui.screenToggle = te_motion_ui::MakeCheck(L"屏幕");
+        ui.cameraToggle = te_motion_ui::MakeCheck(L"摄像头");
+        ui.posterToggle = te_motion_ui::MakeCheck(L"海报");
+        hookCheck(ui.screenToggle, [this](bool on) { te_motion::OpeningEdit e{}; e.animateScreen = on; SetOpening(e); });
+        hookCheck(ui.cameraToggle, [this](bool on) { te_motion::OpeningEdit e{}; e.animateCamera = on; SetOpening(e); });
+        hookCheck(ui.posterToggle, [this](bool on) { te_motion::OpeningEdit e{}; e.showPoster = on; SetOpening(e); });
+        elementRow.Children().Append(ui.screenToggle);
+        elementRow.Children().Append(ui.cameraToggle);
+        elementRow.Children().Append(ui.posterToggle);
+        openingBody.Children().Append(elementRow);
+        openingBody.Children().Append(sliderRow(L"时长", ui.openDuration, 0.0, 10.0, 0.1, 1, L" s",
+            [this](double v)
+            {
+                te_motion::OpeningEdit e{};
+                e.duration100ns = te_motion::SecTo100(v);
+                // A length on a closed opening switches the default preset on;
+                // zero switches the opening off.
+                if (m_timeline)
+                {
+                    if (v > 0.0 && m_timeline->motion.opening.preset == OpeningPreset::None) e.preset = OpeningPreset::Gather;
+                    if (v <= 0.0) e.preset = OpeningPreset::None;
+                }
+                SetOpening(e);
+            }));
+        openingBody.Children().Append(sliderRow(L"交错", ui.openStagger, 0.0, 10.0, 0.05, 2, L" s",
+            [this](double v) { te_motion::OpeningEdit e{}; e.stagger100ns = te_motion::SecTo100(v); SetOpening(e); }));
+        ui.openingCard.Child(openingBody);
+        ui.section.Children().Append(ui.openingCard);
+
+        body.Children().Append(ui.section);
+    }
+
+    inline void TimelineEditorWindow::UpdateMotionInspector()
+    {
+        namespace x = te::xaml;
+        auto& ui = m_motionUi;
+        if (!ui.section) return;
+        struct UiGuard
+        {
+            bool& flag;
+            bool previous;
+            explicit UiGuard(bool& f) : flag(f), previous(f) { flag = true; }
+            ~UiGuard() { flag = previous; }
+        } guard(m_updatingUi);
+
+        const bool hasTimeline = m_timeline && !m_timeline->clips.empty();
+        const bool busy = m_exportState == ExportState::Running;
+        const auto setSlider = [](MotionSlider& s, double v)
+        {
+            if (!s.slider) return;
+            if (std::abs(s.slider.Value() - v) > 1e-9) s.slider.Value(v);
+            if (s.value) s.value.Text(winrt::hstring(te_motion_ui::FormatValue(s.slider.Value(), s.decimals, s.suffix)));
+        };
+        const auto setCombo = [](te::ctl::ComboBox& combo, int index) { if (combo) combo.SelectedIndex(index); };
+        const auto setBox = [](te::ctl::TextBox& box, const std::wstring& text)
+        {
+            if (box && box.Text() != winrt::hstring(text)) box.Text(winrt::hstring(text));
+        };
+        const auto setVisible = [](const te::xaml::UIElement& element, bool visible)
+        {
+            if (element) element.Visibility(visible ? x::Visibility::Visible : x::Visibility::Collapsed);
+        };
+
+        // ---- summary ----
+        std::wstring info;
+        if (!hasTimeline) info = L"时间线为空。";
+        else
+        {
+            const MotionTrack& m = m_timeline->motion;
+            info = L"缩放 " + std::to_wstring(m.zooms.size()) + L" 个（自动 " + std::to_wstring(te_motion::CountAutoZoomClips(*m_timeline)) +
+                L"）\u00B7 3D " + std::to_wstring(m.clips3d.size()) + L" 个";
+            if (m.opening.duration100ns > 0 && m.opening.preset != OpeningPreset::None)
+            {
+                info += L"\u00B7 开场 ";
+                info += te_motion::PresetLabel(m.opening.preset);
+            }
+            info += L"\n在下方缩放 / 3D 轨道的空白处点击或拖拽新建片段；选中缩放片段后可拖动监视器上的锚点调整焦点。";
+        }
+        ui.info.Text(winrt::hstring(info));
+
+        // ---- zoom clip ----
+        const ZoomClip* z = SelectedZoom();
+        setVisible(ui.zoomCard, z != nullptr);
+        if (z)
+        {
+            te_detail::TeSetToggle(ui.autoToggle, z->automatic);
+            setBox(ui.startBox, te_motion_ui::SecondsText(z->start100ns));
+            setBox(ui.endBox, te_motion_ui::SecondsText(z->End100ns()));
+            setSlider(ui.zoom, z->zoom);
+            setSlider(ui.push, z->pushZoom);
+            setSlider(ui.focusX, z->focusX);
+            setSlider(ui.focusY, z->focusY);
+            setCombo(ui.holdCombo, z->holdMode == ZoomHoldMode::SlowPush ? 1 : 0);
+            setCombo(ui.easingCombo, te_motion::EasingIndex(z->easing));
+            setSlider(ui.springDamping, z->easingParams.springDampingRatio);
+            setSlider(ui.bezierX1, z->easingParams.bezierX1);
+            setSlider(ui.bezierY1, z->easingParams.bezierY1);
+            setSlider(ui.bezierX2, z->easingParams.bezierX2);
+            setSlider(ui.bezierY2, z->easingParams.bezierY2);
+            setVisible(ui.springRow, z->easing == MotionEasing::Spring);
+            setVisible(ui.bezierRows, z->easing == MotionEasing::Bezier);
+            // Transitions never exceed half the clip (the core clamps too).
+            const double halfMs = static_cast<double>(z->duration100ns / 2) / static_cast<double>(te_motion::kMs);
+            ui.transIn.slider.Maximum(halfMs);
+            ui.transOut.slider.Maximum(halfMs);
+            setSlider(ui.transIn, static_cast<double>(z->transitionIn100ns) / static_cast<double>(te_motion::kMs));
+            setSlider(ui.transOut, static_cast<double>(z->transitionOut100ns) / static_cast<double>(te_motion::kMs));
+        }
+
+        // ---- 3D clip ----
+        const Motion3dClip* d3 = Selected3d();
+        setVisible(ui.d3Card, d3 != nullptr);
+        if (d3 && !d3->keyframes.empty())
+        {
+            setBox(ui.d3StartBox, te_motion_ui::SecondsText(d3->start100ns));
+            setBox(ui.d3EndBox, te_motion_ui::SecondsText(d3->End100ns()));
+            m_3dKeyframeIndex = std::clamp<int>(m_3dKeyframeIndex, 0, static_cast<int>(d3->keyframes.size()) - 1);
+            std::wstring key;
+            std::vector<std::wstring> labels;
+            labels.reserve(d3->keyframes.size());
+            for (size_t i = 0; i < d3->keyframes.size(); ++i)
+            {
+                std::wstring label = L"关键帧 " + std::to_wstring(i + 1) + L" \u00B7 " +
+                    te_motion_ui::SecondsText(d3->keyframes[i].time100ns) + L" s";
+                key += label;
+                key += L'\n';
+                labels.push_back(std::move(label));
+            }
+            if (key != ui.keyframeKey)
+            {
+                ui.keyframeKey = key;
+                ui.keyframeCombo.Items().Clear();
+                for (const auto& label : labels) ui.keyframeCombo.Items().Append(winrt::box_value(winrt::hstring(label)));
+            }
+            setCombo(ui.keyframeCombo, m_3dKeyframeIndex);
+            const Motion3dKeyframe& k = d3->keyframes[static_cast<size_t>(m_3dKeyframeIndex)];
+            setSlider(ui.pitch, k.values.pitchDeg);
+            setSlider(ui.yaw, k.values.yawDeg);
+            setSlider(ui.roll, k.values.rollDeg);
+            setSlider(ui.perspective, k.values.perspective);
+            setSlider(ui.d3Zoom, k.values.zoom);
+            setSlider(ui.offsetX, k.values.offsetX);
+            setSlider(ui.offsetY, k.values.offsetY);
+            setCombo(ui.d3EasingCombo, te_motion::EasingIndex(k.easing));
+            ui.addKeyBtn.IsEnabled(!busy && d3->keyframes.size() < static_cast<size_t>(kMotionMaxKeyframes));
+            ui.removeKeyBtn.IsEnabled(!busy && d3->keyframes.size() > 1);
+        }
+
+        // ---- track-wide settings ----
+        const MotionTrack* track = hasTimeline ? &m_timeline->motion : nullptr;
+        setVisible(ui.settingsCard, track != nullptr);
+        if (track)
+        {
+            const bool editable = !busy;
+            te_detail::TeSetToggle(ui.parallaxToggle, track->parallax.enabled);
+            setSlider(ui.parallax, track->parallax.strengthDeg);
+            te_detail::TeSetToggle(ui.vignetteToggle, track->vignette.enabled);
+            setSlider(ui.vignette, track->vignette.strength);
+            te_detail::TeSetToggle(ui.blurToggle, track->motionBlur.enabled);
+            setSlider(ui.subframes, static_cast<double>(track->motionBlur.subframes));
+            setSlider(ui.shutter, track->motionBlur.shutter);
+            te_detail::TeSetToggle(ui.dofToggle, track->dof.enabled);
+            setSlider(ui.dof, track->dof.strength);
+            setSlider(ui.inset, track->edgeSafeInset);
+            for (te::ctl::CheckBox* box : { &ui.parallaxToggle, &ui.vignetteToggle, &ui.blurToggle, &ui.dofToggle }) if (*box) box->IsEnabled(editable);
+            for (MotionSlider* s : { &ui.parallax, &ui.vignette, &ui.subframes, &ui.shutter, &ui.dof, &ui.inset }) if (s->slider) s->slider.IsEnabled(editable);
+            ui.parallax.slider.IsEnabled(editable && track->parallax.enabled);
+            ui.vignette.slider.IsEnabled(editable && track->vignette.enabled);
+            ui.subframes.slider.IsEnabled(editable && track->motionBlur.enabled);
+            ui.shutter.slider.IsEnabled(editable && track->motionBlur.enabled);
+            ui.dof.slider.IsEnabled(editable && track->dof.enabled);
+            ui.qualityText.Text(winrt::hstring(mortalsc::Utf8ToWide(MotionQualityHintUtf8())));
+        }
+
+        // ---- opening ----
+        setVisible(ui.openingCard, track != nullptr);
+        if (track)
+        {
+            const OpeningSettings& o = track->opening;
+            const double totalSec = te_motion::ToSec(Duration100ns());
+            const bool openingOn = o.duration100ns > 0 && o.preset != OpeningPreset::None;
+            setCombo(ui.presetCombo, te_motion::PresetIndex(o.preset));
+            te_detail::TeSetToggle(ui.screenToggle, o.animateScreen);
+            te_detail::TeSetToggle(ui.cameraToggle, o.animateCamera);
+            te_detail::TeSetToggle(ui.posterToggle, o.showPoster);
+            for (te::ctl::CheckBox* box : { &ui.screenToggle, &ui.cameraToggle, &ui.posterToggle }) if (*box) box->IsEnabled(!busy && openingOn);
+            ui.openDuration.slider.Maximum(std::min(10.0, std::max(0.0, totalSec)));
+            setSlider(ui.openDuration, te_motion::ToSec(o.duration100ns));
+            ui.openStagger.slider.Maximum(std::min(std::max(0.0, totalSec), std::max(0.0, te_motion::ToSec(o.duration100ns))));
+            ui.openStagger.slider.IsEnabled(!busy && openingOn);
+            setSlider(ui.openStagger, te_motion::ToSec(o.stagger100ns));
+            if (ui.presetCombo) ui.presetCombo.IsEnabled(!busy);
+            if (ui.openDuration.slider) ui.openDuration.slider.IsEnabled(!busy);
+        }
+
+        // ---- buttons ----
+        const bool hasClipboard = m_motionClipboard.has_value();
+        const bool clipboardZoom = hasClipboard && m_motionClipboard->kind == MotionClipKind::Zoom;
+        if (ui.autoZoomBtn) ui.autoZoomBtn.IsEnabled(hasTimeline && !busy && !m_bgRunning.load());
+        ui.copyBtn.IsEnabled(z != nullptr);
+        ui.pasteBtn.IsEnabled(hasClipboard && hasTimeline && !busy);
+        ui.pasteAttrsBtn.IsEnabled(hasClipboard && clipboardZoom && z != nullptr && !busy);
+        ui.deleteBtn.IsEnabled(z != nullptr && !busy);
+        ui.d3CopyBtn.IsEnabled(d3 != nullptr);
+        ui.d3PasteBtn.IsEnabled(hasClipboard && hasTimeline && !busy);
+        ui.d3PasteAttrsBtn.IsEnabled(hasClipboard && !clipboardZoom && d3 != nullptr && !busy);
+        ui.d3DeleteBtn.IsEnabled(d3 != nullptr && !busy);
+    }
+
+    // -----------------------------------------------------------------------
+    // Focus board (monitor overlay + inspector thumbnail share the geometry)
+    // -----------------------------------------------------------------------
+
+    inline void TimelineEditorWindow::UpdateMonitorOverlaySize()
+    {
+        if (!m_monitorFrame || !m_monitorGrid) return;
+        const double areaW = m_monitorGrid.ActualWidth();
+        double areaH = m_monitorGrid.ActualHeight();
+        if (m_transportBar && m_transportBar.ActualHeight() > 0.0) areaH -= m_transportBar.ActualHeight() + 6.0;
+        else areaH -= 44.0;
+        if (areaW < 16.0 || areaH < 16.0) return;
+        uint32_t pw = m_previewW;
+        uint32_t ph = m_previewH;
+        if (pw == 0 || ph == 0)
+        {
+            pw = m_primaryW;
+            ph = m_primaryH;
+        }
+        if (pw > 0 && ph > 0)
+        {
+            // The frame carries the fitted picture exactly (no letterbox inside
+            // the frame), so the overlay canvas maps 1:1 onto the image.
+            const te::wf::Rect fitted = te::TeFitRect(static_cast<double>(pw), static_cast<double>(ph), areaW, areaH);
+            if (std::abs(m_monitorFrame.Width() - fitted.Width) > 0.5) m_monitorFrame.Width(fitted.Width);
+            if (std::abs(m_monitorFrame.Height() - fitted.Height) > 0.5) m_monitorFrame.Height(fitted.Height);
+            m_monitorFrameW = fitted.Width;
+            m_monitorFrameH = fitted.Height;
+        }
+        else
+        {
+            m_monitorFrame.Width(std::numeric_limits<double>::quiet_NaN());
+            m_monitorFrame.Height(std::numeric_limits<double>::quiet_NaN());
+            m_monitorFrameW = areaW;
+            m_monitorFrameH = areaH;
+        }
+        UpdateFocusBoard();
+    }
+
+    inline void TimelineEditorWindow::DrawFocusOverlay(FocusOverlay& o, const te_motion::BoardGeometry& g, double markerPx, bool draggable,
+        const wchar_t* tagText, bool isMonitor)
+    {
+        namespace x = te::xaml;
+        (void)draggable;
+        (void)isMonitor;
+        if (!o.canvas) return;
+        const bool annotate = tagText != nullptr;
+        const bool show = g.valid && (annotate || g.motionActive);
+        o.canvas.Visibility(show ? x::Visibility::Visible : x::Visibility::Collapsed);
+        if (!show) return;
+        const auto placeRect = [&o](te::shp::Rectangle const& r, const te::wf::Rect& rect)
+        {
+            te::ctl::Canvas::SetLeft(r, rect.X);
+            te::ctl::Canvas::SetTop(r, rect.Y);
+            r.Width(std::max(0.0, static_cast<double>(rect.Width)));
+            r.Height(std::max(0.0, static_cast<double>(rect.Height)));
+            r.Visibility(x::Visibility::Visible);
+        };
+        placeRect(o.picture, g.picture);
+        if (annotate)
+        {
+            o.reach.Visibility(x::Visibility::Collapsed);
+            o.anchor.Visibility(x::Visibility::Collapsed);
+            o.crossH.Visibility(x::Visibility::Collapsed);
+            o.crossV.Visibility(x::Visibility::Collapsed);
+            o.tagText.Text(winrt::hstring(tagText));
+            te::ctl::Canvas::SetLeft(o.tag, g.canvas.X + 8.0);
+            te::ctl::Canvas::SetTop(o.tag, g.canvas.Y + 8.0);
+            o.tag.Visibility(x::Visibility::Visible);
+            return;
+        }
+        o.tag.Visibility(x::Visibility::Collapsed);
+        placeRect(o.reach, g.reach);
+        const double r = markerPx;
+        te::ctl::Canvas::SetLeft(o.anchor, g.anchor.x - r);
+        te::ctl::Canvas::SetTop(o.anchor, g.anchor.y - r);
+        o.anchor.Width(r * 2.0);
+        o.anchor.Height(r * 2.0);
+        o.anchor.Visibility(x::Visibility::Visible);
+        o.crossH.X1(g.canvas.X);
+        o.crossH.X2(g.canvas.X + g.canvas.Width);
+        o.crossH.Y1(g.anchor.y);
+        o.crossH.Y2(g.anchor.y);
+        o.crossV.X1(g.anchor.x);
+        o.crossV.X2(g.anchor.x);
+        o.crossV.Y1(g.canvas.Y);
+        o.crossV.Y2(g.canvas.Y + g.canvas.Height);
+        o.crossH.Visibility(x::Visibility::Visible);
+        o.crossV.Visibility(x::Visibility::Visible);
+    }
+
+    inline void TimelineEditorWindow::UpdateFocusBoard()
+    {
+        auto& ui = m_motionUi;
+        const bool hasTimeline = m_timeline && m_previewW > 0 && m_previewH > 0 && m_shown100ns >= 0;
+        te_motion::BoardGeometry monitorGeom{};
+        int mode = 0;
+        const wchar_t* tag = nullptr;
+        bool draggable = false;
+        if (hasTimeline)
+        {
+            const te::wf::Rect board{ 0.0f, 0.0f, static_cast<float>(m_monitorFrameW), static_cast<float>(m_monitorFrameH) };
+            monitorGeom = te_motion::ComputeBoardGeometry(board, m_previewW, m_previewH, *m_timeline, m_shown100ns);
+            const MotionEvalContext ctx = te_motion::MakeEvalContext(*m_timeline, m_previewW, m_previewH);
+            const bool openingActive = EvaluateOpeningState(m_timeline->motion.opening, m_shown100ns, ctx).active;
+            if (monitorGeom.threeDActive || openingActive)
+            {
+                mode = 2;
+                tag = openingActive ? L"开场姿态（3D / 位移）" : L"3D 运镜";
+            }
+            else if (monitorGeom.zoom > 1.0001)
+            {
+                mode = 1;
+            }
+        }
+        m_focusGeom = monitorGeom;
+        m_focusOverlayShown = mode;
+
+        // Geometry of the selected zoom clip's target view (used while the
+        // anchor is dragged: the reach is the clip's, the anchor follows the
+        // cursor even inside an entry transition).
+        const ZoomClip* dragZoom = nullptr;
+        if (m_focusDragging)
+        {
+            dragZoom = SelectedZoom();
+            if (!dragZoom || mode == 2) m_focusDragging = false;
+        }
+        if (dragZoom)
+        {
+            monitorGeom = m_focusDragGeom;
+            monitorGeom.anchor = monitorGeom.SourceToBoard(dragZoom->focusX, dragZoom->focusY);
+            draggable = true;
+        }
+        else
+        {
+            draggable = ZoomClipDraggable();
+        }
+        DrawFocusOverlay(m_monitorOverlay, monitorGeom, 7.0, draggable, tag, true);
+        m_monitorOverlay.canvas.IsHitTestVisible(draggable);
+        te_motion_ui::SetHandCursor(m_monitorOverlay.canvas, draggable);
+
+        // Inspector thumbnail of the same frame.
+        if (ui.focusHost)
+        {
+            const double w = ui.focusHost.ActualWidth();
+            const double h = ui.focusHost.ActualHeight();
+            te_motion::BoardGeometry thumbGeom{};
+            if (hasTimeline && w > 1.0 && h > 1.0)
+            {
+                const te::wf::Rect board{ 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) };
+                if (dragZoom)
+                {
+                    MotionViewState view = EvaluateMotionState(*m_timeline, m_shown100ns,
+                        te_motion::MakeEvalContext(*m_timeline, m_previewW, m_previewH));
+                    view.zoom = dragZoom->zoom;
+                    view.centerX = dragZoom->focusX;
+                    view.centerY = dragZoom->focusY;
+                    thumbGeom = te_motion::ComputeBoardGeometry(board, m_previewW, m_previewH, *m_timeline, m_shown100ns, &view);
+                    thumbGeom.anchor = thumbGeom.SourceToBoard(dragZoom->focusX, dragZoom->focusY);
+                }
+                else
+                {
+                    thumbGeom = te_motion::ComputeBoardGeometry(board, m_previewW, m_previewH, *m_timeline, m_shown100ns);
+                }
+            }
+            DrawFocusOverlay(ui.focusOverlay, thumbGeom, 5.0, draggable, tag, false);
+            ui.focusOverlay.canvas.IsHitTestVisible(draggable);
+            te_motion_ui::SetHandCursor(ui.focusOverlay.canvas, draggable);
+            if (ui.focusImage)
+            {
+                const te::med::ImageSource shown = ui.focusImage.Source();
+                const te::med::ImageSource latest = m_monitorBitmap;   // WriteableBitmap -> ImageSource
+                if (shown != latest) ui.focusImage.Source(latest);
+            }
+            if (ui.focusHint)
+            {
+                std::wstring hint;
+                if (!hasTimeline) hint = L"预览打开后显示最近一帧。";
+                else if (mode == 2) hint = L"当前帧带 3D / 开场姿态，焦点锚点不适用；拖动时间线查看其他位置。";
+                else if (mode == 1 && draggable) hint = L"拖动锚点调整焦点；虚线框为焦点可达范围（含边缘安全内缩），不会露出黑边。";
+                else if (mode == 1) hint = L"选中覆盖当前帧的缩放片段后即可拖动锚点。";
+                else hint = L"当前帧为 1× 全图；把播放头移到缩放片段内查看焦点。";
+                if (ui.focusHint.Text() != winrt::hstring(hint)) ui.focusHint.Text(winrt::hstring(hint));
+            }
+        }
+    }
+
+    inline void TimelineEditorWindow::FocusDragStart(te::xaml::UIElement const& source, te::wf::Rect board, te::inp::PointerRoutedEventArgs const& e)
+    {
+        if (!m_timeline || m_exportState == ExportState::Running) return;
+        const ZoomClip* z = SelectedZoom();
+        if (!z || m_focusGeom.threeDActive) return;
+        if (m_shown100ns < z->start100ns || m_shown100ns >= z->End100ns()) return;
+        if (!(board.Width > 0.0f) || !(board.Height > 0.0f)) return;
+        const auto pt = e.GetCurrentPoint(source);
+        if (!pt.Properties().IsLeftButtonPressed()) return;
+        const te::wf::Point p = pt.Position();
+        if (p.X < board.X || p.Y < board.Y || p.X > board.X + board.Width || p.Y > board.Y + board.Height) return;
+        // Frozen mapping for the whole gesture: the clip's target zoom / focus
+        // at the shown frame, so a drag inside an entry transition still
+        // reaches the full focus range of the clip.
+        MotionViewState view = EvaluateMotionState(*m_timeline, m_shown100ns,
+            te_motion::MakeEvalContext(*m_timeline, m_previewW, m_previewH));
+        view.zoom = z->zoom;
+        view.centerX = z->focusX;
+        view.centerY = z->focusY;
+        m_focusDragGeom = te_motion::ComputeBoardGeometry(board, m_previewW, m_previewH, *m_timeline, m_shown100ns, &view);
+        if (!m_focusDragGeom.valid) return;
+        m_focusDragOffset = te_motion::Pt{ p.X - m_focusDragGeom.anchor.x, p.Y - m_focusDragGeom.anchor.y };
+        m_focusDragging = true;
+        m_focusDragMoved = false;
+        try { source.CapturePointer(e.Pointer()); } catch (...) {}
+        UpdateFocusBoard();
+        e.Handled(true);
+    }
+
+    inline void TimelineEditorWindow::FocusDragMove(te::xaml::UIElement const& source, te::inp::PointerRoutedEventArgs const& e, te::wf::Rect board)
+    {
+        (void)board;
+        if (!m_focusDragging) return;
+        const ZoomClip* z = SelectedZoom();
+        if (!z)
+        {
+            FocusDragEnd();
+            return;
+        }
+        const te::wf::Point p = e.GetCurrentPoint(source).Position();
+        double fx = 0.0;
+        double fy = 0.0;
+        if (!m_focusDragGeom.BoardToSource(p.X - m_focusDragOffset.x, p.Y - m_focusDragOffset.y, fx, fy)) return;
+        m_focusDragGeom.ClampFocus(fx, fy);
+        if (std::abs(z->focusX - fx) < 1e-7 && std::abs(z->focusY - fy) < 1e-7) return;
+        m_focusDragMoved = true;
+        SetZoomClipFocus(fx, fy);
+        e.Handled(true);
+    }
+
+    inline void TimelineEditorWindow::FocusDragEnd()
+    {
+        if (!m_focusDragging) return;
+        m_focusDragging = false;
+        m_focusDragGeom = te_motion::BoardGeometry{};
+        if (m_focusDragMoved)
+        {
+            SetMotionLiveStatus("已调整焦点");
+            CommitMotionLive();
+        }
+        m_focusDragMoved = false;
+        UpdateFocusBoard();
+    }
+
     // ==== TE_DEFINITIONS_APPEND_POINT ====
 } // namespace mortalsc::ui

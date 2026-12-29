@@ -10,9 +10,15 @@
 // covers click/drag playhead, hover scrubbing, Alt+click split, Ctrl+click
 // multi-select, double-click ruler marker toggle, wheel zoom around the
 // pointer, Shift/Ctrl+wheel or middle-drag panning and drag-drop insertion.
+//
+// v0.9: two always-visible motion lanes under the main track (缩放 / 3D) hold
+// the camera-motion clips. Click selects, drag moves, edge drag trims, a
+// click / drag on the empty lane creates a clip; the window applies every
+// change through the v0.8 history funnel.
 // ---------------------------------------------------------------------------
 
 #include "TimelineEditorCommon.h"
+#include "TimelineEditorMotion.h"
 
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Windows.System.h>
@@ -23,6 +29,13 @@
 
 namespace mortalsc::ui
 {
+    // v0.9 motion lanes under the main track (always visible): zoom + 3D.
+    inline constexpr double kTeMotionLaneHeight = 24.0;
+    inline constexpr double kTeMotionLaneGap = 2.0;
+    inline constexpr double kTeMotionLanesBlock = kTeMotionLaneHeight * 2.0 + kTeMotionLaneGap;   // 50 px
+    inline constexpr double kTeMotionTrimPx = 7.0;          // trim handle width at the clip edges
+    inline constexpr double kTeMotionCreateDragPx = 4.0;    // click vs. drag on an empty lane
+
     // Media-bin -> timeline drag payload (owned by the window; the control
     // only reads it while a drag is in flight).
     struct TimelineEditorDragPayload
@@ -49,6 +62,11 @@ namespace mortalsc::ui
         std::function<void(const std::vector<std::string>&)> onSelectionChanged;
         std::function<void(int64_t, const TimelineEditorDragPayload&)> onSourceDropped;
         std::function<void(double, double)> onViewChanged;  // zoom (px/s), scroll (s)
+        // v0.9 motion lanes. The control only reports; the window owns the
+        // selection, the edits and the history.
+        std::function<void(MotionClipKind, const std::string&, bool)> onMotionClipClicked;     // kind, id, ctrl
+        std::function<void(MotionClipKind, int64_t, int64_t)> onMotionLaneCreate;              // kind, start, duration (0 = default)
+        std::function<void(MotionClipKind, const std::string&, int64_t, int64_t, bool)> onMotionClipDrag;  // kind, id, start, duration, final
     };
 
     class TimelineEditorTimelineControl
@@ -78,6 +96,11 @@ namespace mortalsc::ui
         void ZoomBy(double factor);
         void ScrollToPlayhead();
         void Refresh();
+        // v0.9 motion-lane selection (one clip; owned by the window).
+        void SetMotionSelection(MotionClipKind kind, std::string id);
+        bool HasMotionSelection() const noexcept { return !m_motionSelId.empty(); }
+        MotionClipKind MotionSelectionKind() const noexcept { return m_motionSelKind; }
+        const std::string& MotionSelectionId() const noexcept { return m_motionSelId; }
 
         double Zoom() const noexcept { return m_zoom; }
         double ScrollSec() const noexcept { return m_scrollSec; }
@@ -91,7 +114,7 @@ namespace mortalsc::ui
         TimelineEditorTimelineCallbacks callbacks;
 
     private:
-        enum class DragMode { None, Playhead, Pan };
+        enum class DragMode { None, Playhead, Pan, MotionMove, MotionTrimStart, MotionTrimEnd, MotionCreate };
 
         struct ClipHitRect
         {
@@ -100,10 +123,20 @@ namespace mortalsc::ui
             double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
         };
 
+        struct MotionHitRect
+        {
+            MotionClipKind kind = MotionClipKind::Zoom;
+            std::string id;
+            int64_t start100ns = 0;
+            int64_t duration100ns = 0;
+            double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+        };
+
         void Rebuild();
         void UpdatePlayheadVisual();
         void UpdateHoverVisual(int64_t time100ns);
         void UpdateGhostVisual();
+        void UpdateMotionGhostVisual();
         void UpdateMergeBadge(double pointerX);
         void UpdateScrollBar();
         void RaiseViewChanged();
@@ -111,13 +144,32 @@ namespace mortalsc::ui
         double TimeToX(int64_t t) const noexcept { return SecToX(static_cast<double>(t) / static_cast<double>(te::kTeSec)); }
         int64_t SecTo100(double s) const noexcept { return static_cast<int64_t>(std::llround(s * static_cast<double>(te::kTeSec))); }
         int HitTestClip(double x, double y) const noexcept;
+        int HitTestMotion(double x, double y) const noexcept;
+        bool MotionLaneAt(double y, MotionClipKind& kind, double& laneTop) const noexcept;
         bool IsSelected(const std::string& id) const;
+        bool IsMotionSelected(MotionClipKind kind, const std::string& id) const noexcept;
         bool IsPointInTrack(double y) const noexcept;
+        double TrackBottom() const noexcept { return te::kTeTrackTop + m_trackHeight; }
+        double MotionZoomLaneTop() const noexcept { return TrackBottom() + 1.0; }
+        double Motion3dLaneTop() const noexcept { return MotionZoomLaneTop() + te::kTeMotionLaneHeight + te::kTeMotionLaneGap; }
+        double MotionLaneBottom() const noexcept { return Motion3dLaneTop() + te::kTeMotionLaneHeight; }
+        double FullHeight() const noexcept { return te::kTeTrackTop + m_trackHeight + te::kTeMotionLanesBlock; }
         void ClampScroll();
         void AddDecorative(const te::xaml::UIElement& el);
         te::xaml::UIElement BuildClipVisual(const EditTimeline& tl, const EditClip& clip, int index,
             const EditMediaSource* source, double x0, double x1, double y0, double h);
+        te::xaml::UIElement BuildMotionClipVisual(MotionClipKind kind, const std::string& id, const std::wstring& label,
+            bool automatic, bool selected, double x0, double x1, double y0, double h);
         void BuildRuler(const EditTimeline& tl, double width);
+        void BuildMotionLanes(const EditTimeline& tl, double width);
+        void BeginMotionDrag(DragMode mode, int hitIndex, double x);
+        void UpdateMotionDrag(double x);
+        void FinishMotionDrag(bool commit);
+        bool IsMotionDrag() const noexcept
+        {
+            return m_drag == DragMode::MotionMove || m_drag == DragMode::MotionTrimStart
+                || m_drag == DragMode::MotionTrimEnd || m_drag == DragMode::MotionCreate;
+        }
 
         te::TeTheme m_theme;
         std::shared_ptr<const EditTimeline> m_timeline;
@@ -140,7 +192,22 @@ namespace mortalsc::ui
         bool m_rebuilding = false;
 
         std::vector<ClipHitRect> m_hitRects;
+        std::vector<MotionHitRect> m_motionHitRects;
         int m_mergeHoverIndex = -1;
+
+        MotionClipKind m_motionSelKind = MotionClipKind::Zoom;
+        std::string m_motionSelId;
+        // Live motion drag (snapshot taken at pointer press).
+        MotionClipKind m_dragMotionKind = MotionClipKind::Zoom;
+        std::string m_dragMotionId;
+        int64_t m_dragOrigStart = 0;
+        int64_t m_dragOrigDur = 0;
+        int64_t m_dragLastStart = 0;
+        int64_t m_dragLastDur = 0;
+        int64_t m_motionGhostA = -1;    // create-drag range [A, B]
+        int64_t m_motionGhostB = -1;
+        double m_dragStartX = 0.0;
+        bool m_dragMoved = false;
 
         DragMode m_drag = DragMode::None;
         double m_lastPointerX = 0.0;
@@ -159,6 +226,7 @@ namespace mortalsc::ui
         te::ctl::TextBlock m_hoverTagText{ nullptr };
         te::shp::Line m_ghostLine{ nullptr };
         te::shp::Rectangle m_ghostRect{ nullptr };
+        te::shp::Rectangle m_motionGhostRect{ nullptr };
         te::ctl::Border m_mergeBadge{ nullptr };
         te::ctl::TextBlock m_mergeBadgeText{ nullptr };
         te::prim::ScrollBar m_scroll{ nullptr };
@@ -186,7 +254,7 @@ namespace mortalsc::ui
         m_root.RowDefinitions().Append(te::TeRow(14.0));   // horizontal scrollbar
 
         m_canvas = c::Canvas{};
-        m_canvas.Height(te::kTeTrackTop + m_trackHeight);
+        m_canvas.Height(te::kTeTrackTop + m_trackHeight + te::kTeMotionLanesBlock);
         m_hitBackdrop = s::Rectangle{};
         m_hitBackdrop.Fill(m_theme.canvas);
         m_hitBackdrop.IsHitTestVisible(true);
@@ -224,6 +292,16 @@ namespace mortalsc::ui
         m_ghostLine.StrokeDashArray().Append(3.0);
         m_ghostLine.IsHitTestVisible(false);
         m_ghostLine.Visibility(x::Visibility::Collapsed);
+
+        // v0.9: new motion clip being dragged out on an empty lane.
+        m_motionGhostRect = s::Rectangle{};
+        m_motionGhostRect.Fill(te::TeBrush(te::TeWithAlpha(m_theme.cyanColor, 70)));
+        m_motionGhostRect.Stroke(m_theme.cyan);
+        m_motionGhostRect.StrokeThickness(1);
+        m_motionGhostRect.RadiusX(4);
+        m_motionGhostRect.RadiusY(4);
+        m_motionGhostRect.IsHitTestVisible(false);
+        m_motionGhostRect.Visibility(x::Visibility::Collapsed);
 
         m_playhead = s::Rectangle{};
         m_playhead.Width(2);
@@ -267,7 +345,7 @@ namespace mortalsc::ui
         {
             m_width = std::max(1.0, static_cast<double>(e.NewSize().Width));
             m_hitBackdrop.Width(m_width);
-            m_hitBackdrop.Height(te::kTeTrackTop + m_trackHeight);
+            m_hitBackdrop.Height(FullHeight());
             ClampScroll();
             Rebuild();
         });
@@ -372,6 +450,47 @@ namespace mortalsc::ui
                 if (callbacks.onPlayheadChanged) callbacks.onPlayheadChanged(m_playhead100ns);
                 m_captured = m_canvas.CapturePointer(e.Pointer());
                 e.Handled(true);
+                return;
+            }
+            MotionClipKind laneKind = MotionClipKind::Zoom;
+            double laneTop = 0.0;
+            if (MotionLaneAt(y, laneKind, laneTop))
+            {
+                const int hit = HitTestMotion(x, y);
+                const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (hit >= 0)
+                {
+                    const MotionHitRect& hr = m_motionHitRects[static_cast<size_t>(hit)];
+                    SetMotionSelection(hr.kind, hr.id);
+                    if (callbacks.onMotionClipClicked) callbacks.onMotionClipClicked(hr.kind, hr.id, ctrl);
+                    // Edge handles trim, the body moves. A narrow clip keeps
+                    // its body draggable instead of turning into one handle.
+                    const double w = hr.x1 - hr.x0;
+                    const DragMode mode = (x <= hr.x0 + te::kTeMotionTrimPx && w > te::kTeMotionTrimPx * 2.0)
+                        ? DragMode::MotionTrimStart
+                        : (x >= hr.x1 - te::kTeMotionTrimPx && w > te::kTeMotionTrimPx * 2.0)
+                            ? DragMode::MotionTrimEnd
+                            : DragMode::MotionMove;
+                    BeginMotionDrag(mode, hit, x);
+                }
+                else
+                {
+                    // Empty lane: a click creates a default-length clip, a
+                    // drag out defines its timing.
+                    m_dragMotionKind = laneKind;
+                    m_dragMotionId.clear();
+                    m_dragOrigStart = Snap(SecTo100(te::TeClamp(XToSec(x), 0.0, dur)));
+                    m_motionGhostA = m_dragOrigStart;
+                    m_motionGhostB = m_dragOrigStart;
+                    m_dragStartX = x;
+                    m_dragMoved = false;
+                    m_drag = DragMode::MotionCreate;
+                    UpdateMotionGhostVisual();
+                }
+                m_hover100ns = -1;
+                UpdateHoverVisual(-1);
+                m_captured = m_canvas.CapturePointer(e.Pointer());
+                e.Handled(true);
             }
         });
 
@@ -398,8 +517,15 @@ namespace mortalsc::ui
                 e.Handled(true);
                 return;
             }
+            if (IsMotionDrag())
+            {
+                UpdateMotionDrag(x);
+                e.Handled(true);
+                return;
+            }
             // Hover scrubbing: preview the hovered frame without moving the playhead.
-            const bool inArea = pt.Position().Y < te::kTeRulerHeight || IsPointInTrack(pt.Position().Y);
+            const bool inArea = pt.Position().Y < te::kTeRulerHeight || IsPointInTrack(pt.Position().Y)
+                || pt.Position().Y <= MotionLaneBottom();
             const int64_t hover = inArea ? SecTo100(te::TeClamp(XToSec(x), 0.0, std::max(0.0, DurationSec()))) : -1;
             if (hover != m_hover100ns)
             {
@@ -412,6 +538,7 @@ namespace mortalsc::ui
 
         auto endDrag = [this](wf::IInspectable const&, inp::PointerRoutedEventArgs const& e)
         {
+            if (IsMotionDrag()) FinishMotionDrag(true);
             if (m_captured)
             {
                 m_canvas.ReleasePointerCapture(e.Pointer());
@@ -427,6 +554,7 @@ namespace mortalsc::ui
         m_canvas.PointerCanceled(endDrag);
         m_canvas.PointerCaptureLost([this](wf::IInspectable const&, wf::IInspectable const&)
         {
+            if (IsMotionDrag()) FinishMotionDrag(true);
             m_captured = false;
             m_drag = DragMode::None;
         });
@@ -558,7 +686,22 @@ namespace mortalsc::ui
             if (m_timeline && m_timeline->FindClip(id)) kept.push_back(id);
         }
         m_selection = std::move(kept);
+        if (!m_motionSelId.empty())
+        {
+            const bool stillThere = m_timeline && (m_motionSelKind == MotionClipKind::Zoom
+                ? m_timeline->motion.FindZoom(m_motionSelId) != nullptr
+                : m_timeline->motion.FindClip3d(m_motionSelId) != nullptr);
+            if (!stillThere) m_motionSelId.clear();
+        }
         ClampScroll();
+        Rebuild();
+    }
+
+    inline void TimelineEditorTimelineControl::SetMotionSelection(MotionClipKind kind, std::string id)
+    {
+        if (m_motionSelId == id && (id.empty() || m_motionSelKind == kind)) return;
+        m_motionSelKind = kind;
+        m_motionSelId = std::move(id);
         Rebuild();
     }
 
@@ -642,8 +785,8 @@ namespace mortalsc::ui
         px = te::TeClamp(px, 60.0, 400.0);
         if (std::abs(px - m_trackHeight) < 0.5) return;
         m_trackHeight = px;
-        m_canvas.Height(te::kTeTrackTop + m_trackHeight);
-        m_hitBackdrop.Height(te::kTeTrackTop + m_trackHeight);
+        m_canvas.Height(FullHeight());
+        m_hitBackdrop.Height(FullHeight());
         Rebuild();
     }
 
@@ -726,6 +869,41 @@ namespace mortalsc::ui
         for (size_t i = 0; i < m_hitRects.size(); ++i)
         {
             const auto& r = m_hitRects[i];
+            if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    inline bool TimelineEditorTimelineControl::IsMotionSelected(MotionClipKind kind, const std::string& id) const noexcept
+    {
+        return !m_motionSelId.empty() && m_motionSelKind == kind && m_motionSelId == id;
+    }
+
+    // Which motion lane (if any) sits at canvas y.
+    inline bool TimelineEditorTimelineControl::MotionLaneAt(double y, MotionClipKind& kind, double& laneTop) const noexcept
+    {
+        const double zoomTop = MotionZoomLaneTop();
+        const double d3Top = Motion3dLaneTop();
+        if (y >= zoomTop && y <= zoomTop + te::kTeMotionLaneHeight)
+        {
+            kind = MotionClipKind::Zoom;
+            laneTop = zoomTop;
+            return true;
+        }
+        if (y >= d3Top && y <= d3Top + te::kTeMotionLaneHeight)
+        {
+            kind = MotionClipKind::ThreeD;
+            laneTop = d3Top;
+            return true;
+        }
+        return false;
+    }
+
+    inline int TimelineEditorTimelineControl::HitTestMotion(double x, double y) const noexcept
+    {
+        for (size_t i = 0; i < m_motionHitRects.size(); ++i)
+        {
+            const auto& r = m_motionHitRects[i];
             if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) return static_cast<int>(i);
         }
         return -1;
@@ -816,7 +994,7 @@ namespace mortalsc::ui
             tri.Fill(m_theme.cyan);
             AddDecorative(tri);
             s::Line hair{};
-            hair.X1(x); hair.Y1(te::kTeRulerHeight); hair.X2(x); hair.Y2(te::kTeTrackTop + m_trackHeight);
+            hair.X1(x); hair.Y1(te::kTeRulerHeight); hair.X2(x); hair.Y2(MotionLaneBottom());
             hair.Stroke(te::TeBrush(te::TeWithAlpha(m_theme.cyanColor, 120)));
             hair.StrokeThickness(1);
             AddDecorative(hair);
@@ -1064,6 +1242,7 @@ namespace mortalsc::ui
         if (!m_canvas || m_rebuilding) return;
         m_rebuilding = true;
         m_hitRects.clear();
+        m_motionHitRects.clear();
         m_canvas.Children().Clear();
         m_canvas.Children().Append(m_hitBackdrop);
         const double width = m_width;
@@ -1102,11 +1281,13 @@ namespace mortalsc::ui
                 te::ctl::Canvas::SetTop(hint, te::kTeTrackTop + m_trackHeight * 0.5 - 10);
                 m_canvas.Children().Append(hint);
             }
+            BuildMotionLanes(tl, width);
         }
         // Overlay stack.
         m_canvas.Children().Append(m_hoverLine);
         m_canvas.Children().Append(m_ghostRect);
         m_canvas.Children().Append(m_ghostLine);
+        m_canvas.Children().Append(m_motionGhostRect);
         m_canvas.Children().Append(m_playhead);
         m_canvas.Children().Append(m_playheadHead);
         m_canvas.Children().Append(m_mergeBadge);
@@ -1115,14 +1296,325 @@ namespace mortalsc::ui
         UpdatePlayheadVisual();
         UpdateHoverVisual(m_hover100ns);
         UpdateGhostVisual();
+        UpdateMotionGhostVisual();
         UpdateScrollBar();
+    }
+
+    // v0.9: zoom + 3D lanes under the main track. Always visible; the lane
+    // label chips stay at the left edge while the clips scroll beneath them.
+    inline void TimelineEditorTimelineControl::BuildMotionLanes(const EditTimeline& tl, double width)
+    {
+        namespace x = te::xaml;
+        namespace c = te::ctl;
+        namespace s = te::shp;
+        namespace wui = te::wui;
+        const double zoomTop = MotionZoomLaneTop();
+        const double d3Top = Motion3dLaneTop();
+        const double bottom = MotionLaneBottom();
+
+        s::Line sep{};
+        sep.X1(0); sep.Y1(TrackBottom()); sep.X2(width); sep.Y2(TrackBottom());
+        sep.Stroke(te::TeBrush(m_theme.rulerLine));
+        sep.StrokeThickness(1);
+        AddDecorative(sep);
+        const auto laneBg = [&](double top)
+        {
+            s::Rectangle bg{};
+            bg.Width(width);
+            bg.Height(te::kTeMotionLaneHeight);
+            bg.Fill(te::TeBrush(te::TeWithAlpha(m_theme.trackBackdrop, 255)));
+            te::ctl::Canvas::SetTop(bg, top);
+            AddDecorative(bg);
+        };
+        laneBg(zoomTop);
+        laneBg(d3Top);
+        s::Line close{};
+        close.X1(0); close.Y1(bottom); close.X2(width); close.Y2(bottom);
+        close.Stroke(te::TeBrush(m_theme.rulerLine));
+        close.StrokeThickness(1);
+        AddDecorative(close);
+
+        const double h = te::kTeMotionLaneHeight - 2.0;
+        const double y0 = 1.0;
+        int zoomDrawn = 0, d3Drawn = 0;
+        for (const ZoomClip& z : tl.motion.zooms)
+        {
+            const double x0 = TimeToX(z.start100ns);
+            const double x1 = TimeToX(z.End100ns());
+            if (x1 < 0 || x0 > width) continue;
+            MotionHitRect hr{};
+            hr.kind = MotionClipKind::Zoom;
+            hr.id = z.id;
+            hr.start100ns = z.start100ns;
+            hr.duration100ns = z.duration100ns;
+            hr.x0 = x0; hr.x1 = x1; hr.y0 = zoomTop + y0; hr.y1 = zoomTop + y0 + h;
+            m_motionHitRects.push_back(hr);
+            m_canvas.Children().Append(BuildMotionClipVisual(MotionClipKind::Zoom, z.id, te_motion::ZoomClipLabel(z),
+                z.automatic, IsMotionSelected(MotionClipKind::Zoom, z.id), x0, x1, zoomTop + y0, h));
+            ++zoomDrawn;
+        }
+        for (const Motion3dClip& cl : tl.motion.clips3d)
+        {
+            const double x0 = TimeToX(cl.start100ns);
+            const double x1 = TimeToX(cl.End100ns());
+            if (x1 < 0 || x0 > width) continue;
+            MotionHitRect hr{};
+            hr.kind = MotionClipKind::ThreeD;
+            hr.id = cl.id;
+            hr.start100ns = cl.start100ns;
+            hr.duration100ns = cl.duration100ns;
+            hr.x0 = x0; hr.x1 = x1; hr.y0 = d3Top + y0; hr.y1 = d3Top + y0 + h;
+            m_motionHitRects.push_back(hr);
+            m_canvas.Children().Append(BuildMotionClipVisual(MotionClipKind::ThreeD, cl.id, te_motion::Clip3dLabel(cl),
+                false, IsMotionSelected(MotionClipKind::ThreeD, cl.id), x0, x1, d3Top + y0, h));
+            ++d3Drawn;
+        }
+
+        const auto chip = [&](const wchar_t* text, double top, const te::med::Brush& accent)
+        {
+            c::Border b{};
+            b.Background(m_theme.card);
+            b.BorderBrush(accent);
+            b.BorderThickness(x::Thickness{ 1, 1, 1, 1 });
+            b.CornerRadius(x::CornerRadius{ 4, 4, 4, 4 });
+            b.Padding(x::Thickness{ 6, 0, 6, 0 });
+            auto t = te::TeText(m_theme, text, 10, true, false);
+            t.Foreground(m_theme.textPrimary);
+            b.Child(t);
+            b.IsHitTestVisible(false);
+            te::ctl::Canvas::SetLeft(b, 6);
+            te::ctl::Canvas::SetTop(b, top + (te::kTeMotionLaneHeight - 18.0) * 0.5);
+            te::ctl::Canvas::SetZIndex(b, 30);
+            m_canvas.Children().Append(b);
+        };
+        chip(L"\u7F29\u653E", zoomTop, m_theme.cyan);        // 缩放
+        chip(L"3D", d3Top, m_theme.amber);
+        if (zoomDrawn == 0 && width > 220)
+        {
+            auto hint = te::TeText(m_theme, L"\u70B9\u51FB\u6216\u62D6\u62FD\u7A7A\u767D\u5904\u65B0\u5EFA\u7F29\u653E\u7247\u6BB5\uFF0C\u6216\u7528\u300C\u81EA\u52A8\u7F29\u653E\u300D", 10, false, false);
+            hint.Foreground(m_theme.textMuted);
+            hint.IsHitTestVisible(false);
+            te::ctl::Canvas::SetLeft(hint, 58);
+            te::ctl::Canvas::SetTop(hint, zoomTop + 5.0);
+            m_canvas.Children().Append(hint);
+        }
+        if (d3Drawn == 0 && width > 220)
+        {
+            auto hint = te::TeText(m_theme, L"\u70B9\u51FB\u6216\u62D6\u62FD\u7A7A\u767D\u5904\u65B0\u5EFA 3D \u8FD0\u955C", 10, false, false);
+            hint.Foreground(m_theme.textMuted);
+            hint.IsHitTestVisible(false);
+            te::ctl::Canvas::SetLeft(hint, 58);
+            te::ctl::Canvas::SetTop(hint, d3Top + 5.0);
+            m_canvas.Children().Append(hint);
+        }
+    }
+
+    inline te::xaml::UIElement TimelineEditorTimelineControl::BuildMotionClipVisual(
+        MotionClipKind kind, const std::string& id, const std::wstring& label, bool automatic,
+        bool selected, double x0, double x1, double y0, double h)
+    {
+        namespace x = te::xaml;
+        namespace c = te::ctl;
+        namespace s = te::shp;
+        (void)id;
+        const double w = std::max(1.0, x1 - x0);
+        const bool zoomKind = kind == MotionClipKind::Zoom;
+        c::Canvas card{};
+        card.Width(w);
+        card.Height(h);
+        card.IsHitTestVisible(false);
+        {
+            te::med::RectangleGeometry geom{};
+            geom.Rect(te::wf::Rect{ 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) });
+            card.Clip(geom);
+        }
+        s::Rectangle bg{};
+        bg.Width(w);
+        bg.Height(h);
+        bg.RadiusX(4);
+        bg.RadiusY(4);
+        const te::wui::Color accent = zoomKind ? m_theme.cyanColor : m_theme.amberColor;
+        bg.Fill(te::TeBrush(te::TeWithAlpha(accent, automatic ? 64 : 112)));
+        bg.Stroke(selected ? te::TeBrush(m_theme.playhead) : (zoomKind ? m_theme.cyan : m_theme.amber));
+        bg.StrokeThickness(selected ? 1.6 : 1.0);
+        card.Children().Append(bg);
+        if (w > 36.0)
+        {
+            auto tb = te::TeText(m_theme, label, 10.5, false, false);
+            tb.Foreground(m_theme.textPrimary);
+            tb.MaxWidth(std::max(20.0, w - 10.0));
+            tb.TextTrimming(x::TextTrimming::CharacterEllipsis);
+            tb.IsHitTestVisible(false);
+            te::ctl::Canvas::SetLeft(tb, 5);
+            te::ctl::Canvas::SetTop(tb, std::max(0.0, (h - 14.0) * 0.5));
+            card.Children().Append(tb);
+        }
+        // Edge handles (visual affordance for trim).
+        if (w > 16.0)
+        {
+            const auto handle = [&](double left)
+            {
+                s::Rectangle hd{};
+                hd.Width(2);
+                hd.Height(std::max(4.0, h - 10.0));
+                hd.RadiusX(1);
+                hd.RadiusY(1);
+                hd.Fill(selected ? te::TeBrush(m_theme.playhead) : (zoomKind ? m_theme.cyan : m_theme.amber));
+                hd.IsHitTestVisible(false);
+                te::ctl::Canvas::SetLeft(hd, left);
+                te::ctl::Canvas::SetTop(hd, 5.0);
+                card.Children().Append(hd);
+            };
+            handle(2.0);
+            handle(w - 4.0);
+        }
+        te::ctl::Canvas::SetLeft(card, x0);
+        te::ctl::Canvas::SetTop(card, y0);
+        return card;
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.9 motion drag (move / trim / create). The live values are reported
+    // through onMotionClipDrag(false); the final commit through (true).
+    // -----------------------------------------------------------------------
+
+    inline void TimelineEditorTimelineControl::BeginMotionDrag(DragMode mode, int hitIndex, double x)
+    {
+        if (hitIndex < 0 || hitIndex >= static_cast<int>(m_motionHitRects.size())) return;
+        const MotionHitRect& hr = m_motionHitRects[static_cast<size_t>(hitIndex)];
+        m_dragMotionKind = hr.kind;
+        m_dragMotionId = hr.id;
+        m_dragOrigStart = hr.start100ns;
+        m_dragOrigDur = hr.duration100ns;
+        m_dragLastStart = hr.start100ns;
+        m_dragLastDur = hr.duration100ns;
+        m_dragStartX = x;
+        m_dragMoved = false;
+        m_drag = mode;
+    }
+
+    inline void TimelineEditorTimelineControl::UpdateMotionDrag(double x)
+    {
+        if (!m_timeline) return;
+        const int64_t total = m_timeline->Duration100ns();
+        if (m_drag == DragMode::MotionCreate)
+        {
+            const int64_t t = Snap(SecTo100(te::TeClamp(XToSec(x), 0.0, std::max(0.0, DurationSec()))));
+            if (std::abs(x - m_dragStartX) >= te::kTeMotionCreateDragPx) m_dragMoved = true;
+            m_motionGhostB = m_dragMoved ? t : m_motionGhostA;
+            UpdateMotionGhostVisual();
+            return;
+        }
+        if (m_dragMotionId.empty() || m_dragOrigDur <= 0) return;
+        const int64_t dt = SecTo100((x - m_dragStartX) / m_zoom);
+        if (dt == 0 && !m_dragMoved) return;
+        // Neighbour bounds of the same kind (sorted, non-overlapping).
+        int64_t prevEnd = 0;
+        int64_t nextStart = total > 0 ? total : INT64_MAX;
+        bool passed = false;
+        if (m_dragMotionKind == MotionClipKind::Zoom)
+        {
+            for (const auto& z : m_timeline->motion.zooms)
+            {
+                if (z.id == m_dragMotionId) { passed = true; continue; }
+                if (passed) { nextStart = std::min(nextStart, z.start100ns); break; }
+                prevEnd = std::max(prevEnd, z.End100ns());
+            }
+        }
+        else
+        {
+            for (const auto& c : m_timeline->motion.clips3d)
+            {
+                if (c.id == m_dragMotionId) { passed = true; continue; }
+                if (passed) { nextStart = std::min(nextStart, c.start100ns); break; }
+                prevEnd = std::max(prevEnd, c.End100ns());
+            }
+        }
+        constexpr int64_t minDur = kMotionMinClipDuration100ns;
+        const int64_t origEnd = m_dragOrigStart + m_dragOrigDur;
+        int64_t start = m_dragOrigStart;
+        int64_t dur = m_dragOrigDur;
+        if (m_drag == DragMode::MotionMove)
+        {
+            start = Snap(m_dragOrigStart + dt);
+            const int64_t maxStart = std::max(prevEnd, std::min(nextStart, total) - dur);
+            start = std::clamp(start, prevEnd, maxStart);
+        }
+        else if (m_drag == DragMode::MotionTrimStart)
+        {
+            start = std::clamp(Snap(m_dragOrigStart + dt), prevEnd, std::max(prevEnd, origEnd - minDur));
+            dur = origEnd - start;
+        }
+        else if (m_drag == DragMode::MotionTrimEnd)
+        {
+            const int64_t end = std::clamp(Snap(origEnd + dt), m_dragOrigStart + minDur, std::max(m_dragOrigStart + minDur, std::min(nextStart, total)));
+            dur = end - m_dragOrigStart;
+        }
+        if (start == m_dragLastStart && dur == m_dragLastDur) return;
+        m_dragMoved = true;
+        m_dragLastStart = start;
+        m_dragLastDur = dur;
+        if (callbacks.onMotionClipDrag) callbacks.onMotionClipDrag(m_dragMotionKind, m_dragMotionId, start, dur, false);
+    }
+
+    inline void TimelineEditorTimelineControl::FinishMotionDrag(bool commit)
+    {
+        const DragMode mode = m_drag;
+        m_drag = DragMode::None;
+        if (mode == DragMode::MotionCreate)
+        {
+            m_motionGhostRect.Visibility(te::xaml::Visibility::Collapsed);
+            const int64_t a = std::min(m_motionGhostA, m_motionGhostB);
+            const int64_t b = std::max(m_motionGhostA, m_motionGhostB);
+            const bool moved = m_dragMoved;
+            const MotionClipKind kind = m_dragMotionKind;
+            m_motionGhostA = m_motionGhostB = -1;
+            m_dragMotionId.clear();
+            if (commit && callbacks.onMotionLaneCreate)
+            {
+                callbacks.onMotionLaneCreate(kind, std::max<int64_t>(0, a), moved ? std::max<int64_t>(0, b - a) : 0);
+            }
+            return;
+        }
+        if (mode == DragMode::MotionMove || mode == DragMode::MotionTrimStart || mode == DragMode::MotionTrimEnd)
+        {
+            const MotionClipKind kind = m_dragMotionKind;
+            const std::string id = m_dragMotionId;
+            const int64_t start = m_dragLastStart;
+            const int64_t dur = m_dragLastDur;
+            const bool moved = m_dragMoved;
+            m_dragMotionId.clear();
+            if (commit && moved && callbacks.onMotionClipDrag && !id.empty())
+            {
+                callbacks.onMotionClipDrag(kind, id, start, dur, true);
+            }
+        }
+    }
+
+    inline void TimelineEditorTimelineControl::UpdateMotionGhostVisual()
+    {
+        if (!m_canvas || !m_motionGhostRect) return;
+        if (m_drag != DragMode::MotionCreate || m_motionGhostA < 0 || m_motionGhostB < 0)
+        {
+            m_motionGhostRect.Visibility(te::xaml::Visibility::Collapsed);
+            return;
+        }
+        const double top = m_dragMotionKind == MotionClipKind::Zoom ? MotionZoomLaneTop() : Motion3dLaneTop();
+        const double xa = TimeToX(std::min(m_motionGhostA, m_motionGhostB));
+        const double xb = TimeToX(std::max(m_motionGhostA, m_motionGhostB));
+        m_motionGhostRect.Width(std::max(3.0, xb - xa));
+        m_motionGhostRect.Height(te::kTeMotionLaneHeight - 2.0);
+        te::ctl::Canvas::SetLeft(m_motionGhostRect, xa);
+        te::ctl::Canvas::SetTop(m_motionGhostRect, top + 1.0);
+        te::ctl::Canvas::SetZIndex(m_motionGhostRect, 46);
+        m_motionGhostRect.Visibility(te::xaml::Visibility::Visible);
     }
 
     inline void TimelineEditorTimelineControl::UpdatePlayheadVisual()
     {
         if (!m_canvas) return;
         const double x = TimeToX(m_playhead100ns);
-        m_playhead.Height(te::kTeTrackTop + m_trackHeight - 8.0);
+        m_playhead.Height(FullHeight() - 8.0);
         te::ctl::Canvas::SetLeft(m_playhead, x - 1.0);
         te::ctl::Canvas::SetTop(m_playhead, 8.0);
         te::ctl::Canvas::SetLeft(m_playheadHead, x);
@@ -1141,7 +1633,7 @@ namespace mortalsc::ui
             return;
         }
         const double x = TimeToX(time100ns);
-        m_hoverLine.Height(te::kTeTrackTop + m_trackHeight);
+        m_hoverLine.Height(FullHeight());
         te::ctl::Canvas::SetLeft(m_hoverLine, x);
         te::ctl::Canvas::SetTop(m_hoverLine, 0.0);
         te::ctl::Canvas::SetZIndex(m_hoverLine, 35);
@@ -1167,7 +1659,7 @@ namespace mortalsc::ui
         const double x = TimeToX(m_ghost100ns);
         const double durSec = static_cast<double>(m_ghostDur100ns) / static_cast<double>(te::kTeSec);
         const double w = std::max(3.0, durSec * m_zoom);
-        m_ghostLine.X1(x); m_ghostLine.Y1(te::kTeRulerHeight - 4.0); m_ghostLine.X2(x); m_ghostLine.Y2(te::kTeTrackTop + m_trackHeight);
+        m_ghostLine.X1(x); m_ghostLine.Y1(te::kTeRulerHeight - 4.0); m_ghostLine.X2(x); m_ghostLine.Y2(MotionLaneBottom());
         m_ghostLine.Visibility(te::xaml::Visibility::Visible);
         te::ctl::Canvas::SetZIndex(m_ghostLine, 45);
         m_ghostRect.Width(std::min(w, std::max(1.0, m_width - x)));
