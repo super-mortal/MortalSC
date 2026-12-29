@@ -54,18 +54,22 @@ namespace mortalsc::ui
         }
 
         // Effective corner radius (DIPs) of a visual clip box for the overlay.
+        // Same definitions as the compositor: privacy shapes use the
+        // [0, 0.5) -> capsule scale (>= 0.5 = ellipse, approximated by a full
+        // capsule), stickers and rounded PiPs use cornerRadius in [0, 1] of
+        // half the shorter side (1 = full capsule).
         inline double OverlayCornerRadiusDip(VisualClipFamily family, const OverlayVideoClip* overlay,
             double cornerRadius, OverlayMaskShape mask, double w, double h) noexcept
         {
-            const double shorter = (std::min)(w, h);
             if (family == VisualClipFamily::Overlay)
             {
-                if (mask == OverlayMaskShape::Circle) return shorter * 0.5;
-                if (mask == OverlayMaskShape::Rounded) return shorter * 0.5 * te::TeClamp(cornerRadius, 0.0, 1.0);
+                if (mask == OverlayMaskShape::Circle) return (std::min)(w, h) * 0.5;
+                if (mask == OverlayMaskShape::Rounded) return LayerCornerRadiusPx(cornerRadius, w, h);
                 return 0.0;
             }
             (void)overlay;
-            return shorter * 0.5 * te::TeClamp(cornerRadius, 0.0, 1.0);
+            if (family == VisualClipFamily::Sticker) return LayerCornerRadiusPx(cornerRadius, w, h);
+            return PrivacyCornerRadiusPx(cornerRadius, w, h);
         }
     } // namespace te_visual_ui
 
@@ -143,7 +147,7 @@ namespace mortalsc::ui
 
         // Geometry of the selected clip in overlay DIPs (false when none).
         const auto selectedBox = [this](NormalizedRect2D& outRect, bool& outSourceSpace, VisualClipFamily& outFamily,
-            NormalizedRect2D& outScreenArea, te::wf::Rect& outDip) -> bool
+            te_visual_ui::VisualSourceMap& outMap, te::wf::Rect& outDip) -> bool
         {
             if (!m_timeline || m_visualSelId.empty() || !te_visual_ui::ClipExists(*m_timeline, m_visualSelId)) return false;
             const double bw = m_monitorFrameW;
@@ -154,10 +158,10 @@ namespace mortalsc::ui
                 || te_visual_ui::FollowMotionOf(*m_timeline, m_visualSelId);
             const uint32_t cw = m_previewW > 0 ? m_previewW : (m_primaryW > 0 ? m_primaryW : 1920u);
             const uint32_t ch = m_previewH > 0 ? m_previewH : (m_primaryH > 0 ? m_primaryH : 1080u);
-            outScreenArea = te_visual_ui::ScreenArea(*m_timeline, cw, ch, m_primaryW, m_primaryH);
+            outMap = te_visual_ui::VisualSourceMapAt(*m_timeline, m_playhead100ns, cw, ch, m_primaryW, m_primaryH);
             outRect = te_visual_ui::RectOf(*m_timeline, m_visualSelId);
             const te_scene::OverlayRectDip box = te_scene::NormToBoardDip(
-                te_visual_ui::ToCanvasNorm(outRect, outSourceSpace, outScreenArea), bw, bh);
+                te_visual_ui::ToCanvasNorm(outRect, outSourceSpace, outMap), bw, bh);
             outDip = te::wf::Rect{ static_cast<float>(box.left), static_cast<float>(box.top),
                 static_cast<float>(box.width), static_cast<float>(box.height) };
             return box.valid;
@@ -173,9 +177,9 @@ namespace mortalsc::ui
             NormalizedRect2D rect{};
             bool sourceSpace = false;
             VisualClipFamily family = VisualClipFamily::Blur;
-            NormalizedRect2D screenArea{};
+            te_visual_ui::VisualSourceMap map{};
             te::wf::Rect dip{};
-            if (!selectedBox(rect, sourceSpace, family, screenArea, dip)) return;
+            if (!selectedBox(rect, sourceSpace, family, map, dip)) return;
             const te_scene::OverlayRectDip box{ true, dip.X, dip.Y, dip.Width, dip.Height };
             const CropDragHandle h = te_scene::HitTestCropHandle(pt.Position().X, pt.Position().Y, box, 12.0);
             if (h == CropDragHandle::None) return;
@@ -197,19 +201,15 @@ namespace mortalsc::ui
             NormalizedRect2D rect{};
             bool sourceSpace = false;
             VisualClipFamily family = VisualClipFamily::Blur;
-            NormalizedRect2D screenArea{};
+            te_visual_ui::VisualSourceMap map{};
             te::wf::Rect dip{};
-            if (!selectedBox(rect, sourceSpace, family, screenArea, dip)) return;
+            if (!selectedBox(rect, sourceSpace, family, map, dip)) return;
             const double bw = self->m_monitorFrameW;
             const double bh = self->m_monitorFrameH;
             const auto pos = e.GetCurrentPoint(self->m_visualOverlay.canvas).Position();
             double dxN = (pos.X - self->m_visualDragStartX) / bw;
             double dyN = (pos.Y - self->m_visualDragStartY) / bh;
-            if (sourceSpace)
-            {
-                dxN /= screenArea.width > 1e-9 ? screenArea.width : 1.0;
-                dyN /= screenArea.height > 1e-9 ? screenArea.height : 1.0;
-            }
+            te_visual_ui::CanvasDeltaToSource(dxN, dyN, sourceSpace, map);
             // Alt skips snapping (same rule as the canvas guides).
             const bool snap = self->m_layout.snapEnabled && !te_detail::IsKeyDown(VK_MENU);
             const te_visual_ui::VisualDragResult res = te_visual_ui::DragVisualRect(
@@ -277,9 +277,10 @@ namespace mortalsc::ui
             || te_visual_ui::FollowMotionOf(*m_timeline, m_visualSelId);
         const uint32_t cw = m_previewW > 0 ? m_previewW : (m_primaryW > 0 ? m_primaryW : 1920u);
         const uint32_t ch = m_previewH > 0 ? m_previewH : (m_primaryH > 0 ? m_primaryH : 1080u);
-        const NormalizedRect2D screenArea = te_visual_ui::ScreenArea(*m_timeline, cw, ch, m_primaryW, m_primaryH);
+        const te_visual_ui::VisualSourceMap sourceMap =
+            te_visual_ui::VisualSourceMapAt(*m_timeline, m_playhead100ns, cw, ch, m_primaryW, m_primaryH);
         const NormalizedRect2D canvasRect = te_visual_ui::ToCanvasNorm(
-            te_visual_ui::RectOf(*m_timeline, m_visualSelId), sourceSpace, screenArea);
+            te_visual_ui::RectOf(*m_timeline, m_visualSelId), sourceSpace, sourceMap);
         const double l = te::TeClamp(canvasRect.left * bw, 0.0, bw);
         const double t = te::TeClamp(canvasRect.top * bh, 0.0, bh);
         const double r = te::TeClamp(canvasRect.Right() * bw, l, bw);
@@ -314,8 +315,8 @@ namespace mortalsc::ui
         // Snapped guide highlights (up to two vertical + two horizontal).
         int vCount = 0;
         int hCount = 0;
-        const auto canvasX = [&](double norm) { return te::TeClamp(te_visual_ui::ToCanvasNorm(NormalizedRect2D{ norm, 0.0, 0.0, 0.0 }, sourceSpace, screenArea).left, 0.0, 1.0) * bw; };
-        const auto canvasY = [&](double norm) { return te::TeClamp(te_visual_ui::ToCanvasNorm(NormalizedRect2D{ 0.0, norm, 0.0, 0.0 }, sourceSpace, screenArea).top, 0.0, 1.0) * bh; };
+        const auto canvasX = [&](double norm) { return te::TeClamp(te_visual_ui::ToCanvasNorm(NormalizedRect2D{ norm, 0.0, 0.0, 0.0 }, sourceSpace, sourceMap).left, 0.0, 1.0) * bw; };
+        const auto canvasY = [&](double norm) { return te::TeClamp(te_visual_ui::ToCanvasNorm(NormalizedRect2D{ 0.0, norm, 0.0, 0.0 }, sourceSpace, sourceMap).top, 0.0, 1.0) * bh; };
         if (m_visualDragging)
         {
             if (m_visualSnap.snappedX)
@@ -652,13 +653,8 @@ namespace mortalsc::ui
             SetStatus("贴纸图片路径为空");
             return false;
         }
-        // Local project reference only: the image is copied into <pkg>/stickers.
-        auto copy = CopyStickerIntoPackage(m_packageDirUtf8, imagePathUtf8, nullptr);
-        if (!copy.Ok())
-        {
-            SetStatus("贴纸导入失败：" + copy.error.message);
-            return false;
-        }
+        // Validate the timing before touching the package so a rejected add
+        // never leaves a copied image behind.
         int64_t start = 0;
         int64_t dur = 0;
         if (!AddVisualClipTiming(start100ns, durationSec, &start, &dur))
@@ -666,6 +662,21 @@ namespace mortalsc::ui
             SetStatus("时间线太短，无法添加贴纸");
             return false;
         }
+        // Local project reference only: the image is copied into <pkg>/stickers.
+        bool createdNew = false;
+        auto copy = CopyStickerIntoPackage(m_packageDirUtf8, imagePathUtf8, &createdNew);
+        if (!copy.Ok())
+        {
+            SetStatus("贴纸导入失败：" + copy.error.message);
+            return false;
+        }
+        // If the clip is rejected below, remove the copy made just now (an
+        // existing package image that was reused is left alone).
+        auto removeFreshCopy = [&]() {
+            if (!createdNew) return;
+            std::error_code ec;
+            std::filesystem::remove(PathFromUtf8(m_packageDirUtf8) / PathFromUtf8(copy.value), ec);
+        };
         StickerClip c{};
         c.id = MakeUniqueVisualClipId(*m_timeline, VisualClipFamily::Sticker);
         c.start100ns = start;
@@ -680,6 +691,7 @@ namespace mortalsc::ui
         auto r = AddStickerClip(*m_timeline, std::move(c));
         if (!r.Ok())
         {
+            removeFreshCopy();
             SetStatus("添加贴纸失败：" + r.error.message);
             return false;
         }
@@ -770,6 +782,15 @@ namespace mortalsc::ui
             << " above=" << (v.overlaysAboveCamera ? 1 : 0)
             << " sel=" << (m_visualSelId.empty() ? "-" : m_visualSelId);
         return oss.str();
+    }
+
+    inline bool TimelineEditorWindow::ProbeVisualRadiusSlider(double& outValue) const noexcept
+    {
+        outValue = 0.0;
+        if (!m_timeline || m_visualSelId.empty() || !m_visualUi.radiusRow || !m_visualUi.radiusSlider.slider) return false;
+        if (m_visualUi.radiusRow.Visibility() != te::xaml::Visibility::Visible) return false;
+        outValue = m_visualUi.radiusSlider.slider.Value();
+        return true;
     }
 
     inline void TimelineEditorWindow::SetVisualLanesPinned(bool pinned)
@@ -988,18 +1009,50 @@ namespace mortalsc::ui
             clipBody.Children().Append(sliderRow(L"宽 W", ui.wSlider, 0.02, 1.0, 0.005, 2, [rectChanged](double) { rectChanged(); }));
             clipBody.Children().Append(sliderRow(L"高 H", ui.hSlider, 0.02, 1.0, 0.005, 2, [rectChanged](double) { rectChanged(); }));
 
-            // Blur rows
-            ui.blurRows = te::TeStack(c::Orientation::Vertical, 6);
-            ui.blurRows.Children().Append(sliderRow(L"圆角", ui.radiusSlider, 0.0, 1.0, 0.01, 2, [this](double v)
+            // Shared radius row: ONE slider for all four families (blur /
+            // spotlight / sticker cornerRadius, overlay maskCornerRadius), so
+            // the value the user sees is always the one UpdateVisualInspector
+            // refreshes. Placed above the family-specific rows.
+            ui.radiusRow = sliderRow(L"圆角", ui.radiusSlider, 0.0, 1.0, 0.01, 2, [this](double v)
             {
                 if (m_updatingUi || !m_timeline || m_visualSelId.empty()) return;
-                if (const BlurRegionClip* b = m_timeline->visual.FindBlurRegion(m_visualSelId))
+                const VisualClipFamily f = te_visual_ui::FamilyOf(*m_timeline, m_visualSelId);
+                switch (f)
                 {
-                    BlurRegionClip next = *b;
+                case VisualClipFamily::Blur:
+                {
+                    BlurRegionClip next = *m_timeline->visual.FindBlurRegion(m_visualSelId);
                     next.cornerRadius = v;
                     ApplyVisualLive(UpdateBlurRegionClip(*m_timeline, next), "已调整圆角");
+                    break;
                 }
-            }));
+                case VisualClipFamily::Spotlight:
+                {
+                    SpotlightClip next = *m_timeline->visual.FindSpotlight(m_visualSelId);
+                    next.cornerRadius = v;
+                    ApplyVisualLive(UpdateSpotlightClip(*m_timeline, next), "已调整圆角");
+                    break;
+                }
+                case VisualClipFamily::Overlay:
+                {
+                    OverlayVideoClip next = *m_timeline->visual.FindOverlay(m_visualSelId);
+                    next.maskCornerRadius = v;
+                    ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), "已调整圆角");
+                    break;
+                }
+                case VisualClipFamily::Sticker:
+                {
+                    StickerClip next = *m_timeline->visual.FindSticker(m_visualSelId);
+                    next.cornerRadius = v;
+                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), "已调整圆角");
+                    break;
+                }
+                }
+            });
+            clipBody.Children().Append(ui.radiusRow);
+
+            // Blur rows
+            ui.blurRows = te::TeStack(c::Orientation::Vertical, 6);
             ui.blurRows.Children().Append(sliderRow(L"模糊强度", ui.strengthSlider, 0.0, 1.0, 0.01, 2, [this](double v)
             {
                 if (m_updatingUi || !m_timeline || m_visualSelId.empty()) return;
@@ -1035,33 +1088,6 @@ namespace mortalsc::ui
                 }
             }));
             clipBody.Children().Append(ui.spotRows);
-
-            // Shared radius row (blur / spotlight / sticker, and rounded overlays)
-            ui.radiusRow = sliderRow(L"圆角", ui.radiusSlider, 0.0, 1.0, 0.01, 2, [this](double v)
-            {
-                if (m_updatingUi || !m_timeline || m_visualSelId.empty()) return;
-                const VisualClipFamily f = te_visual_ui::FamilyOf(*m_timeline, m_visualSelId);
-                if (f == VisualClipFamily::Spotlight)
-                {
-                    SpotlightClip next = *m_timeline->visual.FindSpotlight(m_visualSelId);
-                    next.cornerRadius = v;
-                    ApplyVisualLive(UpdateSpotlightClip(*m_timeline, next), "已调整圆角");
-                }
-                else if (f == VisualClipFamily::Overlay)
-                {
-                    OverlayVideoClip next = *m_timeline->visual.FindOverlay(m_visualSelId);
-                    next.maskCornerRadius = v;
-                    ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), "已调整圆角");
-                }
-                else if (f == VisualClipFamily::Sticker)
-                {
-                    StickerClip next = *m_timeline->visual.FindSticker(m_visualSelId);
-                    next.cornerRadius = v;
-                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), "已调整圆角");
-                }
-            });
-            // The blur rows own their radius slider; the shared row covers the others.
-            clipBody.Children().Append(ui.radiusRow);
 
             // Fade in / out (all families)
             const auto fadeChanged = [this](bool fadeIn)
@@ -1234,9 +1260,10 @@ namespace mortalsc::ui
                     // Keep the box where it is on the monitor: convert between spaces.
                     const uint32_t cw = m_previewW > 0 ? m_previewW : (m_primaryW > 0 ? m_primaryW : 1920u);
                     const uint32_t ch = m_previewH > 0 ? m_previewH : (m_primaryH > 0 ? m_primaryH : 1080u);
-                    const NormalizedRect2D area = te_visual_ui::ScreenArea(*m_timeline, cw, ch, m_primaryW, m_primaryH);
-                    next.rect = on ? te_visual_ui::ClampUnit(te_visual_ui::FromCanvasNorm(o->rect, true, area))
-                                   : te_visual_ui::ClampUnit(te_visual_ui::ToCanvasNorm(o->rect, true, area));
+                    const te_visual_ui::VisualSourceMap map =
+                        te_visual_ui::VisualSourceMapAt(*m_timeline, m_playhead100ns, cw, ch, m_primaryW, m_primaryH);
+                    next.rect = on ? te_visual_ui::ClampUnit(te_visual_ui::FromCanvasNorm(o->rect, true, map))
+                                   : te_visual_ui::ClampUnit(te_visual_ui::ToCanvasNorm(o->rect, true, map));
                 }
                 ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), "已切换 B-Roll 坐标空间");
                 CommitVisualLive();
@@ -1255,9 +1282,10 @@ namespace mortalsc::ui
                 {
                     const uint32_t cw = m_previewW > 0 ? m_previewW : (m_primaryW > 0 ? m_primaryW : 1920u);
                     const uint32_t ch = m_previewH > 0 ? m_previewH : (m_primaryH > 0 ? m_primaryH : 1080u);
-                    const NormalizedRect2D area = te_visual_ui::ScreenArea(*m_timeline, cw, ch, m_primaryW, m_primaryH);
-                    next.rect = on ? te_visual_ui::ClampUnit(te_visual_ui::FromCanvasNorm(s->rect, true, area))
-                                   : te_visual_ui::ClampUnit(te_visual_ui::ToCanvasNorm(s->rect, true, area));
+                    const te_visual_ui::VisualSourceMap map =
+                        te_visual_ui::VisualSourceMapAt(*m_timeline, m_playhead100ns, cw, ch, m_primaryW, m_primaryH);
+                    next.rect = on ? te_visual_ui::ClampUnit(te_visual_ui::FromCanvasNorm(s->rect, true, map))
+                                   : te_visual_ui::ClampUnit(te_visual_ui::ToCanvasNorm(s->rect, true, map));
                 }
                 ApplyVisualLive(UpdateStickerClip(*m_timeline, next), "已切换贴纸坐标空间");
                 CommitVisualLive();
@@ -1417,13 +1445,12 @@ namespace mortalsc::ui
         setVis(ui.spotRows, family == VisualClipFamily::Spotlight);
         setVis(ui.overlayRows, family == VisualClipFamily::Overlay);
         setVis(ui.stickerRows, family == VisualClipFamily::Sticker);
-        // The blur card owns its radius slider; the shared row covers the rest.
-        setVis(ui.radiusRow, family != VisualClipFamily::Blur && showRadius);
+        // One shared radius row for every family (hidden for a plain-rect PiP).
+        setVis(ui.radiusRow, showRadius);
         setSl(ui.radiusSlider, corner);
         if (family == VisualClipFamily::Blur)
         {
             const BlurRegionClip& b = *tl->visual.FindBlurRegion(m_visualSelId);
-            setSl(ui.radiusSlider, b.cornerRadius);
             setSl(ui.strengthSlider, b.blurStrength);
         }
         else if (family == VisualClipFamily::Spotlight)

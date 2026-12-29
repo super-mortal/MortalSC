@@ -105,38 +105,85 @@ namespace mortalsc::ui
 
         // -------------------------------------------------------------------
         // Coordinate spaces. Canvas-aligned clips live in canvas-normalized
-        // space (0..1 across the output). follow-motion clips are
-        // source-normalized: the compositor maps them through the screen card
-        // area, so the overlay shows them mapped onto the (un-warped) card.
+        // space (0..1 across the output). follow-motion clips (and privacy
+        // masks) are source-normalized over the full source frame; the
+        // compositor maps them through the lossless crop into the screen
+        // picture area (crop -> card -> mockup -> shrink), so the overlay
+        // shows them exactly where they render. One layout definition with
+        // the compositor: EvaluateSceneScreenLayout.
         // -------------------------------------------------------------------
 
-        inline NormalizedRect2D ScreenArea(const EditTimeline& tl, uint32_t cw, uint32_t ch, uint32_t sw, uint32_t sh) noexcept
+        struct VisualSourceMap
         {
-            return te_scene::ComputeScreenAreaNorm(tl, cw, ch, sw, sh);
+            // Canvas-normalized rect the cropped source picture is drawn into.
+            NormalizedRect2D screenArea{ 0.0, 0.0, 1.0, 1.0 };
+            // Effective lossless crop of the source at that frame (per-clip
+            // override included).
+            NormalizedRect2D crop{ 0.0, 0.0, 1.0, 1.0 };
+        };
+
+        inline VisualSourceMap VisualSourceMapAt(
+            const EditTimeline& tl, int64_t playhead100ns, uint32_t cw, uint32_t ch, uint32_t sw, uint32_t sh) noexcept
+        {
+            VisualSourceMap m{};
+            if (cw < 2u || ch < 2u) return m;
+            const EvaluatedSceneFrameState ev = EvaluateSceneFrame(tl, playhead100ns, cw, ch, sw, sh, nullptr, nullptr);
+            const SceneScreenLayout layout = EvaluateSceneScreenLayout(
+                cw, ch, sw, sh, sw >= 2u && sh >= 2u, ev.cropRect, ev.card, ev.mockup);
+            const PixelRect2D& s = layout.screenRectPx;
+            m.screenArea = NormalizedRect2D{ s.left / cw, s.top / ch, s.width / cw, s.height / ch };
+            m.crop = layout.crop;
+            return m;
         }
 
-        inline NormalizedRect2D ToCanvasNorm(const NormalizedRect2D& rect, bool sourceSpace, const NormalizedRect2D& screenArea) noexcept
+        // Full-frame source rect (0..1 over the uncropped source) -> canvas.
+        inline NormalizedRect2D ToCanvasNorm(const NormalizedRect2D& rect, bool sourceSpace, const VisualSourceMap& m) noexcept
         {
-            return sourceSpace ? te_scene::CropRectToCanvasNorm(rect, screenArea) : rect;
+            if (!sourceSpace) return rect;
+            const double cw = m.crop.width > 1e-9 ? m.crop.width : 1.0;
+            const double ch = m.crop.height > 1e-9 ? m.crop.height : 1.0;
+            NormalizedRect2D out{};
+            out.left = m.screenArea.left + (rect.left - m.crop.left) / cw * m.screenArea.width;
+            out.top = m.screenArea.top + (rect.top - m.crop.top) / ch * m.screenArea.height;
+            out.width = rect.width / cw * m.screenArea.width;
+            out.height = rect.height / ch * m.screenArea.height;
+            return out;
         }
 
-        // Inverse of ToCanvasNorm (clamped to the source area).
-        inline NormalizedRect2D FromCanvasNorm(const NormalizedRect2D& canvasRect, bool sourceSpace, const NormalizedRect2D& screenArea) noexcept
+        // Inverse of ToCanvasNorm (still in full-frame source units; clamp to
+        // the unit square at the call site when a clip must stay inside).
+        inline NormalizedRect2D FromCanvasNorm(const NormalizedRect2D& canvasRect, bool sourceSpace, const VisualSourceMap& m) noexcept
         {
             if (!sourceSpace) return canvasRect;
+            const double cw = m.crop.width > 1e-9 ? m.crop.width : 1.0;
+            const double ch = m.crop.height > 1e-9 ? m.crop.height : 1.0;
+            const double sw = m.screenArea.width > 1e-9 ? m.screenArea.width : 1.0;
+            const double sh = m.screenArea.height > 1e-9 ? m.screenArea.height : 1.0;
             NormalizedRect2D out{};
-            out.left = (canvasRect.left - screenArea.left) / (screenArea.width > 1e-9 ? screenArea.width : 1.0);
-            out.top = (canvasRect.top - screenArea.top) / (screenArea.height > 1e-9 ? screenArea.height : 1.0);
-            out.width = canvasRect.width / (screenArea.width > 1e-9 ? screenArea.width : 1.0);
-            out.height = canvasRect.height / (screenArea.height > 1e-9 ? screenArea.height : 1.0);
+            out.left = m.crop.left + (canvasRect.left - m.screenArea.left) / sw * cw;
+            out.top = m.crop.top + (canvasRect.top - m.screenArea.top) / sh * ch;
+            out.width = canvasRect.width / sw * cw;
+            out.height = canvasRect.height / sh * ch;
             return out;
+        }
+
+        // A canvas-normalized drag delta -> the clip's own space.
+        inline void CanvasDeltaToSource(double& dxNorm, double& dyNorm, bool sourceSpace, const VisualSourceMap& m) noexcept
+        {
+            if (!sourceSpace) return;
+            const double cw = m.crop.width > 1e-9 ? m.crop.width : 1.0;
+            const double ch = m.crop.height > 1e-9 ? m.crop.height : 1.0;
+            dxNorm *= cw / (m.screenArea.width > 1e-9 ? m.screenArea.width : 1.0);
+            dyNorm *= ch / (m.screenArea.height > 1e-9 ? m.screenArea.height : 1.0);
         }
 
         // -------------------------------------------------------------------
         // Interactive drag: edge / corner handles + move, minimum size, [0, 1]
         // clamp, then canvas snapping (centre / edges + guides from the other
         // clips of the same family in the same space). `dxNorm` / `dyNorm` are
-        // in the clip's own space.
+        // in the clip's own space. Move snaps the whole box (its centre and
+        // both edges are candidates); an edge / corner handle snaps only the
+        // edges it drags, so the opposite edges never jump.
         // -------------------------------------------------------------------
 
         constexpr double kVisualMinNormalizedSize = 0.02;
@@ -164,7 +211,38 @@ namespace mortalsc::ui
             if (snapEnabled && handle != CropDragHandle::None)
             {
                 CanvasSnapGuides guides = CollectCanvasSnapGuides(tl, family, id, sourceSpace);
-                out.snap = ComputeCanvasSnap(r, guides);
+                switch (handle)
+                {
+                case CropDragHandle::Move:
+                    out.snap = ComputeCanvasSnap(r, guides);
+                    break;
+                case CropDragHandle::Left:
+                    out.snap = ComputeCanvasEdgeSnap(r, guides, true, false, false, false);
+                    break;
+                case CropDragHandle::Right:
+                    out.snap = ComputeCanvasEdgeSnap(r, guides, false, true, false, false);
+                    break;
+                case CropDragHandle::Top:
+                    out.snap = ComputeCanvasEdgeSnap(r, guides, false, false, true, false);
+                    break;
+                case CropDragHandle::Bottom:
+                    out.snap = ComputeCanvasEdgeSnap(r, guides, false, false, false, true);
+                    break;
+                case CropDragHandle::TopLeft:
+                    out.snap = ComputeCanvasEdgeSnap(r, guides, true, false, true, false);
+                    break;
+                case CropDragHandle::TopRight:
+                    out.snap = ComputeCanvasEdgeSnap(r, guides, false, true, true, false);
+                    break;
+                case CropDragHandle::BottomLeft:
+                    out.snap = ComputeCanvasEdgeSnap(r, guides, true, false, false, true);
+                    break;
+                case CropDragHandle::BottomRight:
+                    out.snap = ComputeCanvasEdgeSnap(r, guides, false, true, false, true);
+                    break;
+                default:
+                    break;
+                }
                 r = out.snap.rect;
             }
             // Snapping may pull an edge slightly outside the clip space.

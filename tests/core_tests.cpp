@@ -14494,6 +14494,165 @@ void TestV08TimelinePreviewSession() {
 }
 
 // ---------------------------------------------------------------------------
+// Editor reopened at the end of the track on a recorded (fragmented) source.
+// The persisted playhead is restored clamped to the new project's duration, so
+// the very first render of a fresh session is requested at the source's last
+// frame. A seek positions the stream at the first sample at or after the
+// requested time; past the last sample (or inside a fragment whose leading
+// samples are not decodable from that position) the parser reports
+// end-of-stream without a frame, and the preview failed with "no video frame
+// decoded" instead of holding the last frame as the floor rule promises.
+// SourceVideoReader steps the position back and decodes forward again
+// (bounded: never the whole source for a request near its end), so a fresh
+// session must render the correct frame at every such first request. (The
+// legacy parser used by this test process answers such a seek by decoding
+// from the start, so it exercises the contract; the end-of-stream answer of
+// the app's parser is covered by the --smoke-v12 editor reopen.)
+// ---------------------------------------------------------------------------
+void TestV08PreviewFragmentedSourceEndSeek() {
+    Fixture fx(L"mortalsc_v08_preview_fmp4_end");
+    SynthMp4Spec spec;
+    spec.fps = 30;
+    spec.frameCount = 90; // 3 s
+    spec.fragmentedMp4 = true;
+    EXPECT_TRUE(fx.MakeScreenWithSpec(spec, 3.0));
+    if (!fx.ready) return;
+    // The fixture must really be the recorder's container: moov precedes the
+    // fragments and there are several of them.
+    {
+        std::vector<uint8_t> bytes;
+        EXPECT_TRUE(ReadFileBytes(fx.screenMp4, bytes));
+        size_t moofCount = 0;
+        size_t moofBeforeMoov = 0;
+        bool moovSeen = false;
+        for (size_t i = 0; i + 8 <= bytes.size();) {
+            const uint64_t sz = (static_cast<uint64_t>(bytes[i]) << 24) | (static_cast<uint64_t>(bytes[i + 1]) << 16) |
+                (static_cast<uint64_t>(bytes[i + 2]) << 8) | static_cast<uint64_t>(bytes[i + 3]);
+            if (sz < 8 || i + sz > bytes.size()) break;
+            const std::string type(reinterpret_cast<const char*>(&bytes[i + 4]), 4);
+            if (type == "moov") moovSeen = true;
+            if (type == "moof") {
+                ++moofCount;
+                if (!moovSeen) ++moofBeforeMoov;
+            }
+            i += static_cast<size_t>(sz);
+        }
+        EXPECT_TRUE(moofCount >= 2u);
+        EXPECT_TRUE(moofBeforeMoov == 0u);
+    }
+    // Real decoder timestamps and frame codes of the fixture.
+    DecodedVideo dv;
+    EXPECT_TRUE(DecodeMp4Frames(fx.screenMp4, dv, 0));
+    EXPECT_EQ(dv.frames.size(), 90u);
+    if (dv.frames.size() != 90u) return;
+    std::vector<int64_t> ts;
+    ts.reserve(dv.frames.size());
+    for (const auto& f : dv.frames) ts.push_back(f.ts100ns);
+    auto expectedCodeAt = [&](int64_t source100ns) {
+        const int k = FloorFrameIndex(ts, source100ns);
+        return k < 0 ? -1 : dv.frames[static_cast<size_t>(k)].encodedFrameIndex;
+    };
+    EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1) return;
+    const std::string pkg = PathToUtf8(fx.pkg);
+    const int64_t end100ns = tl.Duration100ns();
+    EXPECT_TRUE(end100ns > 0);
+    EXPECT_EQ(expectedCodeAt(end100ns - 1), 89); // the floor frame at the track end is the last frame
+
+    CompositorSettings off;
+    off.cursorEnabled = false;
+    off.clickEffect = ClickEffectStyle::None;
+    off.keyHintsVisible = false;
+    TimelinePreviewOpenOptions noCam;
+    noCam.includeCamera = false;
+
+    // Code read back from the rendered BGRA through signatures calibrated on
+    // the same converter (the conversion clamps out-of-gamut colours, so an
+    // analytic Y/Cb round trip misreads codes; see TestV08TimelinePreviewSession).
+    struct RgbMean { double r = 0, g = 0, b = 0; };
+    auto rgbMean = [](const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
+        RgbMean m;
+        double sr = 0, sg = 0, sb = 0;
+        size_t n = 0;
+        for (uint32_t y = h / 4; y < (h * 3) / 4; ++y) {
+            for (uint32_t x = w / 4; x < (w * 3) / 4; ++x) {
+                const size_t o = (static_cast<size_t>(y) * w + x) * 4u;
+                sb += bgra[o];
+                sg += bgra[o + 1];
+                sr += bgra[o + 2];
+                ++n;
+            }
+        }
+        m.r = sr / static_cast<double>(n);
+        m.g = sg / static_cast<double>(n);
+        m.b = sb / static_cast<double>(n);
+        return m;
+    };
+    std::vector<RgbMean> codeSignature(96);
+    {
+        std::vector<uint8_t> nv12(32 * 18 * 3 / 2);
+        std::vector<uint8_t> bgra;
+        for (int c = 0; c < 96; ++c) {
+            std::fill(nv12.begin(), nv12.begin() + 32 * 18, static_cast<uint8_t>(LumaCodeY(c)));
+            for (size_t i = 32 * 18; i < nv12.size(); i += 2) {
+                nv12[i] = static_cast<uint8_t>(LumaCodeCb(c));
+                nv12[i + 1] = 128;
+            }
+            ConvertNv12FrameToBgra(nv12.data(), 32, 18, bgra);
+            codeSignature[static_cast<size_t>(c)] = rgbMean(bgra, 32, 18);
+        }
+    }
+    auto decodeCode = [&](const TimelinePreviewFrameResult& r) {
+        const RgbMean m = rgbMean(r.bgraPixels, r.width, r.height);
+        int best = -1;
+        double bestD = 1e9;
+        for (int c = 0; c < 96; ++c) {
+            const RgbMean& e = codeSignature[static_cast<size_t>(c)];
+            const double d = std::sqrt((m.r - e.r) * (m.r - e.r) + (m.g - e.g) * (m.g - e.g) + (m.b - e.b) * (m.b - e.b));
+            if (d < bestD) {
+                bestD = d;
+                best = c;
+            }
+        }
+        return bestD > 4.0 ? -1 : best;
+    };
+
+    // Fresh session per first request: inside the last fragment, at the exact
+    // end of the track (what the restored playhead asks for) and past it.
+    for (const int64_t first : {25 * kSec / 10, end100ns - 1, end100ns + kSec}) {
+        TimelinePreviewSession s;
+        EXPECT_TRUE(s.Open(pkg, tl, noCam).Ok());
+        const TimelinePreviewFrameResult r = s.RenderFrame(first, &off);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.8] fragmented first render @" << first << " failed: " << r.error.message << "\n";
+            continue;
+        }
+        EXPECT_EQ(r.timeline100ns, std::min(first, end100ns - 1));
+        EXPECT_EQ(decodeCode(r), expectedCodeAt(r.source100ns));
+        const TimelinePreviewStats st = s.Stats();
+        std::cout << "[v0.8] fragmented first render @" << first << ": code=" << decodeCode(r)
+                  << " seeks=" << st.seeks << " framesDecoded=" << st.framesDecoded << "\n";
+        if (first >= end100ns - 1) EXPECT_EQ(decodeCode(r), 89); // the last frame is held
+    }
+    // After the end position the session keeps working: back to the start, then
+    // forward again, each time the correct frame.
+    {
+        TimelinePreviewSession s;
+        EXPECT_TRUE(s.Open(pkg, tl, noCam).Ok());
+        auto atEnd = s.RenderFrame(end100ns - 1, &off);
+        EXPECT_TRUE(atEnd.success && decodeCode(atEnd) == 89);
+        auto atStart = s.RenderFrame(kSec / 3, &off);
+        EXPECT_TRUE(atStart.success);
+        EXPECT_EQ(atStart.timeline100ns, kSec / 3);
+        EXPECT_EQ(decodeCode(atStart), expectedCodeAt(atStart.source100ns));
+        auto mid = s.RenderFrame(2 * kSec, &off);
+        EXPECT_TRUE(mid.success);
+        EXPECT_EQ(decodeCode(mid), expectedCodeAt(mid.source100ns));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Camera PiP across non-monotonic source time and Freeze clips: the export
 // positions the camera stream with the preview's shared helper (seek back,
 // then advance; an unchanged target holds), so a repeated clip shows the
@@ -15051,6 +15210,7 @@ const V08TestEntry kV08Tests[] = {
     {"chroma", TestV08ChromaLayoutRegression},
     {"pip_chroma", TestV08PipChromaSampling},
     {"preview", TestV08TimelinePreviewSession},
+    {"preview_fmp4_end", TestV08PreviewFragmentedSourceEndSeek},
     {"cam_seek", TestV08CameraPipSeekParity},
     {"insert_source", TestV08InsertClipFromSource},
     {"editor_layout", TestV08EditorLayoutConfig},

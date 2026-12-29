@@ -11867,6 +11867,13 @@ namespace winrt::MortalSC::implementation
                 }
 
                 st->timelinePathUtf8 = mortalsc::EditTimelinePathUtf8(st->projPath);
+                // Reopen as a user returning from a project whose last playhead sat at
+                // the end of its track: the restored position lies inside this timeline
+                // but past its last video frame, so the very first preview (cold
+                // decoder) has to decode at the last frame. A seek there used to be
+                // answered with end-of-stream without a frame (initial_preview_timeout).
+                auto manRes = mortalsc::ReadProjectManifest(st->projPath);
+                if (manRes.Ok()) m_config.editor.playheadSec = std::max(0.0, manRes.value.durationSec - 0.001);
                 OpenTimelineEditorForProject(st->projPath);
                 if (!m_timelineEditor) { failNow("editor_create_failed"); return; }
                 st->step = 1;
@@ -11882,14 +11889,22 @@ namespace winrt::MortalSC::implementation
                     return;
                 }
                 const auto tl0 = ed->Timeline();
+                // The first frame above was requested from the restored end-of-track
+                // playhead (inside the timeline, past its last video frame).
+                const bool endPlayhead = tl0 && ed->Duration100ns() > 0 &&
+                    ed->Duration100ns() - ed->Playhead100ns() <= sec(0.05);
                 st->openOk = tl0 && tl0->schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion &&
                     mortalsc::IsVisualIdentity(tl0->visual) && ed->VisualClipCount() == 0 &&
-                    !tl0->sources.empty() && ed->FramesRendered() > 0 && ed->MonitorWidth() >= 320u && ed->MonitorHeight() >= 180u;
+                    !tl0->sources.empty() && ed->FramesRendered() > 0 && ed->MonitorWidth() >= 320u && ed->MonitorHeight() >= 180u &&
+                    endPlayhead;
                 logLine(std::string("SMOKE_V12_OPEN ok=") + tf(st->openOk) +
                     " schema=" + (tl0 ? std::to_string(tl0->schemaVersion) : "0") +
                     " frames=" + std::to_string(ed->FramesRendered()) +
                     " sources=" + (tl0 ? std::to_string(tl0->sources.size()) : "0") +
-                    " visual_identity=" + tf(tl0 && mortalsc::IsVisualIdentity(tl0->visual)));
+                    " visual_identity=" + tf(tl0 && mortalsc::IsVisualIdentity(tl0->visual)) +
+                    " end_playhead=" + tf(endPlayhead) +
+                    " playhead=" + std::to_string(ed->Playhead100ns()) +
+                    " duration=" + std::to_string(ed->Duration100ns()));
                 if (!st->openOk) { failNow("open_failed"); return; }
 
                 // Step 2 setup: privacy (blur x2 overlapping, spotlight) + overlay + sticker.
@@ -11967,6 +11982,22 @@ namespace winrt::MortalSC::implementation
                 const bool pinned = ed->VisualLanesPinned();
                 ed->SetVisualLanesPinned(false);
                 if (!pinned || ed->VisualLanesPinned()) { failNow("lanes_pinned_failed"); return; }
+
+                // Inspector radius slider: one shared row for every family, and
+                // its visible value must track the selected clip (blur default
+                // 0.0, spotlight default 0.5), not a stale hidden slider.
+                double radiusBlur = -1.0;
+                double radiusSpot = -1.0;
+                const bool selBlurForRadius = ed->SelectVisualClip(st->blurId) && ed->ProbeVisualRadiusSlider(radiusBlur);
+                const auto tlR = ed->Timeline();
+                const bool radiusBlurOk = selBlurForRadius && tlR && tlR->visual.FindBlurRegion(st->blurId) &&
+                    std::abs(radiusBlur - tlR->visual.FindBlurRegion(st->blurId)->cornerRadius) < 1e-9;
+                const bool selSpotForRadius = ed->SelectVisualClip(st->spotId) && ed->ProbeVisualRadiusSlider(radiusSpot);
+                const bool radiusSpotOk = selSpotForRadius && tlR && tlR->visual.FindSpotlight(st->spotId) &&
+                    std::abs(radiusSpot - tlR->visual.FindSpotlight(st->spotId)->cornerRadius) < 1e-9 && radiusSpot != radiusBlur;
+                logLine(std::string("SMOKE_V12_RADIUS_SLIDER ok=") + tf(radiusBlurOk && radiusSpotOk) +
+                    " blur=" + std::to_string(radiusBlur) + " spot=" + std::to_string(radiusSpot));
+                if (!radiusBlurOk || !radiusSpotOk) { failNow("radius_slider_failed"); return; }
 
                 ed->SetPlayhead100ns(sec(0.8));
                 st->framesMarker = ed->FramesRendered();

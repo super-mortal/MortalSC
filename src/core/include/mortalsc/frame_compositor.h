@@ -138,10 +138,16 @@ struct VisualBitmapRef {
     uint32_t width = 0;
     uint32_t height = 0;
     bool premultiplied = false;   // stickers: PBGRA; overlay video: opaque BGRA
-    // Stickers only: VisualImage::serial from the asset cache. Non-zero keys the
-    // compositor's bitmap cache by identity instead of by (pointer, size), so a
-    // reloaded image reusing a freed address can never serve the stale bitmap.
+    // Identity cookie from the asset cache (VisualImage::serial / overlay frame
+    // serial). Non-zero keys the compositor's bitmap cache by identity instead
+    // of by (pointer, size), so a reloaded buffer reusing a freed address can
+    // never serve the stale bitmap.
     uint64_t serial = 0;
+    // Optional co-ownership of the pixel buffer (the shared_ptr returned by
+    // VisualAssetCache::FetchSticker / FetchOverlayFrame). Holding it here
+    // keeps `bgra` alive until the request has been composited, independent
+    // of later cache evictions or decodes.
+    std::shared_ptr<const void> keepAlive;
 };
 
 // v0.10 unified scene composition request: renders background (solid/gradient/

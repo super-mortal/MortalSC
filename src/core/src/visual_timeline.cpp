@@ -90,7 +90,9 @@ bool RectIsUnit(const NormalizedRect2D& r) noexcept {
 }
 
 // Signed distance (px, negative inside) to a rounded rectangle (cornerRadius
-// in [0, 0.5) = fraction of half the shorter side) or an ellipse (>= 0.5).
+// in [0, 0.5) = fraction of half the shorter side, 0.5 -> full capsule) or an
+// ellipse (>= 0.5). The capsule limit meets the ellipse variant without a
+// jump: both put the corner arc at the full half shorter side.
 double ShapeSignedDistance(const NormalizedRect2D& rectPx, double cornerRadius, double px, double py) noexcept {
     const double hx = std::max(0.5, rectPx.width * 0.5);
     const double hy = std::max(0.5, rectPx.height * 0.5);
@@ -107,7 +109,7 @@ double ShapeSignedDistance(const NormalizedRect2D& rectPx, double cornerRadius, 
         if (k1 < 1e-12) return (k0 - 1.0) * std::min(hx, hy);
         return k0 * (k0 - 1.0) / k1;
     }
-    const double r = std::clamp(cornerRadius, 0.0, 0.4999) * std::min(hx, hy);
+    const double r = std::clamp(cornerRadius, 0.0, 0.5) * 2.0 * std::min(hx, hy);
     const double qx = std::fabs(x) - (hx - r);
     const double qy = std::fabs(y) - (hy - r);
     const double ox = std::max(qx, 0.0);
@@ -360,21 +362,29 @@ bool ValidateCommon(
     if (c.duration100ns < kVisualClipMinDuration100ns || c.duration100ns > kVisualClipMaxDuration100ns) {
         problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, tag + " 时长无效。"));
     }
-    if (total > 0 && c.End100ns() > total) {
+    // End check by subtraction (start + duration could overflow int64 for a
+    // malformed file). An empty timeline cannot carry a visual clip at all.
+    if (total <= 0) {
+        problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, tag + " 所在时间线为空，无法包含视觉片段。"));
+    } else if (c.start100ns > total || c.duration100ns > total - c.start100ns) {
         problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, tag + " 超出时间线末尾。"));
     }
     if (c.track < 0 || c.track >= kVisualMaxTracks) {
         problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, tag + " 图层索引必须在 [0, " +
             std::to_string(kVisualMaxTracks - 1) + "] 内。"));
     }
+    // Canvas / source boxes may leave the unit square a little (pan / zoom
+    // animations) but never by an unbounded amount.
+    constexpr double kVisualRectMaxExtent = 10.0;
     const bool rectBad = unitRect
         ? !RectIsUnit(c.rect)
         : (!RectIsFinite(c.rect) || c.rect.width <= 0.0 || c.rect.height <= 0.0 ||
-           std::fabs(c.rect.left) > 10.0 || std::fabs(c.rect.top) > 10.0);
+           std::fabs(c.rect.left) > kVisualRectMaxExtent || std::fabs(c.rect.top) > kVisualRectMaxExtent ||
+           c.rect.width > kVisualRectMaxExtent || c.rect.height > kVisualRectMaxExtent);
     if (rectBad) {
         problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, unitRect
             ? tag + " 的区域必须位于源画面 [0, 1] 归一化范围内。"
-            : tag + " 的区域无效（需要有限数值且宽高为正）。"));
+            : tag + " 的区域无效（需要有限数值，宽高为正且不超过 10 倍画布）。"));
     }
     if (c.fadeIn100ns < 0 || c.fadeIn100ns > kVisualMaxFade100ns ||
         c.fadeOut100ns < 0 || c.fadeOut100ns > kVisualMaxFade100ns) {
@@ -482,6 +492,19 @@ bool EnumInRange(int v, int maxExclusive) noexcept {
 }
 
 } // namespace
+
+double PrivacyCornerRadiusPx(double cornerRadius, double w, double h) noexcept {
+    const double half = 0.5 * (std::max)(0.0, (std::min)(w, h));
+    if (!(cornerRadius >= 0.0)) return 0.0;
+    if (cornerRadius >= 0.5) return half;   // ellipse (the box outline approximates it)
+    return std::clamp(cornerRadius * 2.0, 0.0, 1.0) * half;
+}
+
+double LayerCornerRadiusPx(double cornerRadius, double w, double h) noexcept {
+    const double half = 0.5 * (std::max)(0.0, (std::min)(w, h));
+    if (!(cornerRadius >= 0.0)) return 0.0;
+    return std::clamp(cornerRadius, 0.0, 1.0) * half;
+}
 
 double VisualClipFadeAt(int64_t t, int64_t start, int64_t end, int64_t fadeIn, int64_t fadeOut) noexcept {
     double f = 1.0;
@@ -818,7 +841,10 @@ double PrivacyShapeMask(const NormalizedRect2D& rectPx, double cornerRadius, dou
 }
 
 void BoxBlurBgra3Pass(std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, int radiusPx) {
-    if (w < 2u || h < 2u || bgra.size() < static_cast<size_t>(w) * h * 4u) return;
+    // radiusPx <= 0 is a no-op (the caller asked for no blur). Blurring all
+    // four channels keeps a premultiplied image premultiplied: every channel
+    // is filtered by the same non-negative kernel, so RGB <= A is preserved.
+    if (radiusPx <= 0 || w < 2u || h < 2u || bgra.size() < static_cast<size_t>(w) * h * 4u) return;
     const int r = std::clamp(radiusPx, 1, 4096);
     const int iw = static_cast<int>(w);
     const int ih = static_cast<int>(h);
@@ -829,42 +855,44 @@ void BoxBlurBgra3Pass(std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, int ra
             for (int y = 0; y < ih; ++y) {
                 const uint8_t* row = src.data() + static_cast<size_t>(y) * iw * 4u;
                 uint8_t* out = dst.data() + static_cast<size_t>(y) * iw * 4u;
-                int sB = 0, sG = 0, sR = 0;
+                int sB = 0, sG = 0, sR = 0, sA = 0;
                 for (int k = -r; k <= r; ++k) {
                     const int cx = std::clamp(k, 0, iw - 1);
                     sB += row[cx * 4 + 0];
                     sG += row[cx * 4 + 1];
                     sR += row[cx * 4 + 2];
+                    sA += row[cx * 4 + 3];
                 }
                 for (int x = 0; x < iw; ++x) {
                     out[x * 4 + 0] = static_cast<uint8_t>(sB / span);
                     out[x * 4 + 1] = static_cast<uint8_t>(sG / span);
                     out[x * 4 + 2] = static_cast<uint8_t>(sR / span);
-                    out[x * 4 + 3] = row[x * 4 + 3];
+                    out[x * 4 + 3] = static_cast<uint8_t>(sA / span);
                     const int rem = std::clamp(x - r, 0, iw - 1);
                     const int add = std::clamp(x + r + 1, 0, iw - 1);
                     sB += row[add * 4 + 0] - row[rem * 4 + 0];
                     sG += row[add * 4 + 1] - row[rem * 4 + 1];
                     sR += row[add * 4 + 2] - row[rem * 4 + 2];
+                    sA += row[add * 4 + 3] - row[rem * 4 + 3];
                 }
             }
         } else {
             for (int x = 0; x < iw; ++x) {
-                int sB = 0, sG = 0, sR = 0;
+                int sB = 0, sG = 0, sR = 0, sA = 0;
                 for (int k = -r; k <= r; ++k) {
                     const int cy = std::clamp(k, 0, ih - 1);
                     const uint8_t* p = src.data() + (static_cast<size_t>(cy) * iw + x) * 4u;
                     sB += p[0];
                     sG += p[1];
                     sR += p[2];
+                    sA += p[3];
                 }
                 for (int y = 0; y < ih; ++y) {
                     uint8_t* d = dst.data() + (static_cast<size_t>(y) * iw + x) * 4u;
                     d[0] = static_cast<uint8_t>(sB / span);
                     d[1] = static_cast<uint8_t>(sG / span);
                     d[2] = static_cast<uint8_t>(sR / span);
-                    const uint8_t* a = src.data() + (static_cast<size_t>(y) * iw + x) * 4u;
-                    d[3] = a[3];
+                    d[3] = static_cast<uint8_t>(sA / span);
                     const int rem = std::clamp(y - r, 0, ih - 1);
                     const int add = std::clamp(y + r + 1, 0, ih - 1);
                     const uint8_t* pr = src.data() + (static_cast<size_t>(rem) * iw + x) * 4u;
@@ -872,6 +900,7 @@ void BoxBlurBgra3Pass(std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, int ra
                     sB += pa[0] - pr[0];
                     sG += pa[1] - pr[1];
                     sR += pa[2] - pr[2];
+                    sA += pa[3] - pr[3];
                 }
             }
         }
@@ -1044,7 +1073,8 @@ bool BlurBackdropRegion(
             for (int c = 0; c < 4; ++c) d[c] = static_cast<uint8_t>(acc[c] / n);
         }
     }
-    // Blur colour; the averaged alpha stays (opaque wherever a frame was drawn).
+    // Blur all four channels (premultiplied stays premultiplied, so no
+    // colour leaks into A = 0 texels outside the card at a soft edge).
     BoxBlurBgra3Pass(small, static_cast<uint32_t>(sw), static_cast<uint32_t>(sh), std::max(1, static_cast<int>(std::lround(radius / ds))));
 
     out.width = static_cast<uint32_t>(x1 - x0);
@@ -1164,6 +1194,86 @@ CanvasSnapResult ComputeCanvasSnap(
     snapAxis(top, ys, guides.horizontal, r.hitHorizontal, r.snappedY);
     r.rect.left = left;
     r.rect.top = top;
+    return r;
+}
+
+namespace {
+
+// Snaps a single edge value to {0, 0.5, 1} and `extra` within `thr`.
+// Returns the snapped position (or `v` unchanged) and records the hit.
+double SnapEdgeValue(double v, const std::vector<double>& extra, double thr,
+                     std::vector<double>& hits, bool& snapped) {
+    double bestAbs = thr + 1e-12;
+    double best = v;
+    double hitGuide = 0.0;
+    bool found = false;
+    auto consider = [&](double guide) {
+        const double d = guide - v;
+        const double ad = std::fabs(d);
+        if (ad <= thr && ad < bestAbs) {
+            bestAbs = ad;
+            best = v + d;
+            hitGuide = guide;
+            found = true;
+        }
+    };
+    for (double g : {0.0, 0.5, 1.0}) consider(g);
+    for (double g : extra) consider(g);
+    if (found) {
+        hits.push_back(hitGuide);
+        snapped = true;
+    }
+    return best;
+}
+
+} // namespace
+
+CanvasSnapResult ComputeCanvasEdgeSnap(
+    const NormalizedRect2D& rect,
+    const CanvasSnapGuides& guides,
+    bool moveLeft,
+    bool moveRight,
+    bool moveTop,
+    bool moveBottom,
+    double thresholdNorm) noexcept
+{
+    CanvasSnapResult r;
+    r.rect = rect;
+    double thr = (std::isfinite(thresholdNorm) ? std::abs(thresholdNorm) : 0.0);
+    thr = std::min(thr, 0.5);
+    if (thr <= 0.0 || !(moveLeft || moveRight || moveTop || moveBottom)) return r;
+    if (!RectIsFinite(rect)) return r;
+
+    // Horizontal: only the dragged edges move; the others stay put.
+    if (moveLeft || moveRight) {
+        double left = r.rect.left;
+        double right = r.rect.Right();
+        if (moveLeft) {
+            left = SnapEdgeValue(left, guides.vertical, thr, r.hitVertical, r.snappedX);
+            // Never cross the opposite edge (keeps the width positive).
+            if (right - left < 1e-6) left = right - 1e-6;
+        }
+        if (moveRight) {
+            right = SnapEdgeValue(right, guides.vertical, thr, r.hitVertical, r.snappedX);
+            if (right - left < 1e-6) right = left + 1e-6;
+        }
+        r.rect.left = left;
+        r.rect.width = right - left;
+    }
+    if (moveTop || moveBottom) {
+        double top = r.rect.top;
+        double bottom = r.rect.Bottom();
+        if (moveTop) {
+            top = SnapEdgeValue(top, guides.horizontal, thr, r.hitHorizontal, r.snappedY);
+            if (bottom - top < 1e-6) top = bottom - 1e-6;
+        }
+        if (moveBottom) {
+            bottom = SnapEdgeValue(bottom, guides.horizontal, thr, r.hitHorizontal, r.snappedY);
+            if (bottom - top < 1e-6) bottom = top + 1e-6;
+        }
+        r.rect.top = top;
+        r.rect.height = bottom - top;
+    }
     return r;
 }
 

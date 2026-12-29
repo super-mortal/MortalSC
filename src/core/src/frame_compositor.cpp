@@ -2957,10 +2957,17 @@ struct SharedFrameCompositor::Impl {
             if (FAILED(hr) || !dimBrush) {
                 return ErrorInfo::Make(ErrorCode::Direct3DError, "创建聚光灯画刷失败：" + FormatHResult(hr), hr);
             }
-            // Brush space = mask pixels -> screen rect (row-vector: scale, then translate).
-            const float sx = static_cast<float>(screenRectPx.width / static_cast<double>(mask.width));
-            const float sy = static_cast<float>(screenRectPx.height / static_cast<double>(mask.height));
-            sceneSpotBrush->SetTransform(D2D1::Matrix3x2F::Scale(sx, sy) * D2D1::Matrix3x2F::Translation(screenRect.left, screenRect.top));
+            // Brush space = mask pixels -> the screen image of the mask's source
+            // rect [0, mw*ds] x [0, mh*ds] (through the lossless crop, exactly
+            // like the blur patches), so the spotlight stays glued to the same
+            // source position as the picture under crop / zoom / 3D.
+            const double ds = (mask.sourcePxPerMaskPx > 0.0) ? mask.sourcePxPerMaskPx : 1.0;
+            const D2D1_RECT_F mapped = MapSourceRectToScreen(
+                screenRectPx, crop, req.sourceWidth, req.sourceHeight,
+                0.0, 0.0, static_cast<double>(mask.width) * ds, static_cast<double>(mask.height) * ds);
+            const float sx = static_cast<float>((static_cast<double>(mapped.right) - mapped.left) / static_cast<double>(std::max<uint32_t>(1u, mask.width)));
+            const float sy = static_cast<float>((static_cast<double>(mapped.bottom) - mapped.top) / static_cast<double>(std::max<uint32_t>(1u, mask.height)));
+            sceneSpotBrush->SetTransform(D2D1::Matrix3x2F::Scale(sx, sy) * D2D1::Matrix3x2F::Translation(mapped.left, mapped.top));
             D2D1_LAYER_PARAMETERS1 lp{};
             lp.contentBounds = screenRect;
             lp.geometricMask = nullptr;
@@ -3152,7 +3159,11 @@ struct SharedFrameCompositor::Impl {
             }
         }
         const float minSide = std::min(dw, dh);
-        const float radius = std::clamp(static_cast<float>(std::clamp(radiusFrac, 0.0, 0.5)) * minSide * 0.5f, 0.0f, minSide * 0.5f);
+        // cornerRadius in [0, 1] = fraction of half the shorter side (1 = full
+        // capsule). Same definition as the editor's selection box.
+        const float radius = std::clamp(
+            static_cast<float>(LayerCornerRadiusPx(radiusFrac, static_cast<double>(dw), static_cast<double>(dh))),
+            0.0f, minSide * 0.5f);
         const D2D1_ROUNDED_RECT localRR = D2D1::RoundedRect(localRect, radius, radius);
 
         ComPtr<ID2D1Geometry> maskGeom;
@@ -3513,50 +3524,17 @@ struct SharedFrameCompositor::Impl {
                 return ErrorInfo::Make(ErrorCode::Direct3DError, "上传源画面至 GPU 失败：" + FormatHResult(hr), hr);
             }
 
-            crop = ClampCropRect(req.scene.cropRect);
-            const double cropPxW = std::max(1.0, crop.width * static_cast<double>(req.sourceWidth));
-            const double cropPxH = std::max(1.0, crop.height * static_cast<double>(req.sourceHeight));
-            const double contentAspect = cropPxW / cropPxH;
-
-            cardGeom = EvaluateCardLayout(w, h, contentAspect, req.scene.card);
-            PixelRect2D contentPx = cardGeom.cardRectPx;
-            mockupLayout = EvaluateMockupLayout(contentPx, w, h, req.scene.mockup);
-
-            // Keep mockup chrome inside the padded canvas area without clipping.
-            if (req.scene.mockup.preset != MockupPreset::None &&
-                mockupLayout.outerFrameRectPx.width > 1.0 && mockupLayout.outerFrameRectPx.height > 1.0) {
-                const double availW = std::max(16.0, cardGeom.outerPaddedAreaPx.width);
-                const double availH = std::max(16.0, cardGeom.outerPaddedAreaPx.height);
-                const double sx = availW / mockupLayout.outerFrameRectPx.width;
-                const double sy = availH / mockupLayout.outerFrameRectPx.height;
-                const double shrink = std::min(1.0, std::min(sx, sy));
-                if (shrink < 0.999) {
-                    const double nw = contentPx.width * shrink;
-                    const double nh = contentPx.height * shrink;
-                    contentPx = PixelRect2D{
-                        contentPx.CenterX() - nw * 0.5,
-                        contentPx.CenterY() - nh * 0.5,
-                        nw, nh};
-                    mockupLayout = EvaluateMockupLayout(contentPx, w, h, req.scene.mockup);
-                    // Re-center the whole outer mockup frame inside the padded area.
-                    const double dx = cardGeom.cardRectPx.CenterX() - mockupLayout.outerFrameRectPx.CenterX();
-                    const double dy = cardGeom.cardRectPx.CenterY() - mockupLayout.outerFrameRectPx.CenterY();
-                    contentPx.left += dx;
-                    contentPx.top += dy;
-                    mockupLayout = EvaluateMockupLayout(contentPx, w, h, req.scene.mockup);
-                }
-            }
-
-            screenRectPx = mockupLayout.screenRectPx;
-            const PixelRect2D outerRectPx = (req.scene.mockup.preset != MockupPreset::None)
-                ? mockupLayout.outerFrameRectPx
-                : screenRectPx;
-            const double outerRadius = (req.scene.mockup.preset != MockupPreset::None)
-                ? mockupLayout.outerCornerRadiusPx
-                : cardGeom.effectiveCornerRadiusPx;
-            const double screenRadius = (req.scene.mockup.preset != MockupPreset::None)
-                ? mockupLayout.screenCornerRadiusPx
-                : cardGeom.effectiveCornerRadiusPx;
+            // crop -> card -> mockup -> shrink-to-fit: one shared definition
+            // with the editor's monitor mapping (EvaluateSceneScreenLayout).
+            const SceneScreenLayout layout = EvaluateSceneScreenLayout(
+                w, h, req.sourceWidth, req.sourceHeight, true, req.scene.cropRect, req.scene.card, req.scene.mockup);
+            crop = layout.crop;
+            cardGeom = layout.card;
+            mockupLayout = layout.mockup;
+            screenRectPx = layout.screenRectPx;
+            const PixelRect2D outerRectPx = layout.outerRectPx;
+            const double outerRadius = layout.outerRadiusPx;
+            const double screenRadius = layout.screenRadiusPx;
 
             // Card drop shadow
             if (cardGeom.effectiveShadowAlpha > 1e-3 && cardGeom.effectiveShadowBlurPx > 0.5) {
@@ -3845,8 +3823,22 @@ struct SharedFrameCompositor::Impl {
         d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
         d2dContext->BeginDraw();
 
-        if (drawMockupAfterWarp) {
-            DrawMockupVectorSceneOnD2D(mockupLayout.vectorScene);
+        if (drawMockupAfterWarp && cardAlpha > 1e-3) {
+            // The static mockup is not part of the warped card layer, so apply
+            // the "hide layers below" card visibility here as well.
+            if (cardAlpha < 1.0 - 1e-6) {
+                D2D1_LAYER_PARAMETERS1 lp{};
+                lp.contentBounds = D2D1::InfiniteRect();
+                lp.geometricMask = nullptr;
+                lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+                lp.maskTransform = D2D1::Matrix3x2F::Identity();
+                lp.opacity = static_cast<float>(cardAlpha);
+                d2dContext->PushLayer(lp, nullptr);
+                DrawMockupVectorSceneOnD2D(mockupLayout.vectorScene);
+                d2dContext->PopLayer();
+            } else {
+                DrawMockupVectorSceneOnD2D(mockupLayout.vectorScene);
+            }
         }
 
         // v0.12 canvas-aligned overlays / stickers (default: below the camera PiP).

@@ -573,6 +573,9 @@ namespace mortalsc::ui
         int VisualClipCount() const noexcept;
         const std::string& SelectedVisualClipId() const noexcept { return m_visualSelId; }
         std::string VisualSummaryUtf8() const;
+        // Inspector radius slider of the selected visual clip: false when no
+        // clip is selected or the row is hidden; otherwise its visible value.
+        bool ProbeVisualRadiusSlider(double& outValue) const noexcept;
         bool LastFrameVisualApplied() const noexcept { return m_lastFrameVisualApplied; }
         void SetVisualLanesPinned(bool pinned);
         bool VisualLanesPinned() const noexcept { return m_timelineCtl.VisualLanesPinned(); }

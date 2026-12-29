@@ -1299,24 +1299,25 @@ TimelineExportResult ExportEditTimelineToMp4(
                         if (!src) continue;
                         auto sp = ResolveEditSourcePathUtf8(*src, packageDirUtf8);
                         if (!sp.Ok()) continue;
-                        VisualBitmapRef ref{};
-                        ref.id = layer.id;
-                        const uint8_t* bgra = nullptr;
-                        uint32_t fw = 0;
-                        uint32_t fh = 0;
+                        VisualAssetCache::OverlayFrame frame;
                         ErrorInfo fErr = visualAssets.FetchOverlayFrame(
-                            sp.value, layer.overlay->SourceTimeAt(absTimelineT), bgra, fw, fh, opts.cancelFlag);
+                            sp.value, layer.overlay->SourceTimeAt(absTimelineT), frame, opts.cancelFlag);
                         if (!fErr.Ok()) {
                             if (fErr.code == ErrorCode::Cancelled) return cancelExport();
                             return failExport(ErrorInfo::Make(fErr.code,
                                 "画中画视频 " + src->id + " 解码失败：" + fErr.message));
                         }
-                        ref.bgra = bgra;
-                        ref.width = fw;
-                        ref.height = fh;
-                        overlayFrames.push_back(ref);
+                        VisualBitmapRef ref{};
+                        ref.id = layer.id;
+                        ref.bgra = frame.bgra->data();
+                        ref.width = frame.width;
+                        ref.height = frame.height;
+                        // Co-own the buffer: two layers on the same source decode two
+                        // different frames, and both must survive until the composite.
+                        ref.keepAlive = frame.bgra;
+                        overlayFrames.push_back(std::move(ref));
                     } else if (layer.sticker) {
-                        const VisualImage* img = nullptr;
+                        std::shared_ptr<const VisualImage> img;
                         ErrorInfo sErr = visualAssets.FetchSticker(packageDirUtf8, layer.sticker->imagePath, img);
                         if (!sErr.Ok()) {
                             return failExport(ErrorInfo::Make(sErr.code, "贴纸图像加载失败：" + sErr.message, sErr.hresult));
@@ -1328,7 +1329,8 @@ TimelineExportResult ExportEditTimelineToMp4(
                         ref.height = img->height;
                         ref.premultiplied = true;
                         ref.serial = img->serial;
-                        stickerImages.push_back(ref);
+                        ref.keepAlive = std::move(img);
+                        stickerImages.push_back(std::move(ref));
                     }
                 }
             }

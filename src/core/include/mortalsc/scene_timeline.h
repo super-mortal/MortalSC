@@ -128,6 +128,43 @@ EvaluatedSceneFrameState EvaluateSceneFrame(
     const ScreenFocusRegion* screenFocus = nullptr,
     const CameraPostLayout* legacyCameraFallback = nullptr) noexcept;
 
+// v0.12: where the cropped source picture lands on the canvas before any
+// camera-motion warp: crop -> card -> mockup -> shrink-to-fit. One
+// definition for the compositor (which draws with it) and the editor (which
+// maps visual-layer boxes between source space and monitor space with it).
+struct SceneScreenLayout {
+    NormalizedRect2D crop{0.0, 0.0, 1.0, 1.0};   // clamped lossless crop
+    EvaluatedCardGeometry card{};
+    EvaluatedMockupLayout mockup{};
+    PixelRect2D contentRectPx{};                 // card content rect after the mockup shrink
+    PixelRect2D screenRectPx{};                  // picture rect: the cropped source is drawn here
+    PixelRect2D outerRectPx{};                   // card (or mockup outer frame) rect
+    double outerRadiusPx = 0.0;
+    double screenRadiusPx = 0.0;
+};
+
+// Pure layout evaluation for a canvas of (canvasWidth x canvasHeight) with a
+// source of (sourceWidth x sourceHeight). With `hasSource == false` (or a
+// source smaller than 2 x 2) the picture rect is the full canvas and the
+// card / mockup are skipped, exactly like the compositor's black-frame path.
+SceneScreenLayout EvaluateSceneScreenLayout(
+    uint32_t canvasWidth,
+    uint32_t canvasHeight,
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    bool hasSource,
+    const NormalizedRect2D& cropRect,
+    const CardLayoutSettings& card,
+    const MockupSettings& mockup) noexcept;
+
+// Maps a source-pixel rectangle through a layout's crop into canvas pixels
+// (the compositor's MapSourceRectToScreen as a shared pure function).
+PixelRect2D MapSourceRectToCanvasPx(
+    const SceneScreenLayout& layout,
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    double sx0, double sy0, double sx1, double sy1) noexcept;
+
 // Builds a ScenePreset snapshot representing the current timeline scene state.
 ScenePreset BuildScenePresetFromTimeline(
     const EditTimeline& timeline,

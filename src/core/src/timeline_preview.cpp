@@ -954,24 +954,25 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
                     if (!src) continue;
                     auto sp = ResolveEditSourcePathUtf8(*src, impl_->packageDirUtf8);
                     if (!sp.Ok()) continue;
-                    VisualBitmapRef ref{};
-                    ref.id = layer.id;
-                    const uint8_t* bgra = nullptr;
-                    uint32_t fw = 0;
-                    uint32_t fh = 0;
+                    VisualAssetCache::OverlayFrame frame;
                     ErrorInfo fErr = impl_->visualAssets.FetchOverlayFrame(
-                        sp.value, layer.overlay->SourceTimeAt(t), bgra, fw, fh, cancelFlag);
+                        sp.value, layer.overlay->SourceTimeAt(t), frame, cancelFlag);
                     if (!fErr.Ok()) {
                         res.cancelled = (fErr.code == ErrorCode::Cancelled);
                         res.error = fErr;
                         return res;
                     }
-                    ref.bgra = bgra;
-                    ref.width = fw;
-                    ref.height = fh;
-                    overlayFrames.push_back(ref);
+                    VisualBitmapRef ref{};
+                    ref.id = layer.id;
+                    ref.bgra = frame.bgra->data();
+                    ref.width = frame.width;
+                    ref.height = frame.height;
+                    // Co-own the buffer until the composite (same-source layers
+                    // decode distinct frames; decoder evictions must not free it).
+                    ref.keepAlive = frame.bgra;
+                    overlayFrames.push_back(std::move(ref));
                 } else if (layer.sticker) {
-                    const VisualImage* img = nullptr;
+                    std::shared_ptr<const VisualImage> img;
                     ErrorInfo sErr = impl_->visualAssets.FetchSticker(impl_->packageDirUtf8, layer.sticker->imagePath, img);
                     if (!sErr.Ok()) {
                         res.error = sErr;
@@ -984,7 +985,8 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
                     ref.height = img->height;
                     ref.premultiplied = true;
                     ref.serial = img->serial;
-                    stickerImages.push_back(ref);
+                    ref.keepAlive = std::move(img);
+                    stickerImages.push_back(std::move(ref));
                 }
             }
         }

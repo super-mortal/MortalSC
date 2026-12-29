@@ -738,20 +738,21 @@ std::vector<ErrorInfo> ValidateEditSourceFiles(
 {
     std::vector<ErrorInfo> problems;
     std::vector<std::string> reported;
-    for (const auto& c : timeline.clips) {
-        if (c.kind == EditClipKind::Black || c.sourceId.empty()) continue;
-        if (std::find(reported.begin(), reported.end(), c.sourceId) != reported.end()) continue;
-        const EditMediaSource* src = timeline.FindSource(c.sourceId);
+    auto checkMediaSource = [&](const std::string& id, const std::string& sourceId, const char* kindTag) {
+        if (sourceId.empty()) return;
+        if (std::find(reported.begin(), reported.end(), sourceId) != reported.end()) return;
+        const EditMediaSource* src = timeline.FindSource(sourceId);
         if (!src) {
-            reported.push_back(c.sourceId);
-            problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, "片段 " + c.id + " 引用了不存在的媒体来源 " + c.sourceId + "。"));
-            continue;
+            reported.push_back(sourceId);
+            problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument,
+                std::string(kindTag) + " " + id + " 引用了不存在的媒体来源 " + sourceId + "。"));
+            return;
         }
-        reported.push_back(c.sourceId);
+        reported.push_back(sourceId);
         auto resolved = ResolveEditSourcePathUtf8(*src, packageDirUtf8);
         if (!resolved.Ok()) {
             problems.push_back(resolved.error);
-            continue;
+            return;
         }
         std::error_code ec;
         const std::filesystem::path p = PathFromUtf8(resolved.value);
@@ -760,6 +761,36 @@ std::vector<ErrorInfo> ValidateEditSourceFiles(
                 ErrorCode::IoError,
                 "媒体文件不存在：" + resolved.value + "（来源 " + src->id + (src->displayName.empty() ? std::string() : " " + src->displayName) +
                     "）。请用 --timeline-relink 重新链接。"));
+        }
+    };
+    for (const auto& c : timeline.clips) {
+        if (c.kind == EditClipKind::Black || c.sourceId.empty()) continue;
+        checkMediaSource(c.id, c.sourceId, "片段");
+    }
+    // v0.12 B-Roll layers often reference a source that never sits on the main
+    // track: check them here too so a missing file fails up front (before an
+    // encoder is created and half the film is rendered), not mid-export.
+    for (const auto& ov : timeline.visual.overlays) {
+        checkMediaSource(ov.id, ov.sourceId, "画中画");
+    }
+    // Stickers are package-relative image files (<pkg>/stickers/...).
+    for (const auto& st : timeline.visual.stickers) {
+        if (st.imagePath.empty()) {
+            problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, "贴纸 " + st.id + " 缺少图片路径。"));
+            continue;
+        }
+        EditMediaSource stickerSource{};
+        stickerSource.id = st.id;
+        stickerSource.path = st.imagePath;
+        const auto resolved = ResolveEditSourcePathUtf8(stickerSource, packageDirUtf8);
+        if (!resolved.Ok()) {
+            problems.push_back(resolved.error);
+            continue;
+        }
+        std::error_code ec;
+        const std::filesystem::path p = PathFromUtf8(resolved.value);
+        if (!std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) {
+            problems.push_back(ErrorInfo::Make(ErrorCode::IoError, "贴纸图片不存在：" + resolved.value + "（贴纸 " + st.id + "）。"));
         }
     }
     return problems;

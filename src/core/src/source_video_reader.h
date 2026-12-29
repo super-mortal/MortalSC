@@ -27,6 +27,20 @@ namespace export_detail {
 // decoding every frame in between.
 inline constexpr int64_t kVideoSeekGapThreshold100ns = 2 * kHnsPerSecond;
 
+// A seek positions the stream at the first sample at or after the requested
+// time. Past the last sample (the manifest / container duration of a
+// recording is longer than its last encoded frame, and the editor restores a
+// recovered playhead clamped to the track end, i.e. behind the last frame of a
+// fragmented MP4) or inside a fragment whose leading samples are not decodable
+// from that position, the parser reports end-of-stream without a single frame.
+// The floor rule promises the last frame there (v0.11 tail_seek_hold, v0.12
+// preview_fmp4_end), so the position is stepped back by this much (doubling
+// every attempt, down to the start of the source; never below 0 and never the
+// same position twice) and the frames are decoded forward to the requested
+// time again. This is the one FrameAt fallback shared by preview, export and
+// the overlay decoders.
+inline constexpr int64_t kVideoSeekFallbackStep100ns = kHnsPerSecond;
+
 struct SourceVideoReader {
     std::string sourceId;
     std::filesystem::path path;
@@ -42,6 +56,7 @@ struct SourceVideoReader {
     int64_t nominalFrameDur100ns = kHnsPerSecond / 30;
     bool readerNeedsSeek = true;
     bool readerAtEos = false;
+    int64_t seekPos100ns = 0; // position of the last Seek()
     bool haveCurrent = false;
     int64_t currentTs = 0;
     std::vector<uint8_t> currentNv12;
@@ -138,10 +153,11 @@ struct SourceVideoReader {
     }
 
     void Seek(int64_t srcTime100ns) {
+        seekPos100ns = std::max<int64_t>(0, srcTime100ns);
         PROPVARIANT pos;
         PropVariantInit(&pos);
         pos.vt = VT_I8;
-        pos.hVal.QuadPart = std::max<int64_t>(0, srcTime100ns);
+        pos.hVal.QuadPart = seekPos100ns;
         reader->SetCurrentPosition(GUID_NULL, pos);
         PropVariantClear(&pos);
         readerAtEos = false;
@@ -149,6 +165,71 @@ struct SourceVideoReader {
         haveNext = false;
         readerNeedsSeek = false;
         ++seeks;
+    }
+
+    // Reads forward until the frame at srcTime100ns is the current frame and
+    // the following one is known, or the stream ends. Returns false on a hard
+    // error or cancellation (lastError set). State left as is on end-of-stream.
+    bool DecodeForward(int64_t srcTime100ns) {
+        std::vector<uint8_t> decoded;
+        while (!(haveNext && nextTs > srcTime100ns)) {
+            if (readerAtEos) break;
+            if (cancelFlag && cancelFlag->load()) {
+                lastError = "cancelled";
+                return false;
+            }
+            DWORD streamIdx = 0;
+            DWORD flags = 0;
+            LONGLONG ts = 0;
+            ComPtr<IMFSample> sample;
+            const HRESULT hr = reader->ReadSample(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample);
+            if (FAILED(hr)) {
+                readerNeedsSeek = true;
+                lastError = "读取源视频帧失败：" + FormatHResult(hr);
+                return false;
+            }
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                InspectCurrentType();
+            }
+            if (flags & MF_SOURCE_READERF_ERROR) {
+                readerNeedsSeek = true;
+                lastError = "源视频解码器报告错误：" + PathToUtf8(path);
+                return false;
+            }
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                readerAtEos = true;
+                break;
+            }
+            if (!sample) continue;
+            if (!DecodeSample(sample.Get(), decoded)) {
+                readerNeedsSeek = true;
+                lastError = "解码帧缓冲布局无效：" + PathToUtf8(path);
+                return false;
+            }
+            ++framesDecoded;
+            if (!haveCurrent) {
+                if (ts > srcTime100ns) {
+                    nextNv12 = std::move(decoded);
+                    nextTs = ts;
+                    haveNext = true;
+                } else {
+                    currentNv12 = std::move(decoded);
+                    currentTs = ts;
+                    haveCurrent = true;
+                    ++currentSerial;
+                }
+            } else if (ts <= srcTime100ns) {
+                currentNv12 = std::move(decoded);
+                currentTs = ts;
+                ++currentSerial;
+            } else {
+                nextNv12 = std::move(decoded);
+                nextTs = ts;
+                haveNext = true;
+            }
+        }
+        return true;
     }
 
     // Returns the tight NV12 frame (frameW*frameH*3/2) displayed at
@@ -160,109 +241,40 @@ struct SourceVideoReader {
             lastError = "源视频尚未打开。";
             return nullptr;
         }
-        // A position inside the last frame's display interval but past the
-        // end time of the last sample (the manifest / container duration of a
-        // recording is longer than its last encoded frame) seeks to EOS
-        // without a frame. That is not a decode failure: the last frame is
-        // held exactly as the sequential path holds it. Recovery seeks: two
-        // seconds back, then the start of the file.
-        int backoff = 0;
-        for (;;) {
-            if (readerNeedsSeek || (haveCurrent && srcTime100ns < currentTs) ||
-                (haveNext && haveCurrent && srcTime100ns - nextTs > kVideoSeekGapThreshold100ns)) {
-                Seek(srcTime100ns);
-            }
-            if (haveNext && haveCurrent && nextTs <= srcTime100ns) {
-                currentNv12.swap(nextNv12);
-                ++currentSerial;
-                currentTs = nextTs;
-                haveNext = false;
-            }
-            std::vector<uint8_t> decoded;
-            while (!(haveNext && nextTs > srcTime100ns)) {
-                if (readerAtEos) break;
-                if (cancelFlag && cancelFlag->load()) {
-                    lastError = "cancelled";
-                    return nullptr;
-                }
-                DWORD streamIdx = 0;
-                DWORD flags = 0;
-                LONGLONG ts = 0;
-                ComPtr<IMFSample> sample;
-                const HRESULT hr = reader->ReadSample(
-                    MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample);
-                if (FAILED(hr)) {
-                    readerNeedsSeek = true;
-                    lastError = "读取源视频帧失败：" + FormatHResult(hr);
-                    return nullptr;
-                }
-                if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-                    InspectCurrentType();
-                }
-                if (flags & MF_SOURCE_READERF_ERROR) {
-                    readerNeedsSeek = true;
-                    lastError = "源视频解码器报告错误：" + PathToUtf8(path);
-                    return nullptr;
-                }
-                if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
-                    readerAtEos = true;
-                    break;
-                }
-                if (!sample) continue;
-                if (!DecodeSample(sample.Get(), decoded)) {
-                    readerNeedsSeek = true;
-                    lastError = "解码帧缓冲布局无效：" + PathToUtf8(path);
-                    return nullptr;
-                }
-                ++framesDecoded;
-                if (!haveCurrent) {
-                    if (ts > srcTime100ns) {
-                        nextNv12 = std::move(decoded);
-                        nextTs = ts;
-                        haveNext = true;
-                    } else {
-                        currentNv12 = std::move(decoded);
-                        ++currentSerial;
-                        currentTs = ts;
-                        haveCurrent = true;
-                    }
-                } else if (ts <= srcTime100ns) {
-                    currentNv12 = std::move(decoded);
-                    ++currentSerial;
-                    currentTs = ts;
-                } else {
-                    nextNv12 = std::move(decoded);
-                    nextTs = ts;
-                    haveNext = true;
-                }
-            }
-            if (!haveCurrent && haveNext) {
-                // Requested time lies before the first frame: show the first frame.
-                currentNv12.swap(nextNv12);
-                ++currentSerial;
-                currentTs = nextTs;
-                haveCurrent = true;
-                haveNext = false;
-            }
-            if (haveCurrent) {
-                lastError.clear();
-                return &currentNv12;
-            }
-            if (!readerAtEos || readerNeedsSeek || srcTime100ns <= 0 || backoff >= 2) {
-                lastError = "源视频未解码出任何视频帧：" + PathToUtf8(path);
-                return nullptr;
-            }
-            // Two-step backoff: two seconds back (covers any gap shorter than
-            // that in one pass), then the start of the file; never the same
-            // position twice.
-            if (backoff == 0 && srcTime100ns > kVideoSeekGapThreshold100ns) {
-                Seek(srcTime100ns - kVideoSeekGapThreshold100ns);
-                backoff = 1;
-            } else {
-                Seek(0);
-                backoff = 2;
-            }
+        if (readerNeedsSeek || (haveCurrent && srcTime100ns < currentTs) ||
+            (haveNext && haveCurrent && srcTime100ns - nextTs > kVideoSeekGapThreshold100ns)) {
+            Seek(srcTime100ns);
         }
+        if (haveNext && haveCurrent && nextTs <= srcTime100ns) {
+            currentNv12.swap(nextNv12);
+            currentTs = nextTs;
+            haveNext = false;
+            ++currentSerial;
+        }
+        // A forward seek that only reaches end-of-stream (no sample at or after
+        // the position, or nothing decodable from there) must not fail the
+        // frame: step the position back in growing steps and decode forward.
+        int64_t backoff100ns = 0;
+        for (;;) {
+            if (!DecodeForward(srcTime100ns)) return nullptr;
+            if (haveCurrent || haveNext || !readerAtEos || seekPos100ns <= 0) break;
+            backoff100ns = backoff100ns > 0 ? std::min(backoff100ns * 2, seekPos100ns) : kVideoSeekFallbackStep100ns;
+            Seek(std::max<int64_t>(0, seekPos100ns - backoff100ns));
+        }
+        if (!haveCurrent && haveNext) {
+            // Requested time lies before the first frame: show the first frame.
+            currentNv12.swap(nextNv12);
+            currentTs = nextTs;
+            haveCurrent = true;
+            haveNext = false;
+            ++currentSerial;
+        }
+        if (!haveCurrent) {
+            lastError = "源视频未解码出任何视频帧：" + PathToUtf8(path);
+            return nullptr;
+        }
+        lastError.clear();
+        return &currentNv12;
     }
 };
 

@@ -277,6 +277,15 @@ struct PrivacyPatch {
 // ellipse. 1 px antialiased edge.
 double PrivacyShapeMask(const NormalizedRect2D& rectPx, double cornerRadius, double px, double py) noexcept;
 
+// Corner radius (px) of a privacy shape for a box of w x h: cornerRadius in
+// [0, 0.5) is a fraction of half the shorter side (0.5 -> full capsule, which
+// is where the ellipse variant takes over), >= 0.5 selects the ellipse.
+double PrivacyCornerRadiusPx(double cornerRadius, double w, double h) noexcept;
+// Corner radius (px) of a sticker / rounded PiP: cornerRadius in [0, 1] is a
+// fraction of half the shorter side (1 = full capsule). One definition for the
+// compositor mask and the editor's selection box.
+double LayerCornerRadiusPx(double cornerRadius, double w, double h) noexcept;
+
 // Builds the blur patches for every active blur region in `vis` from the
 // opaque source frame `srcBgra` (w x h, B8G8R8A8). Patches are appended in
 // z-order. Patches with a fade below 1e-4 or an empty box are skipped.
@@ -287,7 +296,9 @@ void BuildBlurPatches(
     uint32_t h,
     std::vector<PrivacyPatch>& out);
 
-// Separable 3-pass box blur of a BGRA image in place (clamped edges).
+// Separable 3-pass box blur of a BGRA image in place (clamped edges). All four
+// channels are blurred, so a premultiplied input stays premultiplied (linear).
+// radiusPx <= 0 (or an image smaller than 2 x 2) is a no-op.
 void BoxBlurBgra3Pass(std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, int radiusPx);
 
 // Frosted-glass sticker backdrop. Blurs `roiBgra` (roiW x roiH, premultiplied
@@ -351,6 +362,19 @@ struct CanvasSnapResult {
 CanvasSnapResult ComputeCanvasSnap(
     const NormalizedRect2D& rect,
     const CanvasSnapGuides& guides,
+    double thresholdNorm = 0.01) noexcept;
+
+// Edge / corner resize snapping: only the edges the user is dragging
+// (`moveLeft` / `moveRight` / `moveTop` / `moveBottom`) snap to the canvas
+// edges and the guides; the opposite edges stay exactly where they are (the
+// width / height absorb the adjustment). The rect centre is not a candidate.
+CanvasSnapResult ComputeCanvasEdgeSnap(
+    const NormalizedRect2D& rect,
+    const CanvasSnapGuides& guides,
+    bool moveLeft,
+    bool moveRight,
+    bool moveTop,
+    bool moveBottom,
     double thresholdNorm = 0.01) noexcept;
 
 // Collects edge / centre guides from every clip of `family` that lives in the
@@ -472,19 +496,31 @@ public:
 
     // Loads (or returns the cached) sticker image. `imagePathUtf8` must be a
     // package-relative path (no drive, no leading slash, no ".."); it is
-    // resolved below `packageDirUtf8`. The returned pointer stays valid until
-    // the next FetchSticker / Clear / destruction of the cache.
-    ErrorInfo FetchSticker(const std::string& packageDirUtf8, const std::string& imagePathUtf8, const VisualImage*& out);
+    // resolved below the (non-empty) `packageDirUtf8` and must resolve to a
+    // location inside that package. The returned shared pointer co-owns the
+    // image: it stays valid for as long as the caller holds it, regardless of
+    // later FetchSticker / FetchOverlayFrame calls, LRU evictions or Clear.
+    ErrorInfo FetchSticker(
+        const std::string& packageDirUtf8,
+        const std::string& imagePathUtf8,
+        std::shared_ptr<const VisualImage>& out);
 
     // Decodes the overlay video frame at `sourceTime100ns` (floor rule) into
-    // opaque BGRA. The returned pointer references the cache's last decoded
-    // frame of that source and stays valid until the next FetchOverlayFrame.
+    // opaque BGRA. The returned frame co-owns its pixel buffer, so it stays
+    // valid for as long as the caller holds it, regardless of later decodes
+    // of the same source (other layers at other times), decoder evictions or
+    // Clear. Two frames compare equal in `serial` iff they carry the same
+    // pixels, so a compositor may key a GPU copy on it.
+    struct OverlayFrame {
+        std::shared_ptr<const std::vector<uint8_t>> bgra;   // opaque B8G8R8A8
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint64_t serial = 0;
+    };
     ErrorInfo FetchOverlayFrame(
         const std::string& sourcePathUtf8,
         int64_t sourceTime100ns,
-        const uint8_t*& outBgra,
-        uint32_t& outWidth,
-        uint32_t& outHeight,
+        OverlayFrame& out,
         const std::atomic<bool>* cancelFlag = nullptr);
 
     // True when the source at `sourcePathUtf8` is currently cached.

@@ -2625,8 +2625,11 @@ ArgParse ParseVisualArgs(
         return true;
     };
     auto setOp = [&](const char* op) -> bool {
-        if (!va.op.empty() && va.op != op) {
-            std::cerr << "Error: only one --visual-* operation per invocation (already have --visual-" << va.op << ").\n";
+        // One operation per invocation: a second --visual-* op (even the same
+        // one twice) is a user error rather than a silently ignored flag.
+        if (!va.op.empty()) {
+            std::cerr << "Error: only one --visual-* operation per invocation (already have --visual-"
+                      << va.op << "; got --visual-" << op << ").\n";
             return false;
         }
         va.op = op;
@@ -3128,7 +3131,14 @@ int RunTimelineVisualCommand(
                  "--visual-update requires at least one --visual-* property (or --at-sec / --duration).")) {
         return 1;
     }
-    if (!timed && !require(va.usedProps.empty(), "--visual-" + va.op + " does not take --visual-* property options.")) return 1;
+    if (!timed) {
+        if (!require(va.usedProps.empty(), "--visual-" + va.op + " does not take --visual-* property options.")) return 1;
+        if (!require(!(hasAtSec || hasDuration),
+                     "--visual-" + va.op + " does not take --at-sec / --duration (only --visual-blur-add, "
+                     "--visual-spotlight-add, --visual-overlay-add, --visual-sticker-add and --visual-update do).")) {
+            return 1;
+        }
+    }
 
     // Family of the clip being edited (update / remove resolve it from the existing clip).
     VisualClipFamily family = VisualClipFamily::Sticker;
@@ -5194,7 +5204,8 @@ int wmain(int argc, wchar_t* argv[]) {
     const bool v011AudioEdit = v011AudioCommand && audioArgs.op != "loudness";
     const bool otherTimelineEdit = !editArgs.op.empty() || !autoZoomArgs.packagePath.empty() ||
                                    !motionArgs.packagePath.empty() || !openingArgs.packagePath.empty() ||
-                                   !canvasArgs.packagePath.empty() || !scenePresetArgs.op.empty();
+                                   !canvasArgs.packagePath.empty() || !scenePresetArgs.op.empty() ||
+                                   !visualArgs.packagePath.empty();
     if (v011AudioCommand && (otherTimelineEdit || !timelineExportPath.empty() || !audioArgs.m4aPackagePath.empty())) {
         std::cerr << "Error: --timeline-audio* commands cannot be combined with other --timeline-* / --scene-preset-* / export commands.\n";
         return 1;
@@ -5256,6 +5267,24 @@ int wmain(int argc, wchar_t* argv[]) {
     if (thumbnailsMedia.empty() && reportOrphans(thumbnailsOnlyOptions, "--thumbnails")) return 1;
     if (!timelineInfoPath.empty()) return RunTimelineInfoCommand(timelineInfoPath);
     if (!visualArgs.packagePath.empty()) {
+        // --timeline-visual edits one package on its own: mixing it with another
+        // --timeline-* package command would silently drop the second one.
+        {
+            const char* other = nullptr;
+            if (!editArgs.op.empty()) other = "a --timeline-* edit command";
+            else if (!autoZoomArgs.packagePath.empty()) other = "--timeline-auto-zoom";
+            else if (!motionArgs.packagePath.empty()) other = "--timeline-motion";
+            else if (!openingArgs.packagePath.empty()) other = "--timeline-opening";
+            else if (!canvasArgs.packagePath.empty()) other = "--timeline-canvas";
+            else if (!scenePresetArgs.op.empty()) other = "a --scene-preset-* command";
+            // (The v0.11 --timeline-audio* / --export-audio-m4a / --sound-synth-render
+            // exclusivity checks above already cover --timeline-visual through
+            // otherTimelineEdit and run first.)
+            if (other) {
+                std::cerr << "Error: --timeline-visual cannot be combined with " << other << "; run them as separate invocations.\n";
+                return 1;
+            }
+        }
         // --source-id feeds --visual-overlay-add; every other v0.8 edit option is refused.
         bool visualSourceId = false;
         for (const auto& opt : editOnlyOptions) {

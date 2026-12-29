@@ -43,6 +43,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -528,6 +529,12 @@ struct RenderOpts {
     std::vector<VisualBitmapRef> stickerImages;
     bool overrideVisual = false;
     EvaluatedVisualFrame visual{};
+    // Optional scene overrides (default: identity scene).
+    bool useCropRect = false;
+    NormalizedRect2D cropRect{};
+    MockupPreset mockupPreset = MockupPreset::None;
+    bool mockupFollow3dMotion = true;
+    double cardVisibility = 1.0;     // "hide layers below" card alpha (needs visual.active)
 };
 
 bool RenderScene(SharedFrameCompositor& comp, const EditTimeline& tl, double tSec,
@@ -542,6 +549,11 @@ bool RenderScene(SharedFrameCompositor& comp, const EditTimeline& tl, double tSe
     req.canvasHeight = ch;
     req.timelineSec = tSec;
     req.scene = IdentityScene();
+    if (opts.useCropRect) req.scene.cropRect = opts.cropRect;
+    if (opts.mockupPreset != MockupPreset::None) {
+        req.scene.mockup.preset = opts.mockupPreset;
+        req.scene.mockupFollow3dMotion = opts.mockupFollow3dMotion;
+    }
     if (opts.drawCamera) {
         req.scene.cameraPostActive = true;
         req.scene.cameraGeometry = opts.cameraGeom;
@@ -556,6 +568,7 @@ bool RenderScene(SharedFrameCompositor& comp, const EditTimeline& tl, double tSe
     req.overlayFrames = opts.overlayFrames;
     req.stickerImages = opts.stickerImages;
     req.visual = opts.overrideVisual ? opts.visual : EvaluateVisualFrame(tl, S(tSec));
+    if (opts.cardVisibility != 1.0 && req.visual.active) req.visual.cardVisibility = opts.cardVisibility;
     req.outBgra = &out;
     return comp.CompositeSceneFrame(req).Ok();
 }
@@ -979,6 +992,29 @@ void TestValidation() {
     EXPECT_TRUE(Contains(ovlProblem(MakeOverlay("ovl-1", 0.0, 1.0), [](OverlayVideoClip& c) { c.rect.width = 0.0; }), "区域无效"));
     EXPECT_TRUE(Contains(ovlProblem(MakeOverlay("ovl-1", 0.0, 1.0), [](OverlayVideoClip& c) { c.rect.left = std::numeric_limits<double>::quiet_NaN(); }), "区域无效"));
     EXPECT_TRUE(Contains(ovlProblem(MakeOverlay("ovl-1", 0.0, 1.0), [](OverlayVideoClip& c) { c.rect.left = 11.0; }), "区域无效"));
+    // Width / height are bounded like the offsets (10x the canvas).
+    EXPECT_TRUE(Contains(ovlProblem(MakeOverlay("ovl-1", 0.0, 1.0), [](OverlayVideoClip& c) { c.rect.width = 10.5; }), "区域无效"));
+    EXPECT_TRUE(Contains(stkProblem(MakeSticker("stk-1", 0.0, 1.0), [](StickerClip& c) { c.rect.height = 1e9; }), "区域无效"));
+    EXPECT_FALSE(Contains(stkProblem(MakeSticker("stk-1", 0.0, 1.0), [](StickerClip& c) { c.rect.width = 10.0; c.rect.height = 10.0; }), "区域无效"));
+    // The end check is overflow safe: start + duration cannot wrap int64.
+    EXPECT_TRUE(Contains(stkProblem(MakeSticker("stk-1", 0.0, 1.0), [](StickerClip& c) { c.start100ns = INT64_MAX - 1; }), "超出时间线末尾"));
+    EXPECT_TRUE(Contains(blurProblem(MakeBlur("blur-1", 0.0, 1.0), [](BlurRegionClip& c) { c.start100ns = INT64_MAX; }), "超出时间线末尾"));
+    // An empty timeline cannot carry a visual clip at all.
+    {
+        EditTimeline empty{};
+        empty.schemaVersion = kCurrentEditTimelineSchemaVersion;
+        empty.visual.blurRegions.push_back(MakeBlur("blur-1", 0.0, 1.0));
+        EXPECT_TRUE(Contains(JoinMessages(ValidateEditTimeline(empty)), "所在时间线为空"));
+        EditTimeline empty2 = empty;
+        empty2.visual.blurRegions.clear();
+        empty2.visual.stickers.push_back(MakeSticker("stk-1", 0.0, 1.0));
+        EXPECT_TRUE(Contains(JoinMessages(ValidateEditTimeline(empty2)), "所在时间线为空"));
+        // A zero-length clip on an empty timeline reports both problems.
+        empty2.visual.stickers[0].duration100ns = 0;
+        const std::string both = JoinMessages(ValidateEditTimeline(empty2));
+        EXPECT_TRUE(Contains(both, "时长无效"));
+        EXPECT_TRUE(Contains(both, "所在时间线为空"));
+    }
     EXPECT_TRUE(Contains(stkProblem(MakeSticker("stk-1", 0.0, 1.0, 0, ""), [](StickerClip&) {}), "图片路径无效"));
     EXPECT_TRUE(Contains(stkProblem(MakeSticker("stk-1", 0.0, 1.0, 0, "../x.png"), [](StickerClip&) {}), "图片路径无效"));
     EXPECT_TRUE(Contains(stkProblem(MakeSticker("stk-1", 0.0, 1.0, 0, "C:/x.png"), [](StickerClip&) {}), "图片路径无效"));
@@ -1326,6 +1362,66 @@ void TestCanvasSnap() {
         EXPECT_NEAR(g.vertical[2], 0.9, 1e-12);
         EXPECT_EQ(g.horizontal.size(), size_t(3));
     }
+    // ComputeCanvasEdgeSnap: only the dragged edges move; the opposite edges
+    // stay exactly where they are (the width / height absorb the snap).
+    {
+        const CanvasSnapGuides none{};
+        // Right handle: right edge 0.705 -> 0.7 guide; left edge 0.3 untouched.
+        CanvasSnapGuides g;
+        g.vertical.push_back(0.7);
+        CanvasSnapResult r = ComputeCanvasEdgeSnap(NormalizedRect2D{0.3, 0.2, 0.405, 0.2}, g, false, true, false, false);
+        EXPECT_TRUE(r.snappedX);
+        EXPECT_FALSE(r.snappedY);
+        EXPECT_NEAR(r.rect.left, 0.3, 1e-12);
+        EXPECT_NEAR(r.rect.Right(), 0.7, 1e-12);
+        EXPECT_NEAR(r.rect.width, 0.4, 1e-12);
+        EXPECT_NEAR(r.rect.top, 0.2, 1e-12);
+        EXPECT_EQ(r.hitVertical.size(), size_t(1));
+        // Left handle: left edge 0.305 -> canvas edge 0.0 is 0.305 away (no), centre 0.5 no;
+        // with a guide at 0.3 it snaps and the right edge stays at 0.705.
+        g.vertical.clear();
+        g.vertical.push_back(0.3);
+        r = ComputeCanvasEdgeSnap(NormalizedRect2D{0.305, 0.2, 0.4, 0.2}, g, true, false, false, false);
+        EXPECT_TRUE(r.snappedX);
+        EXPECT_NEAR(r.rect.left, 0.3, 1e-12);
+        EXPECT_NEAR(r.rect.Right(), 0.705, 1e-12);
+        EXPECT_NEAR(r.rect.width, 0.405, 1e-12);
+        // The rect centre is never a candidate for an edge handle: a 0.405-wide
+        // box at left 0.3 has centre 0.5025 (within threshold of 0.5) but must not move.
+        r = ComputeCanvasEdgeSnap(NormalizedRect2D{0.3, 0.2, 0.405, 0.2}, none, true, false, false, false);
+        EXPECT_FALSE(r.snappedX);
+        EXPECT_NEAR(r.rect.left, 0.3, 1e-12);
+        EXPECT_NEAR(r.rect.width, 0.405, 1e-12);
+        // Bottom-right corner: right -> 1.0 and bottom -> 0.5 guide; left / top fixed.
+        CanvasSnapGuides gh;
+        gh.horizontal.push_back(0.5);
+        r = ComputeCanvasEdgeSnap(NormalizedRect2D{0.3, 0.2, 0.695, 0.295}, gh, false, true, false, true);
+        EXPECT_TRUE(r.snappedX);
+        EXPECT_TRUE(r.snappedY);
+        EXPECT_NEAR(r.rect.left, 0.3, 1e-12);
+        EXPECT_NEAR(r.rect.top, 0.2, 1e-12);
+        EXPECT_NEAR(r.rect.Right(), 1.0, 1e-12);
+        EXPECT_NEAR(r.rect.Bottom(), 0.5, 1e-12);
+        EXPECT_NEAR(r.rect.width, 0.7, 1e-12);
+        EXPECT_NEAR(r.rect.height, 0.3, 1e-12);
+        // Top-left corner to the canvas origin.
+        r = ComputeCanvasEdgeSnap(NormalizedRect2D{0.006, 0.006, 0.5, 0.8}, none, true, false, true, false);
+        EXPECT_TRUE(r.snappedX);
+        EXPECT_TRUE(r.snappedY);
+        EXPECT_NEAR(r.rect.left, 0.0, 1e-12);
+        EXPECT_NEAR(r.rect.top, 0.0, 1e-12);
+        EXPECT_NEAR(r.rect.width, 0.506, 1e-12);
+        EXPECT_NEAR(r.rect.height, 0.806, 1e-12);
+        // Off: no edge selected, threshold 0, NaN threshold.
+        r = ComputeCanvasEdgeSnap(NormalizedRect2D{0.305, 0.2, 0.4, 0.2}, g, false, false, false, false);
+        EXPECT_FALSE(r.snappedX);
+        EXPECT_NEAR(r.rect.left, 0.305, 1e-12);
+        r = ComputeCanvasEdgeSnap(NormalizedRect2D{0.305, 0.2, 0.4, 0.2}, g, true, false, false, false, 0.0);
+        EXPECT_FALSE(r.snappedX);
+        r = ComputeCanvasEdgeSnap(NormalizedRect2D{0.305, 0.2, 0.4, 0.2}, g, true, false, false, false,
+                                  std::numeric_limits<double>::quiet_NaN());
+        EXPECT_FALSE(r.snappedX);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1619,8 +1715,28 @@ void TestPrivacyMasks() {
         EXPECT_NEAR(PrivacyShapeMask(sq, 0.0, -0.5, 10.0), 0.0, 1e-12);
         EXPECT_NEAR(PrivacyShapeMask(sq, 0.0, 20.5, 10.0), 0.0, 1e-12);
         EXPECT_NEAR(PrivacyShapeMask(sq, 0.0, 10.0, 19.75), 0.75, 1e-12);
+        // cornerRadius in [0, 0.5) is a fraction of HALF the shorter side
+        // (0.3 -> r = 0.6 * 10 = 6 px): the corner tip is cut, the flat part
+        // of the edge (|x - cx| <= hx - r) is kept.
         EXPECT_NEAR(PrivacyShapeMask(sq, 0.3, 0.5, 0.5), 0.0, 1e-12);     // rounded corner cuts the tip
-        EXPECT_NEAR(PrivacyShapeMask(sq, 0.3, 3.5, 0.5), 1.0, 1e-12);     // but keeps the flat edge
+        EXPECT_NEAR(PrivacyShapeMask(sq, 0.3, 10.0, 0.5), 1.0, 1e-12);    // but keeps the flat edge
+        EXPECT_NEAR(PrivacyShapeMask(sq, 0.3, 1.757359313, 1.757359313), 0.5, 0.01);  // on the 6 px corner arc
+        // The capsule limit meets the ellipse variant without a jump: a point
+        // on the r = 10 circle reads the same at 0.4999 and at 0.5.
+        EXPECT_NEAR(PrivacyShapeMask(sq, 0.4999, 2.928932188, 2.928932188), 0.5, 0.02);
+        EXPECT_NEAR(PrivacyShapeMask(sq, 0.5, 2.928932188, 2.928932188), 0.5, 0.02);
+        // Corner-radius helpers: privacy [0, 0.5) -> [0, half shorter side),
+        // >= 0.5 = ellipse (full capsule); layers [0, 1] -> half shorter side.
+        EXPECT_NEAR(PrivacyCornerRadiusPx(0.0, 100.0, 40.0), 0.0, 1e-12);
+        EXPECT_NEAR(PrivacyCornerRadiusPx(0.25, 100.0, 40.0), 10.0, 1e-12);
+        EXPECT_NEAR(PrivacyCornerRadiusPx(0.4999, 100.0, 40.0), 19.996, 1e-3);
+        EXPECT_NEAR(PrivacyCornerRadiusPx(0.5, 100.0, 40.0), 20.0, 1e-12);
+        EXPECT_NEAR(PrivacyCornerRadiusPx(2.0, 100.0, 40.0), 20.0, 1e-12);
+        EXPECT_NEAR(PrivacyCornerRadiusPx(-1.0, 100.0, 40.0), 0.0, 1e-12);
+        EXPECT_NEAR(LayerCornerRadiusPx(0.0, 100.0, 40.0), 0.0, 1e-12);
+        EXPECT_NEAR(LayerCornerRadiusPx(0.5, 100.0, 40.0), 10.0, 1e-12);
+        EXPECT_NEAR(LayerCornerRadiusPx(1.0, 100.0, 40.0), 20.0, 1e-12);   // full capsule
+        EXPECT_NEAR(LayerCornerRadiusPx(3.0, 100.0, 40.0), 20.0, 1e-12);   // clamped
         const NormalizedRect2D ell{0.0, 0.0, 40.0, 20.0};
         EXPECT_NEAR(PrivacyShapeMask(ell, 0.5, 20.0, 10.0), 1.0, 1e-12);
         EXPECT_NEAR(PrivacyShapeMask(ell, 0.5, 40.0, 10.0), 0.5, 1e-12);
@@ -1630,7 +1746,8 @@ void TestPrivacyMasks() {
         EXPECT_NEAR(PrivacyShapeMask(ell, 0.5, 38.0, 10.0), 1.0, 1e-12);  // 0.9 of the semi-axis: still inside
         EXPECT_NEAR(PrivacyShapeMask(ell, 0.5, 35.0, 18.0), 0.0, 1e-12);  // (0.75^2 + 0.8^2) > 1: outside
     }
-    // BoxBlurBgra3Pass: a single blue pixel spreads, mean preserved, alpha untouched
+    // BoxBlurBgra3Pass: a single blue pixel spreads, mean preserved, uniform
+    // alpha untouched
     {
         std::vector<uint8_t> img = MakeSolidBgra(16, 16, 0, 0, 255);
         img[(8u * 16u + 8u) * 4u + 0u] = 255u;   // B
@@ -1652,6 +1769,51 @@ void TestPrivacyMasks() {
         EXPECT_NEAR(sumR / 256.0, 255.0 * 255.0 / 256.0, 1.0);
         EXPECT_EQ(maxG, 0);
         EXPECT_EQ(minA, 255);
+        // radiusPx <= 0 is a no-op (not clamped to a 1 px blur)
+        {
+            std::vector<uint8_t> orig = MakeSolidBgra(8, 8, 10, 20, 30);
+            orig[(3u * 8u + 4u) * 4u + 2u] = 250u;
+            std::vector<uint8_t> copy = orig;
+            BoxBlurBgra3Pass(copy, 8, 8, 0);
+            EXPECT_EQ(copy, orig);
+            BoxBlurBgra3Pass(copy, 8, 8, -7);
+            EXPECT_EQ(copy, orig);
+        }
+        // All four channels are blurred, so a premultiplied image stays
+        // premultiplied (RGB <= A) across a soft edge: no colour bleeds into
+        // the transparent texels (A = 0) around an opaque block. (A 3-pass
+        // box blur with radius 2 reaches 6 px: in a 32x32 image with the
+        // block at [8,24) the corners stay exactly 0 and the centre is
+        // untouched.)
+        {
+            std::vector<uint8_t> pm = MakeSolidBgra(32, 32, 0, 0, 0, 0);    // transparent black
+            for (int y = 8; y < 24; ++y) {
+                for (int x = 8; x < 24; ++x) {
+                    uint8_t* p = pm.data() + (static_cast<size_t>(y) * 32u + static_cast<size_t>(x)) * 4u;
+                    p[0] = 200; p[1] = 100; p[2] = 50; p[3] = 255;         // premultiplied colour
+                }
+            }
+            BoxBlurBgra3Pass(pm, 32, 32, 2);
+            bool invariant = true;
+            int softEdge = 0;
+            for (size_t i = 0; i < pm.size(); i += 4u) {
+                if (pm[i] > pm[i + 3] || pm[i + 1] > pm[i + 3] || pm[i + 2] > pm[i + 3]) invariant = false;
+                if (pm[i + 3] > 0u && pm[i + 3] < 255u) ++softEdge;
+            }
+            EXPECT_TRUE(invariant);
+            EXPECT_GT(softEdge, 0);
+            // The fully transparent texels far from the block stay exactly 0.
+            EXPECT_EQ(pm[0], 0u);
+            EXPECT_EQ(pm[3], 0u);
+            const size_t corner = (31u * 32u + 31u) * 4u;
+            EXPECT_EQ(pm[corner + 3], 0u);
+            // The block centre is untouched (A = 255, premultiplied RGB kept).
+            const size_t centre = (16u * 32u + 16u) * 4u;
+            EXPECT_EQ(pm[centre + 0], 200u);
+            EXPECT_EQ(pm[centre + 1], 100u);
+            EXPECT_EQ(pm[centre + 2], 50u);
+            EXPECT_EQ(pm[centre + 3], 255u);
+        }
         // Degenerate sizes are ignored
         std::vector<uint8_t> one = MakeSolidBgra(1, 1, 9, 9, 9);
         BoxBlurBgra3Pass(one, 1, 1, 3);
@@ -1937,6 +2099,235 @@ void TestCompositorVisuals() {
         EXPECT_TRUE(RenderScene(comp, tl, 2.0, nv12, W, H, W, H, RenderOpts{}, both));
         EXPECT_LT(RegionStdLuma(both, W, H, 36, 114, 60, 132), 0.4 * RegionStdLuma(dim, W, H, 36, 114, 60, 132));
         EXPECT_LE(MaxRegionAbsDiff(dim, both, W, 2, 2, 18, 18), 2);
+    }
+
+    // Source-aligned elements under a lossless crop: the spotlight brush
+    // space, the blur patches and followMotion layers are the screen image of
+    // their SOURCE rect, so the crop moves them together with the picture.
+    // Crop {0.25,0.25,0.5,0.5} (the centre half of the 320x180 source
+    // stretched to the canvas) maps source-normalized (u,v) -> ((u-0.25)/0.5).
+    {
+        RenderOpts co;
+        co.useCropRect = true;
+        co.cropRect = NormalizedRect2D{0.25, 0.25, 0.5, 0.5};
+        std::vector<uint8_t> cropPlain;
+        EXPECT_TRUE(RenderScene(comp, base, 2.0, nv12, W, H, W, H, co, cropPlain));
+        EXPECT_GT(MaxRegionAbsDiff(cropPlain, plain, W, 0, 0, static_cast<int>(W), static_cast<int>(H)), 20);   // the crop is real
+        // Blur {0.3,0.3,0.2,0.2}: source centre (0.4,0.4) -> canvas (96,54)
+        {
+            EditTimeline tl = base;
+            BlurRegionClip b = MakeBlur("blur-1", 0.0, 4.0);
+            b.rect = NormalizedRect2D{0.3, 0.3, 0.2, 0.2};
+            b.blurStrength = 1.0;
+            tl.visual.blurRegions.push_back(b);
+            std::vector<uint8_t> blurC;
+            EXPECT_TRUE(RenderScene(comp, tl, 2.0, nv12, W, H, W, H, co, blurC));
+            double bx = 0, by = 0;
+            DiffCentroid(cropPlain, blurC, W, H, bx, by);
+            EXPECT_NEAR(bx, 96.0, 2.0);
+            EXPECT_NEAR(by, 54.0, 2.0);
+        }
+        // Spotlight {0.3,0.3,0.1,0.1} (crisp): lit centre at source (0.35,0.35)
+        // -> canvas (64,36). A brush in canvas pixels (the un-mapped mask)
+        // would have lit (112,63) instead.
+        EditTimeline stl = base;
+        SpotlightClip s = MakeSpot("spot-1", 0.0, 4.0);
+        s.rect = NormalizedRect2D{0.3, 0.3, 0.1, 0.1};
+        s.cornerRadius = 0.5;
+        s.dimming = 0.6;
+        s.concentration = 1.0;
+        stl.visual.spotlights.push_back(s);
+        std::vector<uint8_t> cropDim;
+        EXPECT_TRUE(RenderScene(comp, stl, 2.0, nv12, W, H, W, H, co, cropDim));
+        double pr = 0, pg = 0, pb = 0, dr = 0, dg = 0, db = 0;
+        EXPECT_LE(MaxRegionAbsDiff(cropPlain, cropDim, W, 58, 30, 70, 42), 3);       // centre untouched
+        MeanRegionRgb(cropPlain, W, H, 106, 57, 118, 69, pr, pg, pb);
+        MeanRegionRgb(cropDim, W, H, 106, 57, 118, 69, dr, dg, db);
+        EXPECT_GT(pr, 40.0);
+        EXPECT_GT(dr / pr, 0.32);
+        EXPECT_LT(dr / pr, 0.48);                                                     // dimmed there
+        MeanRegionRgb(cropPlain, W, H, 280, 150, 310, 170, pr, pg, pb);
+        MeanRegionRgb(cropDim, W, H, 280, 150, 310, 170, dr, dg, db);
+        EXPECT_GT(pr, 40.0);
+        EXPECT_GT(dr / pr, 0.32);
+        EXPECT_LT(dr / pr, 0.48);                                                     // far corner dimmed
+        // Under zoom + 3D on top of the crop: the lit centre is where the warp
+        // puts canvas (64,36); the un-mapped spot (112,63) is dimmed.
+        MotionViewState view;
+        view.zoom = 1.5;
+        view.pitchDeg = 10.0;
+        view.perspective = 0.4;
+        MotionFrameState mf;
+        mf.subframes.push_back(view);
+        mf.motionActive = true;
+        RenderOpts mo = co;
+        mo.useMotion = true;
+        mo.motion = mf;
+        std::vector<uint8_t> plainM, dimM;
+        EXPECT_TRUE(RenderScene(comp, base, 2.0, nv12, W, H, W, H, mo, plainM));
+        EXPECT_TRUE(RenderScene(comp, stl, 2.0, nv12, W, H, W, H, mo, dimM));
+        EXPECT_GT(MaxRegionAbsDiff(plainM, cropPlain, W, 0, 0, static_cast<int>(W), static_cast<int>(H)), 20);
+        const MotionHomography Hm = WarpH(W, H, view);
+        double mx = 0, my = 0, wx = 0, wy = 0, kx = 0, ky = 0;
+        EXPECT_TRUE(Hm.Inverse().Apply(64.0, 36.0, mx, my));
+        EXPECT_TRUE(Hm.Inverse().Apply(112.0, 63.0, wx, wy));
+        EXPECT_TRUE(Hm.Inverse().Apply(96.0, 54.0, kx, ky));
+        const int mx0 = static_cast<int>(mx) - 4, my0 = static_cast<int>(my) - 3;
+        const int wx0 = static_cast<int>(wx) - 4, wy0 = static_cast<int>(wy) - 3;
+        EXPECT_LE(MaxRegionAbsDiff(plainM, dimM, W, mx0, my0, mx0 + 8, my0 + 6), 3);  // lit centre follows the warp
+        MeanRegionRgb(plainM, W, H, static_cast<uint32_t>(wx0), static_cast<uint32_t>(wy0),
+                      static_cast<uint32_t>(wx0 + 8), static_cast<uint32_t>(wy0 + 6), pr, pg, pb);
+        MeanRegionRgb(dimM, W, H, static_cast<uint32_t>(wx0), static_cast<uint32_t>(wy0),
+                      static_cast<uint32_t>(wx0 + 8), static_cast<uint32_t>(wy0 + 6), dr, dg, db);
+        EXPECT_GT(pr, 40.0);
+        EXPECT_GT(dr / pr, 0.32);
+        EXPECT_LT(dr / pr, 0.48);
+        // followMotion layers are source-normalized: sticker {0.3,0.3,0.2,0.2}
+        // lands at canvas {0.1,0.1,0.4,0.4} = (32..160, 18..90) under the crop.
+        EditTimeline ktl = base;
+        StickerClip k = MakeSticker("stk-1", 0.0, 4.0);
+        k.rect = NormalizedRect2D{0.3, 0.3, 0.2, 0.2};
+        k.followMotion = true;
+        ktl.visual.stickers.push_back(k);
+        std::vector<uint8_t> blue = MakeSolidBgra(64, 64, 255, 0, 0);
+        RenderOpts ko = co;
+        ko.stickerImages.push_back(VisualBitmapRef{"stk-1", blue.data(), 64, 64, true});
+        std::vector<uint8_t> kCrop;
+        EXPECT_TRUE(RenderScene(comp, ktl, 2.0, nv12, W, H, W, H, ko, kCrop));
+        MeanRegionRgb(kCrop, W, H, 40, 24, 60, 40, dr, dg, db);
+        EXPECT_GT(db, 240.0); EXPECT_LT(dr, 10.0);           // inside the mapped rect only
+        MeanRegionRgb(kCrop, W, H, 120, 96, 140, 106, dr, dg, db);
+        EXPECT_LT(db - dr, 40.0);                            // inside the un-mapped rect only: checker
+        EXPECT_LE(MaxRegionAbsDiff(cropPlain, kCrop, W, 170, 100, 190, 110), 2);   // outside both: untouched
+        // ... and it follows the warp (centre (96,54) -> (kx,ky))
+        RenderOpts km = ko;
+        km.useMotion = true;
+        km.motion = mf;
+        std::vector<uint8_t> kM;
+        EXPECT_TRUE(RenderScene(comp, ktl, 2.0, nv12, W, H, W, H, km, kM));
+        MeanRegionRgb(kM, W, H, static_cast<uint32_t>(static_cast<int>(kx) - 4), static_cast<uint32_t>(static_cast<int>(ky) - 3),
+                      static_cast<uint32_t>(static_cast<int>(kx) + 4), static_cast<uint32_t>(static_cast<int>(ky) + 3), dr, dg, db);
+        EXPECT_GT(db, 240.0); EXPECT_LT(dr, 10.0);
+        // Canvas-aligned sticker: keeps its canvas rect under crop + warp
+        k.followMotion = false;
+        k.rect = NormalizedRect2D{0.4, 0.4, 0.2, 0.2};
+        ktl.visual.stickers[0] = k;
+        std::vector<uint8_t> kAlign;
+        EXPECT_TRUE(RenderScene(comp, ktl, 2.0, nv12, W, H, W, H, km, kAlign));
+        MeanRegionRgb(kAlign, W, H, 150, 85, 170, 95, dr, dg, db);
+        EXPECT_GT(db, 240.0); EXPECT_LT(dr, 10.0);
+        EXPECT_LE(MaxRegionAbsDiff(plainM, kAlign, W, 40, 24, 60, 40), 2);
+    }
+
+    // Layer cornerRadius 1.0 = full capsule (radius = half the shorter side):
+    // the corners of a 96x108 layer are cut, the straight sides and the top
+    // apex stay. (Before: clamped to a quarter of the shorter side.)
+    {
+        EditTimeline tl = base;
+        OverlayVideoClip o = MakeOverlay("ovl-1", 0.0, 4.0);
+        o.rect = NormalizedRect2D{0.6, 0.2, 0.3, 0.6};          // (192..288, 36..144)
+        o.mask = OverlayMaskShape::Rounded;
+        o.maskCornerRadius = 1.0;
+        tl.visual.overlays.push_back(o);
+        std::vector<uint8_t> red = MakeSolidBgra(64, 64, 0, 0, 255);
+        RenderOpts ro;
+        ro.overlayFrames.push_back(VisualBitmapRef{"ovl-1", red.data(), 64, 64, false});
+        std::vector<uint8_t> cap;
+        EXPECT_TRUE(RenderScene(comp, tl, 2.0, nv12, W, H, W, H, ro, cap));
+        double r = 0, g = 0, b = 0;
+        MeanRegionRgb(cap, W, H, 194, 38, 202, 44, r, g, b);
+        EXPECT_LT(r - b, 40.0);                                 // corner cut (checker)
+        MeanRegionRgb(cap, W, H, 278, 38, 286, 44, r, g, b);
+        EXPECT_LT(r - b, 40.0);                                 // top-right corner cut
+        MeanRegionRgb(cap, W, H, 194, 86, 200, 94, r, g, b);
+        EXPECT_GT(r, 240.0); EXPECT_LT(b, 10.0);                // straight left side
+        MeanRegionRgb(cap, W, H, 236, 37, 244, 41, r, g, b);
+        EXPECT_GT(r, 240.0);                                    // top apex
+        EXPECT_LE(MaxDiffOutside(plain, cap, W, H, 190, 34, 290, 146), 2);
+        // The same for a sticker
+        StickerClip k = MakeSticker("stk-1", 0.0, 4.0);
+        k.rect = NormalizedRect2D{0.6, 0.2, 0.3, 0.6};
+        k.cornerRadius = 1.0;
+        tl.visual.overlays.clear();
+        tl.visual.stickers.push_back(k);
+        RenderOpts so;
+        so.stickerImages.push_back(VisualBitmapRef{"stk-1", red.data(), 64, 64, true});
+        // Asset-cache cookie: this 16 KB `red` buffer may be allocated at the
+        // address of the freed 16 KB `blue` sticker a few blocks above, so its
+        // GPU bitmap must be keyed by identity, never by (pointer, size).
+        so.stickerImages[0].serial = 7101;
+        std::vector<uint8_t> capS;
+        EXPECT_TRUE(RenderScene(comp, tl, 2.0, nv12, W, H, W, H, so, capS));
+        MeanRegionRgb(capS, W, H, 194, 38, 202, 44, r, g, b);
+        EXPECT_LT(r - b, 40.0);
+        MeanRegionRgb(capS, W, H, 194, 86, 200, 94, r, g, b);
+        EXPECT_GT(r, 240.0); EXPECT_LT(b, 10.0);
+    }
+
+    // Post-warp static mockup (follow3dMotion = false) honours the card
+    // visibility: drawn at full / half intensity, skipped at zero.
+    {
+        MotionViewState view;
+        view.zoom = 1.5;
+        view.pitchDeg = 10.0;
+        view.perspective = 0.4;
+        MotionFrameState mf;
+        mf.subframes.push_back(view);
+        mf.motionActive = true;
+        EvaluatedVisualFrame vis;
+        vis.active = true;                       // "hide layers below" owner, no layers
+        RenderOpts mo;
+        mo.useMotion = true;
+        mo.motion = mf;
+        mo.mockupPreset = MockupPreset::DesktopWindowLight;
+        mo.mockupFollow3dMotion = false;
+        mo.overrideVisual = true;
+        mo.visual = vis;
+        std::vector<uint8_t> full, half, zero;
+        mo.cardVisibility = 1.0;
+        EXPECT_TRUE(RenderScene(comp, base, 2.0, nv12, W, H, W, H, mo, full));
+        mo.cardVisibility = 0.5;
+        EXPECT_TRUE(RenderScene(comp, base, 2.0, nv12, W, H, W, H, mo, half));
+        mo.cardVisibility = 0.0;
+        EXPECT_TRUE(RenderScene(comp, base, 2.0, nv12, W, H, W, H, mo, zero));
+        // References without the mockup at the same visibilities
+        std::vector<uint8_t> fullNo, halfNo;
+        mo.mockupPreset = MockupPreset::None;
+        mo.cardVisibility = 1.0;
+        EXPECT_TRUE(RenderScene(comp, base, 2.0, nv12, W, H, W, H, mo, fullNo));
+        mo.cardVisibility = 0.5;
+        EXPECT_TRUE(RenderScene(comp, base, 2.0, nv12, W, H, W, H, mo, halfNo));
+        MockupSettings ms;
+        ms.preset = MockupPreset::DesktopWindowLight;
+        const SceneScreenLayout layout = EvaluateSceneScreenLayout(
+            W, H, W, H, true, NormalizedRect2D{0.0, 0.0, 1.0, 1.0}, MakeIdentityCardLayoutSettings(), ms);
+        EXPECT_EQ(layout.mockup.preset, MockupPreset::DesktopWindowLight);
+        EXPECT_GT(layout.mockup.titleBarRectPx.width, 10.0);
+        // The whole title bar row (text included): light chrome over the card.
+        const int tx0 = static_cast<int>(layout.mockup.titleBarRectPx.left) + 4;
+        const int tx1 = static_cast<int>(layout.mockup.titleBarRectPx.Right()) - 4;
+        const int ty0 = static_cast<int>(layout.mockup.titleBarRectPx.CenterY()) - 1;
+        const int ty1 = ty0 + 3;
+        double fr = 0, fg = 0, fb = 0, hr = 0, hg = 0, hb = 0, nr = 0, ng = 0, nb = 0;
+        MeanRegionRgb(full, W, H, static_cast<uint32_t>(tx0), static_cast<uint32_t>(ty0),
+                      static_cast<uint32_t>(tx1), static_cast<uint32_t>(ty1), fr, fg, fb);
+        MeanRegionRgb(fullNo, W, H, static_cast<uint32_t>(tx0), static_cast<uint32_t>(ty0),
+                      static_cast<uint32_t>(tx1), static_cast<uint32_t>(ty1), nr, ng, nb);
+        EXPECT_GT(fg, 180.0);                                      // the light title bar is drawn
+        EXPECT_LT(ng, 150.0);                                      // (the warped checker alone: 19 / 214 mix)
+        MeanRegionRgb(half, W, H, static_cast<uint32_t>(tx0), static_cast<uint32_t>(ty0),
+                      static_cast<uint32_t>(tx1), static_cast<uint32_t>(ty1), hr, hg, hb);
+        MeanRegionRgb(halfNo, W, H, static_cast<uint32_t>(tx0), static_cast<uint32_t>(ty0),
+                      static_cast<uint32_t>(tx1), static_cast<uint32_t>(ty1), nr, ng, nb);
+        EXPECT_GT(hg - ng, 30.0);                                  // still drawn at half visibility
+        EXPECT_LT(hg, fr * 0.8);                                   // ... at reduced intensity
+        int maxZero = 0;
+        for (size_t i = 0; i < zero.size(); i += 4u) {
+            maxZero = std::max(maxZero, static_cast<int>(zero[i]));
+            maxZero = std::max(maxZero, static_cast<int>(zero[i + 1]));
+            maxZero = std::max(maxZero, static_cast<int>(zero[i + 2]));
+        }
+        EXPECT_LE(maxZero, 1);                                     // skipped at visibility 0
     }
 
     // Overlays: masks, opacity, missing bitmap
@@ -2288,19 +2679,24 @@ void TestVisualAssetCache() {
         VisualAssetCache cache;
         cache.SetMaxOverlayDecoders(2);
         EXPECT_EQ(cache.GetStats().maxOverlayDecoders, size_t(2));
-        auto fetch = [&](const std::string& path, int frame, uint8_t& meanR) {
-            const uint8_t* bgra = nullptr;
-            uint32_t w = 0, h = 0;
-            ErrorInfo e = cache.FetchOverlayFrame(path, S(frame / 30.0) + 100000, bgra, w, h);
+        auto fetchFrame = [&](const std::string& path, int frame, VisualAssetCache::OverlayFrame& out) {
+            return cache.FetchOverlayFrame(path, S(frame / 30.0) + 100000, out);
+        };
+        auto meanR = [](const VisualAssetCache::OverlayFrame& f) {
+            uint64_t sum = 0;
+            const uint64_t n = static_cast<uint64_t>(f.width) * f.height;
+            for (uint64_t i = 0; i < n; ++i) sum += f.bgra->at(i * 4u + 2u);
+            return static_cast<int>(sum / n);
+        };
+        auto fetch = [&](const std::string& path, int frame, uint8_t& r) {
+            VisualAssetCache::OverlayFrame f;
+            ErrorInfo e = fetchFrame(path, frame, f);
             if (!e.Ok()) {
                 std::cerr << "[v0.12] FetchOverlayFrame failed: " << e.message << "\n";
                 return false;
             }
-            if (w != 160u || h != 90u) return false;
-            uint64_t sum = 0;
-            const uint64_t n = static_cast<uint64_t>(w) * h;
-            for (uint64_t i = 0; i < n; ++i) sum += bgra[i * 4u + 2u];
-            meanR = static_cast<uint8_t>(sum / n);
+            if (f.width != 160u || f.height != 90u || !f.bgra || f.bgra->size() != 160u * 90u * 4u) return false;
+            r = static_cast<uint8_t>(meanR(f));
             return true;
         };
         uint8_t r0 = 0, r2 = 0, r1 = 0;
@@ -2339,13 +2735,58 @@ void TestVisualAssetCache() {
             EXPECT_TRUE(okf);
             EXPECT_NEAR(static_cast<int>(rf), expectedR(f), 4);
         }
+
+        // Handouts co-own their buffer: two layers on the SAME source at two
+        // times (one composite frame) each keep their own pixels, and the
+        // earlier one is not overwritten by the later decode.
+        {
+            VisualAssetCache::OverlayFrame fa, fb;
+            EXPECT_TRUE(fetchFrame(p1, 10, fa).Ok());
+            EXPECT_TRUE(fetchFrame(p1, 40, fb).Ok());
+            EXPECT_TRUE(fa.bgra && fb.bgra);
+            EXPECT_NE(fa.bgra.get(), fb.bgra.get());
+            EXPECT_NE(fa.serial, fb.serial);
+            EXPECT_NEAR(meanR(fa), expectedR(10), 4);
+            EXPECT_NEAR(meanR(fb), expectedR(40), 4);
+            // The same frame again reuses the slot's last buffer (same identity).
+            VisualAssetCache::OverlayFrame fb2;
+            EXPECT_TRUE(fetchFrame(p1, 40, fb2).Ok());
+            EXPECT_EQ(fb2.serial, fb.serial);
+            EXPECT_EQ(fb2.bgra.get(), fb.bgra.get());
+            // A third distinct decode: the two earlier handouts are untouched.
+            VisualAssetCache::OverlayFrame fc;
+            EXPECT_TRUE(fetchFrame(p1, 0, fc).Ok());
+            EXPECT_NE(fc.serial, fa.serial);
+            EXPECT_NE(fc.serial, fb.serial);
+            EXPECT_NEAR(meanR(fa), expectedR(10), 4);
+            EXPECT_NEAR(meanR(fb), expectedR(40), 4);
+            EXPECT_NEAR(meanR(fc), expectedR(0), 4);
+        }
+        // A handout survives decoder eviction (other sources pushed its
+        // decoder out) and Clear(): the frame is co-owned, never dangling.
+        {
+            VisualAssetCache::OverlayFrame keep;
+            EXPECT_TRUE(fetchFrame(p0, 5, keep).Ok());
+            EXPECT_NEAR(meanR(keep), expectedR(5), 4);
+            const uint64_t keepSerial = keep.serial;
+            EXPECT_TRUE(fetch(p2, 50, r2));
+            EXPECT_TRUE(fetch(p1, 51, r1));
+            EXPECT_FALSE(cache.HasOverlay(p0));                    // decoder evicted
+            EXPECT_TRUE(keep.bgra && keep.bgra->size() == 160u * 90u * 4u);
+            EXPECT_NEAR(meanR(keep), expectedR(5), 4);             // pixels still valid
+            cache.Clear();
+            EXPECT_EQ(cache.GetStats().overlayCount, size_t(0));
+            EXPECT_TRUE(keep.bgra != nullptr);
+            EXPECT_EQ(keep.serial, keepSerial);
+            EXPECT_NEAR(meanR(keep), expectedR(5), 4);
+        }
         // Errors
         {
-            const uint8_t* bgra = nullptr;
-            uint32_t w = 0, h = 0;
-            ErrorInfo e = cache.FetchOverlayFrame(PathToUtf8(fx.root / L"missing.mp4"), 0, bgra, w, h);
+            VisualAssetCache::OverlayFrame f;
+            ErrorInfo e = cache.FetchOverlayFrame(PathToUtf8(fx.root / L"missing.mp4"), 0, f);
             EXPECT_FALSE(e.Ok());
-            e = cache.FetchOverlayFrame("", 0, bgra, w, h);
+            EXPECT_TRUE(f.bgra == nullptr);
+            e = cache.FetchOverlayFrame("", 0, f);
             EXPECT_FALSE(e.Ok());
             EXPECT_TRUE(Contains(e.message, "画中画视频路径为空"));
         }
@@ -2366,40 +2807,52 @@ void TestVisualAssetCache() {
         VisualAssetCache cache;
         cache.SetStickerByteCap(40000);   // 16384 B per 64x64 image -> two fit
         EXPECT_EQ(cache.GetStats().stickerByteCap, size_t(40000));
-        const VisualImage *a = nullptr, *b = nullptr, *c = nullptr;
+        std::shared_ptr<const VisualImage> a, b, c;
         EXPECT_TRUE(cache.FetchSticker(pkg, "stickers/a.png", a).Ok());
-        EXPECT_TRUE(a != nullptr && a->width == 64u && a->height == 64u && a->bgra.size() == 64u * 64u * 4u);
+        EXPECT_TRUE(a && a->width == 64u && a->height == 64u && a->bgra.size() == 64u * 64u * 4u);
         EXPECT_TRUE(cache.FetchSticker(pkg, "stickers/b.png", b).Ok());
         EXPECT_TRUE(b != nullptr);
         EXPECT_EQ(cache.GetStats().stickerCount, size_t(2));
         EXPECT_LE(cache.GetStats().stickerBytes, size_t(40000));
-        // Same key -> same pointer (cached, no reload) and the same identity cookie
-        const VisualImage* b2 = nullptr;
+        // Same key -> same image (cached, no reload) and the same identity cookie
+        std::shared_ptr<const VisualImage> b2;
         EXPECT_TRUE(cache.FetchSticker(pkg, "stickers/b.png", b2).Ok());
-        EXPECT_EQ(b2, b);
+        EXPECT_EQ(b2.get(), b.get());
         EXPECT_EQ(cache.GetStats().stickerCount, size_t(2));
         EXPECT_NE(b->serial, 0u);
         EXPECT_EQ(b2->serial, b->serial);
         EXPECT_NE(a->serial, b->serial);
-        // C evicts the LRU (a)
+        // C evicts the LRU (a) from the cache; the handed-out `a` stays valid
+        // (co-owned) and keeps its identity cookie.
+        const uint64_t aSerial = a->serial;
+        const uint8_t aPixel0 = a->bgra[0];
         EXPECT_TRUE(cache.FetchSticker(pkg, "stickers/c.png", c).Ok());
         EXPECT_TRUE(c != nullptr);
         EXPECT_LE(cache.GetStats().stickerCount, size_t(2));
         EXPECT_LE(cache.GetStats().stickerBytes, size_t(40000));
         EXPECT_GE(cache.GetStats().stickerEvictions, 1u);
-        // A again evicts b (the LRU); pointers stay valid until the next fetch and
-        // the reload gets a fresh identity cookie (never equal to the evicted one)
-        const VisualImage* a2 = nullptr;
+        EXPECT_EQ(a->serial, aSerial);
+        EXPECT_EQ(a->bgra[0], aPixel0);
+        EXPECT_EQ(a->bgra.size(), 64u * 64u * 4u);
+        // A again evicts b (the LRU); the reload gets a fresh identity cookie
+        // (never equal to the evicted one) while the old `a` is still readable.
+        std::shared_ptr<const VisualImage> a2;
         EXPECT_TRUE(cache.FetchSticker(pkg, "stickers/a.png", a2).Ok());
-        EXPECT_NE(a2, a);
-        EXPECT_NE(a2->serial, a->serial);
+        EXPECT_NE(a2->serial, aSerial);
         EXPECT_LE(cache.GetStats().stickerCount, size_t(2));
+        EXPECT_EQ(a->bgra[0], aPixel0);
         // Premultiplied opaque blue decodes as B=255 R=0
         EXPECT_EQ(a2->bgra[0], 255u);
         EXPECT_EQ(a2->bgra[2], 0u);
         EXPECT_EQ(a2->bgra[3], 255u);
+        // Clear() drops the cache's references; held ones remain valid.
+        cache.Clear();
+        EXPECT_EQ(cache.GetStats().stickerCount, size_t(0));
+        EXPECT_EQ(cache.GetStats().stickerBytes, size_t(0));
+        EXPECT_EQ(a2->bgra[0], 255u);
+        EXPECT_EQ(a2->serial != 0u, true);
         // Errors
-        const VisualImage* bad = nullptr;
+        std::shared_ptr<const VisualImage> bad;
         ErrorInfo e = cache.FetchSticker(pkg, "stickers/..", bad);
         EXPECT_FALSE(e.Ok());
         EXPECT_TRUE(Contains(e.message, "贴纸图片路径不得包含 .."));
@@ -2408,11 +2861,18 @@ void TestVisualAssetCache() {
         EXPECT_TRUE(Contains(e.message, "贴纸图片路径必须为工程包内相对路径"));
         e = cache.FetchSticker(pkg, "/abs.png", bad);
         EXPECT_FALSE(e.Ok());
+        // An empty package directory is refused instead of resolving relative
+        // to the current working directory.
+        e = cache.FetchSticker("", "stickers/a.png", bad);
+        EXPECT_FALSE(e.Ok());
+        EXPECT_TRUE(Contains(e.message, "工程目录为空"));
         e = cache.FetchSticker(pkg, "stickers/none.png", bad);
         EXPECT_FALSE(e.Ok());
         EXPECT_TRUE(Contains(e.message, "打开贴纸图片失败"));
         EXPECT_EQ(bad, nullptr);
         // Lowering the cap evicts down to the cap
+        EXPECT_TRUE(cache.FetchSticker(pkg, "stickers/a.png", bad).Ok());
+        EXPECT_TRUE(cache.FetchSticker(pkg, "stickers/b.png", bad).Ok());
         cache.SetStickerByteCap(20000);
         EXPECT_LE(cache.GetStats().stickerCount, size_t(2));
         cache.Clear();
@@ -2700,6 +3160,35 @@ void TestExportVisuals() {
         EXPECT_EQ(SerializeEditTimelineJson(back.value), SerializeEditTimelineJson(tl));
         EXPECT_EQ(back.value.visual.overlays[0].sourceId, "src-broll");
         EXPECT_TRUE(JoinMessages(ValidateEditSourceFiles(back.value, pkg)) == "");
+
+        // B-Roll sources (often never on the main track) and sticker files are
+        // checked up front, so a missing file fails before the encoder runs
+        // instead of mid-export when the layer first becomes active.
+        {
+            EditTimeline t = back.value;
+            for (auto& src : t.sources) {
+                if (src.id == "src-broll") src.path = PathToUtf8(fx.root / L"moved-away.mp4");
+            }
+            const std::string missingOvl = JoinMessages(ValidateEditSourceFiles(t, pkg));
+            EXPECT_TRUE(Contains(missingOvl, "媒体文件不存在"));
+            EXPECT_TRUE(Contains(missingOvl, "moved-away.mp4"));
+            EXPECT_TRUE(Contains(missingOvl, "src-broll"));
+            t = back.value;
+            t.visual.stickers[0].imagePath = "stickers/gone.png";
+            const std::string missingStk = JoinMessages(ValidateEditSourceFiles(t, pkg));
+            EXPECT_TRUE(Contains(missingStk, "贴纸图片不存在"));
+            EXPECT_TRUE(Contains(missingStk, "gone.png"));
+            EXPECT_TRUE(Contains(missingStk, "贴纸 stk-1"));
+            EXPECT_FALSE(Contains(missingStk, "媒体文件不存在"));
+            // A sticker without a path is reported too.
+            t = back.value;
+            t.visual.stickers[0].imagePath.clear();
+            EXPECT_TRUE(Contains(JoinMessages(ValidateEditSourceFiles(t, pkg)), "贴纸 stk-1 缺少图片路径"));
+            // An overlay whose source is not registered at all.
+            t = back.value;
+            t.visual.overlays[0].sourceId = "src-nowhere";
+            EXPECT_TRUE(Contains(JoinMessages(ValidateEditSourceFiles(t, pkg)), "引用了不存在的媒体来源 src-nowhere"));
+        }
     }
 
     // (n) Preview == export: same frame at 0.5 s (and at low resolution)
@@ -2937,6 +3426,31 @@ void TestCliVisual() {
     runFail({tv, pkg, "--visual-blur-add", "--at-sec", "10"}, {"Visual edit (--visual-blur-add) failed", "超出时间线末尾"});
     runFail({tv, pkg, "--visual-blur-add", "--duration", "0"}, {"Invalid --duration for --visual-blur-add"});
     runFail({tv, pkg, "--visual-blur-add", "--at-sec", "-1"}, {"Invalid --at-sec"});
+    // Exactly one operation per invocation: a repeated (or second) op is an
+    // error even when the first one would have been valid on its own.
+    runFail({tv, pkg, "--visual-organize", "--visual-organize"}, {"only one --visual-* operation per invocation"});
+    runFail({tv, pkg, "--visual-remove", "ovl-2", "--visual-update", "ovl-1", "--visual-opacity", "0.5"},
+            {"only one --visual-* operation per invocation"});
+    runFail({tv, pkg, "--visual-blur-add", "--visual-spotlight-add", "--at-sec", "0.5"}, {"only one --visual-* operation per invocation"});
+    // Non-timed operations do not take --at-sec / --duration
+    runFail({tv, pkg, "--visual-organize", "--at-sec", "1"}, {"--visual-organize does not take --at-sec / --duration"});
+    runFail({tv, pkg, "--visual-above-camera", "1", "--duration", "1"}, {"--visual-above-camera does not take --at-sec / --duration"});
+    runFail({tv, pkg, "--visual-remove", "ovl-2", "--at-sec", "1", "--duration", "1"}, {"--visual-remove does not take --at-sec / --duration"});
+    // --timeline-visual is a package command of its own
+    runFail({tv, pkg, "--visual-organize", "--timeline-canvas", pkg}, {"--timeline-visual cannot be combined with --timeline-canvas"});
+    runFail({tv, pkg, "--visual-organize", "--timeline-auto-zoom", pkg}, {"--timeline-visual cannot be combined with --timeline-auto-zoom"});
+    runFail({tv, pkg, "--visual-organize", "--timeline-trim", pkg}, {"--timeline-visual cannot be combined with a --timeline-* edit command"});
+    // ... including the v0.11 audio command family: those combinations are
+    // refused by the v0.11 exclusivity checks (which list --timeline-visual as
+    // another --timeline-* command), in both argument orders.
+    runFail({tv, pkg, "--visual-organize", "--timeline-audio", pkg, "--audio-duck", "1"},
+            {"--timeline-audio* commands cannot be combined with other --timeline-*"});
+    runFail({"--timeline-audio", pkg, "--audio-duck", "1", "--timeline-visual", pkg, "--visual-organize"},
+            {"--timeline-audio* commands cannot be combined with other --timeline-*"});
+    runFail({tv, pkg, "--visual-organize", "--export-audio-m4a", pkg},
+            {"--export-audio-m4a cannot be combined with other --timeline-*"});
+    runFail({tv, pkg, "--visual-organize", "--sound-synth-render", PathToUtf8(fx.root / L"mix.wav")},
+            {"--sound-synth-render cannot be combined with timeline commands"});
     // Orphans and conflicts with the other command families
     // Orphan options: reported before the command runs (so pair them with --timeline-info)
     runFail({"--timeline-info", pkg, "--visual-blur-add"}, {"--visual-blur-add requires --timeline-visual."});

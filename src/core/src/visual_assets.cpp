@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cwctype>
 #include <filesystem>
 #include <list>
 #include <map>
@@ -105,6 +106,31 @@ ErrorInfo LoadStickerImagePremultiplied(const std::filesystem::path& path, Visua
     return ErrorInfo::Success();
 }
 
+// True when `child` is `parent` itself or lies below it (component-wise, so
+// "pkg2" is never mistaken for a child of "pkg"; Windows paths compare
+// case-insensitively).
+bool IsPathInside(const std::filesystem::path& parent, const std::filesystem::path& child) noexcept {
+    auto elemEq = [](const std::filesystem::path& a, const std::filesystem::path& b) {
+        const std::wstring& x = a.native();
+        const std::wstring& y = b.native();
+        if (x.size() != y.size()) return false;
+        for (size_t i = 0; i < x.size(); ++i) {
+            if (towlower(x[i]) != towlower(y[i])) return false;
+        }
+        return true;
+    };
+    auto pIt = parent.begin();
+    const auto pEnd = parent.end();
+    auto cIt = child.begin();
+    const auto cEnd = child.end();
+    for (; pIt != pEnd; ++pIt) {
+        if (*pIt == L".") continue;               // ignore a "." element in the parent
+        if (cIt == cEnd || !elemEq(*pIt, *cIt)) return false;
+        ++cIt;
+    }
+    return true;
+}
+
 } // namespace
 
 struct VisualAssetCache::Impl {
@@ -112,7 +138,7 @@ struct VisualAssetCache::Impl {
 
     struct StickerSlot {
         std::filesystem::path path;
-        VisualImage image;
+        std::shared_ptr<const VisualImage> image;   // co-owned by every caller that fetched it
         bool valid = false;
         ErrorInfo error{};
         uint64_t lastUse = 0;
@@ -123,8 +149,13 @@ struct VisualAssetCache::Impl {
         std::unique_ptr<export_detail::SourceVideoReader> reader;
         bool openFailed = false;
         ErrorInfo openError{};
-        std::vector<uint8_t> bgra;          // last converted frame
-        uint64_t lastSerial = 0;            // reader->currentSerial of the converted frame
+        // Last converted frame. Every new decode gets its own buffer, so
+        // frames handed out earlier stay valid (co-owned via shared_ptr).
+        std::shared_ptr<const std::vector<uint8_t>> frame;
+        uint32_t frameW = 0;
+        uint32_t frameH = 0;
+        uint64_t frameSerial = 0;           // cache-wide identity of `frame`'s pixels
+        uint64_t lastReaderSerial = 0;      // reader->currentSerial the frame was converted from
         uint64_t lastUse = 0;
     };
 
@@ -137,6 +168,7 @@ struct VisualAssetCache::Impl {
     uint64_t overlayEvictions = 0;
     uint64_t useCounter = 1;
     uint64_t imageSerial = 1;            // monotonic VisualImage::serial
+    uint64_t frameSerialCounter = 1;     // monotonic overlay frame identity
     const std::atomic<bool>* cancelFlag = nullptr;
 
     uint64_t NextUse() noexcept { return ++useCounter; }
@@ -160,7 +192,7 @@ struct VisualAssetCache::Impl {
                 if (lru == stickers.end() || it->second->lastUse < lru->second->lastUse) lru = it;
             }
             if (lru == stickers.end()) break;
-            stickerBytes -= lru->second->image.bgra.size();
+            if (lru->second->image) stickerBytes -= lru->second->image->bgra.size();
             stickers.erase(lru);
             ++stickerEvictions;
         }
@@ -205,10 +237,12 @@ VisualAssetCache::Stats VisualAssetCache::GetStats() const noexcept {
 ErrorInfo VisualAssetCache::FetchSticker(
     const std::string& packageDirUtf8,
     const std::string& imagePathUtf8,
-    const VisualImage*& out)
+    std::shared_ptr<const VisualImage>& out)
 {
-    out = nullptr;
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    out.reset();
+    if (packageDirUtf8.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "工程目录为空，无法读取贴纸图片。");
+    }
     const std::filesystem::path pkg = PathFromUtf8(packageDirUtf8);
     const std::filesystem::path rel = PathFromUtf8(imagePathUtf8);
     if (imagePathUtf8.empty() || rel.is_absolute() || rel.has_root_name() || rel.has_root_directory()) {
@@ -219,25 +253,39 @@ ErrorInfo VisualAssetCache::FetchSticker(
             return ErrorInfo::Make(ErrorCode::InvalidArgument, "贴纸图片路径不得包含 ..：" + imagePathUtf8);
         }
     }
+    // Resolve both sides canonically (symlinks / junctions followed) and
+    // require the image to live inside the package.
     std::error_code ec;
+    const std::filesystem::path pkgCanonical = std::filesystem::weakly_canonical(pkg, ec);
     const std::filesystem::path abs = std::filesystem::weakly_canonical(pkg / rel, ec);
-    const std::string key = PathToUtf8(abs.empty() ? (pkg / rel) : abs);
+    const std::filesystem::path resolved = abs.empty() ? (pkg / rel).lexically_normal() : abs;
+    const std::filesystem::path base = pkgCanonical.empty() ? pkg.lexically_normal() : pkgCanonical;
+    if (!IsPathInside(base, resolved)) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument,
+            "贴纸图片必须位于工程目录内：" + PathToUtf8(resolved));
+    }
+    const std::string key = PathToUtf8(resolved);
 
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     auto it = impl_->stickers.find(key);
     if (it == impl_->stickers.end()) {
         auto slot = std::make_unique<Impl::StickerSlot>();
-        slot->path = abs.empty() ? (pkg / rel) : abs;
-        slot->error = LoadStickerImagePremultiplied(slot->path, slot->image);
-        slot->image.serial = impl_->imageSerial++;
-        slot->valid = slot->error.Ok() && slot->image.width >= 1u && slot->image.height >= 1u;
+        slot->path = resolved;
+        auto image = std::make_shared<VisualImage>();
+        slot->error = LoadStickerImagePremultiplied(slot->path, *image);
+        image->serial = impl_->imageSerial++;
+        slot->valid = slot->error.Ok() && image->width >= 1u && image->height >= 1u;
+        if (slot->valid) {
+            slot->image = std::move(image);
+            impl_->stickerBytes += slot->image->bgra.size();
+        }
         it = impl_->stickers.emplace(key, std::move(slot)).first;
-        if (it->second->valid) impl_->stickerBytes += it->second->image.bgra.size();
     }
     Impl::StickerSlot& slot = *it->second;
     slot.lastUse = impl_->NextUse();
     if (slot.valid) {
         impl_->EvictStickersLocked(key);
-        out = &slot.image;
+        out = slot.image;
         return ErrorInfo::Success();
     }
     return slot.error;
@@ -251,14 +299,10 @@ bool VisualAssetCache::HasOverlay(const std::string& sourcePathUtf8) const noexc
 ErrorInfo VisualAssetCache::FetchOverlayFrame(
     const std::string& sourcePathUtf8,
     int64_t sourceTime100ns,
-    const uint8_t*& outBgra,
-    uint32_t& outWidth,
-    uint32_t& outHeight,
+    OverlayFrame& out,
     const std::atomic<bool>* cancelFlag)
 {
-    outBgra = nullptr;
-    outWidth = 0;
-    outHeight = 0;
+    out = OverlayFrame{};
     if (sourcePathUtf8.empty()) {
         return ErrorInfo::Make(ErrorCode::InvalidArgument, "画中画视频路径为空。");
     }
@@ -291,15 +335,24 @@ ErrorInfo VisualAssetCache::FetchOverlayFrame(
         return ErrorInfo::Make(ErrorCode::MediaFoundationError,
             "画中画视频解码失败：" + sourcePathUtf8 + "：" + slot.reader->lastError);
     }
-    // FrameAt() returns the reader's in-place currentNv12 buffer, so a new
-    // frame keeps the same address: detect changes by the reader's serial.
-    if (slot.lastSerial != slot.reader->currentSerial || slot.bgra.size() != static_cast<size_t>(slot.reader->frameW) * slot.reader->frameH * 4u) {
-        ConvertNv12FrameToBgra(nv12->data(), slot.reader->frameW, slot.reader->frameH, slot.bgra);
-        slot.lastSerial = slot.reader->currentSerial;
+    // FrameAt() decodes in place, so a new frame keeps the reader's buffer
+    // address: detect a change by the reader's serial. Every new decode gets
+    // its own buffer (previous handouts keep theirs); an unchanged frame is
+    // handed out again with the same cache serial.
+    if (slot.lastReaderSerial != slot.reader->currentSerial || !slot.frame ||
+        slot.frame->size() != static_cast<size_t>(slot.reader->frameW) * slot.reader->frameH * 4u) {
+        auto fresh = std::make_shared<std::vector<uint8_t>>();
+        ConvertNv12FrameToBgra(nv12->data(), slot.reader->frameW, slot.reader->frameH, *fresh);
+        slot.frame = std::move(fresh);
+        slot.frameW = slot.reader->frameW;
+        slot.frameH = slot.reader->frameH;
+        slot.frameSerial = impl_->frameSerialCounter++;
+        slot.lastReaderSerial = slot.reader->currentSerial;
     }
-    outBgra = slot.bgra.data();
-    outWidth = slot.reader->frameW;
-    outHeight = slot.reader->frameH;
+    out.bgra = slot.frame;
+    out.width = slot.frameW;
+    out.height = slot.frameH;
+    out.serial = slot.frameSerial;
     return ErrorInfo::Success();
 }
 
