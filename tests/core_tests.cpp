@@ -19987,6 +19987,19 @@ inline int64_t S(double sec) { return static_cast<int64_t>(std::llround(sec * 1e
 // Identical conversion to the engine, so expected samples are exact.
 inline double DbToLin(double db) { return std::pow(10.0, db / 20.0); }
 
+// Canonical absolute form of an existing path, as the engine stores media
+// paths (weakly canonical, then lexically normal): the existing prefix is
+// resolved to its long form, so a temp directory handed out as an 8.3 short
+// path (GitHub runners do that) is rewritten. Expected values for stored
+// absolute paths must go through this, never the raw fixture path.
+inline std::string CanonicalPathUtf8(const fs::path& p) {
+    std::error_code ec;
+    fs::path abs = p;
+    if (!abs.is_absolute()) abs = fs::absolute(abs, ec);
+    if (ec) return PathToUtf8(p.lexically_normal());
+    return PathToUtf8(fs::weakly_canonical(abs, ec).lexically_normal());
+}
+
 constexpr double kPi = 3.14159265358979323846;
 constexpr uint32_t kRate = 48000;
 constexpr int64_t kHop = static_cast<int64_t>(AudioMixEngine::kHopFrames);
@@ -22486,7 +22499,10 @@ void TestV11PackageMixAndExport() {
         EXPECT_TRUE(ri.Ok());
         if (ri.Ok()) {
             EXPECT_FALSE(ri.value.copied);
-            EXPECT_TRUE(ri.value.storedPathUtf8 == PathToUtf8(loopM4a));
+            // Reference mode stores the canonical absolute path of the source
+            // (long form of the temp directory), not the raw path as given.
+            EXPECT_TRUE(ri.value.storedPathUtf8 == CanonicalPathUtf8(loopM4a));
+            EXPECT_TRUE(fs::exists(PathFromUtf8(ri.value.storedPathUtf8))); // resolves to the referenced file as stored
             EXPECT_TRUE(ri.value.probe.valid && ri.value.probe.sampleRate == 48000 && ri.value.probe.channels == 2);
             const AudioClip* c = ri.value.timeline.audio.FindClip(ri.value.clipId);
             EXPECT_TRUE(c && c->start100ns == S(0.5) && c->End100ns() == 4 * kSec && c->lane == 0);
