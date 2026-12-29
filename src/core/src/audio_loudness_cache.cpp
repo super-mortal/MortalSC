@@ -203,6 +203,21 @@ std::string BuildTimelineLoudnessCacheKey(
         auto p = ResolveEditSourcePathUtf8(src, packageDirUtf8);
         if (p.Ok()) HashFileStats(fnv, p.value);
     }
+    // v0.12 B-Roll overlays feed the system bus: their per-layer timing,
+    // speed, volume and fades are part of the mix (the source files are
+    // covered by the media sources above).
+    fnv.U64(static_cast<uint64_t>(timeline.visual.overlays.size()));
+    for (const OverlayVideoClip& ov : timeline.visual.overlays) {
+        fnv.Text(ov.id);
+        fnv.Text(ov.sourceId);
+        fnv.I64(ov.start100ns);
+        fnv.I64(ov.duration100ns);
+        fnv.I64(ov.sourceIn100ns);
+        fnv.Num(ov.speed);
+        fnv.Num(ov.volume);
+        fnv.I64(ov.fadeIn100ns);
+        fnv.I64(ov.fadeOut100ns);
+    }
     for (const std::string& f : extraFilesUtf8) HashFileStats(fnv, f);
     return fnv.Hex();
 }

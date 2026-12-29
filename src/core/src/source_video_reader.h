@@ -45,6 +45,10 @@ struct SourceVideoReader {
     bool haveCurrent = false;
     int64_t currentTs = 0;
     std::vector<uint8_t> currentNv12;
+    // Incremented whenever currentNv12 receives another frame. The buffer is
+    // updated in place (FrameAt returns the same address every time), so
+    // consumers that cache a conversion of it key on this serial, not the pointer.
+    uint64_t currentSerial = 0;
     bool haveNext = false;
     int64_t nextTs = 0;
     std::vector<uint8_t> nextNv12;
@@ -170,6 +174,7 @@ struct SourceVideoReader {
             }
             if (haveNext && haveCurrent && nextTs <= srcTime100ns) {
                 currentNv12.swap(nextNv12);
+                ++currentSerial;
                 currentTs = nextTs;
                 haveNext = false;
             }
@@ -217,11 +222,13 @@ struct SourceVideoReader {
                         haveNext = true;
                     } else {
                         currentNv12 = std::move(decoded);
+                        ++currentSerial;
                         currentTs = ts;
                         haveCurrent = true;
                     }
                 } else if (ts <= srcTime100ns) {
                     currentNv12 = std::move(decoded);
+                    ++currentSerial;
                     currentTs = ts;
                 } else {
                     nextNv12 = std::move(decoded);
@@ -232,6 +239,7 @@ struct SourceVideoReader {
             if (!haveCurrent && haveNext) {
                 // Requested time lies before the first frame: show the first frame.
                 currentNv12.swap(nextNv12);
+                ++currentSerial;
                 currentTs = nextTs;
                 haveCurrent = true;
                 haveNext = false;

@@ -130,9 +130,12 @@ struct TimelinePreviewSession::Impl {
     std::vector<uint8_t> cameraBgra;
     bool motionActive = false;
     bool sceneActive = false;
+    bool visualActive = false;      // v0.12 visual track present
+    bool scenePathActive = false;   // scene || visual -> rendered by CompositeSceneFrame
     bool posterWanted = false;
     int64_t frameDuration100ns = 333'333;
     scene_pipeline::WallpaperAssetCache wallpaperCache;
+    VisualAssetCache visualAssets;  // v0.12 sticker images + B-Roll overlay decoders
     TimelinePreviewStats stats{};
 
     // Runtime lifetime: the decoders below are COM objects created lazily on
@@ -160,6 +163,7 @@ struct TimelinePreviewSession::Impl {
             compositor.reset();
             cameraReader = CameraFrameReader{};
             wallpaperCache.Clear();
+            visualAssets.Clear();
         }
         if (mfStarted) {
             MFShutdown();
@@ -204,16 +208,21 @@ struct TimelinePreviewSession::Impl {
         cameraBgra.clear();
         motionActive = false;
         sceneActive = false;
+        visualActive = false;
+        scenePathActive = false;
         posterWanted = false;
         wallpaperCache.Clear();
+        visualAssets.Clear();
         stats = TimelinePreviewStats{};
         ReleaseRuntime();
     }
 
-    // v0.9/v0.10: motion & scene flags of the bound timeline.
+    // v0.9/v0.10/v0.12: motion, scene & visual flags of the bound timeline.
     void UpdateMotionFlags() noexcept {
         motionActive = options.motionEnabled && !IsMotionIdentity(timeline.motion);
         sceneActive = !IsSceneIdentity(timeline.scene);
+        visualActive = !IsVisualIdentity(timeline.visual);
+        scenePathActive = sceneActive || visualActive;
         const OpeningSettings& o = timeline.motion.opening;
         posterWanted = motionActive
             && o.preset != OpeningPreset::None
@@ -652,6 +661,7 @@ bool TimelinePreviewSession::HasOverlays() const noexcept { return impl_->hasOve
 bool TimelinePreviewSession::HasBakedCursorTrack() const noexcept { return impl_->hasBakedCursor; }
 bool TimelinePreviewSession::HasMotion() const noexcept { return impl_->motionActive; }
 bool TimelinePreviewSession::HasScene() const noexcept { return impl_->sceneActive; }
+bool TimelinePreviewSession::HasVisual() const noexcept { return impl_->visualActive; }
 bool TimelinePreviewSession::LegacyCaptureMetadataMissing() const noexcept {
     return impl_->legacyCaptureMetadataMissing;
 }
@@ -749,7 +759,7 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
     uint32_t picH = impl_->outH;
     const std::vector<uint8_t>* rawSrcFrame = nullptr;
 
-    if (impl_->sceneActive) {
+    if (impl_->scenePathActive) {
         // v0.10 scene path: decode native source frame directly (lossless crop +
         // card/mockup + optional v0.9 3D/Auto-Zoom run in CompositeSceneFrame).
         if (!isBlack && ref.source) {
@@ -804,7 +814,7 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
     const CameraPostLayout legacyCamFallback = scene_pipeline::BuildLegacyCameraPostLayout(
         impl_->cameraPipPosition, impl_->cameraPipSize, impl_->cameraMirror);
     EvaluatedSceneFrameState prelimScene{};
-    if (impl_->sceneActive) {
+    if (impl_->scenePathActive) {
         prelimScene = EvaluateSceneFrame(
             timeline, t, impl_->outW, impl_->outH,
             impl_->cameraReader.width > 0 ? impl_->cameraReader.width : 1920u,
@@ -814,7 +824,7 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
 
     bool cameraFrameReady = false;
     if (impl_->hasCameraTrack && !isBlackPicture && primarySegment && impl_->EnsureCameraOpen()) {
-        const int64_t camTargetTs = impl_->sceneActive
+        const int64_t camTargetTs = impl_->scenePathActive
             ? scene_pipeline::ResolveCameraTargetTimeWithSync100ns(
                   impl_->screenClock, impl_->cameraReader.clock, srcTime, t, prelimScene.cameraSyncCurve)
             : impl_->cameraReader.clock.InverseMapTrackTime100ns(
@@ -833,8 +843,8 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
     CompositorFrameState frameState{};
     bool cursorEvalWanted = false;
     bool keyHintEvalWanted = false;
-    const uint32_t cursorMapW = impl_->sceneActive ? picW : impl_->outW;
-    const uint32_t cursorMapH = impl_->sceneActive ? picH : impl_->outH;
+    const uint32_t cursorMapW = impl_->scenePathActive ? picW : impl_->outW;
+    const uint32_t cursorMapH = impl_->scenePathActive ? picH : impl_->outH;
     if (!isBlackPicture && primarySegment && impl_->hasOverlays) {
         cursorEvalWanted =
             !impl_->mouseEvents.empty() && effective.cursorEnabled &&
@@ -896,10 +906,10 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
         !frameState.cursor.activeClicks.empty() ||
         !frameState.keyHints.empty();
 
-    if (impl_->sceneActive) {
+    if (impl_->scenePathActive) {
         ErrorInfo compErr;
         if (!impl_->EnsureCompositor(compErr)) {
-            res.error = ErrorInfo::Make(compErr.code, "场景预览需要 GPU 合成器，初始化失败：" + compErr.message);
+            res.error = ErrorInfo::Make(compErr.code, "场景/视觉图层预览需要 GPU 合成器，初始化失败：" + compErr.message);
             return res;
         }
         motion_pipeline::MotionFramePlan plan{};
@@ -933,6 +943,52 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
             impl_->wallpaperCache.Fetch(evalScene.secondaryBackground, timelineSec, wp2, wp2W, wp2H, cancelFlag, &impl_->warnings);
         }
 
+        // v0.12 visual overlays (same evaluation / floor-frame decode as the export).
+        EvaluatedVisualFrame evalVisual = EvaluateVisualFrame(timeline, t);
+        std::vector<VisualBitmapRef> overlayFrames;
+        std::vector<VisualBitmapRef> stickerImages;
+        if (evalVisual.active) {
+            for (const EvaluatedVisualLayer& layer : evalVisual.layers) {
+                if (layer.overlay) {
+                    const EditMediaSource* src = timeline.FindSource(layer.overlay->sourceId);
+                    if (!src) continue;
+                    auto sp = ResolveEditSourcePathUtf8(*src, impl_->packageDirUtf8);
+                    if (!sp.Ok()) continue;
+                    VisualBitmapRef ref{};
+                    ref.id = layer.id;
+                    const uint8_t* bgra = nullptr;
+                    uint32_t fw = 0;
+                    uint32_t fh = 0;
+                    ErrorInfo fErr = impl_->visualAssets.FetchOverlayFrame(
+                        sp.value, layer.overlay->SourceTimeAt(t), bgra, fw, fh, cancelFlag);
+                    if (!fErr.Ok()) {
+                        res.cancelled = (fErr.code == ErrorCode::Cancelled);
+                        res.error = fErr;
+                        return res;
+                    }
+                    ref.bgra = bgra;
+                    ref.width = fw;
+                    ref.height = fh;
+                    overlayFrames.push_back(ref);
+                } else if (layer.sticker) {
+                    const VisualImage* img = nullptr;
+                    ErrorInfo sErr = impl_->visualAssets.FetchSticker(impl_->packageDirUtf8, layer.sticker->imagePath, img);
+                    if (!sErr.Ok()) {
+                        res.error = sErr;
+                        return res;
+                    }
+                    VisualBitmapRef ref{};
+                    ref.id = layer.id;
+                    ref.bgra = img->bgra.data();
+                    ref.width = img->width;
+                    ref.height = img->height;
+                    ref.premultiplied = true;
+                    ref.serial = img->serial;
+                    stickerImages.push_back(ref);
+                }
+            }
+        }
+
         SceneCompositeRequest sreq{};
         sreq.sourceNv12 = (!isBlackPicture && rawSrcFrame) ? rawSrcFrame->data() : nullptr;
         sreq.sourceNv12Bytes = (!isBlackPicture && rawSrcFrame) ? rawSrcFrame->size() : 0u;
@@ -963,6 +1019,9 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
             sreq.cameraWidth = cam.width;
             sreq.cameraHeight = cam.height;
         }
+        sreq.visual = std::move(evalVisual);
+        sreq.overlayFrames = std::move(overlayFrames);
+        sreq.stickerImages = std::move(stickerImages);
         sreq.outBgra = &impl_->bgra;
 
         ErrorInfo sceneErr = impl_->compositor->CompositeSceneFrame(sreq);
@@ -971,6 +1030,7 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
             return res;
         }
         res.sceneApplied = true;
+        res.visualApplied = impl_->visualActive;
         res.motionApplied = plan.motionActive;
         res.motionSubframes = plan.motionActive ? static_cast<int>(plan.frame.subframes.size()) : 1;
         res.supersample = plan.motionActive ? plan.supersample : 1;

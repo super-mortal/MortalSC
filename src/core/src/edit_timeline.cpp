@@ -220,6 +220,54 @@ void RemapSceneRescaled(SceneTrack& scene, int64_t a, int64_t oldDur, int64_t ne
         });
 }
 
+// v0.12 visual clips (privacy / overlays / stickers) follow exactly the same
+// interval semantics as the v0.9/v0.10 tracks: they are clamped to the
+// surviving boundary when an edit removes part of them, shifted by inserts and
+// rescaled with the content of a re-timed clip.
+void RemapVisualRemoved(VisualTrack& visual, int64_t a, int64_t b) {
+    const int64_t d = b - a;
+    RemapVisualTrackIntervals(
+        visual,
+        [a, b, d](int64_t p) -> std::optional<int64_t> {
+            if (p < a) return p;
+            if (p < b) return a;
+            return p - d;
+        },
+        [a, b, d](int64_t p) -> std::optional<int64_t> {
+            if (p <= a) return p;
+            if (p <= b) return a;
+            return p - d;
+        });
+}
+
+void RemapVisualInserted(VisualTrack& visual, int64_t pos, int64_t dur) {
+    RemapVisualTrackIntervals(
+        visual,
+        [pos, dur](int64_t p) -> std::optional<int64_t> {
+            return p < pos ? p : p + dur;
+        },
+        [pos, dur](int64_t p) -> std::optional<int64_t> {
+            return p <= pos ? p : p + dur;
+        });
+}
+
+void RemapVisualRescaled(VisualTrack& visual, int64_t a, int64_t oldDur, int64_t newDur) {
+    const double ratio = oldDur > 0 ? static_cast<double>(newDur) / static_cast<double>(oldDur) : 1.0;
+    const int64_t delta = newDur - oldDur;
+    RemapVisualTrackIntervals(
+        visual,
+        [a, oldDur, ratio, delta](int64_t p) -> std::optional<int64_t> {
+            if (p < a) return p;
+            if (p < a + oldDur) return a + RoundTo100ns(static_cast<double>(p - a) * ratio);
+            return p + delta;
+        },
+        [a, oldDur, ratio, delta](int64_t p) -> std::optional<int64_t> {
+            if (p <= a) return p;
+            if (p <= a + oldDur) return a + RoundTo100ns(static_cast<double>(p - a) * ratio);
+            return p + delta;
+        });
+}
+
 void PruneSceneOverridesForTimeline(EditTimeline& t) {
     std::vector<std::string> ids;
     ids.reserve(t.clips.size());
@@ -253,6 +301,10 @@ std::string MakeUniqueId(const EditTimeline& t, const char* prefix, const std::v
     for (const auto& cm : t.scene.cameraMotions) note(cm.id);
     for (const auto& c : t.audio.clips) note(c.id);
     for (const auto& s : t.audio.sources) note(s.id);
+    for (const auto& b : t.visual.blurRegions) note(b.id);
+    for (const auto& sp : t.visual.spotlights) note(sp.id);
+    for (const auto& ov : t.visual.overlays) note(ov.id);
+    for (const auto& st : t.visual.stickers) note(st.id);
     if (extra) {
         for (const auto& id : *extra) note(id);
     }
@@ -618,6 +670,15 @@ std::vector<ErrorInfo> ValidateEditTimeline(const EditTimeline& timeline) {
         for (const ErrorInfo& e : ValidateAudioTrack(timeline.audio, total, reserved)) {
             add(e.message);
         }
+        std::vector<std::string> sourceIds;
+        sourceIds.reserve(timeline.sources.size());
+        for (const auto& s : timeline.sources) sourceIds.push_back(s.id);
+        // v0.11 audio clip / source ids are reserved for visual ids as well.
+        for (const auto& c : timeline.audio.clips) reserved.push_back(c.id);
+        for (const auto& s : timeline.audio.sources) reserved.push_back(s.id);
+        for (const ErrorInfo& e : ValidateVisualTrack(timeline.visual, total, sourceIds, reserved)) {
+            add(e.message);
+        }
     }
     return problems;
 }
@@ -640,6 +701,7 @@ Result<EditTimeline> NormalizeEditTimeline(EditTimeline timeline) {
     timeline.scene.Sort();
     // Audio clips never reach past the timeline end.
     ClampAudioTrackToDuration(timeline.audio, timeline.Duration100ns());
+    timeline.visual.Sort();
 
     const std::vector<ErrorInfo> problems = ValidateEditTimeline(timeline);
     if (!problems.empty()) {
@@ -859,6 +921,7 @@ Result<EditTimeline> RippleTrimClip(
         RemapMotionRemoved(next.motion, a, timeline100ns);
         RemapSceneRemoved(next.scene, a, timeline100ns);
         RemapAudioRemoved(next, a, timeline100ns);
+        RemapVisualRemoved(next.visual, a, timeline100ns);
     } else {
         if (clip.kind == EditClipKind::Media) {
             const int64_t cut = MediaSourceTimeAt(clip, timeline100ns);
@@ -874,6 +937,7 @@ Result<EditTimeline> RippleTrimClip(
         RemapMotionRemoved(next.motion, timeline100ns, b);
         RemapSceneRemoved(next.scene, timeline100ns, b);
         RemapAudioRemoved(next, timeline100ns, b);
+        RemapVisualRemoved(next.visual, timeline100ns, b);
     }
     if (clip.duration100ns < kEditMinClipDuration100ns) {
         return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "修剪后片段时长不足 1 ms。");
@@ -894,6 +958,7 @@ Result<EditTimeline> RippleDeleteClip(const EditTimeline& timeline, const std::s
     RemapMotionRemoved(next.motion, a, b);
     RemapSceneRemoved(next.scene, a, b);
     RemapAudioRemoved(next, a, b);
+    RemapVisualRemoved(next.visual, a, b);
     PruneSceneOverridesForTimeline(next);
     Relayout(next.clips);
     return Finish(std::move(next));
@@ -939,6 +1004,7 @@ Result<EditTimeline> RippleDeleteRange(
     RemapMotionRemoved(next.motion, start100ns, end100ns);
     RemapSceneRemoved(next.scene, start100ns, end100ns);
     RemapAudioRemoved(next, start100ns, end100ns);
+    RemapVisualRemoved(next.visual, start100ns, end100ns);
     PruneSceneOverridesForTimeline(next);
     Relayout(next.clips);
     return Finish(std::move(next));
@@ -1062,6 +1128,7 @@ Result<EditTimeline> InsertClipAt(EditTimeline next, int64_t pos100ns, EditClip 
     RemapMotionInserted(next.motion, pos100ns, dur);
     RemapSceneInserted(next.scene, pos100ns, dur);
     RemapAudioTrackInserted(next.audio, pos100ns, dur);
+    RemapVisualInserted(next.visual, pos100ns, dur);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -1207,6 +1274,7 @@ Result<EditTimeline> SetClipSpeed(
     RemapMotionRescaled(next.motion, a, oldDur, newDur);
     RemapSceneRescaled(next.scene, a, oldDur, newDur);
     RemapAudioTrackRescaled(next.audio, a, oldDur, newDur);
+    RemapVisualRescaled(next.visual, a, oldDur, newDur);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -1709,6 +1777,15 @@ Result<EditTimeline> ParseEditTimelineJson(const std::string& jsonText) {
         t.audio = std::move(parsed.value);
     }
 
+    // v0.12 (schema 5): optional visual overlay track; absent = empty track.
+    if (const JsonValue* visual = root.Find("visual")) {
+        Result<VisualTrack> parsed = ParseVisualTrackJson(*visual);
+        if (!parsed.Ok()) {
+            return fail("edit_timeline.json 内容无效：" + parsed.error.message);
+        }
+        t.visual = std::move(parsed.value);
+    }
+
     auto normalized = NormalizeEditTimeline(std::move(t));
     if (!normalized.Ok()) {
         return Result<EditTimeline>::Failure(
@@ -1783,6 +1860,10 @@ std::string SerializeEditTimelineJson(const EditTimeline& timeline, int indent) 
     }
     if (!IsAudioIdentity(timeline.audio)) {
         root["audio"] = AudioTrackToJson(timeline.audio);
+    }
+    // v0.12: omitted while the visual track is empty (camera-on-top default).
+    if (!IsVisualIdentity(timeline.visual)) {
+        root["visual"] = VisualTrackToJson(timeline.visual);
     }
     return SerializeJson(root, indent);
 }

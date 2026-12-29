@@ -30,6 +30,9 @@
 
 namespace mortalsc::ui
 {
+    // v0.12 visual lane families (declared with the lane constants in te).
+    using te::VisualLaneFamily;
+
     // Media-bin -> timeline drag payload (owned by the window; the control
     // only reads it while a drag is in flight).
     struct TimelineEditorDragPayload
@@ -70,6 +73,14 @@ namespace mortalsc::ui
         // owns the selection, the edits and the history.
         std::function<void(const std::string&, bool)> onAudioClipClicked;                      // id, ctrl
         std::function<void(int64_t, const std::string&)> onAudioSplitAt;                       // time, id
+        // v0.12 visual lanes (dynamic rows under the camera lane: privacy = blur +
+        // spotlight, visual = B-Roll overlays + stickers; one row per layer track).
+        std::function<void(VisualLaneFamily, const std::string&, bool)> onVisualClipClicked;            // family, id, ctrl
+        std::function<void(VisualLaneFamily, int64_t, int64_t)> onVisualLaneCreate;                     // family, start, duration (0 = default)
+        std::function<void(VisualLaneFamily, const std::string&, int64_t, int64_t, bool)> onVisualClipDrag; // family, id, start, duration, final
+        // Fired after a rebuild in which the dynamic visual-lane block height
+        // changed (rows appeared / disappeared); the host re-fits the track height.
+        std::function<void(double)> onVisualLanesChanged;                               // block height (DIPs)
     };
 
     class TimelineEditorTimelineControl
@@ -114,6 +125,17 @@ namespace mortalsc::ui
         // v0.10 camera-motion-lane selection.
         void SetCameraMotionSelection(std::string id);
         const std::string& CameraMotionSelectionId() const noexcept { return m_camMotionSelId; }
+        // v0.12 visual-lane selection (one blur / spotlight / overlay / sticker clip).
+        void SetVisualSelection(std::string id);
+        bool HasVisualSelection() const noexcept { return !m_visualSelId.empty(); }
+        const std::string& VisualSelectionId() const noexcept { return m_visualSelId; }
+        // v0.12 lanes: pinned = always one row per family; otherwise rows only
+        // for families with clips (plus one row per layer track in use).
+        void SetVisualLanesPinned(bool pinned);
+        bool VisualLanesPinned() const noexcept { return m_visualLanesPinned; }
+        int VisualPrivacyRows() const noexcept { return m_visualPrivacyRows; }
+        int VisualRows() const noexcept { return m_visualRows; }
+        double VisualLanesBlock() const noexcept;
         // v0.11 audio-clip selection (one clip; exclusive with the others).
         void SetAudioSelection(std::string id);
         const std::string& AudioSelectionId() const noexcept { return m_audioSelId; }
@@ -149,6 +171,17 @@ namespace mortalsc::ui
             int64_t duration100ns = 0;
             double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
         };
+        // v0.12 visual lane clip (blur / spotlight on the privacy rows, overlay /
+        // sticker on the visual rows; row = layer track).
+        struct VisualHitRect
+        {
+            VisualLaneFamily family = VisualLaneFamily::Privacy;
+            int track = 0;
+            std::string id;
+            int64_t start100ns = 0;
+            int64_t duration100ns = 0;
+            double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+        };
 
         struct AudioHitRect
         {
@@ -172,11 +205,15 @@ namespace mortalsc::ui
         int64_t SecTo100(double s) const noexcept { return static_cast<int64_t>(std::llround(s * static_cast<double>(te::kTeSec))); }
         int HitTestClip(double x, double y) const noexcept;
         int HitTestMotion(double x, double y) const noexcept;
+        int HitTestVisual(double x, double y) const noexcept;
         int HitTestAudio(double x, double y) const noexcept;
         bool MotionLaneAt(double y, MotionClipKind& kind, bool& isCamera, double& laneTop) const noexcept;
+        bool VisualLaneAt(double y, VisualLaneFamily& family, int& track, double& laneTop) const noexcept;
+        void UpdateVisualLaneRows() noexcept;
         bool IsSelected(const std::string& id) const;
         bool IsMotionSelected(MotionClipKind kind, const std::string& id) const noexcept;
         bool IsCameraMotionSelected(const std::string& id) const noexcept { return !m_camMotionSelId.empty() && m_camMotionSelId == id; }
+        bool IsVisualSelected(const std::string& id) const noexcept { return !m_visualSelId.empty() && m_visualSelId == id; }
         bool IsAudioSelected(const std::string& id) const noexcept { return !m_audioSelId.empty() && m_audioSelId == id; }
         bool IsPointInTrack(double y) const noexcept;
         double TrackBottom() const noexcept { return te::kTeTrackTop + m_trackHeight; }
@@ -184,23 +221,35 @@ namespace mortalsc::ui
         double Motion3dLaneTop() const noexcept { return MotionZoomLaneTop() + te::kTeMotionLaneHeight + te::kTeMotionLaneGap; }
         double MotionCameraLaneTop() const noexcept { return Motion3dLaneTop() + te::kTeMotionLaneHeight + te::kTeMotionLaneGap; }
         double MotionLaneBottom() const noexcept { return MotionCameraLaneTop() + te::kTeMotionLaneHeight; }
-        // v0.11 audio rows: music / sfx, then voice-over.
-        double AudioMusicTop() const noexcept { return MotionLaneBottom() + 1.0; }
+        // v0.12: privacy rows then visual rows, each row = lane height + gap.
+        double PrivacyLaneTop() const noexcept { return MotionLaneBottom() + (m_visualPrivacyRows > 0 ? te::kTeMotionLaneGap : 0.0); }
+        double VisualLaneTop() const noexcept { return PrivacyLaneTop() + m_visualPrivacyRows * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap); }
+        double VisualLaneBottom() const noexcept { return VisualLaneTop() + m_visualRows * te::kTeMotionLaneHeight + (m_visualRows > 0 ? te::kTeMotionLaneGap : 0.0); }
+        double VisualLaneRowTop(VisualLaneFamily family, int track) const noexcept
+        {
+            return family == VisualLaneFamily::Privacy ? PrivacyLaneTop() + track * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap)
+                                                       : VisualLaneTop() + track * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap);
+        }
+        double LanesBottom() const noexcept { return m_visualRows + m_visualPrivacyRows > 0 ? VisualLaneBottom() : MotionLaneBottom(); }
+        // v0.11 audio rows (music / sfx, then voice-over) close the lane block under
+        // the visual rows; they are always present (hints when empty).
+        double AudioMusicTop() const noexcept { return LanesBottom() + 1.0; }
         double AudioVoiceTop() const noexcept { return AudioMusicTop() + te::kTeAudioLaneHeight + te::kTeAudioLaneGap; }
         double AudioLaneBottom() const noexcept { return AudioVoiceTop() + te::kTeAudioLaneHeight; }
-        double FullHeight() const noexcept { return te::kTeTrackTop + m_trackHeight + te::kTeMotionLanesBlock + te::kTeAudioLanesBlock; }
+        double FullHeight() const noexcept { return te::kTeTrackTop + m_trackHeight + te::kTeMotionLanesBlock + VisualLanesBlock() + te::kTeAudioLanesBlock; }
         void ClampScroll();
         void AddDecorative(const te::xaml::UIElement& el);
         te::xaml::UIElement BuildClipVisual(const EditTimeline& tl, const EditClip& clip, int index,
             const EditMediaSource* source, double x0, double x1, double y0, double h);
         te::xaml::UIElement BuildMotionClipVisual(MotionClipKind kind, bool isCamera, const std::string& id, const std::wstring& label,
-            bool automatic, bool selected, double x0, double x1, double y0, double h);
+            bool automatic, bool selected, double x0, double x1, double y0, double h, int visualFamily = -1);
         te::xaml::UIElement BuildAudioClipVisual(const AudioClip& clip, const std::wstring& label, bool selected,
             double x0, double x1, double y0, double h, const te::wui::Color& accentColor);
         void BuildRuler(const EditTimeline& tl, double width);
         void BuildMotionLanes(const EditTimeline& tl, double width);
+        void BuildVisualLanes(const EditTimeline& tl, double width);
         void BuildAudioLanes(const EditTimeline& tl, double width);
-        void BeginMotionDrag(DragMode mode, int hitIndex, double x);
+        void BeginMotionDrag(DragMode mode, int hitIndex, double x, bool visual = false);
         void UpdateMotionDrag(double x);
         void FinishMotionDrag(bool commit);
         bool IsMotionDrag() const noexcept
@@ -231,16 +280,25 @@ namespace mortalsc::ui
 
         std::vector<ClipHitRect> m_hitRects;
         std::vector<MotionHitRect> m_motionHitRects;
+        std::vector<VisualHitRect> m_visualHitRects;
         std::vector<AudioHitRect> m_audioHitRects;
         int m_mergeHoverIndex = -1;
 
         MotionClipKind m_motionSelKind = MotionClipKind::Zoom;
         std::string m_motionSelId;
         std::string m_camMotionSelId;
+        std::string m_visualSelId;
+        bool m_visualLanesPinned = false;
+        int m_visualPrivacyRows = 0;   // computed from the timeline in Rebuild()
+        int m_visualRows = 0;
+        double m_lastVisualBlock = 0.0; // VisualLanesBlock() after the previous Rebuild()
         std::string m_audioSelId;
         // Live motion drag (snapshot taken at pointer press).
         MotionClipKind m_dragMotionKind = MotionClipKind::Zoom;
         bool m_dragCameraLane = false;
+        bool m_dragVisualLane = false;
+        VisualLaneFamily m_dragVisualFamily = VisualLaneFamily::Privacy;
+        int m_dragVisualTrack = 0;
         std::string m_dragMotionId;
         int64_t m_dragOrigStart = 0;
         int64_t m_dragOrigDur = 0;
@@ -573,6 +631,49 @@ namespace mortalsc::ui
                 }
                 m_hover100ns = -1;
                 UpdateHoverVisual(-1);
+                e.Handled(true);
+            }
+            // v0.12 visual lanes (privacy / visual): select + move + trim, or
+            // click / drag on an empty row to create a clip of that family.
+            VisualLaneFamily vFamily = VisualLaneFamily::Privacy;
+            int vTrack = 0;
+            double vLaneTop = 0.0;
+            if (!m_captured && VisualLaneAt(y, vFamily, vTrack, vLaneTop))
+            {
+                const int hit = HitTestVisual(x, y);
+                const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (hit >= 0)
+                {
+                    // Copy first: SetVisualSelection rebuilds the hit rects.
+                    const VisualHitRect hr = m_visualHitRects[static_cast<size_t>(hit)];
+                    SetVisualSelection(hr.id);
+                    if (callbacks.onVisualClipClicked) callbacks.onVisualClipClicked(hr.family, hr.id, ctrl);
+                    const double w = hr.x1 - hr.x0;
+                    const DragMode mode = (x <= hr.x0 + te::kTeMotionTrimPx && w > te::kTeMotionTrimPx * 2.0)
+                        ? DragMode::MotionTrimStart
+                        : (x >= hr.x1 - te::kTeMotionTrimPx && w > te::kTeMotionTrimPx * 2.0)
+                            ? DragMode::MotionTrimEnd
+                            : DragMode::MotionMove;
+                    BeginMotionDrag(mode, hit, x, true);
+                }
+                else
+                {
+                    m_dragVisualLane = true;
+                    m_dragVisualFamily = vFamily;
+                    m_dragVisualTrack = vTrack;
+                    m_dragCameraLane = false;
+                    m_dragMotionId.clear();
+                    m_dragOrigStart = Snap(SecTo100(te::TeClamp(XToSec(x), 0.0, dur)));
+                    m_motionGhostA = m_dragOrigStart;
+                    m_motionGhostB = m_dragOrigStart;
+                    m_dragStartX = x;
+                    m_dragMoved = false;
+                    m_drag = DragMode::MotionCreate;
+                    UpdateMotionGhostVisual();
+                }
+                m_hover100ns = -1;
+                UpdateHoverVisual(-1);
+                m_captured = m_canvas.CapturePointer(e.Pointer());
                 e.Handled(true);
             }
         });
@@ -1045,6 +1146,111 @@ namespace mortalsc::ui
         return -1;
     }
 
+    // -----------------------------------------------------------------------
+    // v0.12 visual lanes: selection, hit testing, row bookkeeping
+    // -----------------------------------------------------------------------
+
+    inline void TimelineEditorTimelineControl::SetVisualSelection(std::string id)
+    {
+        if (m_visualSelId == id) return;
+        m_visualSelId = std::move(id);
+        if (!m_visualSelId.empty())
+        {
+            m_motionSelId.clear();
+            m_camMotionSelId.clear();
+        }
+        Rebuild();
+    }
+
+    inline void TimelineEditorTimelineControl::SetVisualLanesPinned(bool pinned)
+    {
+        if (m_visualLanesPinned == pinned) return;
+        m_visualLanesPinned = pinned;
+        UpdateVisualLaneRows();
+        m_canvas.Height(FullHeight());
+        m_hitBackdrop.Height(FullHeight());
+        Rebuild();
+    }
+
+    inline double TimelineEditorTimelineControl::VisualLanesBlock() const noexcept
+    {
+        double h = 0.0;
+        if (m_visualPrivacyRows > 0) h += te::kTeMotionLaneGap + m_visualPrivacyRows * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap);
+        if (m_visualRows > 0) h += m_visualRows * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap);
+        return h;
+    }
+
+    // Row count per family: one row per layer track in use (tracks are compacted
+    // by OrganizeVisualLayers, but a gap left by hand still gets its own row),
+    // or exactly one row when the family is pinned but empty.
+    inline void TimelineEditorTimelineControl::UpdateVisualLaneRows() noexcept
+    {
+        int privacy = 0;
+        int visual = 0;
+        if (m_timeline)
+        {
+            const auto& v = m_timeline->visual;
+            const int blurTrack = v.MaxTrackInUse(VisualClipFamily::Blur);
+            const int spotTrack = v.MaxTrackInUse(VisualClipFamily::Spotlight);
+            const int ovlTrack = v.MaxTrackInUse(VisualClipFamily::Overlay);
+            const int stkTrack = v.MaxTrackInUse(VisualClipFamily::Sticker);
+            privacy = std::max({ blurTrack, spotTrack, (blurTrack >= 0 || spotTrack >= 0) ? 0 : -1 }) + 1;
+            visual = std::max({ ovlTrack, stkTrack, (ovlTrack >= 0 || stkTrack >= 0) ? 0 : -1 }) + 1;
+        }
+        if (m_visualLanesPinned)
+        {
+            privacy = std::max(privacy, 1);
+            visual = std::max(visual, 1);
+        }
+        m_visualPrivacyRows = std::clamp(privacy, 0, kVisualMaxTracks);
+        m_visualRows = std::clamp(visual, 0, kVisualMaxTracks);
+    }
+
+    inline bool TimelineEditorTimelineControl::VisualLaneAt(double y, VisualLaneFamily& family, int& track, double& laneTop) const noexcept
+    {
+        if (m_visualPrivacyRows > 0)
+        {
+            const double top = PrivacyLaneTop();
+            for (int t = 0; t < m_visualPrivacyRows; ++t)
+            {
+                const double y0 = top + t * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap);
+                if (y >= y0 && y <= y0 + te::kTeMotionLaneHeight)
+                {
+                    family = VisualLaneFamily::Privacy;
+                    track = t;
+                    laneTop = y0;
+                    return true;
+                }
+            }
+        }
+        if (m_visualRows > 0)
+        {
+            const double top = VisualLaneTop();
+            for (int t = 0; t < m_visualRows; ++t)
+            {
+                const double y0 = top + t * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap);
+                if (y >= y0 && y <= y0 + te::kTeMotionLaneHeight)
+                {
+                    family = VisualLaneFamily::Visual;
+                    track = t;
+                    laneTop = y0;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    inline int TimelineEditorTimelineControl::HitTestVisual(double x, double y) const noexcept
+    {
+        for (size_t i = 0; i < m_visualHitRects.size(); ++i)
+        {
+            const auto& r = m_visualHitRects[i];
+            if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
     inline void TimelineEditorTimelineControl::RaiseViewChanged()
     {
         if (callbacks.onViewChanged) callbacks.onViewChanged(m_zoom, m_scrollSec);
@@ -1130,7 +1336,7 @@ namespace mortalsc::ui
             tri.Fill(m_theme.cyan);
             AddDecorative(tri);
             s::Line hair{};
-            hair.X1(x); hair.Y1(te::kTeRulerHeight); hair.X2(x); hair.Y2(MotionLaneBottom());
+            hair.X1(x); hair.Y1(te::kTeRulerHeight); hair.X2(x); hair.Y2(LanesBottom());
             hair.Stroke(te::TeBrush(te::TeWithAlpha(m_theme.cyanColor, 120)));
             hair.StrokeThickness(1);
             AddDecorative(hair);
@@ -1379,10 +1585,12 @@ namespace mortalsc::ui
         m_rebuilding = true;
         m_hitRects.clear();
         m_motionHitRects.clear();
+        m_visualHitRects.clear();
         m_audioHitRects.clear();
         m_canvas.Children().Clear();
         m_canvas.Children().Append(m_hitBackdrop);
         const double width = m_width;
+        UpdateVisualLaneRows();
         if (m_timeline)
         {
             const EditTimeline& tl = *m_timeline;
@@ -1419,6 +1627,7 @@ namespace mortalsc::ui
                 m_canvas.Children().Append(hint);
             }
             BuildMotionLanes(tl, width);
+            BuildVisualLanes(tl, width);
             BuildAudioLanes(tl, width);
         }
         // Overlay stack.
@@ -1436,6 +1645,20 @@ namespace mortalsc::ui
         UpdateGhostVisual();
         UpdateMotionGhostVisual();
         UpdateScrollBar();
+        // v0.12: the visual rows may have appeared / disappeared with this
+        // timeline; keep the canvas height in sync and let the host re-fit.
+        const double block = VisualLanesBlock();
+        if (std::abs(block - m_lastVisualBlock) > 0.01)
+        {
+            m_lastVisualBlock = block;
+            m_canvas.Height(FullHeight());
+            m_hitBackdrop.Height(FullHeight());
+            UpdatePlayheadVisual();
+            UpdateHoverVisual(m_hover100ns);
+            UpdateGhostVisual();
+            UpdateMotionGhostVisual();
+            if (callbacks.onVisualLanesChanged) callbacks.onVisualLanesChanged(block);
+        }
     }
 
     // v0.9 + v0.10: zoom + 3D + camera motion lanes under the main track.
@@ -1574,6 +1797,127 @@ namespace mortalsc::ui
             te::ctl::Canvas::SetLeft(hint, 68);
             te::ctl::Canvas::SetTop(hint, camTop + 5.0);
             m_canvas.Children().Append(hint);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.12 visual lanes: privacy rows (blur + spotlight) and visual rows
+    // (B-Roll overlay + sticker). One row per layer track in use.
+    // -----------------------------------------------------------------------
+
+    inline void TimelineEditorTimelineControl::BuildVisualLanes(const EditTimeline& tl, double width)
+    {
+        namespace x = te::xaml;
+        namespace c = te::ctl;
+        namespace s = te::shp;
+        const int privacyRows = m_visualPrivacyRows;
+        const int visualRows = m_visualRows;
+        if (privacyRows == 0 && visualRows == 0) return;
+        const auto& v = tl.visual;
+        const double h = te::kTeMotionLaneHeight - 2.0;
+        const double y0 = 1.0;
+        const te::wui::Color privacyAccent = te::TeArgb(255, 167, 139, 250);
+        const te::wui::Color visualAccent = te::TeArgb(255, 244, 114, 182);
+
+        const auto laneBg = [&](double top)
+        {
+            s::Rectangle bg{};
+            bg.Width(width);
+            bg.Height(te::kTeMotionLaneHeight);
+            bg.Fill(te::TeBrush(te::TeWithAlpha(m_theme.trackBackdrop, 255)));
+            te::ctl::Canvas::SetTop(bg, top);
+            AddDecorative(bg);
+        };
+        for (int t = 0; t < privacyRows; ++t) laneBg(VisualLaneRowTop(VisualLaneFamily::Privacy, t));
+        for (int t = 0; t < visualRows; ++t) laneBg(VisualLaneRowTop(VisualLaneFamily::Visual, t));
+        {
+            s::Line close{};
+            const double bottom = LanesBottom();
+            close.X1(0); close.Y1(bottom); close.X2(width); close.Y2(bottom);
+            close.Stroke(te::TeBrush(m_theme.rulerLine));
+            close.StrokeThickness(1);
+            AddDecorative(close);
+        }
+
+        int privacyDrawn = 0, visualDrawn = 0;
+        const auto drawClip = [&](VisualLaneFamily family, int track, const std::string& id, int64_t start, int64_t dur,
+                                  const std::wstring& label, bool automatic)
+        {
+            const double x0 = TimeToX(start);
+            const double x1 = TimeToX(start + dur);
+            if (x1 < 0 || x0 > width) return;
+            const double top = VisualLaneRowTop(family, std::clamp(track, 0, kVisualMaxTracks - 1));
+            VisualHitRect hr{};
+            hr.family = family;
+            hr.track = track;
+            hr.id = id;
+            hr.start100ns = start;
+            hr.duration100ns = dur;
+            hr.x0 = x0; hr.x1 = x1; hr.y0 = top + y0; hr.y1 = top + y0 + h;
+            m_visualHitRects.push_back(hr);
+            m_canvas.Children().Append(BuildMotionClipVisual(MotionClipKind::Zoom, false, id, label, automatic,
+                IsVisualSelected(id), x0, x1, top + y0, h, static_cast<int>(family)));
+            if (family == VisualLaneFamily::Privacy) ++privacyDrawn; else ++visualDrawn;
+        };
+        for (const BlurRegionClip& b : v.blurRegions)
+            drawClip(VisualLaneFamily::Privacy, b.track, b.id, b.start100ns, b.duration100ns,
+                L"\u6A21\u7CCA " + (b.label.empty() ? std::to_wstring(static_cast<int>(b.blurStrength * 100.0 + 0.5)) + L"%" : mortalsc::Utf8ToWide(b.label)), false);
+        for (const SpotlightClip& sp : v.spotlights)
+            drawClip(VisualLaneFamily::Privacy, sp.track, sp.id, sp.start100ns, sp.duration100ns,
+                L"\u805A\u5149 " + (sp.label.empty() ? std::to_wstring(static_cast<int>(sp.dimming * 100.0 + 0.5)) + L"%" : mortalsc::Utf8ToWide(sp.label)), false);
+        for (const OverlayVideoClip& ov : v.overlays)
+        {
+            const EditMediaSource* src = tl.FindSource(ov.sourceId);
+            std::wstring name = src && !src->displayName.empty() ? mortalsc::Utf8ToWide(src->displayName)
+                : (!ov.label.empty() ? mortalsc::Utf8ToWide(ov.label) : L"\u753B\u4E2D\u753B");
+            drawClip(VisualLaneFamily::Visual, ov.track, ov.id, ov.start100ns, ov.duration100ns, L"B-Roll " + name, false);
+        }
+        for (const StickerClip& st : v.stickers)
+        {
+            std::wstring name = st.label.empty() ? mortalsc::Utf8ToWide(st.imagePath) : mortalsc::Utf8ToWide(st.label);
+            const size_t slash = name.find_last_of(L"/\\");
+            if (slash != std::wstring::npos) name = name.substr(slash + 1);
+            drawClip(VisualLaneFamily::Visual, st.track, st.id, st.start100ns, st.duration100ns, L"\u8D34\u7EB8 " + name, false);
+        }
+
+        const auto chip = [&](const wchar_t* text, double top, const te::med::Brush& accent)
+        {
+            c::Border b{};
+            b.Background(m_theme.card);
+            b.BorderBrush(accent);
+            b.BorderThickness(x::Thickness{ 1, 1, 1, 1 });
+            b.CornerRadius(x::CornerRadius{ 4, 4, 4, 4 });
+            b.Padding(x::Thickness{ 6, 0, 6, 0 });
+            auto t = te::TeText(m_theme, text, 10, true, false);
+            t.Foreground(m_theme.textPrimary);
+            b.Child(t);
+            b.IsHitTestVisible(false);
+            te::ctl::Canvas::SetLeft(b, 6);
+            te::ctl::Canvas::SetTop(b, top + (te::kTeMotionLaneHeight - 18.0) * 0.5);
+            te::ctl::Canvas::SetZIndex(b, 30);
+            m_canvas.Children().Append(b);
+        };
+        const auto hint = [&](const wchar_t* text, double top, double left)
+        {
+            if (width <= 220.0) return;
+            auto t = te::TeText(m_theme, text, 10, false, false);
+            t.Foreground(m_theme.textMuted);
+            t.IsHitTestVisible(false);
+            te::ctl::Canvas::SetLeft(t, left);
+            te::ctl::Canvas::SetTop(t, top + 5.0);
+            m_canvas.Children().Append(t);
+        };
+        if (privacyRows > 0)
+        {
+            const double top = PrivacyLaneTop();
+            chip(L"\u9690\u79C1", top, te::TeBrush(privacyAccent));   // privacy (blur / spotlight)
+            if (privacyDrawn == 0) hint(L"\u70B9\u51FB\u6216\u62D6\u62FD\u7A7A\u767D\u5904\u65B0\u5EFA\u6A21\u7CCA\u906E\u7F69\uFF08\u5C5E\u6027\u533A\u53EF\u5207\u6362\u4E3A\u805A\u5149\uFF09", top, 58);
+        }
+        if (visualRows > 0)
+        {
+            const double top = VisualLaneTop();
+            chip(L"\u89C6\u89C9", top, te::TeBrush(visualAccent));   // visual (B-Roll / sticker)
+            if (visualDrawn == 0) hint(L"\u5728\u5C5E\u6027\u533A\u300C\u89C6\u89C9\u56FE\u5C42\u300D\u6DFB\u52A0 B-Roll \u89C6\u9891\u6216\u8D34\u7EB8\uFF1B\u62D6\u62FD\u7247\u6BB5\u53EF\u79FB\u52A8 / \u4FEE\u526A", top, 58);
         }
     }
 
@@ -1772,7 +2116,7 @@ namespace mortalsc::ui
 
     inline te::xaml::UIElement TimelineEditorTimelineControl::BuildMotionClipVisual(
         MotionClipKind kind, bool isCamera, const std::string& id, const std::wstring& label, bool automatic,
-        bool selected, double x0, double x1, double y0, double h)
+        bool selected, double x0, double x1, double y0, double h, int visualFamily)
     {
         namespace x = te::xaml;
         namespace c = te::ctl;
@@ -1794,10 +2138,14 @@ namespace mortalsc::ui
         bg.Height(h);
         bg.RadiusX(4);
         bg.RadiusY(4);
-        const te::wui::Color accent = isCamera ? te::TeArgb(255, 16, 185, 129)
-                                               : (zoomKind ? m_theme.cyanColor : m_theme.amberColor);
-        const te::med::Brush strokeBrush = isCamera ? m_theme.emerald
-                                                    : (zoomKind ? m_theme.cyan : m_theme.amber);
+        // v0.12 visual lanes: privacy = violet, visual (B-Roll / sticker) = rose.
+        te::wui::Color accent;
+        te::med::Brush strokeBrush{ nullptr };
+        if (visualFamily == 0) { accent = te::TeArgb(255, 167, 139, 250); strokeBrush = te::TeBrush(accent); }
+        else if (visualFamily == 1) { accent = te::TeArgb(255, 244, 114, 182); strokeBrush = te::TeBrush(accent); }
+        else if (isCamera) { accent = te::TeArgb(255, 16, 185, 129); strokeBrush = m_theme.emerald; }
+        else if (zoomKind) { accent = m_theme.cyanColor; strokeBrush = m_theme.cyan; }
+        else { accent = m_theme.amberColor; strokeBrush = m_theme.amber; }
         bg.Fill(te::TeBrush(te::TeWithAlpha(accent, automatic ? 64 : 112)));
         bg.Stroke(selected ? te::TeBrush(m_theme.playhead) : strokeBrush);
         bg.StrokeThickness(selected ? 1.6 : 1.0);
@@ -1842,10 +2190,29 @@ namespace mortalsc::ui
     // reported through onMotionClipDrag/onCameraMotionDrag(false); final (true).
     // -----------------------------------------------------------------------
 
-    inline void TimelineEditorTimelineControl::BeginMotionDrag(DragMode mode, int hitIndex, double x)
+    inline void TimelineEditorTimelineControl::BeginMotionDrag(DragMode mode, int hitIndex, double x, bool visual)
     {
+        if (visual)
+        {
+            if (hitIndex < 0 || hitIndex >= static_cast<int>(m_visualHitRects.size())) return;
+            const VisualHitRect& hr = m_visualHitRects[static_cast<size_t>(hitIndex)];
+            m_dragVisualLane = true;
+            m_dragCameraLane = false;
+            m_dragVisualFamily = hr.family;
+            m_dragVisualTrack = hr.track;
+            m_dragMotionId = hr.id;
+            m_dragOrigStart = hr.start100ns;
+            m_dragOrigDur = hr.duration100ns;
+            m_dragLastStart = hr.start100ns;
+            m_dragLastDur = hr.duration100ns;
+            m_dragStartX = x;
+            m_dragMoved = false;
+            m_drag = mode;
+            return;
+        }
         if (hitIndex < 0 || hitIndex >= static_cast<int>(m_motionHitRects.size())) return;
         const MotionHitRect& hr = m_motionHitRects[static_cast<size_t>(hitIndex)];
+        m_dragVisualLane = false;
         m_dragMotionKind = hr.kind;
         m_dragCameraLane = hr.isCamera;
         m_dragMotionId = hr.id;
@@ -1877,7 +2244,33 @@ namespace mortalsc::ui
         int64_t prevEnd = 0;
         int64_t nextStart = total > 0 ? total : INT64_MAX;
         bool passed = false;
-        if (m_dragCameraLane)
+        if (m_dragVisualLane)
+        {
+            // Visual clips may overlap across tracks, so only clips of the same
+            // family on the same track bound the move / trim.
+            const auto& v = m_timeline->visual;
+            const auto scan = [&](const auto& clips, auto endOf)
+            {
+                for (const auto& c : clips)
+                {
+                    if (c.track != m_dragVisualTrack) continue;
+                    if (c.id == m_dragMotionId) { passed = true; continue; }
+                    if (passed) { nextStart = std::min(nextStart, c.start100ns); break; }
+                    prevEnd = std::max(prevEnd, endOf(c));
+                }
+            };
+            if (m_dragVisualFamily == VisualLaneFamily::Privacy)
+            {
+                if (v.FindBlurRegion(m_dragMotionId) != nullptr) scan(v.blurRegions, [](const BlurRegionClip& c) { return c.End100ns(); });
+                else scan(v.spotlights, [](const SpotlightClip& c) { return c.End100ns(); });
+            }
+            else
+            {
+                if (v.FindOverlay(m_dragMotionId) != nullptr) scan(v.overlays, [](const OverlayVideoClip& c) { return c.End100ns(); });
+                else scan(v.stickers, [](const StickerClip& c) { return c.End100ns(); });
+            }
+        }
+        else if (m_dragCameraLane)
         {
             for (const auto& cm : m_timeline->scene.cameraMotions)
             {
@@ -1904,7 +2297,8 @@ namespace mortalsc::ui
                 prevEnd = std::max(prevEnd, c.End100ns());
             }
         }
-        const int64_t minDur = m_dragCameraLane ? kCameraMotionMinDuration100ns : kMotionMinClipDuration100ns;
+        const int64_t minDur = m_dragVisualLane ? te::TeSecTo100(te::kTeVisualMinClipSec)
+            : (m_dragCameraLane ? kCameraMotionMinDuration100ns : kMotionMinClipDuration100ns);
         const int64_t origEnd = m_dragOrigStart + m_dragOrigDur;
         int64_t start = m_dragOrigStart;
         int64_t dur = m_dragOrigDur;
@@ -1928,7 +2322,11 @@ namespace mortalsc::ui
         m_dragMoved = true;
         m_dragLastStart = start;
         m_dragLastDur = dur;
-        if (m_dragCameraLane)
+        if (m_dragVisualLane)
+        {
+            if (callbacks.onVisualClipDrag) callbacks.onVisualClipDrag(m_dragVisualFamily, m_dragMotionId, start, dur, false);
+        }
+        else if (m_dragCameraLane)
         {
             if (callbacks.onCameraMotionDrag) callbacks.onCameraMotionDrag(m_dragMotionId, start, dur, false);
         }
@@ -1950,12 +2348,20 @@ namespace mortalsc::ui
             const bool moved = m_dragMoved;
             const MotionClipKind kind = m_dragMotionKind;
             const bool isCam = m_dragCameraLane;
+            const bool isVisual = m_dragVisualLane;
+            const VisualLaneFamily vFamily = m_dragVisualFamily;
             m_motionGhostA = m_motionGhostB = -1;
             m_dragMotionId.clear();
             m_dragCameraLane = false;
+            m_dragVisualLane = false;
             if (commit)
             {
-                if (isCam)
+                if (isVisual)
+                {
+                    if (callbacks.onVisualLaneCreate)
+                        callbacks.onVisualLaneCreate(vFamily, std::max<int64_t>(0, a), moved ? std::max<int64_t>(0, b - a) : 0);
+                }
+                else if (isCam)
                 {
                     if (callbacks.onCameraMotionLaneCreate)
                         callbacks.onCameraMotionLaneCreate(std::max<int64_t>(0, a), moved ? std::max<int64_t>(0, b - a) : 0);
@@ -1971,15 +2377,22 @@ namespace mortalsc::ui
         {
             const MotionClipKind kind = m_dragMotionKind;
             const bool isCam = m_dragCameraLane;
+            const bool isVisual = m_dragVisualLane;
+            const VisualLaneFamily vFamily = m_dragVisualFamily;
             const std::string id = m_dragMotionId;
             const int64_t start = m_dragLastStart;
             const int64_t dur = m_dragLastDur;
             const bool moved = m_dragMoved;
             m_dragMotionId.clear();
             m_dragCameraLane = false;
+            m_dragVisualLane = false;
             if (commit && moved && !id.empty())
             {
-                if (isCam)
+                if (isVisual)
+                {
+                    if (callbacks.onVisualClipDrag) callbacks.onVisualClipDrag(vFamily, id, start, dur, true);
+                }
+                else if (isCam)
                 {
                     if (callbacks.onCameraMotionDrag) callbacks.onCameraMotionDrag(id, start, dur, true);
                 }
@@ -1999,9 +2412,11 @@ namespace mortalsc::ui
             m_motionGhostRect.Visibility(te::xaml::Visibility::Collapsed);
             return;
         }
-        const double top = m_dragCameraLane
-            ? MotionCameraLaneTop()
-            : (m_dragMotionKind == MotionClipKind::Zoom ? MotionZoomLaneTop() : Motion3dLaneTop());
+        const double top = m_dragVisualLane
+            ? VisualLaneRowTop(m_dragVisualFamily, m_dragVisualTrack)
+            : m_dragCameraLane
+                ? MotionCameraLaneTop()
+                : (m_dragMotionKind == MotionClipKind::Zoom ? MotionZoomLaneTop() : Motion3dLaneTop());
         const double xa = TimeToX(std::min(m_motionGhostA, m_motionGhostB));
         const double xb = TimeToX(std::max(m_motionGhostA, m_motionGhostB));
         m_motionGhostRect.Width(std::max(3.0, xb - xa));
@@ -2061,7 +2476,7 @@ namespace mortalsc::ui
         const double x = TimeToX(m_ghost100ns);
         const double durSec = static_cast<double>(m_ghostDur100ns) / static_cast<double>(te::kTeSec);
         const double w = std::max(3.0, durSec * m_zoom);
-        m_ghostLine.X1(x); m_ghostLine.Y1(te::kTeRulerHeight - 4.0); m_ghostLine.X2(x); m_ghostLine.Y2(MotionLaneBottom());
+        m_ghostLine.X1(x); m_ghostLine.Y1(te::kTeRulerHeight - 4.0); m_ghostLine.X2(x); m_ghostLine.Y2(LanesBottom());
         m_ghostLine.Visibility(te::xaml::Visibility::Visible);
         te::ctl::Canvas::SetZIndex(m_ghostLine, 45);
         m_ghostRect.Width(std::min(w, std::max(1.0, m_width - x)));

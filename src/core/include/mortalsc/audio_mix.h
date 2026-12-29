@@ -2,7 +2,7 @@
 
 // v0.11 multi-track audio mix: value model, validation, JSON persistence and
 // ripple remapping helpers for the optional `audio` block of
-// edit_timeline.json (schema 4). The module is pure logic: no Media
+// edit_timeline.json (schema 4 since v0.11; saved under the current schema 5 since v0.12). The module is pure logic: no Media
 // Foundation, no device access. The DSP engine (audio_mix_engine.h) and the
 // editor UI consume this model; every edit operation lives in
 // edit_timeline.h because it operates on a whole EditTimeline snapshot.

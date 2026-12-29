@@ -54,6 +54,8 @@ struct TimelinePreviewFrameResult {
     int supersample = 1;
     // v0.10 scene composition (canvas/crop/background/card/mockup/camera-post/beauty/presets).
     bool sceneApplied = false;
+    // v0.12: the visual track (privacy / B-Roll overlays / stickers) was rendered.
+    bool visualApplied = false;
     bool usedHardwareGpu = false;
     bool legacyCaptureMetadataMissing = false;
     std::vector<uint8_t> bgraPixels;  // tightly packed B8G8R8A8 (width * 4 stride)
@@ -133,6 +135,8 @@ public:
     bool HasMotion() const noexcept;
     // v0.10: the bound timeline carries a non-identity visual scene track.
     bool HasScene() const noexcept;
+    // v0.12: the bound timeline carries privacy / overlay / sticker clips.
+    bool HasVisual() const noexcept;
     bool LegacyCaptureMetadataMissing() const noexcept;
     std::string ProjectName() const;
     const std::vector<std::string>& Warnings() const noexcept;

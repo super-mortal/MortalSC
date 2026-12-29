@@ -344,11 +344,12 @@ namespace winrt::MortalSC::implementation
         m_smokeV09Mode = (cmdLine.find(L"--smoke-v09") != std::wstring::npos);
         m_smokeV10Mode = (cmdLine.find(L"--smoke-v10") != std::wstring::npos);
         m_smokeV11Mode = (cmdLine.find(L"--smoke-v11") != std::wstring::npos);
+        m_smokeV12Mode = (cmdLine.find(L"--smoke-v12") != std::wstring::npos);
 
         // Load persistent config & ensure default folders exist (avoid mutating user files during smoke runs)
         auto cfgRes = mortalsc::LoadAppConfig();
         m_config = cfgRes.value;
-        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode)
+        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode)
         {
             mortalsc::EnsureDirectoryExists(mortalsc::GetConfigDirUtf8());
             mortalsc::EnsureDirectoryExists(mortalsc::GetLogsDirUtf8());
@@ -361,7 +362,7 @@ namespace winrt::MortalSC::implementation
         }
 
         // Crash recovery for the anti-distraction desktop guard (skipped in automated smoke runs).
-        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode)
+        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode)
         {
             if (m_desktopGuard.RecoverIfNeeded())
             {
@@ -668,6 +669,10 @@ namespace winrt::MortalSC::implementation
         else if (m_smokeV11Mode)
         {
             StartSmokeV11Mode(cmdLine);
+        }
+        else if (m_smokeV12Mode)
+        {
+            StartSmokeV12Mode(cmdLine);
         }
         else
         {
@@ -11119,14 +11124,14 @@ namespace winrt::MortalSC::implementation
                     " hevc=" + std::to_string(estHevc.width) + "x" + std::to_string(estHevc.height));
                 if (!st->h264ClampOk) { failNow("h264_clamp_failed"); return; }
 
-                // Save schema 3 and close to verify reopen round-trip
+                // Save current schema and close to verify reopen round-trip
                 const bool saved = ed->SaveNow();
                 const auto fileText = mortalsc::ReadLocalTextFileUtf8(st->timelinePathUtf8);
                 auto parsed = mortalsc::ParseEditTimelineJson(fileText.Ok() ? fileText.value : std::string());
                 st->savedJsonBeforeClose = parsed.Ok() ? mortalsc::SerializeEditTimelineJson(parsed.value) : std::string();
-                const std::string schemaKey = "\"schemaVersion\": " + std::to_string(mortalsc::kCurrentEditTimelineSchemaVersion);
+                const std::string expectedSchemaToken = "\"schemaVersion\": " + std::to_string(mortalsc::kCurrentEditTimelineSchemaVersion);
                 const bool fileSchema3 = saved && fileText.Ok() && parsed.Ok() &&
-                    fileText.value.find(schemaKey) != std::string::npos &&
+                    fileText.value.find(expectedSchemaToken) != std::string::npos &&
                     fileText.value.find("\"scene\"") != std::string::npos;
                 if (!fileSchema3) { failNow("save_schema3_failed"); return; }
                 ed->Close(true);
@@ -11237,7 +11242,7 @@ namespace winrt::MortalSC::implementation
     // v0.11 audio-mix smoke: bus / ducking / loudness / limiter / synth
     // settings through the editor funnel, background audio import, voice-over
     // placement, split / delete / compact, the background loudness analysis,
-    // the .m4a export (same mix chain as the MP4 export), the schema 4 save
+    // the .m4a export (same mix chain as the MP4 export), the schema 5 save
     // and the reopen round-trip. No audio device is touched (automation host).
     // -----------------------------------------------------------------------
     void MainWindow::StartSmokeV11Mode(const std::wstring&)
@@ -11597,7 +11602,7 @@ namespace winrt::MortalSC::implementation
                     " error=" + ed->AudioExportErrorUtf8());
                 if (!st->exportOk) { failNow("audio_export_failed"); return; }
 
-                // Save: schema 4 with the audio block.
+                // Save: schema 5 with the audio block (schema 4 since v0.11, 5 since v0.12).
                 const bool saved = ed->SaveNow();
                 const auto fileText = mortalsc::ReadLocalTextFileUtf8(st->timelinePathUtf8);
                 auto parsed = mortalsc::ParseEditTimelineJson(fileText.Ok() ? fileText.value : std::string());
@@ -11607,7 +11612,7 @@ namespace winrt::MortalSC::implementation
                 if (parsed.Ok())
                 {
                     const auto& pa = parsed.value.audio;
-                    blockOk = parsed.value.schemaVersion == 4 && pa.clips.size() == 2u && pa.sources.size() == 2u &&
+                    blockOk = parsed.value.schemaVersion == 5 && pa.clips.size() == 2u && pa.sources.size() == 2u &&
                         pa.system.gainDb == -3.0 && pa.ducking.enabled && pa.loudness.enabled && pa.limiter.enabled && pa.synth.enabled;
                 }
                 const bool fileSchema4 = saved && fileText.Ok() && parsed.Ok() && blockOk &&
@@ -11641,7 +11646,7 @@ namespace winrt::MortalSC::implementation
                         a.ducking.enabled && a.ducking.depthDb == 9.0 && a.loudness.enabled && a.limiter.enabled &&
                         a.synth.enabled && a.synth.whooshEnabled;
                 }
-                st->saveReopenOk = tl && tl->schemaVersion == 4 && !reopenedJson.empty() &&
+                st->saveReopenOk = tl && tl->schemaVersion == 5 && !reopenedJson.empty() &&
                     reopenedJson == st->savedJsonBeforeClose && audioKept;
                 logLine(std::string("SMOKE_V11_SAVE_REOPEN ok=") + tf(st->saveReopenOk) +
                     " schema=" + (tl ? std::to_string(tl->schemaVersion) : "0") +
@@ -11677,6 +11682,449 @@ namespace winrt::MortalSC::implementation
                     " close=" + tf(st->closeOk) +
                     " all=" + tf(allOk));
                 finish(allOk, allOk ? "" : "v11_smoke_check_failed");
+                return;
+            }
+            default:
+                failNow("unknown_step");
+                return;
+            }
+        });
+        m_smokeTimer.Start();
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.12 visual layers automation smoke (--smoke-v12): privacy blur +
+    // spotlight + B-Roll overlay + sticker through the editor, preview on the
+    // scene path, one-click organize, undo/redo, schema-4 save/reopen, export.
+    // -----------------------------------------------------------------------
+    namespace
+    {
+        struct SmokeV12State
+        {
+            int step = 0;
+            int wait = 0;
+            std::filesystem::path workDir;
+            std::string projPath;
+            std::string exportDirUtf8;
+            std::string timelinePathUtf8;
+            std::string stickerPngUtf8;
+            std::shared_ptr<mortalsc::ScreenRecorder> recorder;
+            std::chrono::steady_clock::time_point recStart{};
+            uint64_t framesMarker = 0;
+            std::string savedJsonBeforeClose;
+            std::string exportPath;
+            uint64_t exportSize = 0;
+            int exportPercent = 0;
+            std::string blurId, blur2Id, spotId, ovlId, stkId;
+
+            bool openOk = false;
+            bool addOk = false;
+            bool organizeOk = false;
+            bool previewOk = false;
+            bool removeUndoOk = false;
+            bool saveReopenOk = false;
+            bool exportOk = false;
+            bool closeOk = false;
+        };
+    }
+
+    void MainWindow::StartSmokeV12Mode(const std::wstring&)
+    {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        const auto logPath = std::filesystem::path(exePath).parent_path() / L"mortalsc_smoke_v12.log";
+        {
+            std::ofstream log(logPath, std::ios::trunc);
+            log << "SMOKE_V12_START\n";
+        }
+        auto logLine = [logPath](const std::string& line)
+        {
+            std::ofstream log(logPath, std::ios::app);
+            log << line << "\n";
+            log.flush();
+        };
+        const auto tf = [](bool v) { return v ? "true" : "false"; };
+        const auto sec = [](double s) { return static_cast<int64_t>(s * 10'000'000.0 + 0.5); };
+
+        auto st = std::make_shared<SmokeV12State>();
+        st->workDir = mortalsc::PathFromUtf8(mortalsc::GetConfigDirUtf8()) / L"smoke_v12_work";
+        st->exportDirUtf8 = mortalsc::PathToUtf8(st->workDir / L"export");
+        st->stickerPngUtf8 = mortalsc::PathToUtf8(st->workDir / L"sticker_src.png");
+        m_editorExportDirOverrideUtf8 = st->exportDirUtf8;
+
+        auto finish = [this, logLine, st](bool ok, const std::string& reason)
+        {
+            if (m_smokeTimer) m_smokeTimer.Stop();
+            if (m_timelineEditor)
+            {
+                m_timelineEditor->Close(true);
+                m_timelineEditor.reset();
+            }
+            if (!ok)
+            {
+                logLine("SMOKE_V12_FAILED reason=" + reason);
+                App::SetExitCode(1);
+            }
+            else
+            {
+                logLine("SMOKE_V12_DONE");
+                App::SetExitCode(0);
+            }
+            std::error_code ec;
+            std::filesystem::remove_all(st->workDir, ec);
+            m_editorExportDirOverrideUtf8.clear();
+            m_allowTrueClose = true;
+            Close();
+        };
+
+        m_smokeTimer = DispatcherQueue().CreateTimer();
+        m_smokeTimer.Interval(std::chrono::milliseconds(200));
+        m_smokeTimer.IsRepeating(true);
+        m_smokeTimer.Tick([this, logLine, st, finish, tf, sec](auto&&, auto&&)
+        {
+            using Editor = mortalsc::ui::TimelineEditorWindow;
+            const std::shared_ptr<Editor> ed = m_timelineEditor;
+            const bool alive = ed && !ed->IsClosed();
+            auto failNow = [&](const std::string& reason)
+            {
+                finish(false, reason + " step=" + std::to_string(st->step) +
+                    " status=" + (ed ? ed->StatusUtf8() : std::string("no_editor")) +
+                    " visual=" + (ed ? ed->VisualSummaryUtf8() : std::string("n/a")));
+            };
+            std::error_code ec;
+            switch (st->step)
+            {
+            case 0:
+            {
+                if (!st->recorder)
+                {
+                    std::filesystem::remove_all(st->workDir, ec);
+                    std::filesystem::create_directories(st->workDir, ec);
+                    std::filesystem::create_directories(mortalsc::PathFromUtf8(st->exportDirUtf8), ec);
+                    st->projPath = mortalsc::PathToUtf8(st->workDir / L"demo_v12.mortalsc");
+
+                    mortalsc::RecordingConfig recCfg{};
+                    recCfg.mode = mortalsc::CaptureMode::Region;
+                    recCfg.region = mortalsc::RegionRect{ 100, 100, 640, 360 };
+                    recCfg.fps = 30;
+                    recCfg.resolutionPreset = mortalsc::ResolutionPreset::Original;
+                    recCfg.codec = mortalsc::VideoCodec::H264;
+                    recCfg.quality = mortalsc::QualityPreset::Medium;
+                    recCfg.enableSystemAudio = false;
+                    recCfg.enableMicrophone = false;
+                    recCfg.projectMode = true;
+                    recCfg.minimalMode = false;
+                    recCfg.recordMouseEvents = true;
+                    recCfg.recordKeysAndHints = false;
+                    recCfg.outputPath = st->projPath;
+
+                    st->recorder = std::make_shared<mortalsc::ScreenRecorder>();
+                    auto startErr = st->recorder->Start(recCfg);
+                    if (!startErr.Ok())
+                    {
+                        st->recorder.reset();
+                        failNow("recorder_start_failed:" + startErr.message);
+                        return;
+                    }
+                    st->recStart = std::chrono::steady_clock::now();
+                    st->wait = 0;
+                    return;
+                }
+                if (std::chrono::steady_clock::now() - st->recStart < std::chrono::milliseconds(2500))
+                {
+                    if (++st->wait > 60)
+                    {
+                        (void)st->recorder->Stop();
+                        st->recorder.reset();
+                        failNow("recorder_wait_timeout");
+                        return;
+                    }
+                    return;
+                }
+                auto recRes = st->recorder->Stop();
+                st->recorder.reset();
+                if (!recRes.success) { failNow("recorder_stop_failed:" + recRes.error.message); return; }
+
+                // Sticker source image: a 48x48 magenta disc (transparent
+                // corners) written as PNG outside the package; the editor must
+                // copy it into <pkg>/stickers.
+                {
+                    constexpr uint32_t kS = 48;
+                    std::vector<uint8_t> bgra(static_cast<size_t>(kS) * kS * 4u, 0);
+                    for (uint32_t y = 0; y < kS; ++y)
+                    {
+                        for (uint32_t x = 0; x < kS; ++x)
+                        {
+                            const uint32_t dx = (x < kS / 2u) ? (kS / 2u - x) : (x - kS / 2u);
+                            const uint32_t dy = (y < kS / 2u) ? (kS / 2u - y) : (y - kS / 2u);
+                            const bool inside = (dx * dx + dy * dy) < (kS / 2u) * (kS / 2u);
+                            uint8_t* px = &bgra[(static_cast<size_t>(y) * kS + x) * 4u];
+                            px[0] = 0xFF; px[1] = 0x30; px[2] = 0xE0; px[3] = inside ? 0xFF : 0x00;
+                        }
+                    }
+                    const auto pngErr = mortalsc::MediaCache::SaveBgraPng(bgra.data(), kS, kS, st->stickerPngUtf8);
+                    if (!pngErr.Ok()) { failNow("sticker_png_failed:" + pngErr.message); return; }
+                }
+
+                st->timelinePathUtf8 = mortalsc::EditTimelinePathUtf8(st->projPath);
+                OpenTimelineEditorForProject(st->projPath);
+                if (!m_timelineEditor) { failNow("editor_create_failed"); return; }
+                st->step = 1;
+                st->wait = 0;
+                return;
+            }
+            case 1:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() == 0)
+                {
+                    if (++st->wait > 60) { failNow("initial_preview_timeout"); }
+                    return;
+                }
+                const auto tl0 = ed->Timeline();
+                st->openOk = tl0 && tl0->schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion &&
+                    mortalsc::IsVisualIdentity(tl0->visual) && ed->VisualClipCount() == 0 &&
+                    !tl0->sources.empty() && ed->FramesRendered() > 0 && ed->MonitorWidth() >= 320u && ed->MonitorHeight() >= 180u;
+                logLine(std::string("SMOKE_V12_OPEN ok=") + tf(st->openOk) +
+                    " schema=" + (tl0 ? std::to_string(tl0->schemaVersion) : "0") +
+                    " frames=" + std::to_string(ed->FramesRendered()) +
+                    " sources=" + (tl0 ? std::to_string(tl0->sources.size()) : "0") +
+                    " visual_identity=" + tf(tl0 && mortalsc::IsVisualIdentity(tl0->visual)));
+                if (!st->openOk) { failNow("open_failed"); return; }
+
+                // Step 2 setup: privacy (blur x2 overlapping, spotlight) + overlay + sticker.
+                const std::string firstSource = tl0->sources.front().id;
+                const bool b1 = ed->AddBlurAt(sec(0.2), 1.0, &st->blurId);
+                const bool b2 = ed->AddBlurAt(sec(0.4), 1.0, &st->blur2Id);
+                const bool s1 = ed->AddSpotlightAt(sec(0.3), 1.0, &st->spotId);
+                const bool o1 = ed->AddOverlayFromSource(firstSource, sec(0.5), 1.2, &st->ovlId);
+                const bool k1 = ed->AddStickerFromImage(st->stickerPngUtf8, sec(0.1), 1.5, &st->stkId);
+                const auto tl1 = ed->Timeline();
+                const auto* blur1 = tl1 ? tl1->visual.FindBlurRegion(st->blurId) : nullptr;
+                const auto* blurB = tl1 ? tl1->visual.FindBlurRegion(st->blur2Id) : nullptr;
+                const auto* ovl = tl1 ? tl1->visual.FindOverlay(st->ovlId) : nullptr;
+                const auto* stk = tl1 ? tl1->visual.FindSticker(st->stkId) : nullptr;
+                // Auto placement: the second overlapping blur must land on a free track.
+                const bool placed = blur1 && blurB && blur1->track == 0 && blurB->track == 1;
+                // Selection is exclusive and lands on the most recently added clip.
+                const bool selectedSticker = ed->SelectedVisualClipId() == st->stkId;
+                // Sticker image was copied into the package (local reference only).
+                const bool stickerInPackage = stk && stk->imagePath.rfind("stickers/", 0) == 0 &&
+                    stk->imagePath != st->stickerPngUtf8 && ovl && ovl->sourceId == firstSource;
+                const std::string summary = ed->VisualSummaryUtf8();
+                const bool counts = ed->VisualClipCount() == 5 && summary.rfind("blur=2 spot=1 ovl=1 stk=1", 0) == 0;
+                st->addOk = b1 && b2 && s1 && o1 && k1 && placed && selectedSticker && stickerInPackage && counts;
+                logLine(std::string("SMOKE_V12_ADD ok=") + tf(st->addOk) +
+                    " add=" + tf(b1 && b2 && s1 && o1 && k1) + " auto_track=" + tf(placed) +
+                    " sticker_selected=" + tf(selectedSticker) + " sticker_in_pkg=" + tf(stickerInPackage) +
+                    " counts=" + tf(counts) + " summary=" + summary +
+                    " t1=" + (blur1 ? std::to_string(blur1->track) : "?") + " t2=" + (blurB ? std::to_string(blurB->track) : "?") +
+                    " image=" + (stk ? stk->imagePath : "n/a") + " src=" + (ovl ? ovl->sourceId : "n/a") +
+                    " first=" + firstSource + " pkg=" + ed->PackageDirUtf8());
+                if (!st->addOk) { failNow("add_visual_failed"); return; }
+
+                // Organize: force both blur clips onto track 0, then one-click organize.
+                const bool forced = ed->SetVisualTrack(st->blur2Id, 0);
+                const auto tlA = ed->Timeline();
+                const auto* blurA1 = tlA ? tlA->visual.FindBlurRegion(st->blurId) : nullptr;
+                const auto* blurA2 = tlA ? tlA->visual.FindBlurRegion(st->blur2Id) : nullptr;
+                const bool overlapped = forced && blurA1 && blurA2 && blurA1->track == 0 && blurA2->track == 0;
+                const bool org = ed->OrganizeVisualLayersSelected();
+                const auto tlB = ed->Timeline();
+                const auto* blurB2 = tlB ? tlB->visual.FindBlurRegion(st->blur2Id) : nullptr;
+                const auto* blur12 = tlB ? tlB->visual.FindBlurRegion(st->blurId) : nullptr;
+                st->organizeOk = overlapped && org && blur12 && blurB2 && blur12->track == 0 && blurB2->track == 1;
+                logLine(std::string("SMOKE_V12_ORGANIZE ok=") + tf(st->organizeOk) +
+                    " forced_overlap=" + tf(overlapped) + " organize=" + tf(org) +
+                    " t0=" + (blur12 ? std::to_string(blur12->track) : "?") +
+                    " t1=" + (blurB2 ? std::to_string(blurB2->track) : "?") +
+                    " status=" + ed->StatusUtf8());
+                if (!st->organizeOk) { failNow("organize_failed"); return; }
+
+                // Select the overlay (exclusive with the main selection), move
+                // it into the lower-right quadrant, then the blur into the upper-left.
+                const bool selOvl = ed->SelectVisualClip(st->ovlId);
+                const bool selExclusive = selOvl && ed->SelectedVisualClipId() == st->ovlId && ed->SelectedClipIds().empty();
+                const bool rectOvl = ed->SetVisualRect(st->ovlId, mortalsc::NormalizedRect2D{ 0.62, 0.58, 0.34, 0.34 });
+                const bool rectBlur = ed->SetVisualRect(st->blurId, mortalsc::NormalizedRect2D{ 0.08, 0.08, 0.30, 0.30 });
+                const bool rectSpot = ed->SetVisualRect(st->spotId, mortalsc::NormalizedRect2D{ 0.30, 0.25, 0.40, 0.50 });
+                const auto tlC = ed->Timeline();
+                const auto* ovlC = tlC ? tlC->visual.FindOverlay(st->ovlId) : nullptr;
+                const auto* blurC = tlC ? tlC->visual.FindBlurRegion(st->blurId) : nullptr;
+                const auto rectEq = [](const mortalsc::NormalizedRect2D& a, double l, double t, double w, double h)
+                {
+                    return std::abs(a.left - l) < 1e-6 && std::abs(a.top - t) < 1e-6 &&
+                        std::abs(a.width - w) < 1e-6 && std::abs(a.height - h) < 1e-6;
+                };
+                const bool rectOk = rectOvl && rectBlur && rectSpot && ovlC && blurC &&
+                    rectEq(ovlC->rect, 0.62, 0.58, 0.34, 0.34) && rectEq(blurC->rect, 0.08, 0.08, 0.30, 0.30);
+                logLine(std::string("SMOKE_V12_SELECT_RECT ok=") + tf(selExclusive && rectOk) +
+                    " select=" + tf(selOvl) + " exclusive=" + tf(selExclusive) + " rect=" + tf(rectOk));
+                if (!selExclusive || !rectOk) { failNow("select_rect_failed"); return; }
+
+                // Lane pinning preference round-trips through the control.
+                ed->SetVisualLanesPinned(true);
+                const bool pinned = ed->VisualLanesPinned();
+                ed->SetVisualLanesPinned(false);
+                if (!pinned || ed->VisualLanesPinned()) { failNow("lanes_pinned_failed"); return; }
+
+                ed->SetPlayhead100ns(sec(0.8));
+                st->framesMarker = ed->FramesRendered();
+                st->step = 2;
+                st->wait = 0;
+                return;
+            }
+            case 2:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() <= st->framesMarker || !ed->LastFrameVisualApplied())
+                {
+                    if (++st->wait > 60)
+                    {
+                        logLine(std::string("SMOKE_V12_PREVIEW ok=false visual_applied=") + tf(ed->LastFrameVisualApplied()) +
+                            " scene_applied=" + tf(ed->LastFrameSceneApplied()) + " summary=" + ed->VisualSummaryUtf8());
+                        failNow("visual_preview_timeout");
+                    }
+                    return;
+                }
+                st->previewOk = ed->LastFrameVisualApplied() && ed->LastFrameSceneApplied() && ed->VisualClipCount() == 5;
+                logLine(std::string("SMOKE_V12_PREVIEW ok=") + tf(st->previewOk) +
+                    " visual_applied=" + tf(ed->LastFrameVisualApplied()) +
+                    " scene_applied=" + tf(ed->LastFrameSceneApplied()) +
+                    " composited=" + tf(ed->LastFrameComposited()) +
+                    " frames=" + std::to_string(ed->FramesRendered()) + " summary=" + ed->VisualSummaryUtf8());
+                if (!st->previewOk) { failNow("visual_preview_failed"); return; }
+
+                // Remove the selected overlay + undo/redo through the history stack.
+                const bool sel = ed->SelectVisualClip(st->ovlId);
+                const bool removed = sel && ed->RemoveVisualClipSelected() && ed->VisualClipCount() == 4 &&
+                    ed->SelectedVisualClipId().empty();
+                ed->Undo();
+                const bool undoOk = ed->VisualClipCount() == 5 && ed->Timeline() && ed->Timeline()->visual.FindOverlay(st->ovlId);
+                ed->Redo();
+                const bool redoOk = ed->VisualClipCount() == 4;
+                ed->Undo();
+                const bool undo2Ok = ed->VisualClipCount() == 5;
+                st->removeUndoOk = removed && undoOk && redoOk && undo2Ok;
+                logLine(std::string("SMOKE_V12_REMOVE_UNDO ok=") + tf(st->removeUndoOk) +
+                    " removed=" + tf(removed) + " undo=" + tf(undoOk) + " redo=" + tf(redoOk) + " undo2=" + tf(undo2Ok));
+                if (!st->removeUndoOk) { failNow("remove_undo_failed"); return; }
+
+                // Save schema 5 (visual block on top of the v0.11 audio block) and close to verify reopen round-trip.
+                const bool saved = ed->SaveNow();
+                const auto fileText = mortalsc::ReadLocalTextFileUtf8(st->timelinePathUtf8);
+                auto parsed = mortalsc::ParseEditTimelineJson(fileText.Ok() ? fileText.value : std::string());
+                st->savedJsonBeforeClose = parsed.Ok() ? mortalsc::SerializeEditTimelineJson(parsed.value) : std::string();
+                const std::string expectedSchemaToken = "\"schemaVersion\": " + std::to_string(mortalsc::kCurrentEditTimelineSchemaVersion);
+                const bool fileSchema4 = saved && fileText.Ok() && parsed.Ok() &&
+                    fileText.value.find(expectedSchemaToken) != std::string::npos &&
+                    fileText.value.find("\"visual\"") != std::string::npos &&
+                    fileText.value.find("\"blurRegions\"") != std::string::npos &&
+                    fileText.value.find("\"spotlights\"") != std::string::npos &&
+                    fileText.value.find("\"overlays\"") != std::string::npos &&
+                    fileText.value.find("\"stickers\"") != std::string::npos &&
+                    parsed.value.visual.ClipCount() == 5 && !parsed.value.visual.stickers.empty() &&
+                    !parsed.value.visual.overlays.empty();
+                logLine(std::string("SMOKE_V12_SAVE ok=") + tf(fileSchema4) + " saved=" + tf(saved) +
+                    " file_clips=" + (parsed.Ok() ? std::to_string(parsed.value.visual.ClipCount()) : "n/a") +
+                    " sticker_image=" + (parsed.Ok() && !parsed.value.visual.stickers.empty() ? parsed.value.visual.stickers.front().imagePath : "n/a"));
+                if (!fileSchema4) { failNow("save_schema4_failed"); return; }
+                ed->Close(true);
+                st->step = 3;
+                st->wait = 0;
+                return;
+            }
+            case 3:
+            {
+                if (m_timelineEditor)
+                {
+                    if (++st->wait > 40) { failNow("editor_reopen_close_timeout"); }
+                    return;
+                }
+                OpenTimelineEditorForProject(st->projPath);
+                if (!m_timelineEditor) { failNow("editor_reopen_failed"); return; }
+                const auto tl = m_timelineEditor->Timeline();
+                const std::string reopenedJson = tl ? mortalsc::SerializeEditTimelineJson(*tl) : std::string();
+                st->saveReopenOk = tl && tl->schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion && !reopenedJson.empty() &&
+                    reopenedJson == st->savedJsonBeforeClose &&
+                    tl->visual.blurRegions.size() == 2u && tl->visual.spotlights.size() == 1u &&
+                    tl->visual.overlays.size() == 1u && tl->visual.stickers.size() == 1u &&
+                    m_timelineEditor->VisualClipCount() == 5;
+                logLine(std::string("SMOKE_V12_SAVE_REOPEN ok=") + tf(st->saveReopenOk) +
+                    " schema=" + (tl ? std::to_string(tl->schemaVersion) : "0") +
+                    " blur=" + std::to_string(tl ? tl->visual.blurRegions.size() : 0u) +
+                    " spot=" + std::to_string(tl ? tl->visual.spotlights.size() : 0u) +
+                    " ovl=" + std::to_string(tl ? tl->visual.overlays.size() : 0u) +
+                    " stk=" + std::to_string(tl ? tl->visual.stickers.size() : 0u) +
+                    " summary=" + m_timelineEditor->VisualSummaryUtf8());
+                if (!st->saveReopenOk) { failNow("save_reopen_failed"); return; }
+                st->step = 4;
+                st->wait = 0;
+                return;
+            }
+            case 4:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() == 0)
+                {
+                    if (++st->wait > 60) { failNow("reopen_preview_timeout"); }
+                    return;
+                }
+                if (!ed->StartExport(false)) { failNow("export_start_failed:" + ed->ExportErrorUtf8()); return; }
+                st->step = 5;
+                st->wait = 0;
+                return;
+            }
+            case 5:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                st->exportPercent = ed->ExportLastPercent();
+                if (ed->GetExportState() == Editor::ExportState::Running)
+                {
+                    if (++st->wait > 400) { ed->CancelExport(); failNow("export_timeout"); return; }
+                    return;
+                }
+                st->exportPath = ed->ExportOutputPathUtf8();
+                const auto state = ed->GetExportState();
+                const bool exists = !st->exportPath.empty() && std::filesystem::exists(mortalsc::PathFromUtf8(st->exportPath), ec);
+                st->exportSize = exists ? std::filesystem::file_size(mortalsc::PathFromUtf8(st->exportPath), ec) : 0;
+                auto ver = exists ? mortalsc::VerifyMp4File(st->exportPath) : mortalsc::MediaVerificationResult{};
+                const bool insideWork = st->exportPath.find("smoke_v12_work") != std::string::npos;
+                st->exportOk = state == Editor::ExportState::Completed && ver.valid && st->exportSize > 0 && st->exportPercent == 100 && insideWork;
+                logLine(std::string("SMOKE_V12_EXPORT ok=") + tf(st->exportOk) +
+                    " state=" + std::to_string(static_cast<int>(state)) +
+                    " percent=" + std::to_string(st->exportPercent) +
+                    " valid=" + tf(ver.valid) + " size=" + std::to_string(st->exportSize) +
+                    " inside_work_dir=" + tf(insideWork) + " error=" + ed->ExportErrorUtf8());
+                if (!st->exportOk) { failNow("export_failed"); return; }
+                ed->Close(true);
+                st->step = 6;
+                st->wait = 0;
+                return;
+            }
+            case 6:
+            {
+                if (m_timelineEditor)
+                {
+                    if (++st->wait > 40) { failNow("final_close_timeout"); return; }
+                    return;
+                }
+                st->closeOk = !m_timelineEditor && !(ed && ed->ExportThreadRunning());
+                logLine(std::string("SMOKE_V12_FINAL_CLOSE ok=") + tf(st->closeOk) +
+                    " host_released=" + tf(!m_timelineEditor) +
+                    " export_thread_running=" + tf(ed && ed->ExportThreadRunning()));
+                const bool allOk = st->openOk && st->addOk && st->organizeOk && st->previewOk &&
+                    st->removeUndoOk && st->saveReopenOk && st->exportOk && st->closeOk;
+                logLine(std::string("SMOKE_V12_SUMMARY open=") + tf(st->openOk) +
+                    " add=" + tf(st->addOk) +
+                    " organize=" + tf(st->organizeOk) +
+                    " preview=" + tf(st->previewOk) +
+                    " remove_undo=" + tf(st->removeUndoOk) +
+                    " save_reopen=" + tf(st->saveReopenOk) +
+                    " export=" + tf(st->exportOk) +
+                    " close=" + tf(st->closeOk) +
+                    " all=" + tf(allOk));
+                finish(allOk, allOk ? "" : "v12_smoke_check_failed");
                 return;
             }
             default:

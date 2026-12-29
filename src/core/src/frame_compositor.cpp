@@ -1710,6 +1710,31 @@ struct SharedFrameCompositor::Impl {
     std::vector<uint8_t> sceneSrcBgra;
     std::vector<uint8_t> sceneBeautyBgra;
 
+    // v0.12 visual overlay resources (created lazily on demand).
+    ComPtr<ID2D1Bitmap1> scenePrivacyBitmap;      // PREMULTIPLIED blur patch upload
+    uint32_t privacyW = 0;
+    uint32_t privacyH = 0;
+    ComPtr<ID2D1Bitmap1> sceneSpotMaskBitmap;     // A8 spotlight opacity mask
+    uint32_t spotMaskW = 0;
+    uint32_t spotMaskH = 0;
+    ComPtr<ID2D1BitmapBrush1> sceneSpotBrush;     // wraps sceneSpotMaskBitmap
+    ComPtr<ID2D1Bitmap1> sceneBackdropBitmap;     // PREMULTIPLIED frosted-glass patch upload
+    uint32_t backdropW = 0;
+    uint32_t backdropH = 0;
+    std::vector<uint8_t> backdropRoiBgra;         // scratch: read-back ROI under a backdrop sticker
+    struct StickerBitmapEntry {
+        const uint8_t* src = nullptr;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        uint64_t serial = 0;        // VisualBitmapRef::serial (0 = pointer-keyed)
+        uint64_t lastUse = 0;
+        ComPtr<ID2D1Bitmap1> bitmap;
+    };
+    std::vector<StickerBitmapEntry> stickerBitmaps;      // tiny LRU keyed by (serial | pointer, size)
+    std::vector<ComPtr<ID2D1Bitmap1>> overlayBitmaps;    // per layer slot (content changes every frame)
+    uint64_t stickerUseCounter = 0;
+    std::vector<PrivacyPatch> privacyPatches;
+
     void ResetMotionResources() {
         motionInputSrv.Reset();
         posterSrv.Reset();
@@ -1728,6 +1753,18 @@ struct SharedFrameCompositor::Impl {
         cameraH = 0;
         motionSs = 0;
         hasPoster = false;
+        scenePrivacyBitmap.Reset();
+        privacyW = 0;
+        privacyH = 0;
+        sceneSpotBrush.Reset();
+        sceneSpotMaskBitmap.Reset();
+        spotMaskW = 0;
+        spotMaskH = 0;
+        sceneBackdropBitmap.Reset();
+        backdropW = 0;
+        backdropH = 0;
+        stickerBitmaps.clear();
+        overlayBitmaps.clear();
     }
 
     ErrorInfo EnsureDevice() {
@@ -2784,9 +2821,519 @@ struct SharedFrameCompositor::Impl {
         return mapped;
     }
 
+    // ---------------------------------------------------------------------
+    // v0.12 visual overlays: privacy masks (inside the card clip) and
+    // B-Roll / sticker layers (before or after the warp).
+    // ---------------------------------------------------------------------
+
+    // Maps a source-pixel rect through the lossless crop into the card screen rect.
+    static D2D1_RECT_F MapSourceRectToScreen(
+        const PixelRect2D& screenRectPx,
+        const NormalizedRect2D& crop,
+        uint32_t sourceWidth,
+        uint32_t sourceHeight,
+        double sx0, double sy0, double sx1, double sy1) noexcept
+    {
+        const double cw = std::max(1e-9, crop.width);
+        const double ch = std::max(1e-9, crop.height);
+        const auto mx = [&](double sx) {
+            const double u = sx / static_cast<double>(std::max<uint32_t>(1u, sourceWidth));
+            return screenRectPx.left + (u - crop.left) / cw * screenRectPx.width;
+        };
+        const auto my = [&](double sy) {
+            const double v = sy / static_cast<double>(std::max<uint32_t>(1u, sourceHeight));
+            return screenRectPx.top + (v - crop.top) / ch * screenRectPx.height;
+        };
+        return D2D1::RectF(
+            static_cast<float>(mx(sx0)), static_cast<float>(my(sy0)),
+            static_cast<float>(mx(sx1)), static_cast<float>(my(sy1)));
+    }
+
+    static D2D1_RECT_F NormalizedToPixelRect(const NormalizedRect2D& r, const PixelRect2D& space) noexcept {
+        return D2D1::RectF(
+            static_cast<float>(space.left + r.left * space.width),
+            static_cast<float>(space.top + r.top * space.height),
+            static_cast<float>(space.left + r.Right() * space.width),
+            static_cast<float>(space.top + r.Bottom() * space.height));
+    }
+
+    static const VisualBitmapRef* FindVisualBitmap(const std::vector<VisualBitmapRef>& list, const std::string& id) noexcept {
+        for (const auto& b : list) {
+            if (b.id == id) return &b;
+        }
+        return nullptr;
+    }
+
+    ErrorInfo UploadPrivacyPatch(const PrivacyPatch& p) {
+        if (!scenePrivacyBitmap || privacyW != p.width || privacyH != p.height) {
+            scenePrivacyBitmap.Reset();
+            D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f, 96.0f);
+            HRESULT hr = d2dContext->CreateBitmap(D2D1::SizeU(p.width, p.height), nullptr, 0, &bp, &scenePrivacyBitmap);
+            if (FAILED(hr) || !scenePrivacyBitmap) {
+                privacyW = 0;
+                privacyH = 0;
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建隐私模糊位图失败：" + FormatHResult(hr), hr);
+            }
+            privacyW = p.width;
+            privacyH = p.height;
+        }
+        const D2D1_RECT_U r = D2D1::RectU(0, 0, p.width, p.height);
+        HRESULT hr = scenePrivacyBitmap->CopyFromMemory(&r, p.bgra.data(), p.width * 4u);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "上传隐私模糊区域失败：" + FormatHResult(hr), hr);
+        }
+        return ErrorInfo::Success();
+    }
+
+    ErrorInfo UploadSpotlightMask(const SpotlightMask& mask) {
+        if (!sceneSpotMaskBitmap || spotMaskW != mask.width || spotMaskH != mask.height) {
+            sceneSpotBrush.Reset();
+            sceneSpotMaskBitmap.Reset();
+            D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_A8_UNORM, D2D1_ALPHA_MODE_STRAIGHT),
+                96.0f, 96.0f);
+            HRESULT hr = d2dContext->CreateBitmap(D2D1::SizeU(mask.width, mask.height), nullptr, 0, &bp, &sceneSpotMaskBitmap);
+            if (FAILED(hr) || !sceneSpotMaskBitmap) {
+                spotMaskW = 0;
+                spotMaskH = 0;
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建聚光灯遮罩位图失败：" + FormatHResult(hr), hr);
+            }
+            spotMaskW = mask.width;
+            spotMaskH = mask.height;
+            const D2D1_BITMAP_BRUSH_PROPERTIES1 bbp = D2D1::BitmapBrushProperties1(
+                D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR);
+            hr = d2dContext->CreateBitmapBrush(sceneSpotMaskBitmap.Get(), &bbp, nullptr, &sceneSpotBrush);
+            if (FAILED(hr) || !sceneSpotBrush) {
+                sceneSpotMaskBitmap.Reset();
+                spotMaskW = 0;
+                spotMaskH = 0;
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建聚光灯画刷失败：" + FormatHResult(hr), hr);
+            }
+        }
+        const D2D1_RECT_U r = D2D1::RectU(0, 0, mask.width, mask.height);
+        HRESULT hr = sceneSpotMaskBitmap->CopyFromMemory(&r, mask.a8.data(), mask.width);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "上传聚光灯遮罩失败：" + FormatHResult(hr), hr);
+        }
+        return ErrorInfo::Success();
+    }
+
+    // Blur patches (CPU, source pixel space) + spotlight darkening layers.
+    // Must be called inside an open D2D draw batch with the card clip pushed.
+    ErrorInfo DrawPrivacyMasksD2D(const SceneCompositeRequest& req, const PixelRect2D& screenRectPx, const NormalizedRect2D& crop) {
+        if (!req.visual.blurs.empty()) {
+            privacyPatches.clear();
+            BuildBlurPatches(req.visual, sceneSrcBgra.data(), req.sourceWidth, req.sourceHeight, privacyPatches);
+            for (const PrivacyPatch& p : privacyPatches) {
+                ErrorInfo pErr = UploadPrivacyPatch(p);
+                if (!pErr.Ok()) return pErr;
+                // Source rect is in the patch bitmap's own pixel space.
+                const D2D1_RECT_F srcRect = D2D1::RectF(
+                    0.0f, 0.0f, static_cast<float>(p.width), static_cast<float>(p.height));
+                const double patchX1 = p.x + static_cast<double>(p.width);
+                const double patchY1 = p.y + static_cast<double>(p.height);
+                const D2D1_RECT_F destRect = MapSourceRectToScreen(
+                    screenRectPx, crop, req.sourceWidth, req.sourceHeight, p.x, p.y, patchX1, patchY1);
+                d2dContext->DrawBitmap(
+                    scenePrivacyBitmap.Get(), destRect, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, &srcRect, nullptr);
+            }
+        }
+        if (req.visual.spotlights.empty()) return ErrorInfo::Success();
+        const D2D1_RECT_F screenRect = D2D1::RectF(
+            static_cast<float>(screenRectPx.left), static_cast<float>(screenRectPx.top),
+            static_cast<float>(screenRectPx.Right()), static_cast<float>(screenRectPx.Bottom()));
+        for (const EvaluatedSpotlight& sp : req.visual.spotlights) {
+            SpotlightMask mask;
+            if (!BuildSpotlightMask(sp, req.sourceWidth, req.sourceHeight, mask) || mask.a8.empty()) continue;
+            ErrorInfo mErr = UploadSpotlightMask(mask);
+            if (!mErr.Ok()) return mErr;
+            ComPtr<ID2D1SolidColorBrush> dimBrush;
+            HRESULT hr = d2dContext->CreateSolidColorBrush(
+                D2D1::ColorF(0.0f, 0.0f, 0.0f, static_cast<float>(std::clamp(sp.dimming * sp.fade, 0.0, 1.0))), &dimBrush);
+            if (FAILED(hr) || !dimBrush) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建聚光灯画刷失败：" + FormatHResult(hr), hr);
+            }
+            // Brush space = mask pixels -> screen rect (row-vector: scale, then translate).
+            const float sx = static_cast<float>(screenRectPx.width / static_cast<double>(mask.width));
+            const float sy = static_cast<float>(screenRectPx.height / static_cast<double>(mask.height));
+            sceneSpotBrush->SetTransform(D2D1::Matrix3x2F::Scale(sx, sy) * D2D1::Matrix3x2F::Translation(screenRect.left, screenRect.top));
+            D2D1_LAYER_PARAMETERS1 lp{};
+            lp.contentBounds = screenRect;
+            lp.geometricMask = nullptr;
+            lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+            lp.maskTransform = D2D1::Matrix3x2F::Identity();
+            lp.opacity = 1.0f;
+            lp.opacityBrush = sceneSpotBrush.Get();
+            d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+            d2dContext->PushLayer(lp, nullptr);
+            d2dContext->FillRectangle(screenRect, dimBrush.Get());
+            d2dContext->PopLayer();
+        }
+        return ErrorInfo::Success();
+    }
+
+    // Reads back the canvas rect [x0,y0,x0+w,x0+h) of everything drawn so far
+    // onto the current target in this pass (premultiplied BGRA, tightly packed).
+    // Standard D2D/D3D11 interop: Flush() first so every pending D2D command
+    // has reached the device, then copy the sub-rect into the staging texture.
+    ErrorInfo ReadbackTargetRect(int x0, int y0, int w, int h, std::vector<uint8_t>& outBgra) {
+        outBgra.clear();
+        if (!d3dContext || !renderTargetTex || !stagingReadbackTex) return ErrorInfo::Success();
+        if (w <= 0 || h <= 0) return ErrorInfo::Success();
+        d2dContext->Flush();
+        const D3D11_BOX box{
+            static_cast<UINT>(x0), static_cast<UINT>(y0), 0u,
+            static_cast<UINT>(x0 + w), static_cast<UINT>(y0 + h), 1u};
+        d3dContext->CopySubresourceRegion(stagingReadbackTex.Get(), 0, 0u, 0u, 0u, renderTargetTex.Get(), 0, &box);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        HRESULT hr = d3dContext->Map(stagingReadbackTex.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hr) || !mapped.pData) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "贴纸背景回读失败：" + FormatHResult(hr), hr);
+        }
+        outBgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+        const uint8_t* src = static_cast<const uint8_t*>(mapped.pData);
+        for (int y = 0; y < h; ++y) {
+            std::memcpy(outBgra.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u,
+                        src + static_cast<size_t>(y) * mapped.RowPitch, static_cast<size_t>(w) * 4u);
+        }
+        d3dContext->Unmap(stagingReadbackTex.Get(), 0);
+        return ErrorInfo::Success();
+    }
+
+    // Uploads a frosted-glass patch (same pattern as the privacy blur patch).
+    ErrorInfo UploadBackdropPatch(const BackdropBlurPatch& p) {
+        if (!sceneBackdropBitmap || backdropW != p.width || backdropH != p.height) {
+            sceneBackdropBitmap.Reset();
+            D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f, 96.0f);
+            HRESULT hr = d2dContext->CreateBitmap(D2D1::SizeU(p.width, p.height), nullptr, 0, &bp, &sceneBackdropBitmap);
+            if (FAILED(hr) || !sceneBackdropBitmap) {
+                backdropW = 0;
+                backdropH = 0;
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建贴纸背景模糊位图失败：" + FormatHResult(hr), hr);
+            }
+            backdropW = p.width;
+            backdropH = p.height;
+        }
+        const D2D1_RECT_U r = D2D1::RectU(0, 0, p.width, p.height);
+        HRESULT hr = sceneBackdropBitmap->CopyFromMemory(&r, p.bgra.data(), p.width * 4u);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "上传贴纸背景模糊区域失败：" + FormatHResult(hr), hr);
+        }
+        return ErrorInfo::Success();
+    }
+
+    // GPU bitmap of a visual layer. Overlay video frames change every frame
+    // (slot-indexed, always re-uploaded); sticker images are static and cached
+    // by (pointer, size) with a tiny LRU.
+    ErrorInfo EnsureVisualBitmap(const VisualBitmapRef& ref, bool premultiplied, size_t slotIndex, ID2D1Bitmap1** outBitmap) {
+        *outBitmap = nullptr;
+        if (!ref.bgra || ref.width < 1u || ref.height < 1u) return ErrorInfo::Success();
+        if (!premultiplied) {
+            if (overlayBitmaps.size() <= slotIndex) overlayBitmaps.resize(slotIndex + 1);
+            ComPtr<ID2D1Bitmap1>& slot = overlayBitmaps[slotIndex];
+            if (!slot) {
+                D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                    D2D1_BITMAP_OPTIONS_NONE,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                    96.0f, 96.0f);
+                HRESULT hr = d2dContext->CreateBitmap(D2D1::SizeU(ref.width, ref.height), nullptr, 0, &bp, &slot);
+                if (FAILED(hr) || !slot) {
+                    return ErrorInfo::Make(ErrorCode::Direct3DError, "创建画中画位图失败：" + FormatHResult(hr), hr);
+                }
+            } else {
+                const D2D1_SIZE_U sz = slot->GetPixelSize();
+                if (sz.width != ref.width || sz.height != ref.height) {
+                    slot.Reset();
+                    D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                        D2D1_BITMAP_OPTIONS_NONE,
+                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                        96.0f, 96.0f);
+                    HRESULT hr = d2dContext->CreateBitmap(D2D1::SizeU(ref.width, ref.height), nullptr, 0, &bp, &slot);
+                    if (FAILED(hr) || !slot) {
+                        return ErrorInfo::Make(ErrorCode::Direct3DError, "创建画中画位图失败：" + FormatHResult(hr), hr);
+                    }
+                }
+            }
+            const D2D1_RECT_U r = D2D1::RectU(0, 0, ref.width, ref.height);
+            HRESULT hr = slot->CopyFromMemory(&r, ref.bgra, ref.width * 4u);
+            if (FAILED(hr)) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "上传画中画帧失败：" + FormatHResult(hr), hr);
+            }
+            *outBitmap = slot.Get();
+            return ErrorInfo::Success();
+        }
+        ++stickerUseCounter;
+        for (auto& e : stickerBitmaps) {
+            // Identity first: a non-zero serial matches only the same load; the
+            // pointer+size key is the fallback for refs without an asset cookie.
+            const bool sameImage = (ref.serial != 0) ? (e.serial == ref.serial)
+                                                     : (e.serial == 0 && e.src == ref.bgra);
+            if (sameImage && e.w == ref.width && e.h == ref.height && e.bitmap) {
+                e.lastUse = stickerUseCounter;
+                *outBitmap = e.bitmap.Get();
+                return ErrorInfo::Success();
+            }
+        }
+        StickerBitmapEntry entry;
+        entry.src = ref.bgra;
+        entry.serial = ref.serial;
+        entry.w = ref.width;
+        entry.h = ref.height;
+        entry.lastUse = stickerUseCounter;
+        D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        HRESULT hr = d2dContext->CreateBitmap(D2D1::SizeU(ref.width, ref.height), nullptr, 0, &bp, &entry.bitmap);
+        if (FAILED(hr) || !entry.bitmap) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "创建贴纸位图失败：" + FormatHResult(hr), hr);
+        }
+        const D2D1_RECT_U r = D2D1::RectU(0, 0, ref.width, ref.height);
+        hr = entry.bitmap->CopyFromMemory(&r, ref.bgra, ref.width * 4u);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "上传贴纸图像失败：" + FormatHResult(hr), hr);
+        }
+        constexpr size_t kMaxStickerBitmaps = 16;
+        if (stickerBitmaps.size() >= kMaxStickerBitmaps) {
+            auto lru = std::min_element(stickerBitmaps.begin(), stickerBitmaps.end(),
+                [](const StickerBitmapEntry& a, const StickerBitmapEntry& b) { return a.lastUse < b.lastUse; });
+            stickerBitmaps.erase(lru);
+        }
+        stickerBitmaps.push_back(std::move(entry));
+        *outBitmap = stickerBitmaps.back().bitmap.Get();
+        return ErrorInfo::Success();
+    }
+
+    // Draws one visual layer (overlay video or sticker) into `destRect`.
+    ErrorInfo DrawVisualLayerD2D(
+        const EvaluatedVisualLayer& layer,
+        const VisualBitmapRef& bmp,
+        const D2D1_RECT_F& destRect,
+        uint32_t canvasW,
+        uint32_t canvasH,
+        double alphaScale,
+        size_t slotIndex)
+    {
+        const float alpha = static_cast<float>(std::clamp(layer.alpha * layer.visibility * alphaScale, 0.0, 1.0));
+        const float dw = destRect.right - destRect.left;
+        const float dh = destRect.bottom - destRect.top;
+        if (alpha <= 1e-4f || dw < 0.5f || dh < 0.5f) return ErrorInfo::Success();
+
+        const StickerClip* sticker = layer.sticker;
+        const OverlayVideoClip* overlay = layer.overlay;
+
+        // Local space: rect centred at the origin, then scale/flip, rotate, translate.
+        const float cx = (destRect.left + destRect.right) * 0.5f + static_cast<float>(layer.animOffsetX) * static_cast<float>(canvasW);
+        const float cy = (destRect.top + destRect.bottom) * 0.5f + static_cast<float>(layer.animOffsetY) * static_cast<float>(canvasH);
+        const float scaleX = std::max(0.001f, static_cast<float>(layer.animScale * layer.flipScaleX));
+        const float scaleY = std::max(0.001f, static_cast<float>(layer.animScale));
+        const double rad = layer.rotationDeg * 3.14159265358979323846 / 180.0;
+        const float cosR = static_cast<float>(std::cos(rad));
+        const float sinR = static_cast<float>(std::sin(rad));
+        const D2D1::Matrix3x2F xf = D2D1::Matrix3x2F(scaleX * cosR, scaleX * sinR, -scaleY * sinR, scaleY * cosR, cx, cy);
+        const D2D1_RECT_F localRect = D2D1::RectF(-dw * 0.5f, -dh * 0.5f, dw * 0.5f, dh * 0.5f);
+
+        // Mask geometry (local space).
+        double radiusFrac = 0.0;
+        bool ellipse = false;
+        if (sticker) radiusFrac = sticker->cornerRadius;
+        if (overlay) {
+            switch (overlay->mask) {
+                case OverlayMaskShape::Rounded: radiusFrac = overlay->maskCornerRadius; break;
+                case OverlayMaskShape::Circle: ellipse = true; break;
+                case OverlayMaskShape::Rect: break;
+            }
+        }
+        const float minSide = std::min(dw, dh);
+        const float radius = std::clamp(static_cast<float>(std::clamp(radiusFrac, 0.0, 0.5)) * minSide * 0.5f, 0.0f, minSide * 0.5f);
+        const D2D1_ROUNDED_RECT localRR = D2D1::RoundedRect(localRect, radius, radius);
+
+        ComPtr<ID2D1Geometry> maskGeom;
+        ComPtr<ID2D1TransformedGeometry> transformedMask;
+        bool haveMask = false;
+        if (ellipse) {
+            ComPtr<ID2D1EllipseGeometry> eg;
+            if (SUCCEEDED(d2dFactory->CreateEllipseGeometry(
+                    D2D1::Ellipse(D2D1::Point2F(0.0f, 0.0f), minSide * 0.5f, minSide * 0.5f), &eg)) && eg) {
+                maskGeom = eg;
+            }
+        } else if (radius > 0.25f) {
+            ComPtr<ID2D1RoundedRectangleGeometry> rg;
+            if (SUCCEEDED(d2dFactory->CreateRoundedRectangleGeometry(localRR, &rg)) && rg) {
+                maskGeom = rg;
+            }
+        } else {
+            ComPtr<ID2D1RectangleGeometry> rct;
+            if (SUCCEEDED(d2dFactory->CreateRectangleGeometry(localRect, &rct)) && rct) {
+                maskGeom = rct;
+            }
+        }
+        if (maskGeom) {
+            if (SUCCEEDED(d2dFactory->CreateTransformedGeometry(maskGeom.Get(), xf, &transformedMask)) && transformedMask) {
+                haveMask = true;
+            }
+        }
+
+        // Frosted-glass backdrop: read back what is already under the sticker
+        // (its transformed bounding box plus the blur support), blur it on the
+        // CPU with the same 3-pass box blur as the privacy regions, and upload
+        // it as a patch that is drawn 1:1 inside the sticker's masked layer.
+        // Taken before the shadow and before the clip layer so the read-back
+        // lands on a clean D2D/D3D11 interop point and never contains the
+        // sticker's own shadow. Preview and export share this exact path.
+        D2D1_RECT_F backdropRect = D2D1::RectF(0, 0, 0, 0);
+        if (sticker && sticker->backdropBlur > 1e-3) {
+            d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+            const D2D1_POINT_2F corners[4] = {
+                xf.TransformPoint(D2D1::Point2F(localRect.left, localRect.top)),
+                xf.TransformPoint(D2D1::Point2F(localRect.right, localRect.top)),
+                xf.TransformPoint(D2D1::Point2F(localRect.left, localRect.bottom)),
+                xf.TransformPoint(D2D1::Point2F(localRect.right, localRect.bottom))};
+            float minCxf = corners[0].x, maxCxf = corners[0].x, minCyf = corners[0].y, maxCyf = corners[0].y;
+            for (int i = 1; i < 4; ++i) {
+                minCxf = std::min(minCxf, corners[i].x);
+                maxCxf = std::max(maxCxf, corners[i].x);
+                minCyf = std::min(minCyf, corners[i].y);
+                maxCyf = std::max(maxCyf, corners[i].y);
+            }
+            const int cw = static_cast<int>(canvasW);
+            const int ch = static_cast<int>(canvasH);
+            int ox0 = std::clamp(static_cast<int>(std::floor(minCxf)) - 2, 0, cw);
+            int oy0 = std::clamp(static_cast<int>(std::floor(minCyf)) - 2, 0, ch);
+            int ox1 = std::clamp(static_cast<int>(std::ceil(maxCxf)) + 2, 0, cw);
+            int oy1 = std::clamp(static_cast<int>(std::ceil(maxCyf)) + 2, 0, ch);
+            const double blurRadius = std::clamp(sticker->backdropBlur, 0.0, 1.0) * kVisualBackdropMaxRadiusRatio * static_cast<double>(canvasH);
+            const int pad = std::max(1, static_cast<int>(std::ceil(blurRadius * 3.0)));
+            int rx0 = std::max(0, ox0 - pad), ry0 = std::max(0, oy0 - pad);
+            int rx1 = std::min(cw, ox1 + pad), ry1 = std::min(ch, oy1 + pad);
+            if (ox1 > ox0 && oy1 > oy0 && rx1 > rx0 && ry1 > ry0 && blurRadius >= 0.35) {
+                ErrorInfo rErr = ReadbackTargetRect(rx0, ry0, rx1 - rx0, ry1 - ry0, backdropRoiBgra);
+                if (!rErr.Ok()) {
+                    d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+                    return rErr;
+                }
+                BackdropBlurPatch patch;
+                if (!backdropRoiBgra.empty() &&
+                    BlurBackdropRegion(backdropRoiBgra.data(), static_cast<uint32_t>(rx1 - rx0), static_cast<uint32_t>(ry1 - ry0),
+                                       ox0 - rx0, oy0 - ry0, ox1 - rx0, oy1 - ry0, blurRadius, patch)) {
+                    ErrorInfo uErr = UploadBackdropPatch(patch);
+                    if (!uErr.Ok()) {
+                        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+                        return uErr;
+                    }
+                    backdropRect = D2D1::RectF(
+                        static_cast<float>(ox0), static_cast<float>(oy0), static_cast<float>(ox1), static_cast<float>(oy1));
+                }
+            }
+        }
+
+        // Soft drop shadow (stickers), rotated with the layer.
+        if (sticker && sticker->shadow > 1e-3) {
+            ComPtr<ID2D1SolidColorBrush> shadowBrush;
+            if (SUCCEEDED(d2dContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &shadowBrush)) && shadowBrush) {
+                d2dContext->SetTransform(xf);
+                const float intensity = static_cast<float>(std::clamp(sticker->shadow, 0.0, 1.0));
+                for (int k = 4; k >= 1; --k) {
+                    const float expand = intensity * 22.0f * (static_cast<float>(k) / 4.0f);
+                    shadowBrush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, intensity * alpha * (0.22f / static_cast<float>(k))));
+                    const D2D1_ROUNDED_RECT sr = D2D1::RoundedRect(
+                        D2D1::RectF(localRect.left - expand, localRect.top - expand + 3.0f,
+                                    localRect.right + expand, localRect.bottom + expand + 3.0f),
+                        radius + expand * 0.5f, radius + expand * 0.5f);
+                    d2dContext->FillRoundedRectangle(sr, shadowBrush.Get());
+                }
+                d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+            }
+        }
+
+        // Clip layer with the (rotated) mask; opacity applies to the whole layer.
+        D2D1_LAYER_PARAMETERS1 lp{};
+        lp.contentBounds = D2D1::InfiniteRect();
+        lp.geometricMask = haveMask ? transformedMask.Get() : nullptr;
+        lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+        lp.maskTransform = D2D1::Matrix3x2F::Identity();
+        lp.opacity = alpha;
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->PushLayer(lp, nullptr);
+
+        // Frosted-glass backdrop: the blurred patch, drawn 1:1 (canvas pixels)
+        // inside the sticker's masked layer so it is confined to the sticker.
+        if (sticker && sticker->backdropBlur > 1e-3 && sceneBackdropBitmap && backdropRect.right > backdropRect.left) {
+            d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+            d2dContext->DrawBitmap(
+                sceneBackdropBitmap.Get(), backdropRect, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
+        }
+
+        d2dContext->SetTransform(xf);
+        if (bmp.bgra) {
+            ID2D1Bitmap1* bitmap = nullptr;
+            ErrorInfo bmErr = EnsureVisualBitmap(bmp, bmp.premultiplied, slotIndex, &bitmap);
+            if (!bmErr.Ok()) {
+                d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+                d2dContext->PopLayer();
+                return bmErr;
+            }
+            if (bitmap) {
+                d2dContext->DrawBitmap(bitmap, localRect, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
+            }
+        }
+        if (sticker && sticker->strokeWidth > 0.05 && (sticker->strokeColorRgba & 0xFFu) > 0u) {
+            ComPtr<ID2D1SolidColorBrush> strokeBrush;
+            if (SUCCEEDED(d2dContext->CreateSolidColorBrush(ColorFromRgba(sticker->strokeColorRgba), &strokeBrush)) && strokeBrush) {
+                d2dContext->DrawRoundedRectangle(localRR, strokeBrush.Get(), static_cast<float>(sticker->strokeWidth));
+            }
+        }
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->PopLayer();
+        return ErrorInfo::Success();
+    }
+
+    // Draws every visual layer with followMotion == `preWarp` in z-order.
+    ErrorInfo DrawVisualLayersD2D(
+        const SceneCompositeRequest& req,
+        bool preWarp,
+        const PixelRect2D& screenRectPx,
+        const NormalizedRect2D& crop,
+        uint32_t canvasW,
+        uint32_t canvasH)
+    {
+        const PixelRect2D canvasRect{0.0, 0.0, static_cast<double>(canvasW), static_cast<double>(canvasH)};
+        size_t overlaySlot = 0;
+        for (const EvaluatedVisualLayer& layer : req.visual.layers) {
+            if (layer.followMotion != preWarp) continue;
+            VisualBitmapRef bmp;
+            bmp.premultiplied = (layer.sticker != nullptr);
+            if (layer.sticker) {
+                const VisualBitmapRef* found = FindVisualBitmap(req.stickerImages, layer.id);
+                if (found) bmp = *found;
+            } else {
+                const VisualBitmapRef* found = FindVisualBitmap(req.overlayFrames, layer.id);
+                if (found) bmp = *found;
+            }
+            const size_t slot = overlaySlot++;
+            // A missing sticker/overlay bitmap still draws the stroke / frosted backdrop.
+            const D2D1_RECT_F destRect = preWarp
+                ? MapSourceRectToScreen(screenRectPx, crop, req.sourceWidth, req.sourceHeight,
+                      layer.rect.left * req.sourceWidth, layer.rect.top * req.sourceHeight,
+                      layer.rect.Right() * req.sourceWidth, layer.rect.Bottom() * req.sourceHeight)
+                : NormalizedToPixelRect(layer.rect, canvasRect);
+            ErrorInfo lErr = DrawVisualLayerD2D(layer, bmp, destRect, canvasW, canvasH, 1.0, slot);
+            if (!lErr.Ok()) return lErr;
+        }
+        return ErrorInfo::Success();
+    }
+
     void DrawPostCameraLayerD2D(
         const EvaluatedCameraGeometry& geom,
-        const OpeningElementState& openingCam)
+        const OpeningElementState& openingCam,
+        double opacityScale = 1.0)
     {
         if (!cameraBitmap || !geom.visible || geom.rectPx.width < 4.0 || geom.rectPx.height < 4.0) return;
         const float cw = static_cast<float>(width);
@@ -2795,7 +3342,7 @@ struct SharedFrameCompositor::Impl {
         const float openAlpha = openingCam.enabled ? std::clamp(static_cast<float>(openingCam.alpha), 0.0f, 1.0f) : 1.0f;
         const float offX = openingCam.enabled ? std::clamp(static_cast<float>(openingCam.offsetX), -2.0f, 2.0f) * cw : 0.0f;
         const float offY = openingCam.enabled ? std::clamp(static_cast<float>(openingCam.offsetY), -2.0f, 2.0f) * ch : 0.0f;
-        const float finalOpacity = std::clamp(static_cast<float>(geom.opacity) * openAlpha, 0.0f, 1.0f);
+        const float finalOpacity = std::clamp(static_cast<float>(geom.opacity * opacityScale) * openAlpha, 0.0f, 1.0f);
         if (finalOpacity <= 1e-4f) return;
 
         const float cx = static_cast<float>(geom.rectPx.CenterX()) + offX;
@@ -2939,6 +3486,7 @@ struct SharedFrameCompositor::Impl {
         d2dContext->BeginDraw();
         d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
+        NormalizedRect2D crop{};   // lossless crop of the source frame (full frame when no source)
         if (!req.blackFrame && req.sourceNv12 && req.sourceWidth >= 2u && req.sourceHeight >= 2u) {
             ConvertNv12ToBgraBt709(req.sourceNv12, req.sourceWidth, req.sourceHeight, sceneSrcBgra);
             if (!sceneSourceBitmap || sceneSrcW != req.sourceWidth || sceneSrcH != req.sourceHeight) {
@@ -2965,7 +3513,7 @@ struct SharedFrameCompositor::Impl {
                 return ErrorInfo::Make(ErrorCode::Direct3DError, "上传源画面至 GPU 失败：" + FormatHResult(hr), hr);
             }
 
-            const NormalizedRect2D crop = ClampCropRect(req.scene.cropRect);
+            crop = ClampCropRect(req.scene.cropRect);
             const double cropPxW = std::max(1.0, crop.width * static_cast<double>(req.sourceWidth));
             const double cropPxH = std::max(1.0, crop.height * static_cast<double>(req.sourceHeight));
             const double contentAspect = cropPxW / cropPxH;
@@ -3077,6 +3625,18 @@ struct SharedFrameCompositor::Impl {
                 &srcCropF,
                 nullptr);
 
+            // v0.12 privacy masks: CPU blur patches + spotlight darkening in
+            // source pixel space, mapped through the same crop (so they follow
+            // zoom / 3D warp like the screen content). Cursor stays on top.
+            if (req.visual.active && (!req.visual.blurs.empty() || !req.visual.spotlights.empty())) {
+                ErrorInfo pvErr = DrawPrivacyMasksD2D(req, screenRectPx, crop);
+                if (!pvErr.Ok()) {
+                    d2dContext->EndDraw();
+                    d2dContext->SetTarget(nullptr);
+                    return pvErr;
+                }
+            }
+
             const NormalizedRect2D screenNorm{
                 screenRectPx.left / static_cast<double>(w),
                 screenRectPx.top / static_cast<double>(h),
@@ -3088,6 +3648,23 @@ struct SharedFrameCompositor::Impl {
                 : req.frame.cursor;
             DrawClickEffects(d2dContext.Get(), mappedCursor.activeClicks);
             DrawVectorCursor(d2dFactory.Get(), d2dContext.Get(), mappedCursor);
+
+            // v0.12 source-space overlays / stickers (followMotion): drawn inside
+            // the card clip so they are warped together with the screen.
+            if (req.visual.active && !req.visual.layers.empty()) {
+                bool anyPreWarp = false;
+                for (const auto& layer : req.visual.layers) {
+                    if (layer.followMotion) { anyPreWarp = true; break; }
+                }
+                if (anyPreWarp) {
+                    ErrorInfo lvErr = DrawVisualLayersD2D(req, true, screenRectPx, crop, w, h);
+                    if (!lvErr.Ok()) {
+                        d2dContext->EndDraw();
+                        d2dContext->SetTarget(nullptr);
+                        return lvErr;
+                    }
+                }
+            }
 
             if (pushedClip) {
                 d2dContext->PopLayer();
@@ -3143,6 +3720,8 @@ struct SharedFrameCompositor::Impl {
         int n = 1;
         double vignette = 0.0;
         double dof = 0.0;
+        // v0.12 "hide layers below": canvas-aligned stickers may fade the card.
+        const double cardAlpha = req.visual.active ? std::clamp(req.visual.cardVisibility, 0.0, 1.0) : 1.0;
         if (req.motion.motionActive && !req.motion.subframes.empty()) {
             const size_t frameCount = req.motion.subframes.size();
             n = static_cast<int>(std::max<size_t>(1, std::min<size_t>(8, frameCount)));
@@ -3178,7 +3757,7 @@ struct SharedFrameCompositor::Impl {
                 const Mat3 forward = BuildScreenPose(in, nullptr, overscan3d);
                 Mat3 inverse{};
                 if (!Mat3Invert(forward, inverse)) inverse = Mat3Identity();
-                const float alpha = static_cast<float>(std::clamp(view.screenAlpha, 0.0, 1.0));
+                const float alpha = static_cast<float>(std::clamp(view.screenAlpha * cardAlpha, 0.0, 1.0));
                 for (int r = 0; r < 3; ++r) {
                     cb.h[k * 3 + r][0] = static_cast<float>(inverse.m[r * 3 + 0]);
                     cb.h[k * 3 + r][1] = static_cast<float>(inverse.m[r * 3 + 1]);
@@ -3190,7 +3769,7 @@ struct SharedFrameCompositor::Impl {
             }
             if (!hardwareAccelerated) dof = 0.0;
         } else {
-            cb.h[0][0] = 1.0f; cb.h[0][1] = 0.0f; cb.h[0][2] = 0.0f; cb.h[0][3] = 1.0f;
+            cb.h[0][0] = 1.0f; cb.h[0][1] = 0.0f; cb.h[0][2] = 0.0f; cb.h[0][3] = static_cast<float>(cardAlpha);
             cb.h[1][0] = 0.0f; cb.h[1][1] = 1.0f; cb.h[1][2] = 0.0f; cb.h[1][3] = 0.0f;
             cb.h[2][0] = 0.0f; cb.h[2][1] = 0.0f; cb.h[2][2] = 1.0f; cb.h[2][3] = 0.0f;
         }
@@ -3270,6 +3849,17 @@ struct SharedFrameCompositor::Impl {
             DrawMockupVectorSceneOnD2D(mockupLayout.vectorScene);
         }
 
+        // v0.12 canvas-aligned overlays / stickers (default: below the camera PiP).
+        const bool visualLayersActive = req.visual.active && !req.visual.layers.empty();
+        if (visualLayersActive && !req.visual.overlaysAboveCamera) {
+            ErrorInfo lvErr = DrawVisualLayersD2D(req, false, screenRectPx, crop, w, h);
+            if (!lvErr.Ok()) {
+                d2dContext->EndDraw();
+                d2dContext->SetTarget(nullptr);
+                return lvErr;
+            }
+        }
+
         if (req.drawCamera && req.cameraBgra && req.cameraWidth >= 2u && req.cameraHeight >= 2u &&
             req.scene.cameraGeometry.visible) {
             const uint8_t* camSrc = req.cameraBgra;
@@ -3298,7 +3888,19 @@ struct SharedFrameCompositor::Impl {
                 d2dContext->SetTarget(nullptr);
                 return camErr;
             }
-            DrawPostCameraLayerD2D(req.scene.cameraGeometry, req.motion.camera);
+            DrawPostCameraLayerD2D(
+                req.scene.cameraGeometry, req.motion.camera,
+                req.visual.active ? std::clamp(req.visual.cameraVisibility, 0.0, 1.0) : 1.0);
+        }
+
+        // v0.12 canvas-aligned layers above the camera (overlaysAboveCamera).
+        if (visualLayersActive && req.visual.overlaysAboveCamera) {
+            ErrorInfo lvErr = DrawVisualLayersD2D(req, false, screenRectPx, crop, w, h);
+            if (!lvErr.Ok()) {
+                d2dContext->EndDraw();
+                d2dContext->SetTarget(nullptr);
+                return lvErr;
+            }
         }
 
         DrawKeyHintCapsules(d2dContext.Get(), dwriteFactory.Get(), w, h, req.frame.keyHints, req.settings);

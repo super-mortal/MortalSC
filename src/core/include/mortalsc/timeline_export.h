@@ -106,6 +106,8 @@ struct TimelineExportResult {
     bool posterCaptured = false;
     // v0.10 scene composition diagnostics
     bool sceneApplied = false;
+    // v0.12: privacy / overlay / sticker track rendered (implies sceneApplied pipeline).
+    bool visualApplied = false;
     bool clampedForCodec = false;
     TimelineExportEstimate estimate{};
     uint64_t videoFramesWritten = 0;

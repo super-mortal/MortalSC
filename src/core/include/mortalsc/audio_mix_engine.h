@@ -167,7 +167,8 @@ double DuckMinLinearGain(const std::vector<float>& duckEnvelope, bool duckingOn,
 
 // ---------------------------------------------------------------------------
 // Package bus source: system = package system_audio tracks + external media
-// audio, microphone = package microphone tracks, mapped exactly like the
+// audio + v0.12 B-Roll overlay audio (each layer at its own speed / volume /
+// fades), microphone = package microphone tracks, mapped exactly like the
 // export (output time -> clip -> source clock -> track clock -> frame).
 // Freeze / Black segments are silent, like the picture.
 // ---------------------------------------------------------------------------

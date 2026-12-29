@@ -21,6 +21,7 @@
 #include "mortalsc/timeline_export.h"
 #include "mortalsc/types.h"
 #include "mortalsc/wav_writer.h"
+#include "mortalsc/visual_timeline.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -287,6 +288,41 @@ void PrintUsage() {
         << "  mortalsc-cli --sound-synth-render <output.wav> --synth-kind <typing|click|whoosh> [--synth-variant <n>] [--synth-pitch <0.5-2.0>]\n"
         << "                                  Render one procedural sound to a 48 kHz stereo 16-bit WAV\n"
         << "  Output lines: EXPORT_M4A success=1 ... | SYNTH_RENDER success=1 ...\n\n"
+        << "v0.12 Visual Track: Privacy Blur / Spotlight, B-Roll Overlays, Stickers (edits edit_timeline.json; --dry-run applies):\n"
+        << "  mortalsc-cli --timeline-visual <project.mortalsc> (--visual-blur-add | --visual-spotlight-add |\n"
+        << "      --visual-overlay-add --source-id <id> | --visual-sticker-add --visual-image <path> |\n"
+        << "      --visual-update <id> | --visual-remove <id> | --visual-organize | --visual-above-camera <0|1>) [options] [--dry-run]\n"
+        << "      exit 0 = applied / saved; 1 = invalid arguments or failure. Output line: TIMELINE_VISUAL ok=1 saved=<0|1> ...\n"
+        << "  --at-sec <sec>                  Output-timeline start of an added / updated clip (default: 0)\n"
+        << "  --duration <sec>                Length of an added / updated clip (default: 2)\n"
+        << "  --visual-rect <l,t,w,h>         Normalized rect; privacy clips: source [0,1] (follow Auto-Zoom / 3D),\n"
+        << "                                  overlays / stickers: canvas units unless --visual-follow-motion 1\n"
+        << "  --visual-track <0-3>            Layer index within the clip family (higher = above)\n"
+        << "  --visual-radius <0-1>           Corner radius (0.5 = ellipse) / overlay mask radius / sticker corner radius\n"
+        << "  --visual-blur <0-1>             Blur strength (blur clips)\n"
+        << "  --visual-dimming <0-1>          Darkness outside the spot (spotlight clips)\n"
+        << "  --visual-concentration <0-1>    Spot edge softness; 1 = crisp (spotlight clips)\n"
+        << "  --visual-opacity <0-1>          Overlay / sticker opacity (default: 1)\n"
+        << "  --visual-volume <0-1>           B-Roll overlay volume; affects the overlay's own audio only\n"
+        << "  --visual-speed <0.25-4>         B-Roll overlay playback speed\n"
+        << "  --visual-source-in <sec>        B-Roll overlay source in-point\n"
+        << "  --visual-mask <rect|rounded|circle> Overlay video mask shape\n"
+        << "  --visual-follow-motion <0|1>    Draw the overlay / sticker in source space (warps with Auto-Zoom / 3D)\n"
+        << "  --visual-rotation <-360..360>   Sticker rotation in degrees\n"
+        << "  --visual-stroke <0-64>          Sticker stroke width in canvas px\n"
+        << "  --visual-stroke-color <#RRGGBB|#RRGGBBAA> Sticker stroke color (quote in PowerShell)\n"
+        << "  --visual-shadow <0-1>           Sticker drop shadow strength\n"
+        << "  --visual-backdrop <0-1>         Sticker frosted-glass backdrop blur\n"
+        << "  --visual-hide-below <0|1>       Sticker hides the layers below it while visible\n"
+        << "  --visual-enter <kind>           Sticker enter animation: none|fade|pop|slide_up|slide_down|slide_left|\n"
+        << "                                  slide_right|zoom_in|zoom_out|bounce|spin|flip (default: fade)\n"
+        << "  --visual-exit <kind>            Sticker exit animation (same kinds; default: fade)\n"
+        << "  --visual-enter-dur <0-5>        Enter animation length in seconds (default: 0.4)\n"
+        << "  --visual-exit-dur <0-5>         Exit animation length in seconds (default: 0.4)\n"
+        << "  --visual-fade-in <0-5>          Fade-in length in seconds (default: 0.3)\n"
+        << "  --visual-fade-out <0-5>         Fade-out length in seconds (default: 0.3)\n"
+        << "  --visual-label <text>           Clip label\n"
+        << "  --visual-image <path>           PNG / JPG / WebP / GIF (first frame); copied into <package>/stickers\n\n"
 
         << "v0.8 Timeline Export (--timeline-export <project.mortalsc> <output.mp4> [options]; compositor options apply):\n"
         << "  --export-resolution <preset>    original | 1080p | 1440p | 4k (default: original)\n"
@@ -843,7 +879,13 @@ std::string TimelineInfoLine(const EditTimeline& tl, const std::vector<ErrorInfo
        << " audioClips=" << tl.audio.clips.size()
        << " audioSources=" << tl.audio.sources.size()
        << " audioActive=" << (IsAudioIdentity(tl.audio) ? 0 : 1)
-       << " synth=" << (tl.audio.synth.enabled ? 1 : 0);
+       << " synth=" << (tl.audio.synth.enabled ? 1 : 0)
+       // v0.12 visual track (appended; earlier fields keep their positions)
+       << " visualBlur=" << tl.visual.blurRegions.size()
+       << " visualSpotlight=" << tl.visual.spotlights.size()
+       << " visualOverlays=" << tl.visual.overlays.size()
+       << " visualStickers=" << tl.visual.stickers.size()
+       << " visualActive=" << (IsVisualIdentity(tl.visual) ? 0 : 1);
     return os.str();
 }
 
@@ -988,6 +1030,83 @@ bool PrintTimelineInfo(const std::string& packageDirUtf8, const EditTimeline& tl
                           << (c.muted ? " | muted" : "")
                           << (c.locked ? " | locked" : "")
                           << (c.label.empty() ? "" : " | '" + c.label + "'") << std::setprecision(3) << "\n";
+            }
+        }
+    }
+    // v0.12 visual track (privacy blur / spotlight / B-Roll overlays / stickers)
+    std::cout << "Visual:         " << FormatVisualSummary(tl.visual) << "\n";
+    {
+        const VisualTrack& v = tl.visual;
+        auto printRect = [](const NormalizedRect2D& r) {
+            std::cout << std::setprecision(3) << " rect (" << r.left << ", " << r.top << ", " << r.width << ", " << r.height << ")";
+        };
+        auto printFades = [](int64_t in100ns, int64_t out100ns) {
+            std::cout << std::setprecision(3)
+                      << " | in " << FormatSec3(static_cast<double>(in100ns) / 1e7)
+                      << " s out " << FormatSec3(static_cast<double>(out100ns) / 1e7) << " s";
+        };
+        auto printTail = [](const std::string& label) {
+            std::cout << std::setprecision(3) << (label.empty() ? "" : " | '" + label + "'") << "\n";
+        };
+        if (!v.blurRegions.empty()) {
+            std::cout << "Privacy Blur:\n";
+            for (const auto& b : v.blurRegions) {
+                std::cout << "  " << b.id << " L" << b.track << " " << FormatSec3(static_cast<double>(b.start100ns) / 1e7) << " - "
+                          << FormatSec3(static_cast<double>(b.End100ns()) / 1e7)
+                          << " (" << FormatSec3(static_cast<double>(b.duration100ns) / 1e7) << " s)";
+                printRect(b.rect);
+                std::cout << std::setprecision(2) << " | radius " << b.cornerRadius << " | blur " << b.blurStrength;
+                printFades(b.fadeIn100ns, b.fadeOut100ns);
+                printTail(b.label);
+            }
+        }
+        if (!v.spotlights.empty()) {
+            std::cout << "Spotlights:\n";
+            for (const auto& s : v.spotlights) {
+                std::cout << "  " << s.id << " L" << s.track << " " << FormatSec3(static_cast<double>(s.start100ns) / 1e7) << " - "
+                          << FormatSec3(static_cast<double>(s.End100ns()) / 1e7)
+                          << " (" << FormatSec3(static_cast<double>(s.duration100ns) / 1e7) << " s)";
+                printRect(s.rect);
+                std::cout << std::setprecision(2) << " | radius " << s.cornerRadius << " | dim " << s.dimming
+                          << " | concentration " << s.concentration;
+                printFades(s.fadeIn100ns, s.fadeOut100ns);
+                printTail(s.label);
+            }
+        }
+        if (!v.overlays.empty()) {
+            std::cout << "Overlay Videos:\n";
+            for (const auto& o : v.overlays) {
+                std::cout << "  " << o.id << " L" << o.track << " " << FormatSec3(static_cast<double>(o.start100ns) / 1e7) << " - "
+                          << FormatSec3(static_cast<double>(o.End100ns()) / 1e7)
+                          << " (" << FormatSec3(static_cast<double>(o.duration100ns) / 1e7) << " s)"
+                          << " | " << o.sourceId << " in " << FormatSec3(static_cast<double>(o.sourceIn100ns) / 1e7)
+                          << std::setprecision(2) << " speed " << o.speed << "x"
+                          << " | opacity " << o.opacity << " | volume " << o.volume
+                          << " | " << ToString(o.mask) << " r" << o.maskCornerRadius
+                          << (o.followMotion ? " | source-space" : " | canvas");
+                printRect(o.rect);
+                printFades(o.fadeIn100ns, o.fadeOut100ns);
+                printTail(o.label);
+            }
+        }
+        if (!v.stickers.empty()) {
+            std::cout << "Stickers:\n";
+            for (const auto& s : v.stickers) {
+                std::cout << "  " << s.id << " L" << s.track << " " << FormatSec3(static_cast<double>(s.start100ns) / 1e7) << " - "
+                          << FormatSec3(static_cast<double>(s.End100ns()) / 1e7)
+                          << " (" << FormatSec3(static_cast<double>(s.duration100ns) / 1e7) << " s)"
+                          << " | " << s.imagePath
+                          << std::setprecision(2) << " | opacity " << s.opacity << " | rot " << s.rotationDeg
+                          << " | radius " << s.cornerRadius << " | stroke " << s.strokeWidth
+                          << " | shadow " << s.shadow << " | backdrop " << s.backdropBlur
+                          << (s.hideLayersBelow ? " | hides below" : "") << (s.followMotion ? " | source-space" : " | canvas")
+                          << std::setprecision(3)
+                          << " | enter " << ToString(s.enterAnimation) << " " << FormatSec3(static_cast<double>(s.enterDuration100ns) / 1e7)
+                          << " s | exit " << ToString(s.exitAnimation) << " " << FormatSec3(static_cast<double>(s.exitDuration100ns) / 1e7)
+                          << " s";
+                printRect(s.rect);
+                printFades(s.fadeIn100ns, s.fadeOut100ns);
+                printTail(s.label);
             }
         }
     }
@@ -2438,6 +2557,275 @@ ArgParse ParseV010SceneArgs(
     return ArgParse::Ok;
 }
 
+// ---------------------------------------------------------------------------
+// v0.12 CLI: visual track (privacy blur / spotlight, B-Roll overlay video,
+// image stickers, one-click layer organization). Strict validation; an
+// unknown --visual-* sub-option always fails.
+// ---------------------------------------------------------------------------
+
+struct VisualCliArgs {
+    std::string packagePath;
+    bool dryRun = false;
+    std::string op;             // blur-add | spotlight-add | overlay-add | sticker-add | update | remove | organize | above-camera
+    std::string targetId;       // update / remove
+    std::string imagePath;      // sticker-add / update (copied into <package>/stickers)
+    bool aboveCamera = false;
+
+    bool hasRect = false;
+    NormalizedRect2D rect{};
+    std::optional<double> radius;                // corner / mask radius [0, 1]
+    std::optional<double> blurStrength;          // [0, 1]
+    std::optional<double> dimming;               // [0, 1]
+    std::optional<double> concentration;         // [0, 1]
+    std::optional<double> opacity;               // [0, 1]
+    std::optional<double> volume;                // [0, 1]
+    std::optional<double> speed;                 // [0.25, 4]
+    std::optional<int64_t> sourceIn100ns;        // >= 0
+    std::optional<OverlayMaskShape> mask;
+    std::optional<bool> followMotion;
+    std::optional<int> track;                    // [0, kVisualMaxTracks)
+    std::optional<double> rotationDeg;           // [-360, 360]
+    std::optional<double> strokeWidth;           // [0, kVisualMaxStickerStrokePx] canvas px
+    std::optional<uint32_t> strokeColor;
+    std::optional<double> shadow;                // [0, 1]
+    std::optional<double> backdropBlur;          // [0, 1]
+    std::optional<bool> hideLayersBelow;
+    std::optional<StickerAnimation> enterAnimation;
+    std::optional<StickerAnimation> exitAnimation;
+    std::optional<int64_t> enterDuration100ns;   // [0, 5 s]
+    std::optional<int64_t> exitDuration100ns;
+    std::optional<int64_t> fadeIn100ns;          // [0, 5 s]
+    std::optional<int64_t> fadeOut100ns;
+    std::optional<std::string> label;
+    std::vector<std::string> usedProps;          // sub-option names given (applicability checks)
+};
+
+ArgParse ParseVisualArgs(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    size_t& i,
+    VisualCliArgs& va,
+    std::vector<std::string>& visualOnlyOptions)
+{
+    std::string val;
+    auto needVal = [&](std::string& out) -> bool {
+        if (i + 1 >= args.size()) {
+            std::cerr << "Missing value for option: " << a << "\n";
+            return false;
+        }
+        out = args[++i];
+        return true;
+    };
+    auto needValTmp = [&]() -> bool { return needVal(val); };
+    auto boolFlag = [&](bool& out) -> bool {
+        if (!needValTmp() || !ParseBoolFlag(val, out)) {
+            std::cerr << "Invalid " << a << " flag (expected 0|1): " << val << "\n";
+            return false;
+        }
+        return true;
+    };
+    auto setOp = [&](const char* op) -> bool {
+        if (!va.op.empty() && va.op != op) {
+            std::cerr << "Error: only one --visual-* operation per invocation (already have --visual-" << va.op << ").\n";
+            return false;
+        }
+        va.op = op;
+        return true;
+    };
+    auto ranged = [&](double lo, double hi, double& out) -> bool {
+        if (!needValTmp() || !ParseDoubleStrict(val, out) || !(out >= lo && out <= hi)) {
+            std::cerr << "Invalid " << a << " (expected " << FormatNum(lo) << "-" << FormatNum(hi) << "): " << val << "\n";
+            return false;
+        }
+        return true;
+    };
+    auto durationOpt = [&](std::optional<int64_t>& out, int64_t max100ns) -> bool {
+        double sec = 0.0;
+        if (!needValTmp() || !ParseTimestampSec(val, sec) || !(sec >= 0.0) || SecTo100ns(sec) > max100ns) {
+            std::cerr << "Invalid " << a << " (expected 0-" << FormatSec3(static_cast<double>(max100ns) / 1e7) << " s): " << val << "\n";
+            return false;
+        }
+        out = SecTo100ns(sec);
+        return true;
+    };
+    auto prop = [&](const char* name) { va.usedProps.push_back(name); };
+
+    if (a == "--timeline-visual") {
+        if (!va.packagePath.empty()) {
+            std::cerr << "Error: --timeline-visual specified more than once.\n";
+            return ArgParse::Error;
+        }
+        return needVal(va.packagePath) ? ArgParse::Ok : ArgParse::Error;
+    }
+    if (a.rfind("--visual-", 0) != 0) return ArgParse::NotHandled;
+
+    const std::string sub = a.substr(std::string("--visual-").size());
+    visualOnlyOptions.push_back(a);
+
+    // Operations (exactly one per invocation)
+    if (sub == "blur-add") return setOp("blur-add") ? ArgParse::Ok : ArgParse::Error;
+    if (sub == "spotlight-add") return setOp("spotlight-add") ? ArgParse::Ok : ArgParse::Error;
+    if (sub == "overlay-add") return setOp("overlay-add") ? ArgParse::Ok : ArgParse::Error;
+    if (sub == "sticker-add") return setOp("sticker-add") ? ArgParse::Ok : ArgParse::Error;
+    if (sub == "organize") return setOp("organize") ? ArgParse::Ok : ArgParse::Error;
+    if (sub == "update") return (setOp("update") && needVal(va.targetId)) ? ArgParse::Ok : ArgParse::Error;
+    if (sub == "remove") return (setOp("remove") && needVal(va.targetId)) ? ArgParse::Ok : ArgParse::Error;
+    if (sub == "above-camera") {
+        if (!setOp("above-camera")) return ArgParse::Error;
+        return boolFlag(va.aboveCamera) ? ArgParse::Ok : ArgParse::Error;
+    }
+    if (sub == "image") {
+        if (!needVal(va.imagePath) || va.imagePath.empty()) {
+            std::cerr << "Invalid --visual-image (expected an image path).\n";
+            return ArgParse::Error;
+        }
+        prop("image");
+        return ArgParse::Ok;
+    }
+
+    // Properties shared by the clip families
+    if (sub == "rect") {
+        double l = 0, t = 0, w = 0, h = 0;
+        if (!needValTmp() || !ParseFourDoubles(val, l, t, w, h) ||
+            !std::isfinite(l) || !std::isfinite(t) || !std::isfinite(w) || !std::isfinite(h) ||
+            !(w > 0.0) || !(h > 0.0) || std::fabs(l) > 10.0 || std::fabs(t) > 10.0) {
+            std::cerr << "Invalid --visual-rect (expected l,t,w,h with w,h > 0): " << val << "\n";
+            return ArgParse::Error;
+        }
+        va.hasRect = true;
+        va.rect = NormalizedRect2D{l, t, w, h};
+        prop("rect");
+    } else if (sub == "radius") {
+        double v = 0.0;
+        if (!ranged(0.0, 1.0, v)) return ArgParse::Error;
+        va.radius = v;
+        prop("radius");
+    } else if (sub == "blur") {
+        double v = 0.0;
+        if (!ranged(0.0, 1.0, v)) return ArgParse::Error;
+        va.blurStrength = v;
+        prop("blur");
+    } else if (sub == "dimming") {
+        double v = 0.0;
+        if (!ranged(0.0, 1.0, v)) return ArgParse::Error;
+        va.dimming = v;
+        prop("dimming");
+    } else if (sub == "concentration") {
+        double v = 0.0;
+        if (!ranged(0.0, 1.0, v)) return ArgParse::Error;
+        va.concentration = v;
+        prop("concentration");
+    } else if (sub == "opacity") {
+        double v = 0.0;
+        if (!ranged(0.0, 1.0, v)) return ArgParse::Error;
+        va.opacity = v;
+        prop("opacity");
+    } else if (sub == "volume") {
+        double v = 0.0;
+        if (!ranged(0.0, 1.0, v)) return ArgParse::Error;
+        va.volume = v;
+        prop("volume");
+    } else if (sub == "speed") {
+        double v = 0.0;
+        if (!ranged(kVisualMinOverlaySpeed, kVisualMaxOverlaySpeed, v)) return ArgParse::Error;
+        va.speed = v;
+        prop("speed");
+    } else if (sub == "source-in") {
+        double sec = 0.0;
+        if (!needValTmp() || !ParseTimestampSec(val, sec) || !(sec >= 0.0) ||
+            SecTo100ns(sec) > kVisualClipMaxDuration100ns) {
+            std::cerr << "Invalid --visual-source-in (expected seconds >= 0, mm:ss or hh:mm:ss): " << val << "\n";
+            return ArgParse::Error;
+        }
+        va.sourceIn100ns = SecTo100ns(sec);
+        prop("source-in");
+    } else if (sub == "mask") {
+        OverlayMaskShape m{};
+        if (!needValTmp() || !ParseOverlayMaskShape(val, m)) {
+            std::cerr << "Invalid --visual-mask (expected rect|rounded|circle): " << val << "\n";
+            return ArgParse::Error;
+        }
+        va.mask = m;
+        prop("mask");
+    } else if (sub == "follow-motion") {
+        bool flag = true;
+        if (!boolFlag(flag)) return ArgParse::Error;
+        va.followMotion = flag;
+        prop("follow-motion");
+    } else if (sub == "track") {
+        uint32_t n = 0;
+        if (!needValTmp() || !ParseUInt32Strict(val, n) || n >= static_cast<uint32_t>(kVisualMaxTracks)) {
+            std::cerr << "Invalid --visual-track (expected 0-" << (kVisualMaxTracks - 1) << "): " << val << "\n";
+            return ArgParse::Error;
+        }
+        va.track = static_cast<int>(n);
+        prop("track");
+    } else if (sub == "rotation") {
+        double v = 0.0;
+        if (!ranged(-360.0, 360.0, v)) return ArgParse::Error;
+        va.rotationDeg = v;
+        prop("rotation");
+    } else if (sub == "stroke") {
+        double v = 0.0;
+        if (!ranged(0.0, kVisualMaxStickerStrokePx, v)) return ArgParse::Error;
+        va.strokeWidth = v;
+        prop("stroke");
+    } else if (sub == "stroke-color") {
+        uint32_t rgba = 0;
+        if (!needValTmp() || !ParseRgbHex(val, rgba)) {
+            std::cerr << "Invalid --visual-stroke-color (expected #RRGGBB|#RRGGBBAA): " << val << "\n";
+            return ArgParse::Error;
+        }
+        va.strokeColor = rgba;
+        prop("stroke-color");
+    } else if (sub == "shadow") {
+        double v = 0.0;
+        if (!ranged(0.0, 1.0, v)) return ArgParse::Error;
+        va.shadow = v;
+        prop("shadow");
+    } else if (sub == "backdrop") {
+        double v = 0.0;
+        if (!ranged(0.0, 1.0, v)) return ArgParse::Error;
+        va.backdropBlur = v;
+        prop("backdrop");
+    } else if (sub == "hide-below") {
+        bool flag = true;
+        if (!boolFlag(flag)) return ArgParse::Error;
+        va.hideLayersBelow = flag;
+        prop("hide-below");
+    } else if (sub == "enter" || sub == "exit") {
+        StickerAnimation anim{};
+        if (!needValTmp() || !ParseStickerAnimation(val, anim)) {
+            std::cerr << "Invalid " << a << " (expected none|fade|pop|slide_up|slide_down|slide_left|slide_right|"
+                         "zoom_in|zoom_out|bounce|spin|flip): " << val << "\n";
+            return ArgParse::Error;
+        }
+        if (sub == "enter") va.enterAnimation = anim;
+        else va.exitAnimation = anim;
+        prop(sub.c_str());
+    } else if (sub == "enter-dur" || sub == "exit-dur") {
+        std::optional<int64_t> out;
+        if (!durationOpt(out, kVisualMaxAnimDuration100ns)) return ArgParse::Error;
+        if (sub == "enter-dur") va.enterDuration100ns = out;
+        else va.exitDuration100ns = out;
+        prop(sub.c_str());
+    } else if (sub == "fade-in" || sub == "fade-out") {
+        std::optional<int64_t> out;
+        if (!durationOpt(out, kVisualMaxFade100ns)) return ArgParse::Error;
+        if (sub == "fade-in") va.fadeIn100ns = out;
+        else va.fadeOut100ns = out;
+        prop(sub.c_str());
+    } else if (sub == "label") {
+        if (!needValTmp()) return ArgParse::Error;
+        va.label = val;
+        prop("label");
+    } else {
+        visualOnlyOptions.pop_back();
+        return ArgParse::NotHandled;
+    }
+    return ArgParse::Ok;
+}
+
 int RunTimelineCanvasCommand(
     const CanvasSceneArgs& ca,
     bool hasClipId,
@@ -2653,6 +3041,292 @@ int RunTimelineCanvasCommand(
     return 0;
 }
 
+// Property sub-options accepted by each visual clip family (see VisualCliArgs::usedProps).
+template <size_t N>
+bool VisualNameIn(const char* const (&names)[N], const std::string& s) {
+    for (size_t i = 0; i < N; ++i) {
+        if (s == names[i]) return true;
+    }
+    return false;
+}
+
+bool VisualPropApplies(VisualClipFamily family, const std::string& prop) {
+    static const char* kCommon[] = {"rect", "fade-in", "fade-out", "track", "label"};
+    static const char* kBlur[] = {"radius", "blur"};
+    static const char* kSpotlight[] = {"radius", "dimming", "concentration"};
+    static const char* kOverlay[] = {"radius", "opacity", "volume", "speed", "source-in", "mask", "follow-motion"};
+    static const char* kSticker[] = {"image", "radius", "opacity", "rotation", "stroke", "stroke-color", "shadow", "backdrop",
+                                     "hide-below", "follow-motion", "enter", "exit", "enter-dur", "exit-dur"};
+    if (VisualNameIn(kCommon, prop)) return true;
+    switch (family) {
+        case VisualClipFamily::Blur: return VisualNameIn(kBlur, prop);
+        case VisualClipFamily::Spotlight: return VisualNameIn(kSpotlight, prop);
+        case VisualClipFamily::Overlay: return VisualNameIn(kOverlay, prop);
+        case VisualClipFamily::Sticker: return VisualNameIn(kSticker, prop);
+    }
+    return false;
+}
+
+// Timing / rect / fade / track / label options shared by every visual clip family.
+template <typename ClipT>
+void ApplyVisualCommonProps(
+    const VisualCliArgs& va,
+    bool hasAtSec,
+    bool hasDuration,
+    int64_t start100ns,
+    int64_t duration100ns,
+    ClipT& c)
+{
+    const bool add = va.op != "update";
+    if (add || hasAtSec) c.start100ns = start100ns;
+    if (add || hasDuration) c.duration100ns = duration100ns;
+    if (va.hasRect) c.rect = va.rect;
+    if (va.fadeIn100ns) c.fadeIn100ns = *va.fadeIn100ns;
+    if (va.fadeOut100ns) c.fadeOut100ns = *va.fadeOut100ns;
+    if (va.track) c.track = *va.track;
+    if (va.label) c.label = *va.label;
+}
+
+int RunTimelineVisualCommand(
+    const VisualCliArgs& va,
+    bool hasAtSec,
+    double atSec,
+    bool hasDuration,
+    double durationSec,
+    bool hasSourceId,
+    const std::string& sourceId)
+{
+    auto require = [](bool ok, const std::string& message) {
+        if (!ok) std::cerr << "Error: " << message << "\n";
+        return ok;
+    };
+    if (!require(!va.op.empty(),
+                 "--timeline-visual requires one operation: --visual-blur-add | --visual-spotlight-add | "
+                 "--visual-overlay-add --source-id <id> | --visual-sticker-add --visual-image <path> | "
+                 "--visual-update <id> | --visual-remove <id> | --visual-organize | --visual-above-camera <0|1>.")) {
+        return 1;
+    }
+    const bool isAdd = va.op == "blur-add" || va.op == "spotlight-add" || va.op == "overlay-add" || va.op == "sticker-add";
+    const bool timed = isAdd || va.op == "update";
+
+    // Timing: --at-sec defaults to the timeline start and --duration to 2 s.
+    const double at = hasAtSec ? atSec : 0.0;
+    const double dur = hasDuration ? durationSec : 2.0;
+    const int64_t start100ns = SecTo100ns(at);
+    const int64_t duration100ns = SecTo100ns(dur);
+    if (timed) {
+        if (!require(std::isfinite(at) && at >= 0.0, "Invalid --at-sec (expected >= 0): " + FormatSec3(at))) return 1;
+        if (!require(std::isfinite(dur) && duration100ns >= kVisualClipMinDuration100ns && duration100ns <= kVisualClipMaxDuration100ns,
+                     "Invalid --duration for --visual-" + va.op + " (expected a positive length up to 12 h): " + FormatSec3(dur))) {
+            return 1;
+        }
+    }
+    if (va.op == "overlay-add" && !require(hasSourceId && !sourceId.empty(), "--visual-overlay-add requires --source-id <id>.")) return 1;
+    if (va.op == "sticker-add" && !require(!va.imagePath.empty(), "--visual-sticker-add requires --visual-image <path>.")) return 1;
+    if (va.op == "update" &&
+        !require(!va.usedProps.empty() || hasAtSec || hasDuration,
+                 "--visual-update requires at least one --visual-* property (or --at-sec / --duration).")) {
+        return 1;
+    }
+    if (!timed && !require(va.usedProps.empty(), "--visual-" + va.op + " does not take --visual-* property options.")) return 1;
+
+    // Family of the clip being edited (update / remove resolve it from the existing clip).
+    VisualClipFamily family = VisualClipFamily::Sticker;
+    if (va.op == "blur-add") family = VisualClipFamily::Blur;
+    else if (va.op == "spotlight-add") family = VisualClipFamily::Spotlight;
+    else if (va.op == "overlay-add") family = VisualClipFamily::Overlay;
+
+    const std::string dir = ResolvePackageDirUtf8(va.packagePath);
+    Result<EditTimeline> loaded = LoadEditTimeline(dir);
+    if (!loaded.Ok()) {
+        std::cerr << "Timeline load failed [" << ToString(loaded.error.code) << "]: " << loaded.error.message << "\n";
+        return 1;
+    }
+    EditTimeline result = loaded.value;
+    if (va.op == "update" || va.op == "remove") {
+        if (result.visual.FindBlurRegion(va.targetId)) family = VisualClipFamily::Blur;
+        else if (result.visual.FindSpotlight(va.targetId)) family = VisualClipFamily::Spotlight;
+        else if (result.visual.FindOverlay(va.targetId)) family = VisualClipFamily::Overlay;
+        else if (result.visual.FindSticker(va.targetId)) family = VisualClipFamily::Sticker;
+        else {
+            std::cerr << "Error: --visual-" << va.op << ": no visual clip with id '" << va.targetId << "'.\n";
+            return 1;
+        }
+    }
+    for (const std::string& prop : va.usedProps) {
+        if (!require(VisualPropApplies(family, prop),
+                     "--visual-" + prop + " is not valid for a " + ToString(family) + " clip.")) {
+            return 1;
+        }
+    }
+    // Privacy clips are source-normalized: their rect must lie inside the unit square.
+    if (va.hasRect && (family == VisualClipFamily::Blur || family == VisualClipFamily::Spotlight)) {
+        const NormalizedRect2D& r = va.rect;
+        if (!require(r.left >= 0.0 && r.top >= 0.0 && r.left + r.width <= 1.0 && r.top + r.height <= 1.0,
+                     "Invalid --visual-rect (expected l,t,w,h inside [0, 1] for privacy clips): " +
+                         FormatNum(r.left) + "," + FormatNum(r.top) + "," + FormatNum(r.width) + "," + FormatNum(r.height))) {
+            return 1;
+        }
+    }
+
+    std::string detail;
+    auto fail = [&](const Result<EditTimeline>& r) {
+        std::cerr << "Visual edit (--visual-" << va.op << ") failed [" << ToString(r.error.code) << "]: " << r.error.message << "\n";
+        return 1;
+    };
+
+    // Sticker image: copied into <package>/stickers (a dry run never writes to the package).
+    std::string stickerRel;
+    bool stickerCopied = false;
+    auto cleanupSticker = [&]() {
+        if (!stickerCopied || stickerRel.empty()) return;
+        std::error_code ec;
+        std::filesystem::remove(PathFromUtf8(dir) / PathFromUtf8(stickerRel), ec);
+    };
+    if (!va.imagePath.empty() && family == VisualClipFamily::Sticker) {
+        if (va.dryRun) {
+            std::error_code ec;
+            const std::filesystem::path src = PathFromUtf8(va.imagePath);
+            if (!require(std::filesystem::exists(src, ec) && std::filesystem::is_regular_file(src, ec),
+                         "Sticker image not found: " + va.imagePath)) {
+                return 1;
+            }
+            const std::filesystem::path rel = std::filesystem::weakly_canonical(src, ec).lexically_relative(
+                std::filesystem::weakly_canonical(PathFromUtf8(dir), ec));
+            const std::string relUtf8 = PathToUtf8(rel);
+            stickerRel = (!rel.is_absolute() && !relUtf8.empty() && relUtf8 != "." && relUtf8.rfind("..", 0) != 0)
+                ? relUtf8
+                : "stickers/" + PathToUtf8(src.filename());
+            for (char& ch : stickerRel) {
+                if (ch == '\\') ch = '/';
+            }
+        } else {
+            Result<std::string> copied = CopyStickerIntoPackage(dir, va.imagePath, &stickerCopied);
+            if (!copied.Ok()) {
+                std::cerr << "Sticker image copy failed [" << ToString(copied.error.code) << "]: " << copied.error.message << "\n";
+                return 1;
+            }
+            stickerRel = copied.value;
+        }
+        detail += " image=" + stickerRel + " copied=" + std::to_string(stickerCopied ? 1 : 0);
+    }
+
+    if (va.op == "blur-add" || (va.op == "update" && family == VisualClipFamily::Blur)) {
+        BlurRegionClip c{};
+        if (va.op == "update") c = *result.visual.FindBlurRegion(va.targetId);
+        else c.id = MakeUniqueVisualClipId(result, VisualClipFamily::Blur);
+        ApplyVisualCommonProps(va, hasAtSec, hasDuration, start100ns, duration100ns, c);
+        if (va.radius) c.cornerRadius = *va.radius;
+        if (va.blurStrength) c.blurStrength = *va.blurStrength;
+        detail += " id=" + c.id;   // before the clip is moved into the edit
+        Result<EditTimeline> r = (va.op == "update") ? UpdateBlurRegionClip(result, c) : AddBlurRegionClip(result, std::move(c));
+        if (!r.Ok()) { cleanupSticker(); return fail(r); }
+        result = r.value;
+    } else if (va.op == "spotlight-add" || (va.op == "update" && family == VisualClipFamily::Spotlight)) {
+        SpotlightClip c{};
+        if (va.op == "update") c = *result.visual.FindSpotlight(va.targetId);
+        else c.id = MakeUniqueVisualClipId(result, VisualClipFamily::Spotlight);
+        ApplyVisualCommonProps(va, hasAtSec, hasDuration, start100ns, duration100ns, c);
+        if (va.radius) c.cornerRadius = *va.radius;
+        if (va.dimming) c.dimming = *va.dimming;
+        if (va.concentration) c.concentration = *va.concentration;
+        detail += " id=" + c.id;
+        Result<EditTimeline> r = (va.op == "update") ? UpdateSpotlightClip(result, c) : AddSpotlightClip(result, std::move(c));
+        if (!r.Ok()) { cleanupSticker(); return fail(r); }
+        result = r.value;
+    } else if (va.op == "overlay-add" || (va.op == "update" && family == VisualClipFamily::Overlay)) {
+        OverlayVideoClip c{};
+        if (va.op == "update") c = *result.visual.FindOverlay(va.targetId);
+        else c.id = MakeUniqueVisualClipId(result, VisualClipFamily::Overlay);
+        ApplyVisualCommonProps(va, hasAtSec, hasDuration, start100ns, duration100ns, c);
+        if (va.op == "overlay-add") c.sourceId = sourceId;
+        if (va.sourceIn100ns) c.sourceIn100ns = *va.sourceIn100ns;
+        if (va.speed) c.speed = *va.speed;
+        if (va.followMotion) c.followMotion = *va.followMotion;
+        if (va.opacity) c.opacity = *va.opacity;
+        if (va.volume) c.volume = *va.volume;
+        if (va.mask) c.mask = *va.mask;
+        if (va.radius) c.maskCornerRadius = *va.radius;
+        detail += " id=" + c.id + " source=" + c.sourceId;
+        Result<EditTimeline> r = (va.op == "update") ? UpdateOverlayVideoClip(result, c) : AddOverlayVideoClip(result, std::move(c));
+        if (!r.Ok()) { cleanupSticker(); return fail(r); }
+        result = r.value;
+    } else if (va.op == "sticker-add" || (va.op == "update" && family == VisualClipFamily::Sticker)) {
+        StickerClip c{};
+        if (va.op == "update") c = *result.visual.FindSticker(va.targetId);
+        else c.id = MakeUniqueVisualClipId(result, VisualClipFamily::Sticker);
+        ApplyVisualCommonProps(va, hasAtSec, hasDuration, start100ns, duration100ns, c);
+        if (!stickerRel.empty()) c.imagePath = stickerRel;
+        if (va.followMotion) c.followMotion = *va.followMotion;
+        if (va.opacity) c.opacity = *va.opacity;
+        if (va.radius) c.cornerRadius = *va.radius;
+        if (va.rotationDeg) c.rotationDeg = *va.rotationDeg;
+        if (va.strokeWidth) c.strokeWidth = *va.strokeWidth;
+        if (va.strokeColor) c.strokeColorRgba = *va.strokeColor;
+        if (va.shadow) c.shadow = *va.shadow;
+        if (va.backdropBlur) c.backdropBlur = *va.backdropBlur;
+        if (va.hideLayersBelow) c.hideLayersBelow = *va.hideLayersBelow;
+        if (va.enterAnimation) c.enterAnimation = *va.enterAnimation;
+        if (va.exitAnimation) c.exitAnimation = *va.exitAnimation;
+        if (va.enterDuration100ns) c.enterDuration100ns = *va.enterDuration100ns;
+        if (va.exitDuration100ns) c.exitDuration100ns = *va.exitDuration100ns;
+        detail += " id=" + c.id;
+        Result<EditTimeline> r = (va.op == "update") ? UpdateStickerClip(result, c) : AddStickerClip(result, std::move(c));
+        if (!r.Ok()) { cleanupSticker(); return fail(r); }
+        result = r.value;
+    } else if (va.op == "remove") {
+        Result<EditTimeline> r = RemoveBlurRegionClip(result, va.targetId);
+        if (!r.Ok()) r = RemoveSpotlightClip(result, va.targetId);
+        if (!r.Ok()) r = RemoveOverlayVideoClip(result, va.targetId);
+        if (!r.Ok()) r = RemoveStickerClip(result, va.targetId);
+        if (!r.Ok()) return fail(r);
+        result = r.value;
+        detail = " id=" + va.targetId;
+    } else if (va.op == "organize") {
+        size_t changed = 0;
+        Result<EditTimeline> r = OrganizeVisualLayers(result, &changed);
+        if (!r.Ok()) return fail(r);
+        result = r.value;
+        detail = " changed=" + std::to_string(changed);
+    } else if (va.op == "above-camera") {
+        Result<EditTimeline> r = SetVisualOverlaysAboveCamera(result, va.aboveCamera);
+        if (!r.Ok()) return fail(r);
+        result = r.value;
+        detail = std::string(" aboveCamera=") + (va.aboveCamera ? "1" : "0");
+    }
+
+    // The listing reflects the state after the edit; when the edit is saved the
+    // timeline is no longer the derived single-clip view of a legacy project.
+    if (!va.dryRun) result.derivedFromLegacyProject = false;
+    if (ReportEditedTimeline(dir, result) != 0) {
+        cleanupSticker();
+        return 1;
+    }
+    const VisualTrack& vis = result.visual;
+    std::ostringstream line;
+    line << "TIMELINE_VISUAL ok=1 saved=" << (va.dryRun ? 0 : 1)
+         << " schema=" << result.schemaVersion
+         << " op=" << va.op
+         << " blurs=" << vis.blurRegions.size()
+         << " spotlights=" << vis.spotlights.size()
+         << " overlays=" << vis.overlays.size()
+         << " stickers=" << vis.stickers.size()
+         << " aboveCamera=" << (vis.overlaysAboveCamera ? 1 : 0)
+         << detail;
+    if (va.dryRun) {
+        std::cout << line.str() << " (dry run)\n";
+        return 0;
+    }
+    ErrorInfo saveErr = SaveEditTimeline(dir, result);
+    if (!saveErr.Ok()) {
+        cleanupSticker();
+        std::cerr << "Save edit_timeline.json failed [" << ToString(saveErr.code) << "]: " << saveErr.message << "\n";
+        return 1;
+    }
+    std::cout << line.str() << " file=" << EditTimelinePathUtf8(dir) << "\n";
+    return 0;
+}
+
 int RunScenePresetCommand(
     const ScenePresetCliArgs& pa,
     bool hasClipId,
@@ -2831,6 +3505,7 @@ int RunTimelineExportCommand(
                   << " hevcSpaceSaving=" << (e.hevcSpaceSaving ? 1 : 0)
                   << " motion=" << ((!opts.disableMotion && !IsMotionIdentity(tl.value.motion)) ? 1 : 0)
                   << " scene=" << (!IsSceneIdentity(tl.value.scene) ? 1 : 0)
+                  << " visual=" << (!IsVisualIdentity(tl.value.visual) ? 1 : 0)
                   << " clampedForCodec=" << (e.clampedForCodec ? 1 : 0) << "\n";
         return 0;
     }
@@ -2890,6 +3565,7 @@ int RunTimelineExportCommand(
               << " maxSubframes=" << r.motionMaxSubframes
               << " poster=" << (r.posterCaptured ? 1 : 0)
               << " scene=" << (r.sceneApplied ? 1 : 0)
+              << " visual=" << (r.visualApplied ? 1 : 0)
               << " clampedForCodec=" << (r.clampedForCodec ? 1 : 0)
               // v0.11 audio mix (appended)
               << " audioDucking=" << (r.audioDuckingApplied ? 1 : 0)
@@ -3808,6 +4484,9 @@ int wmain(int argc, wchar_t* argv[]) {
     std::vector<std::string> audioImportOnlyOptions;   // --audio-kind / --audio-lane given without --timeline-audio-import
     std::vector<std::string> audioClipOnlyOptions;     // --audio-clip-* given without --timeline-audio-clip
     std::vector<std::string> synthRenderOnlyOptions;   // --synth-* given without --sound-synth-render
+    // v0.12 visual track (privacy / B-Roll overlays / stickers) arguments
+    VisualCliArgs visualArgs;
+    std::vector<std::string> visualOnlyOptions;
     bool dryRunSeen = false;
     std::string timelineExportPath;
     std::string timelineExportMp4;
@@ -4084,7 +4763,17 @@ int wmain(int argc, wchar_t* argv[]) {
             canvasArgs.dryRun = true;
             scenePresetArgs.dryRun = true;
             audioArgs.dryRun = true;
+            visualArgs.dryRun = true;
             dryRunSeen = true;
+        } else if (a == "--timeline-visual" || a.rfind("--visual-", 0) == 0) {
+            // v0.12 visual track options live in their own parser (see ParseVisualArgs).
+            const ArgParse r = ParseVisualArgs(a, args, i, visualArgs, visualOnlyOptions);
+            if (r == ArgParse::Error) return 1;
+            if (r == ArgParse::NotHandled) {
+                std::cerr << "Unknown option: " << a << "\n";
+                PrintUsage();
+                return 1;
+            }
         } else if (a == "--timeline-canvas" || a.rfind("--canvas-", 0) == 0 ||
                    a.rfind("--crop-", 0) == 0 || a.rfind("--bg-", 0) == 0 ||
                    a.rfind("--card-", 0) == 0 || a.rfind("--mockup-", 0) == 0 ||
@@ -4532,7 +5221,8 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     if (editArgs.op.empty() && autoZoomArgs.packagePath.empty() && motionArgs.packagePath.empty() &&
         openingArgs.packagePath.empty() && canvasArgs.packagePath.empty() && scenePresetArgs.op.empty() &&
-        !v011AudioCommand && reportOrphans(editOnlyOptions, "a --timeline-* edit command")) return 1;
+        !v011AudioCommand && visualArgs.packagePath.empty() &&
+        reportOrphans(editOnlyOptions, "a --timeline-* edit command")) return 1;
     if (autoZoomArgs.packagePath.empty() && reportOrphans(autoZoomOnlyOptions, "--timeline-auto-zoom")) return 1;
     if (motionArgs.packagePath.empty() && reportOrphans(motionOnlyOptions, "--timeline-motion")) return 1;
     if (openingArgs.packagePath.empty() && reportOrphans(openingOnlyOptions, "--timeline-opening")) return 1;
@@ -4542,9 +5232,11 @@ int wmain(int argc, wchar_t* argv[]) {
     if (audioArgs.op != "import" && reportOrphans(audioImportOnlyOptions, "--timeline-audio-import")) return 1;
     if (audioArgs.op != "clip" && reportOrphans(audioClipOnlyOptions, "--timeline-audio-clip")) return 1;
     if (audioArgs.synthRenderOut.empty() && reportOrphans(synthRenderOnlyOptions, "--sound-synth-render")) return 1;
+    if (visualArgs.packagePath.empty() && reportOrphans(visualOnlyOptions, "--timeline-visual")) return 1;
     if (dryRunSeen && editArgs.op.empty() && autoZoomArgs.packagePath.empty() &&
         motionArgs.packagePath.empty() && openingArgs.packagePath.empty() &&
-        canvasArgs.packagePath.empty() && scenePresetArgs.op != "apply" && !v011AudioEdit) {
+        canvasArgs.packagePath.empty() && scenePresetArgs.op != "apply" && !v011AudioEdit &&
+        visualArgs.packagePath.empty()) {
         std::cerr << "Error: --dry-run requires a --timeline-* edit command.\n";
         return 1;
     }
@@ -4563,6 +5255,24 @@ int wmain(int argc, wchar_t* argv[]) {
     if (waveformMedia.empty() && reportOrphans(waveformOnlyOptions, "--waveform")) return 1;
     if (thumbnailsMedia.empty() && reportOrphans(thumbnailsOnlyOptions, "--thumbnails")) return 1;
     if (!timelineInfoPath.empty()) return RunTimelineInfoCommand(timelineInfoPath);
+    if (!visualArgs.packagePath.empty()) {
+        // --source-id feeds --visual-overlay-add; every other v0.8 edit option is refused.
+        bool visualSourceId = false;
+        for (const auto& opt : editOnlyOptions) {
+            if (opt != "--source-id") {
+                std::cerr << "Error: " << opt << " is not valid with --timeline-visual.\n";
+                return 1;
+            }
+            visualSourceId = true;
+        }
+        if (visualSourceId && visualArgs.op != "overlay-add") {
+            std::cerr << "Error: --source-id is only valid with --visual-overlay-add.\n";
+            return 1;
+        }
+        return RunTimelineVisualCommand(
+            visualArgs, hasAtSec, atSec, hasDurationArg, durationSec,
+            visualSourceId, editArgs.sourceId);
+    }
     if (!canvasArgs.packagePath.empty()) {
         for (const auto& opt : editOnlyOptions) {
             if (opt != "--clip-id") {

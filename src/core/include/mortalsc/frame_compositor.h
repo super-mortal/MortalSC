@@ -4,6 +4,7 @@
 #include "mortalsc/motion_track.h"
 #include "mortalsc/scene_timeline.h"
 #include "mortalsc/types.h"
+#include "mortalsc/visual_timeline.h"
 
 #include <atomic>
 #include <cstdint>
@@ -129,6 +130,20 @@ struct MotionCompositeRequest {
     std::vector<uint8_t>* outBgra = nullptr;
 };
 
+// v0.12: one decoded BGRA bitmap for a visual layer (B-Roll overlay video or
+// image sticker), matched to EvaluatedVisualFrame::layers by clip id.
+struct VisualBitmapRef {
+    std::string id;
+    const uint8_t* bgra = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool premultiplied = false;   // stickers: PBGRA; overlay video: opaque BGRA
+    // Stickers only: VisualImage::serial from the asset cache. Non-zero keys the
+    // compositor's bitmap cache by identity instead of by (pointer, size), so a
+    // reloaded image reusing a freed address can never serve the stale bitmap.
+    uint64_t serial = 0;
+};
+
 // v0.10 unified scene composition request: renders background (solid/gradient/
 // 5 geometric patterns/3 GPU HLSL dynamic flows/image/loop-video/Windows
 // wallpaper + optional blur), lossless cropped screen + source-aligned cursor/
@@ -176,6 +191,13 @@ struct SceneCompositeRequest {
     const uint8_t* cameraBgra = nullptr;
     uint32_t cameraWidth = 0;
     uint32_t cameraHeight = 0;
+
+    // Optional v0.12 visual overlays (privacy blur / spotlight inside the card
+    // clip, multi-layer B-Roll overlays and image stickers before/after the
+    // warp). An identity `visual` yields the exact v0.10 output.
+    EvaluatedVisualFrame visual{};
+    std::vector<VisualBitmapRef> overlayFrames;   // one per active overlay layer (by id)
+    std::vector<VisualBitmapRef> stickerImages;   // one per active sticker layer (by id, PBGRA)
 
     // Output targets (at least one of outNv12 or outBgra must be non-null).
     uint8_t* outNv12 = nullptr;

@@ -30,6 +30,11 @@ struct EditorLayoutConfig {
     int32_t timelineHeight = 280;   // DIPs, clamped [160, 640]
     double zoomPxPerSec = 80.0;     // timeline zoom (DIPs per second), clamped [4, 2000]
     double playheadSec = 0.0;       // last playhead position of the last opened project
+    // v0.12 visual layers: lane visibility + last used sticker defaults (remembered preference)
+    bool visualLanesPinned = false; // always show the privacy / visual lanes (else: when clips exist)
+    int32_t stickerEnterAnimation = 1; // StickerAnimation (1 = fade), clamped [0, 11]
+    int32_t stickerExitAnimation = 1;  // StickerAnimation (1 = fade), clamped [0, 11]
+    bool stickerHideBelow = false;  // new stickers hide the layers below them
 };
 
 EditorLayoutConfig MakeDefaultEditorLayout() noexcept;
