@@ -16,6 +16,7 @@
 #include "mortalsc/logger.h"
 #include "mortalsc/mp4_verifier.h"
 #include "mortalsc/recording_library.h"
+#include "mortalsc/sound_synth.h"
 #include "mortalsc/space_estimate.h"
 #include "mortalsc/wav_writer.h"
 
@@ -342,11 +343,12 @@ namespace winrt::MortalSC::implementation
         m_smokeV08Mode = (cmdLine.find(L"--smoke-v08") != std::wstring::npos);
         m_smokeV09Mode = (cmdLine.find(L"--smoke-v09") != std::wstring::npos);
         m_smokeV10Mode = (cmdLine.find(L"--smoke-v10") != std::wstring::npos);
+        m_smokeV11Mode = (cmdLine.find(L"--smoke-v11") != std::wstring::npos);
 
         // Load persistent config & ensure default folders exist (avoid mutating user files during smoke runs)
         auto cfgRes = mortalsc::LoadAppConfig();
         m_config = cfgRes.value;
-        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode)
+        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode)
         {
             mortalsc::EnsureDirectoryExists(mortalsc::GetConfigDirUtf8());
             mortalsc::EnsureDirectoryExists(mortalsc::GetLogsDirUtf8());
@@ -359,7 +361,7 @@ namespace winrt::MortalSC::implementation
         }
 
         // Crash recovery for the anti-distraction desktop guard (skipped in automated smoke runs).
-        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode)
+        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode)
         {
             if (m_desktopGuard.RecoverIfNeeded())
             {
@@ -662,6 +664,10 @@ namespace winrt::MortalSC::implementation
         else if (m_smokeV10Mode)
         {
             StartSmokeV10Mode(cmdLine);
+        }
+        else if (m_smokeV11Mode)
+        {
+            StartSmokeV11Mode(cmdLine);
         }
         else
         {
@@ -10732,6 +10738,53 @@ namespace winrt::MortalSC::implementation
             bool exportOk = false;
             bool closeOk = false;
         };
+
+        // v0.11 audio-mix smoke: shared state of the step machine.
+        struct SmokeV11State
+        {
+            int step = 0;
+            int wait = 0;
+            std::filesystem::path workDir;
+            std::string projPath;
+            std::string exportDirUtf8;
+            std::string timelinePathUtf8;
+            std::string musicWavUtf8;
+            std::string voWavUtf8;
+            std::shared_ptr<mortalsc::ScreenRecorder> recorder;
+            std::chrono::steady_clock::time_point recStart{};
+            std::string savedJsonBeforeClose;
+            std::string exportPath;
+            uint64_t exportSize = 0;
+            int exportPercent = 0;
+
+            bool openOk = false;
+            bool settingsOk = false;
+            bool importOk = false;
+            bool editOk = false;
+            bool analysisOk = false;
+            bool exportOk = false;
+            bool saveReopenOk = false;
+            bool closeOk = false;
+        };
+
+        // Deterministic mono-tone stereo 48 kHz 16-bit WAV used as the voice-over fixture.
+        inline bool WriteSmokeV11Tone(const std::string& pathUtf8, double seconds, double hz, double amplitude)
+        {
+            mortalsc::WavWriter w;
+            if (!w.Open(pathUtf8).Ok()) return false;
+            const uint32_t frames = static_cast<uint32_t>(seconds * 48000.0 + 0.5);
+            std::vector<int16_t> pcm(static_cast<size_t>(frames) * 2u);
+            for (uint32_t i = 0; i < frames; ++i)
+            {
+                // 5 ms fade in / out so the take has no click at its edges.
+                const double edge = std::min(1.0, std::min(i, frames - 1 - i) / 240.0);
+                const double v = std::sin(2.0 * 3.141592653589793 * hz * static_cast<double>(i) / 48000.0) * amplitude * edge;
+                const int16_t s = static_cast<int16_t>(std::lround(v * 32767.0));
+                pcm[static_cast<size_t>(i) * 2u] = s;
+                pcm[static_cast<size_t>(i) * 2u + 1u] = s;
+            }
+            return w.WritePcm16(pcm.data(), frames).Ok() && w.Finalize().Ok();
+        }
     }
 
     void MainWindow::StartSmokeV10Mode(const std::wstring&)
@@ -11071,8 +11124,9 @@ namespace winrt::MortalSC::implementation
                 const auto fileText = mortalsc::ReadLocalTextFileUtf8(st->timelinePathUtf8);
                 auto parsed = mortalsc::ParseEditTimelineJson(fileText.Ok() ? fileText.value : std::string());
                 st->savedJsonBeforeClose = parsed.Ok() ? mortalsc::SerializeEditTimelineJson(parsed.value) : std::string();
+                const std::string schemaKey = "\"schemaVersion\": " + std::to_string(mortalsc::kCurrentEditTimelineSchemaVersion);
                 const bool fileSchema3 = saved && fileText.Ok() && parsed.Ok() &&
-                    fileText.value.find("\"schemaVersion\": 3") != std::string::npos &&
+                    fileText.value.find(schemaKey) != std::string::npos &&
                     fileText.value.find("\"scene\"") != std::string::npos;
                 if (!fileSchema3) { failNow("save_schema3_failed"); return; }
                 ed->Close(true);
@@ -11091,7 +11145,7 @@ namespace winrt::MortalSC::implementation
                 if (!m_timelineEditor) { failNow("editor_reopen_failed"); return; }
                 const auto tl = m_timelineEditor->Timeline();
                 const std::string reopenedJson = tl ? mortalsc::SerializeEditTimelineJson(*tl) : std::string();
-                st->saveReopenOk = tl && tl->schemaVersion == 3 && !reopenedJson.empty() &&
+                st->saveReopenOk = tl && tl->schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion && !reopenedJson.empty() &&
                     reopenedJson == st->savedJsonBeforeClose &&
                     tl->scene.cameraMotions.size() == 1u &&
                     tl->scene.clipPresets.size() == 1u &&
@@ -11169,6 +11223,460 @@ namespace winrt::MortalSC::implementation
                     " close=" + tf(st->closeOk) +
                     " all=" + tf(allOk));
                 finish(allOk, allOk ? "" : "v10_smoke_check_failed");
+                return;
+            }
+            default:
+                failNow("unknown_step");
+                return;
+            }
+        });
+        m_smokeTimer.Start();
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.11 audio-mix smoke: bus / ducking / loudness / limiter / synth
+    // settings through the editor funnel, background audio import, voice-over
+    // placement, split / delete / compact, the background loudness analysis,
+    // the .m4a export (same mix chain as the MP4 export), the schema 4 save
+    // and the reopen round-trip. No audio device is touched (automation host).
+    // -----------------------------------------------------------------------
+    void MainWindow::StartSmokeV11Mode(const std::wstring&)
+    {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        const auto logPath = std::filesystem::path(exePath).parent_path() / L"mortalsc_smoke_v11.log";
+        {
+            std::ofstream log(logPath, std::ios::trunc);
+            log << "SMOKE_V11_START\n";
+        }
+        auto logLine = [logPath](const std::string& line)
+        {
+            std::ofstream log(logPath, std::ios::app);
+            log << line << "\n";
+            log.flush();
+        };
+        const auto tf = [](bool v) { return v ? "true" : "false"; };
+        const auto sec = [](double s) { return static_cast<int64_t>(s * 10'000'000.0 + 0.5); };
+
+        auto st = std::make_shared<SmokeV11State>();
+        st->workDir = mortalsc::PathFromUtf8(mortalsc::GetConfigDirUtf8()) / L"smoke_v11_work";
+        st->exportDirUtf8 = mortalsc::PathToUtf8(st->workDir / L"export");
+        m_editorExportDirOverrideUtf8 = st->exportDirUtf8;
+
+        auto finish = [this, logLine, st](bool ok, const std::string& reason)
+        {
+            if (m_smokeTimer) m_smokeTimer.Stop();
+            if (m_timelineEditor)
+            {
+                m_timelineEditor->Close(true);
+                m_timelineEditor.reset();
+            }
+            if (!ok)
+            {
+                logLine("SMOKE_V11_FAILED reason=" + reason);
+                App::SetExitCode(1);
+            }
+            else
+            {
+                logLine("SMOKE_V11_DONE");
+                App::SetExitCode(0);
+            }
+            std::error_code ec;
+            std::filesystem::remove_all(st->workDir, ec);
+            m_editorExportDirOverrideUtf8.clear();
+            m_allowTrueClose = true;
+            Close();
+        };
+
+        m_smokeTimer = DispatcherQueue().CreateTimer();
+        m_smokeTimer.Interval(std::chrono::milliseconds(200));
+        m_smokeTimer.IsRepeating(true);
+        m_smokeTimer.Tick([this, logLine, st, finish, tf, sec](auto&&, auto&&)
+        {
+            using Editor = mortalsc::ui::TimelineEditorWindow;
+            const std::shared_ptr<Editor> ed = m_timelineEditor;
+            const bool alive = ed && !ed->IsClosed();
+            auto failNow = [&](const std::string& reason)
+            {
+                finish(false, reason + " step=" + std::to_string(st->step) +
+                    " status=" + (ed ? ed->StatusUtf8() : std::string("no_editor")));
+            };
+            std::error_code ec;
+            switch (st->step)
+            {
+            case 0:
+            {
+                if (!st->recorder)
+                {
+                    std::filesystem::remove_all(st->workDir, ec);
+                    std::filesystem::create_directories(st->workDir, ec);
+                    std::filesystem::create_directories(mortalsc::PathFromUtf8(st->exportDirUtf8), ec);
+                    st->projPath = mortalsc::PathToUtf8(st->workDir / L"demo_v11.mortalsc");
+
+                    // Fixture files live outside the package: the import copies them in.
+                    st->musicWavUtf8 = mortalsc::PathToUtf8(st->workDir / L"fixture_music.wav");
+                    st->voWavUtf8 = mortalsc::PathToUtf8(st->workDir / L"fixture_voice.wav");
+                    bool fixturesOk = WriteSmokeV11Tone(st->voWavUtf8, 0.6, 220.0, 0.25);
+                    {
+                        mortalsc::WavWriter w;
+                        const mortalsc::ErrorInfo opened = w.Open(st->musicWavUtf8);
+                        fixturesOk = fixturesOk && opened.Ok();
+                        if (opened.Ok())
+                        {
+                            // 6 typing sounds separated by 100 ms of silence (~1.1 s).
+                            const mortalsc::SynthSound snd = mortalsc::RenderSynthSound(mortalsc::SynthSoundKind::Typing, 1, 1.0);
+                            const std::vector<int16_t> silence(static_cast<size_t>(4800) * 2u, 0);
+                            fixturesOk = !snd.pcm.empty() && snd.frames > 0;
+                            for (int i = 0; i < 6 && fixturesOk; ++i)
+                            {
+                                if (!w.WritePcm16(snd.pcm.data(), snd.frames).Ok() ||
+                                    !w.WritePcm16(silence.data(), 4800).Ok())
+                                {
+                                    fixturesOk = false;
+                                }
+                            }
+                            if (!w.Finalize().Ok()) fixturesOk = false;
+                        }
+                    }
+                    if (!fixturesOk) { failNow("fixture_write_failed"); return; }
+
+                    mortalsc::RecordingConfig recCfg{};
+                    recCfg.mode = mortalsc::CaptureMode::Region;
+                    recCfg.region = mortalsc::RegionRect{ 100, 100, 640, 360 };
+                    recCfg.fps = 30;
+                    recCfg.resolutionPreset = mortalsc::ResolutionPreset::Original;
+                    recCfg.codec = mortalsc::VideoCodec::H264;
+                    recCfg.quality = mortalsc::QualityPreset::Medium;
+                    recCfg.enableSystemAudio = false;
+                    recCfg.enableMicrophone = false;
+                    recCfg.projectMode = true;
+                    recCfg.minimalMode = false;
+                    recCfg.recordMouseEvents = true;
+                    recCfg.recordKeysAndHints = false;
+                    recCfg.outputPath = st->projPath;
+
+                    st->recorder = std::make_shared<mortalsc::ScreenRecorder>();
+                    auto startErr = st->recorder->Start(recCfg);
+                    if (!startErr.Ok())
+                    {
+                        st->recorder.reset();
+                        failNow("recorder_start_failed:" + startErr.message);
+                        return;
+                    }
+                    st->recStart = std::chrono::steady_clock::now();
+                    st->wait = 0;
+                    return;
+                }
+                if (std::chrono::steady_clock::now() - st->recStart < std::chrono::milliseconds(2500))
+                {
+                    if (++st->wait > 60)
+                    {
+                        (void)st->recorder->Stop();
+                        st->recorder.reset();
+                        failNow("recorder_wait_timeout");
+                        return;
+                    }
+                    return;
+                }
+                auto recRes = st->recorder->Stop();
+                st->recorder.reset();
+                if (!recRes.success) { failNow("recorder_stop_failed:" + recRes.error.message); return; }
+
+                st->timelinePathUtf8 = mortalsc::EditTimelinePathUtf8(st->projPath);
+                OpenTimelineEditorForProject(st->projPath);
+                if (!m_timelineEditor) { failNow("editor_create_failed"); return; }
+                st->step = 1;
+                st->wait = 0;
+                return;
+            }
+            case 1:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() == 0)
+                {
+                    if (++st->wait > 60) { failNow("initial_preview_timeout"); }
+                    return;
+                }
+                const auto tl = ed->Timeline();
+                st->openOk = tl && tl->schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion && ed->FramesRendered() > 0;
+                logLine(std::string("SMOKE_V11_OPEN ok=") + tf(st->openOk) +
+                    " schema=" + (tl ? std::to_string(tl->schemaVersion) : "0") +
+                    " frames=" + std::to_string(ed->FramesRendered()) +
+                    " preview_device=" + tf(ed->AudioPreviewRunning()));
+                if (!st->openOk) { failNow("open_failed"); return; }
+
+                // Step 2 setup: every settings group through the recorded-edit funnel.
+                mortalsc::AudioBusSettings sys{};
+                sys.gainDb = -3.0;
+                mortalsc::AudioBusSettings mic{};
+                mic.gainDb = -6.0;
+                mic.denoise = mortalsc::AudioDenoiseMode::Standard;
+                mortalsc::AudioDuckingSettings duck{};
+                duck.enabled = true;
+                duck.attackMs = 20.0;
+                duck.releaseMs = 300.0;
+                duck.depthDb = 9.0;
+                duck.thresholdDb = -30.0;
+                mortalsc::AudioLoudnessSettings loud{};
+                loud.enabled = true;
+                loud.targetLufs = -16.0;
+                mortalsc::AudioLimiterSettings lim{};
+                lim.enabled = true;
+                lim.ceilingDb = -1.0;
+                const bool b1 = ed->SetAudioBusSettings(mortalsc::AudioBusRole::System, sys);
+                const bool b2 = ed->SetAudioBusSettings(mortalsc::AudioBusRole::Microphone, mic);
+                const bool b3 = ed->SetAudioDuckingSettings(duck);
+                const bool b4 = ed->SetAudioLoudnessSettings(loud);
+                const bool b5 = ed->SetAudioLimiterSettings(lim);
+                const bool b6 = ed->ToggleSoundSynth(true);
+                mortalsc::SoundSynthSettings synth = ed->Timeline()->audio.synth;
+                synth.whooshEnabled = true;
+                synth.typingGainDb = -10.0;
+                const bool b7 = ed->SetSoundSynthSettings(synth);
+                const auto& a = ed->Timeline()->audio;
+                const bool applied = a.system.gainDb == -3.0 && a.microphone.gainDb == -6.0 &&
+                    a.microphone.denoise == mortalsc::AudioDenoiseMode::Standard &&
+                    a.ducking.enabled && a.ducking.depthDb == 9.0 && a.ducking.thresholdDb == -30.0 &&
+                    a.loudness.enabled && a.loudness.targetLufs == -16.0 &&
+                    a.limiter.enabled && a.limiter.ceilingDb == -1.0 &&
+                    a.synth.enabled && a.synth.whooshEnabled && a.synth.typingGainDb == -10.0;
+                st->settingsOk = b1 && b2 && b3 && b4 && b5 && b6 && b7 && applied;
+                logLine(std::string("SMOKE_V11_SETTINGS ok=") + tf(st->settingsOk) +
+                    " bus=" + tf(b1 && b2) + " ducking=" + tf(b3) + " loudness=" + tf(b4) +
+                    " limiter=" + tf(b5) + " synth=" + tf(b6 && b7) + " applied=" + tf(applied) +
+                    " summary=" + ed->AudioSummaryUtf8());
+                if (!st->settingsOk) { failNow("settings_failed"); return; }
+
+                // Step 2: background import of the music fixture at 0.2 s.
+                if (!ed->ImportAudioFile(st->musicWavUtf8, mortalsc::AudioClipKind::Music, sec(0.2)))
+                {
+                    failNow("import_start_failed");
+                    return;
+                }
+                st->step = 2;
+                st->wait = 0;
+                return;
+            }
+            case 2:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->BackgroundEditRunning())
+                {
+                    if (++st->wait > 150) { failNow("import_timeout"); }
+                    return;
+                }
+                const auto tl = ed->Timeline();
+                const auto& a = tl->audio;
+                bool musicOk = a.clips.size() == 1u && a.sources.size() == 1u &&
+                    a.clips[0].kind == mortalsc::AudioClipKind::Music && a.clips[0].start100ns == sec(0.2) &&
+                    a.clips[0].duration100ns >= sec(0.8) && a.clips[0].lane == 0;
+                bool copiedOk = false;
+                if (!a.sources.empty())
+                {
+                    auto resolved = mortalsc::ResolveAudioSourcePathUtf8(a.sources[0], st->projPath);
+                    copiedOk = resolved.Ok() && !a.sources[0].external &&
+                        (a.sources[0].path.rfind("media/", 0) == 0 || a.sources[0].path.rfind("audio/", 0) == 0) &&
+                        std::filesystem::exists(mortalsc::PathFromUtf8(resolved.value), ec);
+                }
+                st->importOk = musicOk && copiedOk;
+                logLine(std::string("SMOKE_V11_IMPORT ok=") + tf(st->importOk) +
+                    " clips=" + std::to_string(a.clips.size()) + " sources=" + std::to_string(a.sources.size()) +
+                    " stored_copy=" + tf(copiedOk) + " status=" + ed->StatusUtf8());
+                if (!st->importOk) { failNow("import_failed"); return; }
+
+                // Step 3 setup: voice-over placement at 0.6 s (overlaps the music clip).
+                if (!ed->PlaceVoiceover(st->voWavUtf8, sec(0.6)))
+                {
+                    failNow("voiceover_place_start_failed");
+                    return;
+                }
+                st->step = 3;
+                st->wait = 0;
+                return;
+            }
+            case 3:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->BackgroundEditRunning())
+                {
+                    if (++st->wait > 150) { failNow("voiceover_place_timeout"); }
+                    return;
+                }
+                const auto tl = ed->Timeline();
+                const auto& a = tl->audio;
+                size_t voiceCount = 0;
+                std::string musicId;
+                int voiceLane = -1;
+                for (const auto& c : a.clips)
+                {
+                    if (c.kind == mortalsc::AudioClipKind::Voiceover)
+                    {
+                        ++voiceCount;
+                        voiceLane = c.lane;
+                    }
+                    else if (c.kind == mortalsc::AudioClipKind::Music && musicId.empty())
+                    {
+                        musicId = c.id;
+                    }
+                }
+                const bool placedOk = a.clips.size() == 2u && a.sources.size() == 2u && voiceCount == 1u && voiceLane == 1 &&
+                    ed->AudioClipSelected() && tl->audio.FindClip(ed->SelectedAudioClipId()) != nullptr &&
+                    tl->audio.FindClip(ed->SelectedAudioClipId())->kind == mortalsc::AudioClipKind::Voiceover;
+                logLine(std::string("SMOKE_V11_VOICEOVER_PLACE ok=") + tf(placedOk) +
+                    " clips=" + std::to_string(a.clips.size()) + " voice_lane=" + std::to_string(voiceLane) +
+                    " selected_kind_voice=" + tf(placedOk));
+                if (!placedOk) { failNow("voiceover_place_failed"); return; }
+
+                // Split the music clip at 0.7 s, delete its head, compact the lanes.
+                const bool selected = ed->SelectAudioClip(musicId);
+                const bool split = selected && ed->SplitAudioClipAt(musicId, sec(0.7)) && ed->AudioClipCount() == 3;
+                const bool removed = split && ed->RemoveAudioClipSelected() && ed->AudioClipCount() == 2;
+                const bool compacted = removed && ed->CompactAudioLanes() && ed->AudioClipCount() == 2 && ed->Timeline()->audio.UsedLaneCount() == 2;
+                st->editOk = compacted;
+                logLine(std::string("SMOKE_V11_EDIT ok=") + tf(st->editOk) +
+                    " select=" + tf(selected) + " split=" + tf(split) + " remove=" + tf(removed) +
+                    " compact=" + tf(compacted) + " clips=" + std::to_string(ed->AudioClipCount()) +
+                    " lanes=" + std::to_string(ed->Timeline()->audio.UsedLaneCount()));
+                if (!st->editOk) { failNow("edit_failed"); return; }
+                st->step = 4;
+                st->wait = 0;
+                return;
+            }
+            case 4:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                const int state = ed->AudioAnalysisState();
+                if (state != 2 && state != 3)
+                {
+                    if (++st->wait > 200) { failNow("analysis_timeout"); }
+                    return;
+                }
+                double lufs = 0.0, gainDb = 0.0;
+                bool fromCache = false;
+                const bool values = ed->AudioAnalysisValues(lufs, gainDb, fromCache);
+                st->analysisOk = state == 2 && values;
+                logLine(std::string("SMOKE_V11_ANALYSIS ok=") + tf(st->analysisOk) +
+                    " state=" + std::to_string(state) + " lufs=" + std::to_string(lufs) +
+                    " gain_db=" + std::to_string(gainDb) + " cache=" + tf(fromCache));
+                if (!st->analysisOk) { failNow("analysis_failed"); return; }
+
+                // Step 5: .m4a export through the editor job (same mix chain as MP4).
+                st->exportPath = st->exportDirUtf8 + "/smoke_v11_audio.m4a";
+                if (!ed->StartAudioExport(st->exportPath))
+                {
+                    failNow("audio_export_start_failed:" + ed->AudioExportErrorUtf8());
+                    return;
+                }
+                st->step = 5;
+                st->wait = 0;
+                return;
+            }
+            case 5:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                st->exportPercent = ed->AudioExportPercent();
+                if (ed->AudioExportState() == Editor::ExportState::Running)
+                {
+                    if (++st->wait > 400) { ed->CancelAudioExport(); failNow("audio_export_timeout"); return; }
+                    return;
+                }
+                const auto state = ed->AudioExportState();
+                const bool exists = !st->exportPath.empty() && std::filesystem::exists(mortalsc::PathFromUtf8(st->exportPath), ec);
+                st->exportSize = exists ? std::filesystem::file_size(mortalsc::PathFromUtf8(st->exportPath), ec) : 0;
+                const auto ver = exists ? mortalsc::VerifyMp4File(st->exportPath) : mortalsc::MediaVerificationResult{};
+                const bool noTemp = !std::filesystem::exists(mortalsc::PathFromUtf8(st->exportPath + ".partial.m4a"), ec);
+                st->exportOk = state == Editor::ExportState::Completed && ver.valid && ver.audioOnly && ver.hasAudio &&
+                    ver.audioSampleRate == 48000 && ver.audioChannels == 2 && st->exportSize > 0 && st->exportPercent == 100 && noTemp;
+                logLine(std::string("SMOKE_V11_EXPORT ok=") + tf(st->exportOk) +
+                    " state=" + std::to_string(static_cast<int>(state)) +
+                    " percent=" + std::to_string(st->exportPercent) +
+                    " valid=" + tf(ver.valid) + " audio_only=" + tf(ver.audioOnly) +
+                    " audio=" + std::to_string(ver.audioSampleRate) + "/" + std::to_string(ver.audioChannels) +
+                    " frames=" + std::to_string(ver.decodedAudioFrames) + " peak=" + std::to_string(ver.audioPeakAmplitude) +
+                    " size=" + std::to_string(st->exportSize) + " no_partial=" + tf(noTemp) +
+                    " error=" + ed->AudioExportErrorUtf8());
+                if (!st->exportOk) { failNow("audio_export_failed"); return; }
+
+                // Save: schema 4 with the audio block.
+                const bool saved = ed->SaveNow();
+                const auto fileText = mortalsc::ReadLocalTextFileUtf8(st->timelinePathUtf8);
+                auto parsed = mortalsc::ParseEditTimelineJson(fileText.Ok() ? fileText.value : std::string());
+                st->savedJsonBeforeClose = parsed.Ok() ? mortalsc::SerializeEditTimelineJson(parsed.value) : std::string();
+                const std::string schemaKey = "\"schemaVersion\": " + std::to_string(mortalsc::kCurrentEditTimelineSchemaVersion);
+                bool blockOk = false;
+                if (parsed.Ok())
+                {
+                    const auto& pa = parsed.value.audio;
+                    blockOk = parsed.value.schemaVersion == 4 && pa.clips.size() == 2u && pa.sources.size() == 2u &&
+                        pa.system.gainDb == -3.0 && pa.ducking.enabled && pa.loudness.enabled && pa.limiter.enabled && pa.synth.enabled;
+                }
+                const bool fileSchema4 = saved && fileText.Ok() && parsed.Ok() && blockOk &&
+                    fileText.value.find(schemaKey) != std::string::npos &&
+                    fileText.value.find("\"audio\"") != std::string::npos;
+                if (!fileSchema4) { failNow("save_schema4_failed"); return; }
+                ed->Close(true);
+                st->step = 6;
+                st->wait = 0;
+                return;
+            }
+            case 6:
+            {
+                if (m_timelineEditor)
+                {
+                    if (++st->wait > 40) { failNow("editor_reopen_close_timeout"); }
+                    return;
+                }
+                OpenTimelineEditorForProject(st->projPath);
+                if (!m_timelineEditor) { failNow("editor_reopen_failed"); return; }
+                const auto tl = m_timelineEditor->Timeline();
+                const std::string reopenedJson = tl ? mortalsc::SerializeEditTimelineJson(*tl) : std::string();
+                bool audioKept = false;
+                if (tl)
+                {
+                    const auto& a = tl->audio;
+                    size_t voiceCount = 0;
+                    for (const auto& c : a.clips) if (c.kind == mortalsc::AudioClipKind::Voiceover) ++voiceCount;
+                    audioKept = a.clips.size() == 2u && a.sources.size() == 2u && voiceCount == 1u &&
+                        a.system.gainDb == -3.0 && a.microphone.denoise == mortalsc::AudioDenoiseMode::Standard &&
+                        a.ducking.enabled && a.ducking.depthDb == 9.0 && a.loudness.enabled && a.limiter.enabled &&
+                        a.synth.enabled && a.synth.whooshEnabled;
+                }
+                st->saveReopenOk = tl && tl->schemaVersion == 4 && !reopenedJson.empty() &&
+                    reopenedJson == st->savedJsonBeforeClose && audioKept;
+                logLine(std::string("SMOKE_V11_SAVE_REOPEN ok=") + tf(st->saveReopenOk) +
+                    " schema=" + (tl ? std::to_string(tl->schemaVersion) : "0") +
+                    " audio_kept=" + tf(audioKept) +
+                    " clips=" + std::to_string(tl ? tl->audio.clips.size() : 0u) +
+                    " json_match=" + tf(reopenedJson == st->savedJsonBeforeClose));
+                if (!st->saveReopenOk) { failNow("save_reopen_failed"); return; }
+                m_timelineEditor->Close(true);
+                st->step = 7;
+                st->wait = 0;
+                return;
+            }
+            case 7:
+            {
+                if (m_timelineEditor)
+                {
+                    if (++st->wait > 40) { failNow("final_close_timeout"); return; }
+                    return;
+                }
+                st->closeOk = !m_timelineEditor && !(ed && ed->AudioExportThreadRunning());
+                logLine(std::string("SMOKE_V11_FINAL_CLOSE ok=") + tf(st->closeOk) +
+                    " host_released=" + tf(!m_timelineEditor) +
+                    " export_thread_running=" + tf(ed && ed->AudioExportThreadRunning()));
+                const bool allOk = st->openOk && st->settingsOk && st->importOk && st->editOk && st->analysisOk &&
+                    st->exportOk && st->saveReopenOk && st->closeOk;
+                logLine(std::string("SMOKE_V11_SUMMARY open=") + tf(st->openOk) +
+                    " settings=" + tf(st->settingsOk) +
+                    " import=" + tf(st->importOk) +
+                    " edit=" + tf(st->editOk) +
+                    " analysis=" + tf(st->analysisOk) +
+                    " export=" + tf(st->exportOk) +
+                    " save_reopen=" + tf(st->saveReopenOk) +
+                    " close=" + tf(st->closeOk) +
+                    " all=" + tf(allOk));
+                finish(allOk, allOk ? "" : "v11_smoke_check_failed");
                 return;
             }
             default:

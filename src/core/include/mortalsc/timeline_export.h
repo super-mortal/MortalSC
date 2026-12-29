@@ -110,6 +110,33 @@ struct TimelineExportResult {
     TimelineExportEstimate estimate{};
     uint64_t videoFramesWritten = 0;
     uint64_t audioFramesWritten = 0;
+    // v0.11 audio pipeline diagnostics (same engine as the .m4a export and
+    // the editor preview): voice ducking / loudness normalization applied,
+    // the static loudness gain and the measured (pre-gain) integrated
+    // loudness, and whether the gain came from the loudness cache.
+    bool audioDuckingApplied = false;
+    bool audioLoudnessApplied = false;
+    double audioLoudnessGainDb = 0.0;
+    double audioIntegratedLufs = -70.0;
+    bool audioLoudnessFromCache = false;
+    std::vector<std::string> warnings;
+};
+
+// v0.11 audio-only export (.m4a: AAC-LC 48 kHz stereo in an MP4 container).
+struct TimelineAudioExportResult {
+    bool success = false;
+    bool cancelled = false;
+    ErrorInfo error{};
+    std::string outputPath;
+    uint64_t fileSizeBytes = 0;
+    uint32_t audioKbps = 0;
+    int64_t duration100ns = 0;
+    uint64_t audioFramesWritten = 0;
+    bool audioDuckingApplied = false;
+    bool audioLoudnessApplied = false;
+    double audioLoudnessGainDb = 0.0;
+    double audioIntegratedLufs = -70.0;
+    bool audioLoudnessFromCache = false;
     std::vector<std::string> warnings;
 };
 
@@ -182,5 +209,65 @@ bool IsTimelineExportFastPathEligible(
     const TimelineExportOptions& options,
     uint32_t primaryFpsNum,
     uint32_t primaryFpsDen) noexcept;
+
+// ---------------------------------------------------------------------------
+// v0.11 audio: whole-timeline analysis (editor background) and the
+// audio-only export. Both run the exact mix chain of ExportEditTimelineToMp4,
+// so preview, MP4 and .m4a are sample-identical for the same timeline.
+// ---------------------------------------------------------------------------
+
+// Result of one analysis pass over the whole timeline: the voice-ducking
+// envelope (per 512-frame block, blocks + 1 entries) and the static EBU R128
+// loudness gain (served from the loudness cache under
+// %USERPROFILE%\.mortalsc\cache\loudness when the fingerprint matches).
+struct TimelineAudioAnalysis {
+    bool success = false;
+    bool cancelled = false;
+    ErrorInfo error{};
+    int64_t totalFrames = 0;
+    bool duckingApplied = false;
+    std::vector<float> duckEnvelope;
+    bool loudnessApplied = false;
+    bool loudnessFromCache = false;
+    double loudnessGainDb = 0.0;
+    double integratedLufs = -70.0;
+    double momentaryMaxLufs = -70.0;
+    double shortTermMaxLufs = -70.0;
+    double samplePeakDbfs = -120.0;
+    bool gated = false;
+    std::vector<std::string> warnings;
+};
+
+// Analyzes the timeline's audio (package at packageDirUtf8). Starts Media
+// Foundation on the calling thread, so it can run on a background thread.
+// `measureLoudness` also measures the EBU R128 loudness when normalization
+// is disabled (for display); the gain is only applied while it is enabled.
+TimelineAudioAnalysis AnalyzeTimelineAudioMix(
+    const std::string& packageDirUtf8,
+    const EditTimeline& timeline,
+    const std::atomic<bool>* cancelFlag = nullptr,
+    bool measureLoudness = false);
+
+// Loads the output-clock keyboard / mouse event tracks of a package for the
+// sound synth: the tracks named by the manifest (events/keys.jsonl,
+// events/mouse.jsonl by default), missing files yield no events, a disabled
+// track yields none. Shared by the exports and the editor session.
+// `cancelled` (optional) is set when the cancel flag interrupted a load.
+void LoadTimelineSynthEventTracks(
+    const ProjectManifest& manifest,
+    const std::string& packageDirUtf8,
+    const std::atomic<bool>* cancelFlag,
+    std::vector<KeyEventRecord>& keyEvents,
+    std::vector<MouseEventRecord>& mouseEvents,
+    bool* cancelled = nullptr);
+
+// Exports the timeline's mix (whole timeline or `options` range) to an
+// AAC-LC .m4a file. Video-related option fields are ignored; `includeAudio`
+// false is treated as true (there is nothing else to export).
+TimelineAudioExportResult ExportEditTimelineToM4a(
+    const std::string& packageDirUtf8,
+    const EditTimeline& timeline,
+    const std::string& outputPathUtf8,
+    const TimelineExportOptions* options = nullptr);
 
 } // namespace mortalsc

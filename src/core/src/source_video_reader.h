@@ -156,84 +156,105 @@ struct SourceVideoReader {
             lastError = "源视频尚未打开。";
             return nullptr;
         }
-        if (readerNeedsSeek || (haveCurrent && srcTime100ns < currentTs) ||
-            (haveNext && haveCurrent && srcTime100ns - nextTs > kVideoSeekGapThreshold100ns)) {
-            Seek(srcTime100ns);
-        }
-        if (haveNext && haveCurrent && nextTs <= srcTime100ns) {
-            currentNv12.swap(nextNv12);
-            currentTs = nextTs;
-            haveNext = false;
-        }
-        std::vector<uint8_t> decoded;
-        while (!(haveNext && nextTs > srcTime100ns)) {
-            if (readerAtEos) break;
-            if (cancelFlag && cancelFlag->load()) {
-                lastError = "cancelled";
-                return nullptr;
+        // A position inside the last frame's display interval but past the
+        // end time of the last sample (the manifest / container duration of a
+        // recording is longer than its last encoded frame) seeks to EOS
+        // without a frame. That is not a decode failure: the last frame is
+        // held exactly as the sequential path holds it. Recovery seeks: two
+        // seconds back, then the start of the file.
+        int backoff = 0;
+        for (;;) {
+            if (readerNeedsSeek || (haveCurrent && srcTime100ns < currentTs) ||
+                (haveNext && haveCurrent && srcTime100ns - nextTs > kVideoSeekGapThreshold100ns)) {
+                Seek(srcTime100ns);
             }
-            DWORD streamIdx = 0;
-            DWORD flags = 0;
-            LONGLONG ts = 0;
-            ComPtr<IMFSample> sample;
-            const HRESULT hr = reader->ReadSample(
-                MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample);
-            if (FAILED(hr)) {
-                readerNeedsSeek = true;
-                lastError = "读取源视频帧失败：" + FormatHResult(hr);
-                return nullptr;
+            if (haveNext && haveCurrent && nextTs <= srcTime100ns) {
+                currentNv12.swap(nextNv12);
+                currentTs = nextTs;
+                haveNext = false;
             }
-            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-                InspectCurrentType();
-            }
-            if (flags & MF_SOURCE_READERF_ERROR) {
-                readerNeedsSeek = true;
-                lastError = "源视频解码器报告错误：" + PathToUtf8(path);
-                return nullptr;
-            }
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
-                readerAtEos = true;
-                break;
-            }
-            if (!sample) continue;
-            if (!DecodeSample(sample.Get(), decoded)) {
-                readerNeedsSeek = true;
-                lastError = "解码帧缓冲布局无效：" + PathToUtf8(path);
-                return nullptr;
-            }
-            ++framesDecoded;
-            if (!haveCurrent) {
-                if (ts > srcTime100ns) {
+            std::vector<uint8_t> decoded;
+            while (!(haveNext && nextTs > srcTime100ns)) {
+                if (readerAtEos) break;
+                if (cancelFlag && cancelFlag->load()) {
+                    lastError = "cancelled";
+                    return nullptr;
+                }
+                DWORD streamIdx = 0;
+                DWORD flags = 0;
+                LONGLONG ts = 0;
+                ComPtr<IMFSample> sample;
+                const HRESULT hr = reader->ReadSample(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample);
+                if (FAILED(hr)) {
+                    readerNeedsSeek = true;
+                    lastError = "读取源视频帧失败：" + FormatHResult(hr);
+                    return nullptr;
+                }
+                if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                    InspectCurrentType();
+                }
+                if (flags & MF_SOURCE_READERF_ERROR) {
+                    readerNeedsSeek = true;
+                    lastError = "源视频解码器报告错误：" + PathToUtf8(path);
+                    return nullptr;
+                }
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                    readerAtEos = true;
+                    break;
+                }
+                if (!sample) continue;
+                if (!DecodeSample(sample.Get(), decoded)) {
+                    readerNeedsSeek = true;
+                    lastError = "解码帧缓冲布局无效：" + PathToUtf8(path);
+                    return nullptr;
+                }
+                ++framesDecoded;
+                if (!haveCurrent) {
+                    if (ts > srcTime100ns) {
+                        nextNv12 = std::move(decoded);
+                        nextTs = ts;
+                        haveNext = true;
+                    } else {
+                        currentNv12 = std::move(decoded);
+                        currentTs = ts;
+                        haveCurrent = true;
+                    }
+                } else if (ts <= srcTime100ns) {
+                    currentNv12 = std::move(decoded);
+                    currentTs = ts;
+                } else {
                     nextNv12 = std::move(decoded);
                     nextTs = ts;
                     haveNext = true;
-                } else {
-                    currentNv12 = std::move(decoded);
-                    currentTs = ts;
-                    haveCurrent = true;
                 }
-            } else if (ts <= srcTime100ns) {
-                currentNv12 = std::move(decoded);
-                currentTs = ts;
+            }
+            if (!haveCurrent && haveNext) {
+                // Requested time lies before the first frame: show the first frame.
+                currentNv12.swap(nextNv12);
+                currentTs = nextTs;
+                haveCurrent = true;
+                haveNext = false;
+            }
+            if (haveCurrent) {
+                lastError.clear();
+                return &currentNv12;
+            }
+            if (!readerAtEos || readerNeedsSeek || srcTime100ns <= 0 || backoff >= 2) {
+                lastError = "源视频未解码出任何视频帧：" + PathToUtf8(path);
+                return nullptr;
+            }
+            // Two-step backoff: two seconds back (covers any gap shorter than
+            // that in one pass), then the start of the file; never the same
+            // position twice.
+            if (backoff == 0 && srcTime100ns > kVideoSeekGapThreshold100ns) {
+                Seek(srcTime100ns - kVideoSeekGapThreshold100ns);
+                backoff = 1;
             } else {
-                nextNv12 = std::move(decoded);
-                nextTs = ts;
-                haveNext = true;
+                Seek(0);
+                backoff = 2;
             }
         }
-        if (!haveCurrent && haveNext) {
-            // Requested time lies before the first frame: show the first frame.
-            currentNv12.swap(nextNv12);
-            currentTs = nextTs;
-            haveCurrent = true;
-            haveNext = false;
-        }
-        if (!haveCurrent) {
-            lastError = "源视频未解码出任何视频帧：" + PathToUtf8(path);
-            return nullptr;
-        }
-        lastError.clear();
-        return &currentNv12;
     }
 };
 

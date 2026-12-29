@@ -62,6 +62,9 @@ struct SynthMp4Spec {
     uint32_t toneSampleRate = 48000;
     // Optional per-time schedule (overrides toneHz inside each window).
     std::vector<SynthToneWindow> toneWindows;
+    // true: fragmented MP4 with ~1 s fragments and moov before mdat, the
+    // container layout the recorder writes (default: plain MP4).
+    bool fragmentedMp4 = false;
 };
 
 // Creates an H.264 MP4 (+ AAC when a tone is requested). Tries hardware

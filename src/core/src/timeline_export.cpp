@@ -1,6 +1,9 @@
 #include "mortalsc/timeline_export.h"
 
 #include "mortalsc/app_paths.h"
+#include "mortalsc/audio_file_reader.h"
+#include "mortalsc/audio_loudness_cache.h"
+#include "mortalsc/audio_mix_engine.h"
 #include "mortalsc/clip_exporter.h"
 #include "mortalsc/frame_compositor.h"
 #include "mortalsc/mp4_duration.h"
@@ -45,13 +48,12 @@ using export_detail::FillNv12Black;
 using export_detail::ResolveExportOutputPath;
 using export_detail::ScaleNv12Letterbox;
 using export_detail::SourceVideoReader;
+using export_detail::TryCreateAudioOnlySink;
 using export_detail::TryCreateExportSink;
 using export_detail::VideoStreamSpec;
 
 constexpr uint32_t kTimelineExportAudioKbps = 192;
 constexpr uint32_t kMaxExportBitrateMbps = 200;
-constexpr int64_t kAudioSeekGapFrames = 2LL * kOutAudioSampleRate;
-constexpr int64_t kAudioKeepBehindFrames = kOutAudioSampleRate / 2;
 constexpr uint32_t kAudioChunkFrames = 960;
 
 std::string LowerAscii(std::string s) {
@@ -103,420 +105,6 @@ std::string JoinErrors(const std::vector<ErrorInfo>& errors, size_t maxItems = 5
 // the editor preview (timeline_preview.cpp) applies the identical floor rule.
 
 // ---------------------------------------------------------------------------
-// Package WAV track reader (random access, 48 kHz stereo s16 with linear
-// interpolation at fractional source positions)
-// ---------------------------------------------------------------------------
-
-struct WavTrackReader {
-    std::ifstream ifs;
-    uint16_t formatTag = 0;
-    uint16_t channels = 0;
-    uint16_t bitsPerSample = 0;
-    uint16_t blockAlign = 0;
-    uint32_t sampleRate = 0;
-    uint64_t dataOffset = 0;
-    uint64_t srcFrames = 0;
-    TrackClockModel clock{};
-    std::string relPath;
-    std::vector<int16_t> cache; // interleaved stereo frames starting at cacheBaseFrame
-    uint64_t cacheBaseFrame = 0;
-
-    bool Open(const std::filesystem::path& p, double scale, int64_t offset, std::string& error) {
-        const WavInfo info = ParseWavFileInfo(PathToUtf8(p));
-        if (!info.valid) {
-            error = info.error.empty() ? "无法解析 WAV 文件" : info.error;
-            return false;
-        }
-        if (info.formatTag != 1 && info.formatTag != 3) {
-            error = "不支持的 WAV 编码格式（仅支持 PCM/float）";
-            return false;
-        }
-        if (info.formatTag == 3 && info.bitsPerSample != 32) {
-            error = "不支持的 WAV 浮点位深";
-            return false;
-        }
-        if (info.formatTag == 1 &&
-            info.bitsPerSample != 8 && info.bitsPerSample != 16 &&
-            info.bitsPerSample != 24 && info.bitsPerSample != 32) {
-            error = "不支持的 WAV PCM 位深";
-            return false;
-        }
-        if (info.channels == 0 || info.sampleRate == 0 || info.blockAlign == 0) {
-            error = "WAV 音频参数无效";
-            return false;
-        }
-        const uint64_t effective = info.effectiveDataSize;
-        if (effective == 0) {
-            error = "WAV 音频轨为空（0 帧）";
-            return false;
-        }
-        formatTag = info.formatTag;
-        channels = info.channels;
-        sampleRate = info.sampleRate;
-        bitsPerSample = info.bitsPerSample;
-        blockAlign = info.blockAlign;
-        dataOffset = info.dataOffset;
-        srcFrames = effective / blockAlign;
-        if (srcFrames == 0) {
-            error = "WAV 音频轨为空（0 帧）";
-            return false;
-        }
-        clock.sourceTimeScale = (std::isfinite(scale) && scale > 0.0) ? scale : 1.0;
-        clock.offset100ns = offset;
-        ifs.open(p, std::ios::binary);
-        if (!ifs.is_open()) {
-            error = "无法打开 WAV 文件";
-            return false;
-        }
-        cache.clear();
-        cacheBaseFrame = 0;
-        return true;
-    }
-
-    void ConvertFrame(const uint8_t* p, int16_t* outL, int16_t* outR) const {
-        auto readChannel = [&](uint16_t c) -> double {
-            const uint8_t* q = p + static_cast<size_t>(c) * (bitsPerSample / 8);
-            if (formatTag == 3) {
-                float f = 0.0f;
-                std::memcpy(&f, q, 4);
-                if (!std::isfinite(f)) f = 0.0f;
-                return std::clamp(static_cast<double>(f), -1.0, 1.0);
-            }
-            switch (bitsPerSample) {
-                case 8:
-                    return (static_cast<double>(q[0]) - 128.0) / 128.0;
-                case 16: {
-                    int16_t s = 0;
-                    std::memcpy(&s, q, 2);
-                    return static_cast<double>(s) / 32768.0;
-                }
-                case 24: {
-                    int32_t s = static_cast<int32_t>(q[0]) |
-                                (static_cast<int32_t>(q[1]) << 8) |
-                                (static_cast<int32_t>(q[2]) << 16);
-                    if (s & 0x800000) s |= ~0xFFFFFF;
-                    return static_cast<double>(s) / 8388608.0;
-                }
-                case 32: {
-                    int32_t s = 0;
-                    std::memcpy(&s, q, 4);
-                    return static_cast<double>(s) / 2147483648.0;
-                }
-                default:
-                    return 0.0;
-            }
-        };
-        double l = 0.0;
-        double r = 0.0;
-        if (channels == 1) {
-            l = r = readChannel(0);
-        } else {
-            l = readChannel(0);
-            r = readChannel(1);
-        }
-        *outL = static_cast<int16_t>(std::clamp<long>(std::lround(l * 32767.0), -32768, 32767));
-        *outR = static_cast<int16_t>(std::clamp<long>(std::lround(r * 32767.0), -32768, 32767));
-    }
-
-    bool EnsureRange(uint64_t first, uint64_t needFrames) {
-        const uint64_t have = static_cast<uint64_t>(cache.size() / kOutAudioChannels);
-        if (first >= cacheBaseFrame) {
-            const uint64_t rel = first - cacheBaseFrame;
-            if (rel <= have && needFrames <= have - rel) {
-                return true;
-            }
-        }
-        if (first >= srcFrames) return false;
-        cacheBaseFrame = first;
-        cache.clear();
-        uint64_t want = std::max<uint64_t>(needFrames, 4096);
-        if (want > srcFrames - first) want = srcFrames - first;
-        if (blockAlign == 0) return false;
-        std::vector<uint8_t> raw(static_cast<size_t>(want) * blockAlign);
-        ifs.clear();
-        const uint64_t byteOffset = dataOffset + first * blockAlign;
-        ifs.seekg(static_cast<std::streamoff>(byteOffset));
-        ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
-        const std::streamsize got = ifs.gcount();
-        if (got <= 0) return false;
-        const uint64_t frames = static_cast<uint64_t>(got) / blockAlign;
-        cache.resize(static_cast<size_t>(frames) * kOutAudioChannels);
-        for (uint64_t i = 0; i < frames; ++i) {
-            ConvertFrame(
-                raw.data() + static_cast<size_t>(i) * blockAlign,
-                &cache[static_cast<size_t>(i) * kOutAudioChannels],
-                &cache[static_cast<size_t>(i) * kOutAudioChannels + 1]);
-        }
-        return frames > 0;
-    }
-
-    // Linear-interpolated stereo sample at fractional source frame `pos`
-    // (source frames). Returns false when pos lies outside the track.
-    bool Sample(double pos, int16_t& outL, int16_t& outR) {
-        if (!(pos >= 0.0) || pos >= static_cast<double>(srcFrames)) return false;
-        const uint64_t i0 = static_cast<uint64_t>(std::floor(pos));
-        double frac = pos - static_cast<double>(i0);
-        uint64_t i1 = i0;
-        if (frac > 1e-9 && i0 + 1 < srcFrames) {
-            i1 = i0 + 1;
-        } else {
-            frac = 0.0;
-        }
-        if (!EnsureRange(i0, i1 - i0 + 1)) return false;
-        const size_t off = static_cast<size_t>(i0 - cacheBaseFrame) * kOutAudioChannels;
-        const int16_t l0 = cache[off];
-        const int16_t r0 = cache[off + 1];
-        if (i1 == i0) {
-            outL = l0;
-            outR = r0;
-        } else {
-            const int16_t l1 = cache[off + 2];
-            const int16_t r1 = cache[off + 3];
-            outL = static_cast<int16_t>(std::clamp<long>(
-                std::lround(static_cast<double>(l0) * (1.0 - frac) + static_cast<double>(l1) * frac), -32768, 32767));
-            outR = static_cast<int16_t>(std::clamp<long>(
-                std::lround(static_cast<double>(r0) * (1.0 - frac) + static_cast<double>(r1) * frac), -32768, 32767));
-        }
-        return true;
-    }
-};
-
-// ---------------------------------------------------------------------------
-// External MP4 audio reader: decodes the first audio stream to 48 kHz stereo
-// s16 either through Media Foundation's own converter chain (preferred) or via
-// the software PcmStereoResampler fallback, exposed as a seekable 48 kHz frame
-// buffer with linear interpolation at fractional positions.
-// ---------------------------------------------------------------------------
-
-struct Mp4PcmReader {
-    ComPtr<IMFSourceReader> reader;
-    bool valid = false;
-    bool eos = false;
-    bool needsSeek = true;
-    bool mfConverted = false;      // MF delivers 48k stereo s16 directly
-    uint32_t inRate = 0;
-    uint32_t inChannels = 0;
-    uint32_t inBits = 0;
-    bool inFloat = false;
-    PcmStereoResampler resampler;
-    std::vector<int16_t> buf;      // interleaved stereo frames
-    int64_t bufStartFrame = 0;     // 48k frame index of buf[0]
-    bool anchored = false;
-    int64_t requestedFrame = 0;
-    std::string error;
-
-    int64_t BufferedFrames() const { return static_cast<int64_t>(buf.size() / kOutAudioChannels); }
-
-    bool Open(const std::filesystem::path& p) {
-        ComPtr<IMFAttributes> attrs;
-        MFCreateAttributes(&attrs, 1);
-        ComPtr<IMFSourceReader> newReader;
-        HRESULT hr = MFCreateSourceReaderFromURL(p.wstring().c_str(), attrs.Get(), &newReader);
-        if (FAILED(hr) || !newReader) {
-            error = "无法打开外部音频：" + FormatHResult(hr);
-            return false;
-        }
-        ComPtr<IMFMediaType> nativeAud;
-        if (FAILED(newReader->GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &nativeAud)) || !nativeAud) {
-            error = "外部媒体没有音轨";
-            return false;
-        }
-        newReader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
-        newReader->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
-
-        ComPtr<IMFMediaType> pcmType;
-        MFCreateMediaType(&pcmType);
-        pcmType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-        pcmType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-        pcmType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, kOutAudioBitsPerSample);
-        pcmType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kOutAudioSampleRate);
-        pcmType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kOutAudioChannels);
-        pcmType->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, kOutAudioBlockAlign);
-        pcmType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kOutAudioSampleRate * kOutAudioBlockAlign);
-        if (SUCCEEDED(newReader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, pcmType.Get()))) {
-            mfConverted = true;
-        } else {
-            // Fallback: native PCM16 / float32 / unconstrained PCM + software resampler.
-            auto tryFallback = [&](const GUID& subType, uint32_t bitsHint) -> bool {
-                ComPtr<IMFMediaType> fb;
-                MFCreateMediaType(&fb);
-                fb->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-                fb->SetGUID(MF_MT_SUBTYPE, subType);
-                if (bitsHint > 0) fb->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, bitsHint);
-                if (FAILED(newReader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, fb.Get()))) {
-                    return false;
-                }
-                ComPtr<IMFMediaType> cur;
-                if (FAILED(newReader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, &cur)) || !cur) {
-                    return false;
-                }
-                UINT32 rate = 0, ch = 0, bits = 0;
-                GUID sub = GUID_NULL;
-                if (FAILED(cur->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate)) ||
-                    FAILED(cur->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch)) ||
-                    FAILED(cur->GetGUID(MF_MT_SUBTYPE, &sub))) {
-                    return false;
-                }
-                if (FAILED(cur->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits)) || bits == 0) {
-                    bits = (sub == MFAudioFormat_Float) ? 32u : 16u;
-                }
-                inRate = rate;
-                inChannels = ch;
-                inBits = bits;
-                inFloat = (sub == MFAudioFormat_Float);
-                return inRate > 0 && inChannels > 0;
-            };
-            if (tryFallback(MFAudioFormat_PCM, 16u) ||
-                tryFallback(MFAudioFormat_Float, 32u) ||
-                tryFallback(MFAudioFormat_PCM, 0u)) {
-                mfConverted = false;
-                resampler.Reset(inRate, inChannels, inBits, inFloat, kOutAudioSampleRate);
-            } else {
-                error = "外部媒体音轨无法协商为可解码 PCM 格式";
-                return false;
-            }
-        }
-        reader = newReader;
-        valid = true;
-        return true;
-    }
-
-    void Seek(int64_t frame) {
-        requestedFrame = frame;
-        if (reader) {
-            PROPVARIANT pos;
-            PropVariantInit(&pos);
-            pos.vt = VT_I8;
-            pos.hVal.QuadPart = static_cast<LONGLONG>(
-                static_cast<double>(std::max<int64_t>(0, frame)) * 1e7 / static_cast<double>(kOutAudioSampleRate));
-            reader->SetCurrentPosition(GUID_NULL, pos);
-            PropVariantClear(&pos);
-        }
-        eos = false;
-        needsSeek = false;
-        anchored = false;
-        buf.clear();
-        if (!mfConverted) resampler.Reset(inRate, inChannels, inBits, inFloat, kOutAudioSampleRate);
-    }
-
-    // Reads one MF sample and appends its converted frames to buf.
-    // Returns false at EOS or on error.
-    bool PullOneSample() {
-        if (eos || !reader) return false;
-        DWORD streamIdx = 0;
-        DWORD flags = 0;
-        LONGLONG ts = 0;
-        ComPtr<IMFSample> sample;
-        const HRESULT hr = reader->ReadSample(
-            MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &streamIdx, &flags, &ts, &sample);
-        if (FAILED(hr)) {
-            error = "读取外部音频失败：" + FormatHResult(hr);
-            eos = true;
-            return false;
-        }
-        if (flags & MF_SOURCE_READERF_ERROR) {
-            error = "外部音频解码器报告错误";
-            eos = true;
-            return false;
-        }
-        if (!sample) {
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) eos = true;
-            return !eos;
-        }
-        ComPtr<IMFMediaBuffer> bufMf;
-        if (FAILED(sample->ConvertToContiguousBuffer(&bufMf)) || !bufMf) {
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) eos = true;
-            return !eos;
-        }
-        BYTE* data = nullptr;
-        DWORD len = 0;
-        if (FAILED(bufMf->Lock(&data, nullptr, &len)) || !data) {
-            error = "无法访问外部音频缓冲";
-            eos = true;
-            return false;
-        }
-        std::vector<int16_t> pcm;
-        if (mfConverted) {
-            const size_t frames = static_cast<size_t>(len) / (kOutAudioChannels * sizeof(int16_t));
-            pcm.resize(frames * kOutAudioChannels);
-            if (frames) std::memcpy(pcm.data(), data, frames * kOutAudioChannels * sizeof(int16_t));
-        } else {
-            pcm = resampler.Process(data, len);
-        }
-        bufMf->Unlock();
-        if (!anchored) {
-            // Anchor the buffer on the first decoded sample's presentation time.
-            bufStartFrame = static_cast<int64_t>(std::llround(
-                static_cast<double>(ts) * static_cast<double>(kOutAudioSampleRate) / 1e7));
-            // Guard against sources that re-base timestamps after a seek.
-            if (std::llabs(bufStartFrame - requestedFrame) > 10LL * kOutAudioSampleRate) {
-                bufStartFrame = requestedFrame;
-            }
-            anchored = true;
-        }
-        buf.insert(buf.end(), pcm.begin(), pcm.end());
-        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
-            eos = true;
-            return false;
-        }
-        return true;
-    }
-
-    // Makes [startFrame, startFrame + count) available (or everything up to EOS).
-    bool EnsureRange(int64_t startFrame, int64_t count) {
-        if (!valid) return false;
-        if (needsSeek) {
-            Seek(startFrame);
-        } else if (anchored && !buf.empty() && startFrame < bufStartFrame) {
-            Seek(startFrame); // backwards
-        } else if (anchored && !buf.empty() &&
-                   startFrame - (bufStartFrame + BufferedFrames()) > kAudioSeekGapFrames) {
-            Seek(startFrame); // large forward gap
-        }
-        // Drop frames that are far behind the request to bound memory.
-        if (!buf.empty()) {
-            const int64_t keepFrom = startFrame - kAudioKeepBehindFrames;
-            if (keepFrom > bufStartFrame) {
-                const int64_t drop = std::min<int64_t>(keepFrom - bufStartFrame, BufferedFrames());
-                buf.erase(buf.begin(), buf.begin() + static_cast<size_t>(drop) * kOutAudioChannels);
-                bufStartFrame += drop;
-            }
-        }
-        while (!eos && !(anchored && bufStartFrame + BufferedFrames() >= startFrame + count)) {
-            if (!PullOneSample()) break;
-        }
-        if (anchored && startFrame >= bufStartFrame && startFrame + count <= bufStartFrame + BufferedFrames()) {
-            return true;
-        }
-        // Partial availability at EOS is fine as long as the first frame exists.
-        return anchored && startFrame >= bufStartFrame && startFrame < bufStartFrame + BufferedFrames();
-    }
-
-    // Linear-interpolated stereo sample at fractional 48 kHz frame position.
-    bool Sample(double pos, int16_t& outL, int16_t& outR) {
-        if (!valid || !(pos >= 0.0)) return false;
-        const int64_t i0 = static_cast<int64_t>(std::floor(pos));
-        double frac = pos - static_cast<double>(i0);
-        if (!EnsureRange(i0, frac > 1e-9 ? 2 : 1)) return false;
-        const size_t off = static_cast<size_t>(i0 - bufStartFrame) * kOutAudioChannels;
-        const int16_t l0 = buf[off];
-        const int16_t r0 = buf[off + 1];
-        if (frac <= 1e-9 || off + 3 >= buf.size()) {
-            outL = l0;
-            outR = r0;
-        } else {
-            const int16_t l1 = buf[off + 2];
-            const int16_t r1 = buf[off + 3];
-            outL = static_cast<int16_t>(std::clamp<long>(
-                std::lround(static_cast<double>(l0) * (1.0 - frac) + static_cast<double>(l1) * frac), -32768, 32767));
-            outR = static_cast<int16_t>(std::clamp<long>(
-                std::lround(static_cast<double>(r0) * (1.0 - frac) + static_cast<double>(r1) * frac), -32768, 32767));
-        }
-        return true;
-    }
-};
-
-// ---------------------------------------------------------------------------
 // Export plan & audio mixer
 // ---------------------------------------------------------------------------
 
@@ -530,123 +118,167 @@ struct ExportSegment {
     const EditClip* clip = nullptr;
 };
 
-struct TimelineAudioMixer {
-    struct SourceAudio {
-        std::string sourceId;
-        bool isScreen = false;
-        TrackClockModel screenClock{}; // screen media time -> project reference clock
-        std::vector<WavTrackReader> wavTracks; // package tracks (screen only)
-        std::unique_ptr<Mp4PcmReader> mp4;     // external media audio
-        bool opened = false;
-        bool silent = false;
-    };
+// ---------------------------------------------------------------------------
+// v0.11 audio pipeline: one AudioMixEngine per export over the package buses
+// (system + microphone mapped exactly like the picture) and the imported clip
+// sources, opened on the whole timeline clock. Frames are addressed
+// absolutely (48 kHz), so a range export renders the same samples the
+// whole-timeline export produces for the same moments, and the pre-analysis
+// (ducking envelope, loudness gain served from the cache when possible) runs
+// once per pipeline. Media Foundation must be running on the calling thread.
+// ---------------------------------------------------------------------------
 
-    std::vector<SourceAudio> sources;
-    std::vector<ExportSegment> segments;
-    int64_t rangeStart100ns = 0;
-    size_t segCursor = 0;
-    const std::atomic<bool>* cancelFlag = nullptr;
-    std::vector<std::string>* warnings = nullptr;
-    std::string screenSourceId;
+struct TimelineAudioPipeline {
+    AudioMixEngine engine;
+    PackageAudioBusSource buses;
+    std::shared_ptr<AudioSourceSet> sources;
+    bool cancelled = false;
+    bool loudnessFromCache = false;
+    bool loudnessMeasured = false;
+    std::string loudnessCacheKey;
 
-    SourceAudio* FindById(const std::string& sourceId) {
-        for (auto& s : sources) {
-            if (s.sourceId == sourceId) return &s;
-        }
-        return nullptr;
+    // Sound-synth onsets on the output clock (shared with the editor
+    // session: events on removed content are silent, like the overlays).
+    static std::vector<SynthEvent> CollectSynthEvents(
+        const EditTimeline& timeline,
+        const std::vector<KeyEventRecord>& keyEvents,
+        const std::vector<MouseEventRecord>& mouseEvents) {
+        return BuildTimelineSynthEvents(timeline, keyEvents, mouseEvents);
     }
 
-    SourceAudio* FindOrAdd(const std::string& sourceId, bool isScreen) {
-        for (auto& s : sources) {
-            if (s.sourceId == sourceId) return &s;
+    // Opens every source and runs the pre-analysis when ducking or loudness
+    // needs it. Sets `cancelled` (and returns ErrorCode::Cancelled) instead
+    // of an error when the cancel flag fired.
+    ErrorInfo Open(
+        const EditTimeline& timeline,
+        const ProjectManifest& manifest,
+        const std::string& packageDirUtf8,
+        const std::vector<KeyEventRecord>& keyEvents,
+        const std::vector<MouseEventRecord>& mouseEvents,
+        std::vector<std::string>* warnings,
+        const std::atomic<bool>* cancelFlag,
+        bool measureAlways = false) {
+        sources = OpenTimelineAudioSources(timeline.audio, packageDirUtf8, cancelFlag);
+        if (warnings) {
+            for (auto& w : sources->warnings) warnings->push_back(w);
         }
-        SourceAudio s{};
-        s.sourceId = sourceId;
-        s.isScreen = isScreen;
-        sources.push_back(std::move(s));
-        return &sources.back();
-    }
-
-    const ExportSegment* SegmentAt(int64_t t100ns) {
-        while (segCursor + 1 < segments.size() && segments[segCursor].outEnd100ns <= t100ns) ++segCursor;
-        while (segCursor > 0 && segments[segCursor].outStart100ns > t100ns) --segCursor;
-        const ExportSegment& s = segments[segCursor];
-        if (t100ns >= s.outStart100ns && t100ns < s.outEnd100ns) return &s;
-        for (const auto& seg : segments) {
-            if (t100ns >= seg.outStart100ns && t100ns < seg.outEnd100ns) return &seg;
+        if (sources->cancelled) {
+            cancelled = true;
+            return ErrorInfo::Make(ErrorCode::Cancelled, "音频分析已取消。");
         }
-        return nullptr;
-    }
-
-    // Renders `frames` 48 kHz stereo output frames starting at outStart100ns
-    // (relative to the export range start). Every output sample is mapped
-    // exactly from its own timestamp: source = MapOutputTimeToClipSource(clip,
-    // rangeStart + t); speed != 1 therefore yields a linear pitch-shifting
-    // resample. Freeze/Black segments are silent.
-    bool Render(int64_t outStart100ns, uint32_t frames, int16_t* stereo) {
-        std::memset(stereo, 0, static_cast<size_t>(frames) * kOutAudioChannels * sizeof(int16_t));
-        for (uint32_t n = 0; n < frames; ++n) {
-            if (cancelFlag && (n & 0xFF) == 0 && cancelFlag->load()) return false;
-            const int64_t t = OutputSampleTime100ns(n, outStart100ns);
-            const ExportSegment* seg = SegmentAt(t);
-            if (!seg || seg->kind != EditClipKind::Media || !seg->clip) continue;
-            SourceAudio* saPtr = FindById(seg->clip->sourceId);
-            if (!saPtr) continue;
-            SourceAudio& sa = *saPtr;
-            if (sa.silent) continue;
-            if (!sa.opened) {
-                if (!OpenSourceAudio(sa)) {
-                    sa.silent = true;
-                    continue;
-                }
+        ErrorInfo err = engine.Open(
+            timeline.audio, timeline.Duration100ns(), sources->resolver,
+            CollectSynthEvents(timeline, keyEvents, mouseEvents));
+        if (!err.Ok()) return err;
+        if (warnings) {
+            for (auto& w : engine.warnings()) warnings->push_back(w);
+        }
+        buses.Open(timeline, manifest, packageDirUtf8, warnings);
+        const bool needDuck = timeline.audio.ducking.enabled;
+        // measureAlways: measure for display even when normalization is off
+        // (the gain is only applied while track.loudness.enabled).
+        bool measure = timeline.audio.loudness.enabled || measureAlways;
+        if (!needDuck && !measure) return ErrorInfo::Success();
+        if (measure) {
+            std::vector<std::string> files = CollectTimelineAudioFingerprintFiles(timeline, manifest, packageDirUtf8);
+            loudnessCacheKey = BuildTimelineLoudnessCacheKey(timeline, packageDirUtf8, files);
+            LoudnessCacheEntry entry;
+            if (TryReadLoudnessCache(loudnessCacheKey, timeline.audio.loudness.targetLufs, entry)) {
+                engine.SetLoudnessGainDb(
+                    entry.gainDb,
+                    entry.integratedLufs,
+                    entry.momentaryMaxLufs,
+                    entry.shortTermMaxLufs,
+                    entry.samplePeakDbfs,
+                    entry.gated);
+                loudnessFromCache = true;
+                measure = false;
             }
-            const int64_t srcT = MapOutputTimeToClipSource(*seg->clip, rangeStart100ns + t);
-            int32_t accL = 0;
-            int32_t accR = 0;
-            int16_t l = 0;
-            int16_t r = 0;
-            if (sa.isScreen) {
-                const int64_t ref100ns = sa.screenClock.MapTrackTime100ns(srcT);
-                for (auto& track : sa.wavTracks) {
-                    const int64_t track100ns = track.clock.InverseMapTrackTime100ns(ref100ns);
-                    const double pos = static_cast<double>(track100ns) * static_cast<double>(track.sampleRate) / 1e7;
-                    if (track.Sample(pos, l, r)) {
-                        accL += l;
-                        accR += r;
-                    }
-                }
-            } else if (sa.mp4) {
-                const double pos = static_cast<double>(srcT) * static_cast<double>(kOutAudioSampleRate) / 1e7;
-                if (sa.mp4->Sample(pos, l, r)) {
-                    accL += l;
-                    accR += r;
-                }
-            }
-            stereo[n * kOutAudioChannels] = static_cast<int16_t>(std::clamp(accL, -32768, 32767));
-            stereo[n * kOutAudioChannels + 1] = static_cast<int16_t>(std::clamp(accR, -32768, 32767));
         }
-        return true;
+        const AudioMixLoudness l = engine.AnalyzeLoudness(buses, measure, cancelFlag);
+        if (l.cancelled) {
+            cancelled = true;
+            return ErrorInfo::Make(ErrorCode::Cancelled, "音频分析已取消。");
+        }
+        if (measure && l.analyzed) {
+            loudnessMeasured = true;
+            LoudnessCacheEntry entry;
+            entry.integratedLufs = l.integratedLufs;
+            entry.momentaryMaxLufs = l.momentaryMaxLufs;
+            entry.shortTermMaxLufs = l.shortTermMaxLufs;
+            entry.samplePeakDbfs = l.samplePeakDbfs;
+            entry.gainDb = l.gainDb;
+            entry.targetLufs = timeline.audio.loudness.targetLufs;
+            entry.gated = l.gated;
+            entry.analyzedFrames = l.analyzedFrames;
+            (void)WriteLoudnessCache(loudnessCacheKey, entry); // best effort
+        }
+        return ErrorInfo::Success();
     }
 
-    // Lazily binds a source's audio. `bindScreen` supplies the package WAV
-    // tracks for the screen source; `bindExternal` opens the MP4 audio.
-    std::function<bool(SourceAudio&)> bindScreen;
-    std::function<bool(SourceAudio&)> bindExternal;
-
-    bool OpenSourceAudio(SourceAudio& sa) {
-        sa.opened = true;
-        if (sa.isScreen ? (bindScreen && bindScreen(sa)) : (bindExternal && bindExternal(sa))) {
-            return !sa.silent;
-        }
-        return false;
+    bool Render(int64_t startFrame, uint32_t frames, int16_t* outStereo, const std::atomic<bool>* cancelFlag) {
+        return engine.Render(startFrame, frames, outStereo, buses, cancelFlag);
     }
 };
+
+// Output path rules shared by the MP4 and the audio-only export (directory ->
+// <stem><ext>, wrong extension fixed).
+Result<std::string> ResolveAudioExportOutputPath(
+    const std::string& packageDirUtf8,
+    const std::string& manifestName,
+    const std::string& requestedPathUtf8) {
+    return ResolveExportOutputPath(packageDirUtf8, manifestName, requestedPathUtf8, L".m4a");
+}
+
+// Loads the output-clock event tracks for the sound synth (missing files are
+// simply no events; a disabled event track yields none, like the overlays).
+void LoadSynthEventTracks(
+    const ProjectManifest& manifest,
+    const std::filesystem::path& projectDir,
+    const std::atomic<bool>* cancelFlag,
+    std::vector<KeyEventRecord>& keyEvents,
+    std::vector<MouseEventRecord>& mouseEvents,
+    bool* cancelled) {
+    std::error_code ec;
+    const ProjectTrack* mouseTrack = FindProjectTrack(manifest, ProjectTrackType::MouseEvents);
+    if (!mouseTrack || mouseTrack->enabled) {
+        const std::filesystem::path mousePath = projectDir / PathFromUtf8(
+            (mouseTrack && !mouseTrack->path.empty()) ? mouseTrack->path : std::string("events/mouse.jsonl"));
+        if (std::filesystem::is_regular_file(mousePath, ec)) {
+            auto mEvRes = LoadMouseEventsJsonl(PathToUtf8(mousePath), cancelFlag);
+            if (mEvRes.Ok()) mouseEvents = std::move(mEvRes.value);
+            else if (mEvRes.error.code == ErrorCode::Cancelled && cancelled) *cancelled = true;
+        }
+    }
+    const ProjectTrack* keyTrack = FindProjectTrack(manifest, ProjectTrackType::KeyEvents);
+    if (!keyTrack || keyTrack->enabled) {
+        const std::filesystem::path keyPath = projectDir / PathFromUtf8(
+            (keyTrack && !keyTrack->path.empty()) ? keyTrack->path : std::string("events/keys.jsonl"));
+        if (std::filesystem::is_regular_file(keyPath, ec)) {
+            auto kEvRes = LoadKeyEventsJsonl(PathToUtf8(keyPath), cancelFlag);
+            if (kEvRes.Ok()) keyEvents = std::move(kEvRes.value);
+            else if (kEvRes.error.code == ErrorCode::Cancelled && cancelled) *cancelled = true;
+        }
+    }
+}
 
 } // namespace
 
 // ---------------------------------------------------------------------------
 // Public helpers (pure)
 // ---------------------------------------------------------------------------
+
+void LoadTimelineSynthEventTracks(
+    const ProjectManifest& manifest,
+    const std::string& packageDirUtf8,
+    const std::atomic<bool>* cancelFlag,
+    std::vector<KeyEventRecord>& keyEvents,
+    std::vector<MouseEventRecord>& mouseEvents,
+    bool* cancelled) {
+    // Missing files are simply no events; a disabled event track yields none,
+    // like the overlays.
+    LoadSynthEventTracks(manifest, PathFromUtf8(packageDirUtf8), cancelFlag, keyEvents, mouseEvents, cancelled);
+}
 
 const char* ToString(TimelineExportResolution value) noexcept {
     switch (value) {
@@ -890,6 +522,9 @@ bool IsTimelineExportFastPathEligible(
     // A camera-motion or v0.10 scene track needs the GPU compositor; the v0.7 exporter cannot render it.
     if (!options.disableMotion && !IsMotionIdentity(timeline.motion)) return false;
     if (!IsSceneIdentity(timeline.scene)) return false;
+    // v0.11: any audio setting (bus gain, denoise, clips, synth, ducking,
+    // loudness, limiter) needs the mix engine; the v0.7 exporter has none.
+    if (!IsAudioIdentity(timeline.audio)) return false;
     const uint32_t sourceFps = static_cast<uint32_t>(std::lround(
         static_cast<double>(primaryFpsNum) / static_cast<double>(std::max(1u, primaryFpsDen))));
     return sourceFps == options.fps;
@@ -1318,66 +953,34 @@ TimelineExportResult ExportEditTimelineToMp4(
     uint64_t motionFrames = 0;
     std::vector<uint8_t> cameraBgra; // GPU PiP upload buffer (motion/scene path)
 
-    // Audio mixer: package WAV tracks for the primary screen source, MP4 audio
-    // for every other source. The binding follows the primary screen identity
-    // (not `kind` alone), exactly like overlays and the camera PiP.
-    TimelineAudioMixer mixer;
-    mixer.segments = segments;
-    mixer.rangeStart100ns = range.start100ns;
-    mixer.cancelFlag = opts.cancelFlag;
-    mixer.warnings = &res.warnings;
+    // v0.11 audio: the shared mix engine (bus gains / denoise / music + sfx +
+    // synth with voice ducking / loudness gain / soft limiter) over the
+    // package buses. Opened on the whole timeline clock; the export range is
+    // addressed by its first 48 kHz frame so every sample equals the one the
+    // whole-timeline export (and the .m4a export, and the editor preview)
+    // produces for the same moment.
     const bool includeAudio = opts.includeAudio;
+    TimelineAudioPipeline audio;
+    int64_t rangeStartFrame = 0;
     if (includeAudio) {
-        for (size_t i = 0; i < planSources.size(); ++i) {
-            const EditMediaSource* src = planSources[i];
-            const bool isPrimaryScreen = (src == primarySource) || (primarySource && src->id == primarySource->id);
-            TimelineAudioMixer::SourceAudio* sa = mixer.FindOrAdd(src->id, isPrimaryScreen);
-            if (isPrimaryScreen) {
-                sa->screenClock = screenClock;
-            }
+        rangeStartFrame = AudioTimeToFrame(range.start100ns);
+        reportProgress(0.03);
+        ErrorInfo audioErr = audio.Open(
+            timeline, manifest, packageDirUtf8, keyEvents, mouseEvents, &res.warnings, opts.cancelFlag);
+        if (audio.cancelled || audioErr.code == ErrorCode::Cancelled) {
+            res.cancelled = true;
+            res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+            return res;
         }
-        mixer.bindScreen = [&](TimelineAudioMixer::SourceAudio& sa) -> bool {
-            for (const auto& t : manifest.tracks) {
-                if (!t.enabled) continue;
-                if (t.type != ProjectTrackType::SystemAudio && t.type != ProjectTrackType::Microphone) continue;
-                const std::filesystem::path ap = projectDir / PathFromUtf8(t.path);
-                if (!std::filesystem::is_regular_file(ap, ec)) {
-                    res.warnings.push_back("音频轨文件缺失，已跳过：" + t.path);
-                    continue;
-                }
-                WavTrackReader r;
-                r.relPath = t.path;
-                std::string err;
-                if (r.Open(ap, t.sourceTimeScale, t.offset100ns, err)) {
-                    sa.wavTracks.push_back(std::move(r));
-                } else {
-                    res.warnings.push_back("音频轨已跳过（" + err + "）：" + t.path);
-                }
-            }
-            sa.silent = sa.wavTracks.empty();
-            return !sa.silent;
-        };
-        mixer.bindExternal = [&](TimelineAudioMixer::SourceAudio& sa) -> bool {
-            const EditMediaSource* src = timeline.FindSource(sa.sourceId);
-            if (!src) {
-                sa.silent = true;
-                return false;
-            }
-            auto sp = ResolveEditSourcePathUtf8(*src, packageDirUtf8);
-            if (!sp.Ok()) {
-                sa.silent = true;
-                return false;
-            }
-            auto pcm = std::make_unique<Mp4PcmReader>();
-            if (pcm->Open(PathFromUtf8(sp.value))) {
-                sa.mp4 = std::move(pcm);
-                return true;
-            }
-            sa.silent = true;
-            res.warnings.push_back("外部媒体无可用音轨，已按静音处理：" +
-                (src->displayName.empty() ? src->path : src->displayName));
-            return false;
-        };
+        if (!audioErr.Ok()) {
+            res.error = audioErr;
+            return res;
+        }
+        res.audioDuckingApplied = timeline.audio.ducking.enabled;
+        res.audioLoudnessApplied = timeline.audio.loudness.enabled;
+        res.audioLoudnessGainDb = audio.engine.Loudness().gainDb;
+        res.audioIntegratedLufs = audio.engine.Loudness().integratedLufs;
+        res.audioLoudnessFromCache = audio.loudnessFromCache;
     }
 
     // Sink writer (HEVC: hardware first, software fallback, else EncoderUnavailable).
@@ -1459,7 +1062,8 @@ TimelineExportResult ExportEditTimelineToMp4(
                     0.0, 1.0);
                 reportProgress(0.88 + 0.04 * frac);
             }
-            if (!mixer.Render(chunkTs, framesThisChunk, audioChunk.data())) {
+            if (!audio.Render(rangeStartFrame + static_cast<int64_t>(audioFramesFed), framesThisChunk,
+                              audioChunk.data(), opts.cancelFlag)) {
                 return E_ABORT;
             }
             const int64_t dur = OutputAudioChunkTimeStamp100ns(audioFramesFed + framesThisChunk) - chunkTs;
@@ -1863,6 +1467,348 @@ TimelineExportResult ExportEditTimelineToMp4(
     res.clampedForCodec = outDims.clampedForCodec;
     res.videoFramesWritten = videoFramesWritten;
     res.audioFramesWritten = audioFramesFed;
+    reportProgress(1.0);
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// v0.11 audio-only export (.m4a) & whole-timeline analysis
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Structure + range checks shared by the audio-only export and the analysis.
+ErrorInfo ValidateAudioExportRequest(const TimelineExportOptions& opts, const EditTimeline& timeline) {
+    const std::vector<ErrorInfo> structural = ValidateEditTimeline(timeline);
+    if (!structural.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "时间线结构无效：" + JoinErrors(structural));
+    }
+    if (timeline.clips.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "时间线为空，没有可导出的片段。");
+    }
+    const int64_t total = timeline.Duration100ns();
+    if (opts.rangeStart100ns < 0 || opts.rangeStart100ns >= total) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "导出范围起点超出时间线（0–" + std::to_string(total) + "）。");
+    }
+    if (opts.rangeEnd100ns >= 0) {
+        if (opts.rangeEnd100ns <= opts.rangeStart100ns) {
+            return ErrorInfo::Make(ErrorCode::InvalidArgument, "导出范围终点必须大于起点。");
+        }
+        if (opts.rangeEnd100ns > total) {
+            return ErrorInfo::Make(ErrorCode::InvalidArgument, "导出范围终点超出时间线末尾。");
+        }
+    }
+    return ErrorInfo::Success();
+}
+
+std::string SanitizedTempTag(const std::string& tag) {
+    std::string sanitized;
+    for (unsigned char ch : tag) {
+        if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= 'a' && ch <= 'z') || ch == '_' || ch == '-') {
+            sanitized.push_back(static_cast<char>(ch));
+        }
+    }
+    return sanitized;
+}
+
+} // namespace
+
+TimelineAudioAnalysis AnalyzeTimelineAudioMix(
+    const std::string& packageDirUtf8,
+    const EditTimeline& timeline,
+    const std::atomic<bool>* cancelFlag,
+    bool measureLoudness) {
+    TimelineAudioAnalysis out{};
+    ScopedMfInit mfGuard;
+    if (!mfGuard.MfStarted()) {
+        out.error = ErrorInfo::Make(
+            ErrorCode::MediaFoundationError,
+            "Media Foundation 初始化失败：" + FormatHResult(mfGuard.MfHresult()));
+        return out;
+    }
+    auto manifestRes = ReadProjectManifest(packageDirUtf8);
+    if (!manifestRes.Ok()) {
+        out.error = manifestRes.error;
+        return out;
+    }
+    std::vector<KeyEventRecord> keyEvents;
+    std::vector<MouseEventRecord> mouseEvents;
+    bool eventsCancelled = false;
+    LoadSynthEventTracks(
+        manifestRes.value, PathFromUtf8(packageDirUtf8), cancelFlag, keyEvents, mouseEvents, &eventsCancelled);
+    if (eventsCancelled) {
+        out.cancelled = true;
+        out.error = ErrorInfo::Make(ErrorCode::Cancelled, "音频分析已取消。");
+        return out;
+    }
+    TimelineAudioPipeline pipe;
+    ErrorInfo err = pipe.Open(
+        timeline, manifestRes.value, packageDirUtf8, keyEvents, mouseEvents, &out.warnings, cancelFlag, measureLoudness);
+    if (pipe.cancelled || err.code == ErrorCode::Cancelled) {
+        out.cancelled = true;
+        out.error = ErrorInfo::Make(ErrorCode::Cancelled, "音频分析已取消。");
+        return out;
+    }
+    if (!err.Ok()) {
+        out.error = err;
+        return out;
+    }
+    out.totalFrames = pipe.engine.TotalFrames();
+    out.duckingApplied = timeline.audio.ducking.enabled;
+    out.duckEnvelope = pipe.engine.DuckEnvelope();
+    const AudioMixLoudness& l = pipe.engine.Loudness();
+    out.loudnessApplied = timeline.audio.loudness.enabled;
+    out.loudnessFromCache = pipe.loudnessFromCache;
+    out.loudnessGainDb = l.gainDb;
+    out.integratedLufs = l.integratedLufs;
+    out.momentaryMaxLufs = l.momentaryMaxLufs;
+    out.shortTermMaxLufs = l.shortTermMaxLufs;
+    out.samplePeakDbfs = l.samplePeakDbfs;
+    out.gated = l.gated;
+    out.success = true;
+    return out;
+}
+
+TimelineAudioExportResult ExportEditTimelineToM4a(
+    const std::string& packageDirUtf8,
+    const EditTimeline& timeline,
+    const std::string& outputPathUtf8,
+    const TimelineExportOptions* options)
+{
+    TimelineAudioExportResult res{};
+    res.audioKbps = kTimelineExportAudioKbps;
+    const TimelineExportOptions opts = options ? *options : TimelineExportOptions{};
+    auto isCancelled = [&]() -> bool {
+        return opts.cancelFlag && opts.cancelFlag->load();
+    };
+    double lastProgress = -1.0;
+    auto reportProgress = [&](double p) {
+        if (!opts.progressCallback) return;
+        p = std::clamp(p, 0.0, 1.0);
+        if (p < lastProgress) p = lastProgress;
+        if (lastProgress < 0.0 || p >= 1.0 || p - lastProgress >= 0.005) {
+            lastProgress = p;
+            opts.progressCallback(p);
+        }
+    };
+    if (isCancelled()) {
+        res.cancelled = true;
+        res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+        return res;
+    }
+    reportProgress(0.0);
+
+    ErrorInfo valid = ValidateAudioExportRequest(opts, timeline);
+    if (!valid.Ok()) {
+        res.error = valid;
+        return res;
+    }
+    const std::vector<ErrorInfo> missing = ValidateEditSourceFiles(timeline, packageDirUtf8);
+    if (!missing.empty()) {
+        res.error = ErrorInfo::Make(ErrorCode::IoError, "时间线引用的媒体文件缺失或无效：" + JoinErrors(missing) +
+            "。请使用 --timeline-relink 重新链接后再导出。");
+        return res;
+    }
+    const TimelineExportRange range = ResolveTimelineExportRange(timeline, opts);
+    if (range.Duration100ns() <= 0) {
+        res.error = ErrorInfo::Make(ErrorCode::InvalidArgument, "导出范围为空。");
+        return res;
+    }
+    res.duration100ns = range.Duration100ns();
+
+    // Output path (same rules as the MP4 export with the .m4a extension).
+    std::string manifestName;
+    {
+        auto manifestRes = ReadProjectManifest(packageDirUtf8);
+        if (manifestRes.Ok()) manifestName = manifestRes.value.name;
+    }
+    auto outRes = ResolveAudioExportOutputPath(packageDirUtf8, manifestName, outputPathUtf8);
+    if (!outRes.Ok()) {
+        res.error = outRes.error;
+        return res;
+    }
+    const std::filesystem::path outputPath = PathFromUtf8(outRes.value);
+    auto sameAsOutput = [&](const std::string& pathUtf8) -> bool {
+        return AreSameFilePath(pathUtf8, outRes.value);
+    };
+    for (const auto& source : timeline.sources) {
+        auto sp = ResolveEditSourcePathUtf8(source, packageDirUtf8);
+        if (sp.Ok() && sameAsOutput(sp.value)) {
+            res.error = ErrorInfo::Make(ErrorCode::InvalidArgument, "导出 M4A 路径不能与时间线引用的媒体文件相同：" + sp.value);
+            return res;
+        }
+    }
+    for (const auto& source : timeline.audio.sources) {
+        auto sp = ResolveAudioSourcePathUtf8(source, packageDirUtf8);
+        if (sp.Ok() && sameAsOutput(sp.value)) {
+            res.error = ErrorInfo::Make(ErrorCode::InvalidArgument, "导出 M4A 路径不能与时间线引用的音频文件相同：" + sp.value);
+            return res;
+        }
+    }
+    if (outputPath.has_parent_path()) {
+        ErrorInfo dirErr = EnsureDirectoryExists(PathToUtf8(outputPath.parent_path()));
+        if (!dirErr.Ok()) {
+            res.error = dirErr;
+            return res;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Mix -> AAC
+    // ------------------------------------------------------------------
+    ScopedMfInit mfGuard;
+    if (!mfGuard.MfStarted()) {
+        res.error = ErrorInfo::Make(
+            ErrorCode::MediaFoundationError,
+            "Media Foundation 初始化失败：" + FormatHResult(mfGuard.MfHresult()));
+        return res;
+    }
+    auto manifestRes = ReadProjectManifest(packageDirUtf8);
+    if (!manifestRes.Ok()) {
+        res.error = manifestRes.error;
+        return res;
+    }
+    std::vector<KeyEventRecord> keyEvents;
+    std::vector<MouseEventRecord> mouseEvents;
+    bool eventsCancelled = false;
+    LoadSynthEventTracks(
+        manifestRes.value, PathFromUtf8(packageDirUtf8), opts.cancelFlag, keyEvents, mouseEvents, &eventsCancelled);
+    if (eventsCancelled) {
+        res.cancelled = true;
+        res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+        return res;
+    }
+    TimelineAudioPipeline audio;
+    ErrorInfo audioErr = audio.Open(
+        timeline, manifestRes.value, packageDirUtf8, keyEvents, mouseEvents, &res.warnings, opts.cancelFlag);
+    if (audio.cancelled || audioErr.code == ErrorCode::Cancelled) {
+        res.cancelled = true;
+        res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+        return res;
+    }
+    if (!audioErr.Ok()) {
+        res.error = audioErr;
+        return res;
+    }
+    res.audioDuckingApplied = timeline.audio.ducking.enabled;
+    res.audioLoudnessApplied = timeline.audio.loudness.enabled;
+    res.audioLoudnessGainDb = audio.engine.Loudness().gainDb;
+    res.audioIntegratedLufs = audio.engine.Loudness().integratedLufs;
+    res.audioLoudnessFromCache = audio.loudnessFromCache;
+    reportProgress(0.08);
+    if (isCancelled()) {
+        res.cancelled = true;
+        res.error = ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。");
+        return res;
+    }
+
+    const std::string sanitizedTempTag = SanitizedTempTag(opts.tempFileTag);
+    const std::string tempSuffix = sanitizedTempTag.empty()
+        ? std::string(".partial.m4a")
+        : ("." + sanitizedTempTag + ".partial.m4a");
+    const std::filesystem::path tempPath = PathFromUtf8(outRes.value + tempSuffix);
+    std::error_code ec;
+    std::filesystem::remove(tempPath, ec);
+
+    ExportSink sink{};
+    ErrorInfo sinkErr = TryCreateAudioOnlySink(tempPath.wstring(), true, sink);
+    if (!sinkErr.Ok()) {
+        sink.writer.Reset();
+        std::filesystem::remove(tempPath, ec);
+        sinkErr = TryCreateAudioOnlySink(tempPath.wstring(), false, sink);
+    }
+    if (!sinkErr.Ok()) {
+        std::filesystem::remove(tempPath, ec);
+        res.error = sinkErr;
+        return res;
+    }
+    auto failExport = [&](ErrorInfo err) -> TimelineAudioExportResult {
+        sink.writer.Reset();
+        std::error_code rmEc;
+        std::filesystem::remove(tempPath, rmEc);
+        res.success = false;
+        res.cancelled = false;
+        res.error = std::move(err);
+        return res;
+    };
+    auto cancelExport = [&]() -> TimelineAudioExportResult {
+        TimelineAudioExportResult out = failExport(ErrorInfo::Make(ErrorCode::Cancelled, "导出已取消。"));
+        out.cancelled = true;
+        res.cancelled = true;
+        return out;
+    };
+
+    // 100 ms PCM chunks; the last one is truncated so the file is exactly as
+    // long as the range (same sample count as the MP4 export's audio track).
+    constexpr uint32_t kAudioOnlyChunkFrames = 4800;
+    const int64_t rangeStartFrame = AudioTimeToFrame(range.start100ns);
+    const int64_t totalAudioFrames = static_cast<int64_t>(std::llround(
+        static_cast<double>(range.Duration100ns()) * static_cast<double>(kOutAudioSampleRate) / 1e7));
+    std::vector<int16_t> chunk(static_cast<size_t>(kAudioOnlyChunkFrames) * kOutAudioChannels, 0);
+    int64_t framesFed = 0;
+    while (framesFed < totalAudioFrames) {
+        if (isCancelled()) return cancelExport();
+        const uint32_t n = static_cast<uint32_t>(
+            std::min<int64_t>(kAudioOnlyChunkFrames, totalAudioFrames - framesFed));
+        if (!audio.Render(rangeStartFrame + framesFed, n, chunk.data(), opts.cancelFlag)) {
+            return cancelExport();
+        }
+        const int64_t ts = OutputAudioChunkTimeStamp100ns(static_cast<uint64_t>(framesFed));
+        const int64_t dur = OutputAudioChunkTimeStamp100ns(static_cast<uint64_t>(framesFed + n)) - ts;
+        ComPtr<IMFSample> aSample;
+        HRESULT ahr = BuildPcmSample(chunk.data(), n, ts, dur, aSample);
+        if (FAILED(ahr)) {
+            return failExport(ErrorInfo::Make(ErrorCode::MediaFoundationError, "准备导出音频采样失败：" + FormatHResult(ahr), ahr));
+        }
+        ahr = sink.writer->WriteSample(sink.audioStreamIdx, aSample.Get());
+        if (FAILED(ahr)) {
+            return failExport(ErrorInfo::Make(ErrorCode::MediaFoundationError, "写入导出音频采样失败：" + FormatHResult(ahr), ahr));
+        }
+        framesFed += n;
+        reportProgress(0.08 + 0.87 * static_cast<double>(framesFed) / static_cast<double>(std::max<int64_t>(1, totalAudioFrames)));
+    }
+    if (framesFed == 0) {
+        return failExport(ErrorInfo::Make(ErrorCode::RuntimeError, "时间线未产生任何音频采样。"));
+    }
+    if (isCancelled()) return cancelExport();
+
+    HRESULT hr = sink.writer->Finalize();
+    sink.writer.Reset();
+    if (FAILED(hr)) {
+        std::filesystem::remove(tempPath, ec);
+        res.error = ErrorInfo::Make(ErrorCode::MediaFoundationError, "导出 M4A 收尾失败：" + FormatHResult(hr), hr);
+        return res;
+    }
+    // Container duration = exact mix length (no encoder priming tail), like
+    // the MP4 export.
+    {
+        const double audioDurationSec = static_cast<double>(framesFed) / static_cast<double>(kOutAudioSampleRate);
+        Mp4DurationFinalizeResult fin = FinalizeMp4TrackDurations(PathToUtf8(tempPath), 0.0, audioDurationSec, false);
+        if (!fin.success) {
+            std::error_code rmEc;
+            std::filesystem::remove(tempPath, rmEc);
+            res.error = ErrorInfo::Make(
+                ErrorCode::IoError,
+                "导出 M4A 时长规范化失败：" + (fin.error.empty() ? std::string("未知错误") : fin.error));
+            return res;
+        }
+    }
+    reportProgress(0.96);
+    if (isCancelled()) return cancelExport();
+    {
+        ErrorInfo repErr = ReplaceFileAtomically(PathToUtf8(tempPath), PathToUtf8(outputPath));
+        if (!repErr.Ok()) {
+            std::error_code rmEc;
+            std::filesystem::remove(tempPath, rmEc);
+            res.error = ErrorInfo::Make(ErrorCode::IoError, "写入导出 M4A 失败：" + repErr.message);
+            return res;
+        }
+    }
+    res.success = true;
+    res.outputPath = PathToUtf8(outputPath);
+    res.fileSizeBytes = std::filesystem::file_size(outputPath, ec);
+    res.audioFramesWritten = static_cast<uint64_t>(framesFed);
     reportProgress(1.0);
     return res;
 }

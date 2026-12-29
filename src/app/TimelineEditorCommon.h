@@ -89,6 +89,11 @@ namespace mortalsc::ui::te
     constexpr double kTeMotionLaneHeight = 22.0;  // one lane, DIPs
     constexpr double kTeMotionLaneGap = 2.0;      // between lanes
     constexpr double kTeMotionLanesBlock = 1.0 + 3.0 * kTeMotionLaneHeight + 2.0 * kTeMotionLaneGap;   // track bottom -> canvas bottom
+    // v0.11 audio lanes under the motion lanes: row 1 = music / sfx clips,
+    // row 2 = voice-over clips (+ the sound-synth indicator chip)
+    constexpr double kTeAudioLaneHeight = 20.0;
+    constexpr double kTeAudioLaneGap = 2.0;
+    constexpr double kTeAudioLanesBlock = 1.0 + 2.0 * kTeAudioLaneHeight + kTeAudioLaneGap;
     constexpr double kTeMotionTrimPx = 7.0;       // edge handle width of a motion clip
     constexpr double kTeMotionCreateDragPx = 4.0; // lane press becomes a range drag past this distance
     constexpr double kTeDefaultFreezeSec = 1.0;

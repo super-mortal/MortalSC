@@ -94,10 +94,17 @@ bool WriteMp4WithTone(const std::filesystem::path& outPath, const SynthMp4Spec& 
     std::error_code ec;
     std::filesystem::remove(outPath, ec);
     ComPtr<IMFAttributes> attrs;
-    if (FAILED(MFCreateAttributes(&attrs, 3))) return false;
+    if (FAILED(MFCreateAttributes(&attrs, spec.fragmentedMp4 ? 5 : 3))) return false;
     attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware ? TRUE : FALSE);
     attrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
-    attrs->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
+    if (spec.fragmentedMp4) {
+        // Same container attributes as the recorder (1 s fragments, moov first).
+        attrs->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_FMPEG4);
+        attrs->SetUINT32(MF_MPEG4SINK_MOOV_BEFORE_MDAT, TRUE);
+        attrs->SetUINT64(MF_MPEG4SINK_MIN_FRAGMENT_DURATION, 10'000'000ULL);
+    } else {
+        attrs->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
+    }
 
     ComPtr<IMFSinkWriter> writer;
     HRESULT hr = MFCreateSinkWriterFromURL(outPath.wstring().c_str(), nullptr, attrs.Get(), &writer);

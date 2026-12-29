@@ -20,6 +20,47 @@
 namespace mortalsc {
 namespace export_detail {
 
+namespace {
+
+// AAC-LC 48 kHz stereo output stream fed by 16-bit PCM (the one audio stream
+// configuration shared by the MP4 export and the v0.11 audio-only export, so
+// both produce the same encoded audio for the same mix).
+ErrorInfo AddAacAudioStream(IMFSinkWriter* writer, DWORD& streamIndex) {
+    ComPtr<IMFMediaType> audioOutType;
+    MFCreateMediaType(&audioOutType);
+    audioOutType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    audioOutType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+    audioOutType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, kOutAudioBitsPerSample);
+    audioOutType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kOutAudioSampleRate);
+    audioOutType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kOutAudioChannels);
+    audioOutType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000);
+    audioOutType->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+    audioOutType->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
+
+    HRESULT hr = writer->AddStream(audioOutType.Get(), &streamIndex);
+    if (FAILED(hr)) {
+        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "添加 AAC 音频输出流失败：" + FormatHResult(hr), hr);
+    }
+
+    ComPtr<IMFMediaType> audioInType;
+    MFCreateMediaType(&audioInType);
+    audioInType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    audioInType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+    audioInType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, kOutAudioBitsPerSample);
+    audioInType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kOutAudioSampleRate);
+    audioInType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kOutAudioChannels);
+    audioInType->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, kOutAudioBlockAlign);
+    audioInType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kOutAudioSampleRate * kOutAudioBlockAlign);
+
+    hr = writer->SetInputMediaType(streamIndex, audioInType.Get(), nullptr);
+    if (FAILED(hr)) {
+        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "配置 PCM 音频输入格式失败：" + FormatHResult(hr), hr);
+    }
+    return ErrorInfo::Success();
+}
+
+} // namespace
+
 ErrorInfo TryCreateExportSink(
     const std::wstring& wideOutPath,
     const VideoStreamSpec& vspec,
@@ -90,36 +131,8 @@ ErrorInfo TryCreateExportSink(
     }
 
     if (hasAudio) {
-        ComPtr<IMFMediaType> audioOutType;
-        MFCreateMediaType(&audioOutType);
-        audioOutType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-        audioOutType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-        audioOutType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, kOutAudioBitsPerSample);
-        audioOutType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kOutAudioSampleRate);
-        audioOutType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kOutAudioChannels);
-        audioOutType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000);
-        audioOutType->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
-        audioOutType->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
-
-        hr = out.writer->AddStream(audioOutType.Get(), &out.audioStreamIdx);
-        if (FAILED(hr)) {
-            return ErrorInfo::Make(ErrorCode::MediaFoundationError, "添加 AAC 音频输出流失败：" + FormatHResult(hr), hr);
-        }
-
-        ComPtr<IMFMediaType> audioInType;
-        MFCreateMediaType(&audioInType);
-        audioInType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-        audioInType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-        audioInType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, kOutAudioBitsPerSample);
-        audioInType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kOutAudioSampleRate);
-        audioInType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kOutAudioChannels);
-        audioInType->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, kOutAudioBlockAlign);
-        audioInType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kOutAudioSampleRate * kOutAudioBlockAlign);
-
-        hr = out.writer->SetInputMediaType(out.audioStreamIdx, audioInType.Get(), nullptr);
-        if (FAILED(hr)) {
-            return ErrorInfo::Make(ErrorCode::MediaFoundationError, "配置 PCM 音频输入格式失败：" + FormatHResult(hr), hr);
-        }
+        ErrorInfo audioErr = AddAacAudioStream(out.writer.Get(), out.audioStreamIdx);
+        if (!audioErr.Ok()) return audioErr;
         out.hasAudio = true;
     }
 
@@ -142,6 +155,37 @@ ErrorInfo TryCreateExportSink(
     hr = out.writer->BeginWriting();
     if (FAILED(hr)) {
         return ErrorInfo::Make(ErrorCode::MediaFoundationError, "启动 MP4 写入会话失败：" + FormatHResult(hr), hr);
+    }
+    return ErrorInfo::Success();
+}
+
+ErrorInfo TryCreateAudioOnlySink(
+    const std::wstring& wideOutPath,
+    bool enableHardwareTransforms,
+    ExportSink& out)
+{
+    out = ExportSink{};
+
+    ComPtr<IMFAttributes> attrs;
+    HRESULT hr = MFCreateAttributes(&attrs, 3);
+    if (FAILED(hr)) {
+        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "创建编码器属性失败：" + FormatHResult(hr), hr);
+    }
+    attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, enableHardwareTransforms ? TRUE : FALSE);
+    attrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+    attrs->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
+
+    hr = MFCreateSinkWriterFromURL(wideOutPath.c_str(), nullptr, attrs.Get(), &out.writer);
+    if (FAILED(hr)) {
+        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "创建输出 M4A 写入器失败：" + FormatHResult(hr), hr);
+    }
+    ErrorInfo audioErr = AddAacAudioStream(out.writer.Get(), out.audioStreamIdx);
+    if (!audioErr.Ok()) return audioErr;
+    out.hasAudio = true;
+
+    hr = out.writer->BeginWriting();
+    if (FAILED(hr)) {
+        return ErrorInfo::Make(ErrorCode::MediaFoundationError, "启动 M4A 写入会话失败：" + FormatHResult(hr), hr);
     }
     return ErrorInfo::Success();
 }
@@ -740,31 +784,38 @@ std::string SanitizeExportStem(const std::string& rawName) {
 Result<std::string> ResolveExportOutputPath(
     const std::string& projectDirUtf8,
     const std::string& manifestName,
-    const std::string& requestedPathUtf8)
+    const std::string& requestedPathUtf8,
+    const wchar_t* extension)
 {
     std::filesystem::path target;
+    const std::wstring ext = extension && *extension ? extension : L".mp4";
     auto exportStem = [&]() -> std::string {
         const std::filesystem::path projectPath = PathFromUtf8(projectDirUtf8);
         std::string raw = manifestName.empty() ? PathToUtf8(projectPath.stem()) : manifestName;
         return SanitizeExportStem(raw);
     };
+    auto stemPath = [&]() {
+        std::filesystem::path stem(PathFromUtf8(exportStem()));
+        stem += ext;
+        return stem;
+    };
     if (requestedPathUtf8.empty()) {
         const std::filesystem::path projectPath = PathFromUtf8(projectDirUtf8);
-        target = projectPath.parent_path() / PathFromUtf8(exportStem() + ".mp4");
+        target = projectPath.parent_path() / stemPath();
     } else {
         const bool trailingSep = requestedPathUtf8.back() == '/' || requestedPathUtf8.back() == '\\';
         std::filesystem::path p = PathFromUtf8(requestedPathUtf8);
         std::error_code ec;
         if (trailingSep || std::filesystem::is_directory(p, ec)) {
-            target = p / PathFromUtf8(exportStem() + ".mp4");
+            target = p / stemPath();
         } else {
             target = p;
-            std::wstring ext = target.extension().wstring();
-            for (auto& c : ext) {
+            std::wstring have = target.extension().wstring();
+            for (auto& c : have) {
                 if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
             }
-            if (ext != L".mp4") {
-                target.replace_extension(L".mp4");
+            if (have != ext) {
+                target.replace_extension(ext);
             }
         }
     }
