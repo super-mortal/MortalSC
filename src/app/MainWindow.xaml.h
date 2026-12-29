@@ -353,7 +353,8 @@ namespace winrt::MortalSC::implementation
         bool IsAutomationSmokeMode() const noexcept
         {
             return m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode ||
-                   m_smokeOverlayMode || m_smokeV06Mode || m_smokeV07Mode || m_smokeV08Mode;
+                   m_smokeOverlayMode || m_smokeV06Mode || m_smokeV07Mode || m_smokeV08Mode ||
+                   m_smokeV09Mode;
         }
 
         // Recording lifecycle
@@ -401,6 +402,7 @@ namespace winrt::MortalSC::implementation
         void StartSmokeOverlayMode(const std::wstring& cmdLine);
         void StartSmokeV06Mode(const std::wstring& cmdLine);
         void StartSmokeV08Mode(const std::wstring& cmdLine);
+        void StartSmokeV09Mode(const std::wstring& cmdLine);
         void CompleteSmokeLibraryVerification();
 
         static LRESULT CALLBACK WindowSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR subclassId, DWORD_PTR refData);
@@ -417,6 +419,7 @@ namespace winrt::MortalSC::implementation
         bool m_smokeV06Mode{ false };
         bool m_smokeV07Mode{ false };
         bool m_smokeV08Mode{ false };
+        bool m_smokeV09Mode{ false };
         bool m_smokeHotkeyExitCleanupLogged{ false };
         bool m_stoppingInProgress{ false };
         ActiveView m_activeView{ ActiveView::Studio };

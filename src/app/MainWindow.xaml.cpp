@@ -340,11 +340,12 @@ namespace winrt::MortalSC::implementation
         m_smokeV06Mode = (cmdLine.find(L"--smoke-v06") != std::wstring::npos);
         m_smokeV07Mode = (cmdLine.find(L"--smoke-v07") != std::wstring::npos);
         m_smokeV08Mode = (cmdLine.find(L"--smoke-v08") != std::wstring::npos);
+        m_smokeV09Mode = (cmdLine.find(L"--smoke-v09") != std::wstring::npos);
 
         // Load persistent config & ensure default folders exist (avoid mutating user files during smoke runs)
         auto cfgRes = mortalsc::LoadAppConfig();
         m_config = cfgRes.value;
-        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode)
+        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode)
         {
             mortalsc::EnsureDirectoryExists(mortalsc::GetConfigDirUtf8());
             mortalsc::EnsureDirectoryExists(mortalsc::GetLogsDirUtf8());
@@ -357,7 +358,7 @@ namespace winrt::MortalSC::implementation
         }
 
         // Crash recovery for the anti-distraction desktop guard (skipped in automated smoke runs).
-        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode && !m_smokeV08Mode)
+        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode)
         {
             if (m_desktopGuard.RecoverIfNeeded())
             {
@@ -652,6 +653,10 @@ namespace winrt::MortalSC::implementation
         else if (m_smokeV08Mode)
         {
             StartSmokeV08Mode(cmdLine);
+        }
+        else if (m_smokeV09Mode)
+        {
+            StartSmokeV09Mode(cmdLine);
         }
         else
         {
@@ -9625,6 +9630,936 @@ namespace winrt::MortalSC::implementation
                     " relink=" + tf(st->relinkOk) + " cancel=" + tf(st->cancelOk) + " layout=" + tf(st->layoutOk) +
                     " preview_modes=" + tf(st->refreshOk) + " close=" + tf(st->closeOk) + " all=" + tf(allOk));
                 finish(allOk, allOk ? "" : "v08_smoke_check_failed");
+                return;
+            }
+            default:
+                failNow("unknown_step");
+                return;
+            }
+        });
+        m_smokeTimer.Start();
+    }
+    // =======================================================================
+    // v0.9 camera-motion editor automation smoke (--smoke-v09)
+    // Records a synthetic project, pre-writes a v0.8 schema-1
+    // edit_timeline.json and drives the real editor through the v0.9 motion
+    // surface: schema-1 load (no motion), one-click Auto-Zoom (background
+    // job, regeneration replaces), manual zoom clip edits (properties, timing,
+    // focus anchor, automatic flag, overlap refusal), a 3D clip with
+    // keyframes over the automatic zoom, global motion settings + opening
+    // (live edits, one history entry per gesture), Ctrl+C / Ctrl+V /
+    // Ctrl+Shift+V through the window's accelerator path, undo / redo, save
+    // (schema 2) + close + reopen round trip, preview + export with motion
+    // and a clean close. Every stage is bounded by a wait budget; results
+    // are written as SMOKE_V09_* lines to mortalsc_smoke_v09.log.
+    // =======================================================================
+    namespace
+    {
+        struct SmokeV09State
+        {
+            int step = 0;
+            int wait = 0;
+            std::filesystem::path workDir;
+            std::string projPath;
+            std::string timelinePathUtf8;
+            std::string exportDirUtf8;
+            std::string manualZoomId;
+            std::string pastedZoomId;
+            std::string d3Id;
+            std::string pasted3dId;
+            std::string serializedBeforeClose;   // normalized schema-2 text parsed back from the saved file
+            std::string exportPath;
+            int64_t duration100 = 0;
+            uint64_t framesBefore = 0;
+            uint64_t exportSize = 0;
+            int exportPercent = 0;
+            int autoCount = 0;
+            int zoomCount = 0;
+            int d3Count = 0;
+            int keyframes = 0;
+            int motionSubframes = 0;
+            int motionSupersample = 0;
+            int overlayMode = 0;
+            bool openOk = false, previewOk = false, schema1Ok = false, autoZoomOk = false, zoomEditOk = false, undoRedoOk = false;
+            bool d3Ok = false, settingsOk = false, openingOk = false, liveCommitOk = false, clipboardOk = false, pasteAttrsOk = false;
+            bool saveOk = false, reopenOk = false, roundTripOk = false, previewMotionOk = false, exportOk = false, closeOk = false;
+            // Step 0 records across timer ticks: the live recorder and the
+            // start of its ~4 s recording window.
+            std::shared_ptr<mortalsc::ScreenRecorder> recorder;
+            std::chrono::steady_clock::time_point recStart{};
+        };
+
+        // Turns a serialized schema-2 timeline into a v0.8 schema-1 file
+        // (schemaVersion 1, no motion object): what MortalSC 0.8 saved.
+        std::string SmokeV09DowngradeToSchema1(const std::string& schema2Json)
+        {
+            mortalsc::JsonValue root;
+            std::string parseError;
+            if (!mortalsc::ParseJson(schema2Json, root, &parseError) || !root.IsObject()) return {};
+            root.objectVal.erase("motion");
+            root["schemaVersion"] = mortalsc::JsonValue::MakeNumber(1.0);
+            return mortalsc::SerializeJson(root, 2);
+        }
+    }
+
+    void MainWindow::StartSmokeV09Mode(const std::wstring&)
+    {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        const auto logPath = std::filesystem::path(exePath).parent_path() / L"mortalsc_smoke_v09.log";
+        {
+            std::ofstream log(logPath, std::ios::trunc);
+            log << "SMOKE_V09_START\n";
+        }
+        auto logLine = [logPath](const std::string& line)
+        {
+            std::ofstream log(logPath, std::ios::app);
+            log << line << "\n";
+            log.flush();
+        };
+        const auto tf = [](bool v) { return v ? "true" : "false"; };
+        const auto sec = [](double s) { return static_cast<int64_t>(s * 10'000'000.0 + 0.5); };
+
+        auto st = std::make_shared<SmokeV09State>();
+        st->workDir = mortalsc::PathFromUtf8(mortalsc::GetConfigDirUtf8()) / L"smoke_v09_work";
+        st->exportDirUtf8 = mortalsc::PathToUtf8(st->workDir / L"export");
+        // Keep every smoke output inside the work directory (removed on finish).
+        m_editorExportDirOverrideUtf8 = st->exportDirUtf8;
+
+        auto finish = [this, logLine, st](bool ok, const std::string& reason)
+        {
+            if (m_smokeTimer) m_smokeTimer.Stop();
+            if (m_timelineEditor)
+            {
+                m_timelineEditor->Close(true);
+                m_timelineEditor.reset();
+            }
+            if (!ok)
+            {
+                logLine("SMOKE_V09_FAILED reason=" + reason);
+                App::SetExitCode(1);
+            }
+            else
+            {
+                logLine("SMOKE_V09_DONE");
+                App::SetExitCode(0);
+            }
+            std::error_code ec;
+            std::filesystem::remove_all(st->workDir, ec);
+            m_editorExportDirOverrideUtf8.clear();
+            m_allowTrueClose = true;
+            Close();
+        };
+
+        m_smokeTimer = DispatcherQueue().CreateTimer();
+        m_smokeTimer.Interval(std::chrono::milliseconds(250));
+        m_smokeTimer.IsRepeating(true);
+        m_smokeTimer.Tick([this, logLine, st, finish, tf, sec](auto&&, auto&&)
+        {
+            using Editor = mortalsc::ui::TimelineEditorWindow;
+            using mortalsc::MotionClipKind;
+            const std::shared_ptr<Editor> ed = m_timelineEditor;
+            const bool alive = ed && !ed->IsClosed();
+            auto failNow = [&](const std::string& reason)
+            {
+                finish(false, reason + " step=" + std::to_string(st->step) +
+                    " status=" + (ed ? ed->StatusUtf8() : std::string("no_editor")));
+            };
+            std::error_code ec;
+            switch (st->step)
+            {
+            case 0:
+            {
+                if (!st->recorder)
+                {
+                    // Synthetic project: ~4 s region recording so the editor has
+                    // composited frames to preview and room for the automatic
+                    // zoom clip, a manual clip and a full paste after it. The
+                    // recording spans timer ticks (UI thread keeps pumping).
+                    std::filesystem::remove_all(st->workDir, ec);
+                    std::filesystem::create_directories(st->workDir, ec);
+                    std::filesystem::create_directories(mortalsc::PathFromUtf8(st->exportDirUtf8), ec);
+                    st->projPath = mortalsc::PathToUtf8(st->workDir / L"demo_v09.mortalsc");
+
+                    mortalsc::RecordingConfig recCfg{};
+                    recCfg.mode = mortalsc::CaptureMode::Region;
+                    recCfg.region = mortalsc::RegionRect{ 100, 100, 640, 360 };
+                    recCfg.fps = 30;
+                    recCfg.resolutionPreset = mortalsc::ResolutionPreset::Original;
+                    recCfg.codec = mortalsc::VideoCodec::H264;
+                    recCfg.quality = mortalsc::QualityPreset::Medium;
+                    recCfg.enableSystemAudio = false;
+                    recCfg.enableMicrophone = false;
+                    recCfg.projectMode = true;
+                    recCfg.minimalMode = false;
+                    recCfg.recordMouseEvents = true;
+                    recCfg.recordKeysAndHints = false;
+                    recCfg.outputPath = st->projPath;
+
+                    st->recorder = std::make_shared<mortalsc::ScreenRecorder>();
+                    auto startErr = st->recorder->Start(recCfg);
+                    if (!startErr.Ok())
+                    {
+                        st->recorder.reset();
+                        failNow("recorder_start_failed:" + startErr.message);
+                        return;
+                    }
+                    st->recStart = std::chrono::steady_clock::now();
+                    st->wait = 0;
+                    return;
+                }
+                if (std::chrono::steady_clock::now() - st->recStart < std::chrono::milliseconds(4000))
+                {
+                    if (++st->wait > 60)
+                    {
+                        (void)st->recorder->Stop();
+                        st->recorder.reset();
+                        failNow("recorder_wait_timeout");
+                        return;
+                    }
+                    return;
+                }
+                auto recRes = st->recorder->Stop();
+                st->recorder.reset();
+                if (!recRes.success) { failNow("recorder_stop_failed:" + recRes.error.message); return; }
+
+                const std::filesystem::path pkg = mortalsc::PathFromUtf8(st->projPath);
+                {
+                    // Deterministic mouse track: one left click at 400 ms at
+                    // (340, 240) -> canvas (240, 140) of the 640x360 region
+                    // -> source-normalized focus (0.375, 0.389).
+                    std::ofstream mf(pkg / L"events" / L"mouse.jsonl", std::ios::binary | std::ios::trunc);
+                    mf << "{\"t\":0,\"type\":\"move\",\"x\":200,\"y\":200,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+                    mf << "{\"t\":300,\"type\":\"move\",\"x\":340,\"y\":240,\"button\":\"\",\"mods\":\"\",\"cursor\":12,\"visible\":true}\n";
+                    mf << "{\"t\":400,\"type\":\"down\",\"x\":340,\"y\":240,\"button\":\"left\",\"mods\":\"\",\"cursor\":12,\"visible\":true}\n";
+                    mf << "{\"t\":480,\"type\":\"up\",\"x\":340,\"y\":240,\"button\":\"left\",\"mods\":\"\",\"cursor\":12,\"visible\":true}\n";
+                    mf << "{\"t\":900,\"type\":\"move\",\"x\":560,\"y\":380,\"button\":\"\",\"mods\":\"\",\"cursor\":1,\"visible\":true}\n";
+                }
+
+                // A v0.8 project: its single-clip timeline stored the
+                // way MortalSC 0.8 wrote it (schemaVersion 1, no motion object).
+                st->timelinePathUtf8 = mortalsc::EditTimelinePathUtf8(st->projPath);
+                auto v08 = mortalsc::LoadEditTimeline(st->projPath);
+                if (!v08.Ok()) { failNow("v08_timeline_failed:" + v08.error.message); return; }
+                const std::string schema1 = SmokeV09DowngradeToSchema1(mortalsc::SerializeEditTimelineJson(v08.value));
+                if (schema1.empty()) { failNow("schema1_rewrite_failed"); return; }
+                auto writeErr = mortalsc::WriteLocalTextFileUtf8(st->timelinePathUtf8, schema1);
+                if (!writeErr.Ok()) { failNow("schema1_write_failed:" + writeErr.message); return; }
+                auto schema1Load = mortalsc::LoadEditTimeline(st->projPath);
+                const auto raw = mortalsc::ReadLocalTextFileUtf8(st->timelinePathUtf8);
+                const bool fileIsV1 = raw.Ok() && raw.value.find("\"schemaVersion\": 1") != std::string::npos &&
+                    raw.value.find("\"motion\"") == std::string::npos;
+                st->schema1Ok = fileIsV1 && schema1Load.Ok() &&
+                    schema1Load.value.schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion &&
+                    !schema1Load.value.derivedFromLegacyProject && schema1Load.value.clips.size() == 1 &&
+                    mortalsc::IsMotionIdentity(schema1Load.value.motion);
+                logLine(std::string("SMOKE_V09_SCHEMA1 ok=") + tf(st->schema1Ok) + " file_is_v1_no_motion=" + tf(fileIsV1) +
+                    " loads_as_schema=" + (schema1Load.Ok() ? std::to_string(schema1Load.value.schemaVersion) : "n/a") +
+                    " clips=" + (schema1Load.Ok() ? std::to_string(schema1Load.value.clips.size()) : "n/a") +
+                    " motion_identity=" + tf(schema1Load.Ok() && mortalsc::IsMotionIdentity(schema1Load.value.motion)) +
+                    " derived_from_legacy=" + tf(schema1Load.Ok() && schema1Load.value.derivedFromLegacyProject));
+                if (!st->schema1Ok) { failNow("schema1_prepare_failed"); return; }
+
+                OpenTimelineEditorForProject(st->projPath);
+                if (!m_timelineEditor) { failNow("editor_create_failed"); return; }
+                const std::shared_ptr<Editor> ed0 = m_timelineEditor;
+                st->duration100 = ed0->Duration100ns();
+                const auto tl0 = ed0->Timeline();
+                st->openOk = tl0 && ed0->ClipCount() == 1 && tl0->sources.size() == 1 && st->duration100 >= sec(3.0) &&
+                    tl0->schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion && !tl0->derivedFromLegacyProject &&
+                    ed0->TimelineFileExists() && ed0->MotionClipCount(MotionClipKind::Zoom) == 0 &&
+                    ed0->MotionClipCount(MotionClipKind::ThreeD) == 0 && mortalsc::IsMotionIdentity(tl0->motion) && !ed0->IsDirty();
+                logLine(std::string("SMOKE_V09_OPEN ok=") + tf(st->openOk) + " clips=" + std::to_string(ed0->ClipCount()) +
+                    " sources=" + std::to_string(tl0 ? tl0->sources.size() : 0) + " duration100ns=" + std::to_string(st->duration100) +
+                    " schema=" + (tl0 ? std::to_string(tl0->schemaVersion) : "n/a") + " timeline_file_before=" + tf(ed0->TimelineFileExists()) +
+                    " zoom_clips=" + std::to_string(ed0->MotionClipCount(MotionClipKind::Zoom)) +
+                    " 3d_clips=" + std::to_string(ed0->MotionClipCount(MotionClipKind::ThreeD)) + " dirty=" + tf(ed0->IsDirty()) +
+                    " automation=" + tf(IsAutomationSmokeMode()));
+                if (!st->openOk) { failNow("schema1_project_open_failed"); return; }
+                st->step = 1;
+                return;
+            }
+            case 1:
+            {
+                // First composited monitor frame: the v0.8 pipeline (no motion).
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() == 0)
+                {
+                    if (++st->wait > 48) { failNow("preview_frame_timeout"); }
+                    return;
+                }
+                st->previewOk = ed->MonitorWidth() > 0 && ed->MonitorHeight() > 0 && !ed->LastFrameMotionApplied() &&
+                    ed->FocusBoardOverlayVisible() == 0 && ed->MotionSummaryUtf8().empty();
+                logLine(std::string("SMOKE_V09_PREVIEW ok=") + tf(st->previewOk) +
+                    " w=" + std::to_string(ed->MonitorWidth()) + " h=" + std::to_string(ed->MonitorHeight()) +
+                    " gpu=" + tf(ed->LastFrameUsedGpu()) + " frames=" + std::to_string(ed->FramesRendered()) +
+                    " motion_applied=" + tf(ed->LastFrameMotionApplied()) + " overlay_mode=" + std::to_string(ed->FocusBoardOverlayVisible()));
+                if (!st->previewOk) { failNow("preview_failed"); return; }
+                // One-click Auto-Zoom (background edit thread, replaces the automatic clips).
+                if (!ed->GenerateAutoZoom()) { failNow("auto_zoom_start_failed:" + ed->StatusUtf8()); return; }
+                st->step = 2;
+                st->wait = 0;
+                return;
+            }
+            case 2:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->ImportInProgress())
+                {
+                    if (++st->wait > 120) { failNow("auto_zoom_timeout"); return; }
+                    return;
+                }
+                st->autoCount = ed->AutoZoomClipCount();
+                st->zoomCount = ed->MotionClipCount(MotionClipKind::Zoom);
+                auto tl = ed->Timeline();
+                const mortalsc::ZoomClip* autoClip = nullptr;
+                if (tl)
+                {
+                    for (const auto& z : tl->motion.zooms) if (z.automatic) { autoClip = &z; break; }
+                }
+                // Click at 400 ms + 1.2 s hold, zoom 2.5, Spring, Hold, focus at the click.
+                const bool clipOk = autoClip && st->autoCount == 1 && st->zoomCount == 1 &&
+                    autoClip->start100ns == sec(0.4) && autoClip->End100ns() == std::min<int64_t>(sec(1.6), st->duration100) &&
+                    std::abs(autoClip->zoom - 2.5) < 1e-9 && autoClip->holdMode == mortalsc::ZoomHoldMode::Hold &&
+                    autoClip->easing == mortalsc::MotionEasing::Spring &&
+                    std::abs(autoClip->focusX - 0.375) < 0.02 && std::abs(autoClip->focusY - 0.3889) < 0.02 && !autoClip->label.empty();
+                st->autoZoomOk = clipOk && ed->CanUndo() && ed->IsDirty() && !ed->CanRedo() && ed->MotionClipSelected();
+                logLine(std::string("SMOKE_V09_AUTOZOOM ok=") + tf(st->autoZoomOk) + " auto_clips=" + std::to_string(st->autoCount) +
+                    " zoom_clips=" + std::to_string(st->zoomCount) + " status=" + ed->StatusUtf8() +
+                    (autoClip ? " start=" + std::to_string(autoClip->start100ns) + " end=" + std::to_string(autoClip->End100ns()) +
+                        " zoom=" + std::to_string(autoClip->zoom) + " focus=" + std::to_string(autoClip->focusX) + "/" + std::to_string(autoClip->focusY) +
+                        " easing=" + mortalsc::ToString(autoClip->easing) + " hold=" + mortalsc::ToString(autoClip->holdMode) : std::string()) +
+                    " selected=" + tf(ed->MotionClipSelected()) + " can_undo=" + tf(ed->CanUndo()) + " dirty=" + tf(ed->IsDirty()) +
+                    " summary=" + ed->MotionSummaryUtf8());
+                if (!st->autoZoomOk) { failNow("auto_zoom_failed"); return; }
+                // Generating again replaces the automatic clips (no duplicates).
+                if (!ed->GenerateAutoZoom()) { failNow("auto_zoom_regenerate_start_failed:" + ed->StatusUtf8()); return; }
+                st->step = 3;
+                st->wait = 0;
+                return;
+            }
+            case 3:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->ImportInProgress())
+                {
+                    if (++st->wait > 120) { failNow("auto_zoom_regenerate_timeout"); return; }
+                    return;
+                }
+                const bool replaced = ed->AutoZoomClipCount() == 1 && ed->MotionClipCount(MotionClipKind::Zoom) == 1;
+                if (!replaced) { failNow("auto_zoom_regenerate_failed"); return; }
+
+                // Manual zoom clip in the free slot after the automatic one:
+                // 1.8 s + 0.8 s (the paste anchor rule needs room after it).
+                st->manualZoomId = ed->AddZoomClipAtId(sec(1.8), 0.8);
+                auto tl = ed->Timeline();
+                const mortalsc::ZoomClip* added = tl && !st->manualZoomId.empty() ? tl->motion.FindZoom(st->manualZoomId) : nullptr;
+                bool ok = added && ed->MotionClipCount(MotionClipKind::Zoom) == 2 && ed->MotionClipSelected() &&
+                    ed->SelectedMotionClipKind() == MotionClipKind::Zoom && ed->SelectedMotionClipId() == st->manualZoomId &&
+                    added->start100ns == sec(1.8) && added->duration100ns == sec(0.8) && !added->automatic && ed->CanUndo();
+                const bool selectedOk = ok;
+                // Inspector properties (one history entry).
+                if (added)
+                {
+                    mortalsc::ZoomClip props = *added;
+                    props.zoom = 3.0;
+                    props.focusX = 0.3;
+                    props.focusY = 0.7;
+                    props.easing = mortalsc::MotionEasing::Cubic;
+                    props.holdMode = mortalsc::ZoomHoldMode::SlowPush;
+                    props.pushZoom = 1.2;
+                    props.transitionIn100ns = sec(0.3);
+                    props.transitionOut100ns = sec(0.2);
+                    props.label = "手动缩放";
+                    ok = ok && ed->SetZoomClipProps(props);
+                    tl = ed->Timeline();
+                    const mortalsc::ZoomClip* p = tl ? tl->motion.FindZoom(st->manualZoomId) : nullptr;
+                    ok = ok && p && std::abs(p->zoom - 3.0) < 1e-9 && std::abs(p->focusX - 0.3) < 1e-9 && std::abs(p->focusY - 0.7) < 1e-9 &&
+                        p->easing == mortalsc::MotionEasing::Cubic && p->holdMode == mortalsc::ZoomHoldMode::SlowPush &&
+                        std::abs(p->pushZoom - 1.2) < 1e-9 && p->transitionIn100ns == sec(0.3) && p->transitionOut100ns == sec(0.2) &&
+                        p->label == "手动缩放";
+                }
+                const bool propsOk = ok;
+                // Timing: 1.7 s + 0.9 s; overlapping the automatic clip is refused.
+                const bool timingOk = ok && ed->SetZoomClipTiming(sec(1.7), sec(0.9));
+                if (timingOk)
+                {
+                    tl = ed->Timeline();
+                    const mortalsc::ZoomClip* p = tl ? tl->motion.FindZoom(st->manualZoomId) : nullptr;
+                    ok = p && p->start100ns == sec(1.7) && p->duration100ns == sec(0.9);
+                }
+                else
+                {
+                    ok = false;
+                }
+                const bool overlapRefused = ok && !ed->SetZoomClipTiming(sec(1.0), sec(0.9));
+                ok = ok && overlapRefused;
+                // Focus anchor drag (live edit): the model moves at once, one
+                // history entry on commit; Undo / Redo straddle the commit.
+                ok = ok && ed->SetZoomClipFocus(0.32, 0.68);
+                if (ok)
+                {
+                    tl = ed->Timeline();
+                    const mortalsc::ZoomClip* p = tl ? tl->motion.FindZoom(st->manualZoomId) : nullptr;
+                    ok = p && std::abs(p->focusX - 0.32) < 1e-9 && std::abs(p->focusY - 0.68) < 1e-9;
+                }
+                const bool focusOk = ok;
+                // Automatic flag: the manual clip counts as automatic until toggled back.
+                const bool autoOn = ok && ed->ToggleZoomAutomatic() && ed->AutoZoomClipCount() == 2;
+                const bool autoOff = autoOn && ed->ToggleZoomAutomatic() && ed->AutoZoomClipCount() == 1;
+                ok = ok && autoOff;
+                ed->Undo();   // flag off
+                ed->Undo();   // flag on
+                ed->Undo();   // live focus (committed first)
+                {
+                    tl = ed->Timeline();
+                    const mortalsc::ZoomClip* p = tl ? tl->motion.FindZoom(st->manualZoomId) : nullptr;
+                    st->undoRedoOk = ok && ed->CanRedo() && p && std::abs(p->focusX - 0.3) < 1e-9 && p->start100ns == sec(1.7) &&
+                        ed->AutoZoomClipCount() == 1;
+                }
+                ed->Undo();   // timing
+                {
+                    tl = ed->Timeline();
+                    const mortalsc::ZoomClip* p = tl ? tl->motion.FindZoom(st->manualZoomId) : nullptr;
+                    st->undoRedoOk = st->undoRedoOk && p && p->start100ns == sec(1.8) && p->duration100ns == sec(0.8);
+                }
+                ed->Undo();   // properties
+                {
+                    tl = ed->Timeline();
+                    const mortalsc::ZoomClip* p = tl ? tl->motion.FindZoom(st->manualZoomId) : nullptr;
+                    st->undoRedoOk = st->undoRedoOk && p && std::abs(p->zoom - 2.0) < 1e-9 && p->easing == mortalsc::MotionEasing::Spring &&
+                        p->label == "缩放";
+                }
+                ed->Undo();   // add
+                {
+                    tl = ed->Timeline();
+                    st->undoRedoOk = st->undoRedoOk && tl && tl->motion.zooms.size() == 1 && !ed->MotionClipSelected() && ed->CanRedo();
+                }
+                ed->Redo(); ed->Redo(); ed->Redo(); ed->Redo(); ed->Redo(); ed->Redo();
+                {
+                    tl = ed->Timeline();
+                    const mortalsc::ZoomClip* p = tl ? tl->motion.FindZoom(st->manualZoomId) : nullptr;
+                    st->undoRedoOk = st->undoRedoOk && !ed->CanRedo() && tl && tl->motion.zooms.size() == 2 && p &&
+                        p->start100ns == sec(1.7) && p->duration100ns == sec(0.9) && std::abs(p->zoom - 3.0) < 1e-9 &&
+                        std::abs(p->focusX - 0.32) < 1e-9 && p->label == "手动缩放";
+                }
+                st->zoomEditOk = ok && st->undoRedoOk;
+                logLine(std::string("SMOKE_V09_ZOOM ok=") + tf(st->zoomEditOk) + " added=" + tf(added != nullptr) + " selected=" + tf(selectedOk) +
+                    " props=" + tf(propsOk) + " timing=" + tf(timingOk) + " focus=" + tf(focusOk) +
+                    " overlap_refused=" + tf(overlapRefused) + " auto_flag=" + tf(autoOff) + " undo_redo=" + tf(st->undoRedoOk) +
+                    " zoom_clips=" + std::to_string(ed->MotionClipCount(MotionClipKind::Zoom)) + " auto_clips=" + std::to_string(ed->AutoZoomClipCount()) +
+                    " can_undo=" + tf(ed->CanUndo()) + " can_redo=" + tf(ed->CanRedo()) + " status=" + ed->StatusUtf8());
+                if (!st->zoomEditOk) { failNow("zoom_edit_failed"); return; }
+                st->step = 4;
+                st->wait = 0;
+                return;
+            }
+            case 4:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                // 3D clip over the automatic zoom clip (3D over Auto-Zoom).
+                st->d3Id = ed->Add3dClipAtId(sec(1.0), 0.5);
+                auto tl = ed->Timeline();
+                const mortalsc::Motion3dClip* c = tl && !st->d3Id.empty() ? tl->motion.FindClip3d(st->d3Id) : nullptr;
+                bool ok = c && ed->MotionClipCount(MotionClipKind::ThreeD) == 1 && ed->SelectedMotionClipKind() == MotionClipKind::ThreeD &&
+                    ed->SelectedMotionClipId() == st->d3Id && c->keyframes.size() == 1 && ed->Selected3dKeyframeCount() == 1 &&
+                    ed->Selected3dKeyframeIndex() == 0;
+                ok = ok && ed->Set3dClipTiming(sec(0.4), sec(1.2));
+                tl = ed->Timeline();
+                c = tl ? tl->motion.FindClip3d(st->d3Id) : nullptr;
+                ok = ok && c && c->start100ns == sec(0.4) && c->duration100ns == sec(1.2);
+                // Keyframe 0: pose (live) + easing (command commits the pose).
+                mortalsc::Motion3dValues v0{};
+                v0.pitchDeg = 12.0;
+                v0.yawDeg = -8.0;
+                v0.rollDeg = 2.0;
+                v0.perspective = 0.6;
+                v0.zoom = 1.15;
+                v0.offsetX = 0.05;
+                v0.offsetY = -0.03;
+                ok = ok && ed->Set3dKeyframeValues(0, v0);
+                ok = ok && ed->Set3dKeyframeEasing(0, mortalsc::MotionEasing::Quint, mortalsc::MotionEasingParams{});
+                tl = ed->Timeline();
+                c = tl ? tl->motion.FindClip3d(st->d3Id) : nullptr;
+                ok = ok && c && c->keyframes.size() == 1 && std::abs(c->keyframes[0].values.pitchDeg - 12.0) < 1e-9 &&
+                    std::abs(c->keyframes[0].values.perspective - 0.6) < 1e-9 && std::abs(c->keyframes[0].values.zoom - 1.15) < 1e-9 &&
+                    c->keyframes[0].easing == mortalsc::MotionEasing::Quint;
+                // An out-of-range pose is clamped into the valid range by the
+                // model (angles are limited to +-45 deg), never refused; the
+                // other axes are kept, then the pose is restored.
+                mortalsc::Motion3dValues bad{};
+                bad.pitchDeg = 90.0;
+                bad.yawDeg = v0.yawDeg;
+                bool rangeClamped = ok && ed->Set3dKeyframeValues(0, bad);
+                tl = ed->Timeline();
+                c = tl ? tl->motion.FindClip3d(st->d3Id) : nullptr;
+                rangeClamped = rangeClamped && c && std::abs(c->keyframes[0].values.pitchDeg - mortalsc::kMotionMaxAngleDeg) < 1e-9 &&
+                    std::abs(c->keyframes[0].values.yawDeg - v0.yawDeg) < 1e-9;
+                ok = ok && rangeClamped && ed->Set3dKeyframeValues(0, v0);
+                // Second keyframe at the playhead (mid-clip); the same time again is refused.
+                ed->SetPlayhead100ns(sec(1.0));
+                ok = ok && ed->Add3dKeyframeAtPlayhead() && ed->Selected3dKeyframeCount() == 2 && ed->Selected3dKeyframeIndex() == 1;
+                const bool dupRefused = ok && !ed->Add3dKeyframeAtPlayhead();
+                ok = ok && dupRefused;
+                mortalsc::Motion3dValues v1{};
+                v1.pitchDeg = -6.0;
+                v1.yawDeg = 10.0;
+                v1.rollDeg = -1.0;
+                v1.perspective = 0.4;
+                ok = ok && ed->Set3dKeyframeValues(1, v1);
+                tl = ed->Timeline();
+                c = tl ? tl->motion.FindClip3d(st->d3Id) : nullptr;
+                ok = ok && c && c->keyframes.size() == 2 && c->keyframes[1].time100ns == sec(0.6) &&
+                    std::abs(c->keyframes[1].values.yawDeg - 10.0) < 1e-9;
+                // Remove a keyframe; the last one cannot be removed; re-add + pose (live), then Undo / Redo across the commit.
+                ok = ok && ed->Remove3dKeyframe(1) && ed->Selected3dKeyframeCount() == 1 && !ed->Remove3dKeyframe(0);
+                ok = ok && ed->Add3dKeyframeAtPlayhead() && ed->Selected3dKeyframeCount() == 2 && ed->Set3dKeyframeValues(1, v1);
+                ed->Undo();   // live pose of keyframe 1
+                {
+                    tl = ed->Timeline();
+                    c = tl ? tl->motion.FindClip3d(st->d3Id) : nullptr;
+                    ok = ok && ed->CanRedo() && c && c->keyframes.size() == 2 && std::abs(c->keyframes[1].values.yawDeg - 10.0) >= 1e-9;
+                }
+                ed->Redo();
+                {
+                    tl = ed->Timeline();
+                    c = tl ? tl->motion.FindClip3d(st->d3Id) : nullptr;
+                    ok = ok && !ed->CanRedo() && c && c->keyframes.size() == 2 && std::abs(c->keyframes[1].values.yawDeg - 10.0) < 1e-9 &&
+                        std::abs(c->keyframes[0].values.pitchDeg - 12.0) < 1e-9;
+                }
+                st->keyframes = static_cast<int>(ed->Selected3dKeyframeCount());
+                st->d3Ok = ok;
+                logLine(std::string("SMOKE_V09_3D ok=") + tf(st->d3Ok) + " added=" + tf(!st->d3Id.empty()) + " timing_pose=" + tf(ok) +
+                    " range_clamped=" + tf(rangeClamped) + " duplicate_refused=" + tf(dupRefused) + " keyframes=" + std::to_string(st->keyframes) +
+                    " 3d_clips=" + std::to_string(ed->MotionClipCount(MotionClipKind::ThreeD)) + " zoom_clips=" +
+                    std::to_string(ed->MotionClipCount(MotionClipKind::Zoom)) + " can_undo=" + tf(ed->CanUndo()) + " status=" + ed->StatusUtf8());
+                if (!st->d3Ok) { failNow("motion_3d_failed"); return; }
+                st->step = 5;
+                st->wait = 0;
+                return;
+            }
+            case 5:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                // Global settings: every effect on (live edits, one gesture).
+                mortalsc::ui::te_motion::SettingsEdit settings{};
+                settings.parallaxEnabled = true;
+                settings.parallaxStrength = 7.0;
+                settings.vignetteEnabled = true;
+                settings.vignetteStrength = 0.4;
+                settings.blurEnabled = true;
+                settings.blurSubframes = 4;
+                settings.blurShutter = 0.5;
+                settings.dofEnabled = true;
+                settings.dofStrength = 0.6;
+                settings.edgeInset = 0.03;
+                bool ok = ed->SetMotionSettings(settings);
+                auto tl = ed->Timeline();
+                ok = ok && tl && tl->motion.parallax.enabled && std::abs(tl->motion.parallax.strengthDeg - 7.0) < 1e-9 &&
+                    tl->motion.vignette.enabled && std::abs(tl->motion.vignette.strength - 0.4) < 1e-9 &&
+                    tl->motion.motionBlur.enabled && tl->motion.motionBlur.subframes == 4 && std::abs(tl->motion.motionBlur.shutter - 0.5) < 1e-9 &&
+                    tl->motion.dof.enabled && std::abs(tl->motion.dof.strength - 0.6) < 1e-9 && std::abs(tl->motion.edgeSafeInset - 0.03) < 1e-9;
+                // Out-of-range strength is clamped by the model (max 15 deg), then back to 7.
+                mortalsc::ui::te_motion::SettingsEdit clamp{};
+                clamp.parallaxStrength = 40.0;
+                ok = ok && ed->SetMotionSettings(clamp);
+                tl = ed->Timeline();
+                ok = ok && tl && std::abs(tl->motion.parallax.strengthDeg - 15.0) < 1e-9;
+                ok = ok && ed->SetMotionSettings(settings);
+                tl = ed->Timeline();
+                ok = ok && tl && std::abs(tl->motion.parallax.strengthDeg - 7.0) < 1e-9;
+                st->settingsOk = ok;
+                logLine(std::string("SMOKE_V09_SETTINGS ok=") + tf(st->settingsOk) + " parallax=" + (tl && tl->motion.parallax.enabled ? std::to_string(tl->motion.parallax.strengthDeg) : "off") +
+                    " vignette=" + tf(tl && tl->motion.vignette.enabled) + " blur=" + tf(tl && tl->motion.motionBlur.enabled) +
+                    " subframes=" + (tl ? std::to_string(tl->motion.motionBlur.subframes) : "n/a") + " shutter=" + (tl ? std::to_string(tl->motion.motionBlur.shutter) : "n/a") +
+                    " dof=" + tf(tl && tl->motion.dof.enabled) + " edge_inset=" + (tl ? std::to_string(tl->motion.edgeSafeInset) : "n/a") +
+                    " quality_hint=" + ed->MotionQualityHintUtf8() + " summary=" + ed->MotionSummaryUtf8());
+                if (!st->settingsOk) { failNow("settings_failed"); return; }
+
+                // Opening: Light3d 1.0 s, 0.3 s stagger, every element on; the
+                // stagger is clamped to the duration; None forces both to 0;
+                // final: Slide 1.0 s / 0.25 s.
+                mortalsc::ui::te_motion::OpeningEdit opening{};
+                opening.preset = mortalsc::OpeningPreset::Light3d;
+                opening.duration100ns = sec(1.0);
+                opening.stagger100ns = sec(0.3);
+                opening.animateScreen = true;
+                opening.animateCamera = true;
+                opening.showPoster = true;
+                bool ook = ed->SetOpening(opening);
+                tl = ed->Timeline();
+                ook = ook && tl && tl->motion.opening.preset == mortalsc::OpeningPreset::Light3d && tl->motion.opening.duration100ns == sec(1.0) &&
+                    tl->motion.opening.stagger100ns == sec(0.3) && tl->motion.opening.animateScreen && tl->motion.opening.animateCamera &&
+                    tl->motion.opening.showPoster;
+                mortalsc::ui::te_motion::OpeningEdit clampO{};
+                clampO.stagger100ns = sec(5.0);
+                ook = ook && ed->SetOpening(clampO);
+                tl = ed->Timeline();
+                ook = ook && tl && tl->motion.opening.stagger100ns == sec(1.0);
+                mortalsc::ui::te_motion::OpeningEdit none{};
+                none.preset = mortalsc::OpeningPreset::None;
+                ook = ook && ed->SetOpening(none);
+                tl = ed->Timeline();
+                ook = ook && tl && tl->motion.opening.preset == mortalsc::OpeningPreset::None && tl->motion.opening.duration100ns == 0 &&
+                    tl->motion.opening.stagger100ns == 0;
+                mortalsc::ui::te_motion::OpeningEdit finalO{};
+                finalO.preset = mortalsc::OpeningPreset::Slide;
+                finalO.duration100ns = sec(1.0);
+                finalO.stagger100ns = sec(0.25);
+                ook = ook && ed->SetOpening(finalO);
+                tl = ed->Timeline();
+                ook = ook && tl && tl->motion.opening.preset == mortalsc::OpeningPreset::Slide && tl->motion.opening.duration100ns == sec(1.0) &&
+                    tl->motion.opening.stagger100ns == sec(0.25);
+                st->openingOk = ook;
+                logLine(std::string("SMOKE_V09_OPENING ok=") + tf(st->openingOk) + " preset=" + (tl ? mortalsc::ToString(tl->motion.opening.preset) : "n/a") +
+                    " duration100ns=" + (tl ? std::to_string(tl->motion.opening.duration100ns) : "n/a") +
+                    " stagger100ns=" + (tl ? std::to_string(tl->motion.opening.stagger100ns) : "n/a") +
+                    " screen=" + tf(tl && tl->motion.opening.animateScreen) + " camera=" + tf(tl && tl->motion.opening.animateCamera) +
+                    " poster=" + tf(tl && tl->motion.opening.showPoster) + " summary=" + ed->MotionSummaryUtf8());
+                if (!st->openingOk) { failNow("opening_failed"); return; }
+                st->step = 6;
+                st->wait = 0;
+                return;
+            }
+            case 6:
+            {
+                // Let the 700 ms live-commit timer fire: one history entry for
+                // the whole settings + opening gesture, clips untouched.
+                if (!alive) { failNow("editor_lost"); return; }
+                if (++st->wait < 5) return;
+                bool ok = ed->CanUndo() && ed->IsDirty();
+                ed->Undo();
+                {
+                    const auto tl = ed->Timeline();
+                    const mortalsc::ZoomClip* z = tl ? tl->motion.FindZoom(st->manualZoomId) : nullptr;
+                    ok = ok && tl && !tl->motion.parallax.enabled && !tl->motion.vignette.enabled && !tl->motion.motionBlur.enabled &&
+                        !tl->motion.dof.enabled && tl->motion.opening.preset == mortalsc::OpeningPreset::None &&
+                        tl->motion.zooms.size() == 2 && tl->motion.clips3d.size() == 1 && z && std::abs(z->focusX - 0.32) < 1e-9 &&
+                        z->label == "手动缩放";
+                }
+                ed->Redo();
+                {
+                    const auto tl = ed->Timeline();
+                    ok = ok && !ed->CanRedo() && tl && tl->motion.parallax.enabled && tl->motion.dof.enabled &&
+                        tl->motion.opening.preset == mortalsc::OpeningPreset::Slide && tl->motion.zooms.size() == 2;
+                }
+                st->liveCommitOk = ok;
+                logLine(std::string("SMOKE_V09_LIVE_COMMIT ok=") + tf(st->liveCommitOk) + " one_entry_for_settings_opening=" + tf(ok) +
+                    " ticks=" + std::to_string(st->wait) + " can_undo=" + tf(ed->CanUndo()) + " dirty=" + tf(ed->IsDirty()));
+                if (!st->liveCommitOk) { failNow("live_commit_failed"); return; }
+
+                // Ctrl+C / Ctrl+V / Ctrl+Shift+V through the window's accelerator path.
+                auto zoomOf = [&](const std::string& id) {
+                    const auto tl = ed->Timeline();
+                    const mortalsc::ZoomClip* z = tl ? tl->motion.FindZoom(id) : nullptr;
+                    return z ? z->zoom : -1.0;
+                };
+                auto kfPitch = [&](const std::string& id, size_t i) {
+                    const auto tl = ed->Timeline();
+                    const mortalsc::Motion3dClip* c = tl ? tl->motion.FindClip3d(id) : nullptr;
+                    return c && i < c->keyframes.size() ? c->keyframes[i].values.pitchDeg : 999.0;
+                };
+                auto zooms = [&]() { return ed->MotionClipCount(MotionClipKind::Zoom); };
+                auto d3s = [&]() { return ed->MotionClipCount(MotionClipKind::ThreeD); };
+
+                ed->SelectMotionClip(MotionClipKind::Zoom, st->manualZoomId);
+                bool cb = ed->ProcessAccelerator('C', true, false, false) && ed->HasMotionClipboard();
+                cb = cb && ed->ProcessAccelerator('V', true, false, false);   // full paste right after the selected clip
+                auto tl = ed->Timeline();
+                st->pastedZoomId = ed->SelectedMotionClipId();
+                const mortalsc::ZoomClip* pz = tl ? tl->motion.FindZoom(st->pastedZoomId) : nullptr;
+                cb = cb && zooms() == 3 && pz && st->pastedZoomId != st->manualZoomId && ed->SelectedMotionClipKind() == MotionClipKind::Zoom &&
+                    pz->start100ns == sec(2.6) && pz->duration100ns == sec(0.9) && std::abs(pz->zoom - 3.0) < 1e-9 &&
+                    std::abs(pz->focusX - 0.32) < 1e-9 && pz->easing == mortalsc::MotionEasing::Cubic && pz->holdMode == mortalsc::ZoomHoldMode::SlowPush &&
+                    !pz->automatic && pz->label == "手动缩放";
+                // Change the source's look, copy it again, then paste
+                // attributes only onto the copy (timing kept).
+                cb = cb && ed->SelectMotionClip(MotionClipKind::Zoom, st->manualZoomId);
+                if (cb)
+                {
+                    tl = ed->Timeline();
+                    const mortalsc::ZoomClip* m = tl ? tl->motion.FindZoom(st->manualZoomId) : nullptr;
+                    if (m)
+                    {
+                        mortalsc::ZoomClip src = *m;
+                        src.zoom = 4.0;
+                        src.focusX = 0.6;
+                        src.focusY = 0.4;
+                        src.holdMode = mortalsc::ZoomHoldMode::Hold;
+                        src.pushZoom = 1.1;
+                        cb = ed->SetZoomClipProps(src);
+                    }
+                    else
+                    {
+                        cb = false;
+                    }
+                }
+                cb = cb && ed->ProcessAccelerator('C', true, false, false) && ed->HasMotionClipboard();
+                cb = cb && ed->SelectMotionClip(MotionClipKind::Zoom, st->pastedZoomId);
+                const bool attrs = cb && ed->ProcessAccelerator('V', true, true, false);
+                tl = ed->Timeline();
+                pz = tl ? tl->motion.FindZoom(st->pastedZoomId) : nullptr;
+                st->pasteAttrsOk = attrs && zooms() == 3 && pz && pz->start100ns == sec(2.6) && pz->duration100ns == sec(0.9) &&
+                    std::abs(pz->zoom - 4.0) < 1e-9 && std::abs(pz->focusX - 0.6) < 1e-9 && pz->holdMode == mortalsc::ZoomHoldMode::Hold &&
+                    ed->SelectedMotionClipId() == st->pastedZoomId;
+                // Attributes-only onto the other kind is refused (nothing changes).
+                cb = cb && st->pasteAttrsOk && ed->SelectMotionClip(MotionClipKind::ThreeD, st->d3Id);
+                const bool crossRefused = cb && ed->ProcessAccelerator('V', true, true, false) && d3s() == 1 && zooms() == 3 &&
+                    std::abs(kfPitch(st->d3Id, 0) - 12.0) < 1e-9 && std::abs(zoomOf(st->pastedZoomId) - 4.0) < 1e-9;
+                cb = cb && crossRefused;
+                // 3D copy / full paste (right after the source clip) / source pose change / attributes-only onto the copy.
+                cb = cb && ed->ProcessAccelerator('C', true, false, false) && ed->HasMotionClipboard();
+                cb = cb && ed->ProcessAccelerator('V', true, false, false);
+                tl = ed->Timeline();
+                st->pasted3dId = ed->SelectedMotionClipId();
+                const mortalsc::Motion3dClip* p3 = tl ? tl->motion.FindClip3d(st->pasted3dId) : nullptr;
+                cb = cb && d3s() == 2 && p3 && st->pasted3dId != st->d3Id && ed->SelectedMotionClipKind() == MotionClipKind::ThreeD &&
+                    p3->start100ns == sec(1.6) && p3->duration100ns == sec(1.2) && p3->keyframes.size() == 2 &&
+                    std::abs(p3->keyframes[0].values.pitchDeg - 12.0) < 1e-9 && std::abs(p3->keyframes[1].values.yawDeg - 10.0) < 1e-9;
+                cb = cb && ed->SelectMotionClip(MotionClipKind::ThreeD, st->d3Id);
+                if (cb)
+                {
+                    mortalsc::Motion3dValues v = tl && tl->motion.FindClip3d(st->d3Id) ? tl->motion.FindClip3d(st->d3Id)->keyframes[0].values : mortalsc::Motion3dValues{};
+                    v.pitchDeg = -20.0;
+                    cb = ed->Set3dKeyframeValues(0, v);   // live
+                    // The clipboard still holds the old pose: copy again so the
+                    // attributes-only paste carries the new look.
+                    cb = cb && ed->ProcessAccelerator('C', true, false, false) && ed->HasMotionClipboard();
+                }
+                cb = cb && ed->SelectMotionClip(MotionClipKind::ThreeD, st->pasted3dId);
+                cb = cb && ed->ProcessAccelerator('V', true, true, false);
+                cb = cb && std::abs(kfPitch(st->pasted3dId, 0) + 20.0) < 1e-9 && std::abs(kfPitch(st->d3Id, 0) + 20.0) < 1e-9 && d3s() == 2;
+                // Undo the six newest entries one by one, then redo them all.
+                bool ur = cb;
+                ed->Undo();   // 3D attributes paste
+                ur = ur && d3s() == 2 && std::abs(kfPitch(st->pasted3dId, 0) - 12.0) < 1e-9;
+                ed->Undo();   // source pose (live commit)
+                ur = ur && d3s() == 2 && std::abs(kfPitch(st->d3Id, 0) - 12.0) < 1e-9;
+                ed->Undo();   // 3D paste
+                ur = ur && d3s() == 1 && kfPitch(st->pasted3dId, 0) > 900.0;
+                ed->Undo();   // zoom attributes paste
+                ur = ur && zooms() == 3 && std::abs(zoomOf(st->pastedZoomId) - 3.0) < 1e-9;
+                ed->Undo();   // source properties
+                ur = ur && zooms() == 3 && std::abs(zoomOf(st->manualZoomId) - 3.0) < 1e-9;
+                ed->Undo();   // zoom paste
+                ur = ur && zooms() == 2 && zoomOf(st->pastedZoomId) < 0.0 && ed->CanRedo();
+                ed->Redo(); ed->Redo(); ed->Redo(); ed->Redo(); ed->Redo(); ed->Redo();
+                ur = ur && !ed->CanRedo() && zooms() == 3 && d3s() == 2 && std::abs(zoomOf(st->pastedZoomId) - 4.0) < 1e-9 &&
+                    std::abs(zoomOf(st->manualZoomId) - 4.0) < 1e-9 && std::abs(kfPitch(st->pasted3dId, 0) + 20.0) < 1e-9 &&
+                    std::abs(kfPitch(st->d3Id, 0) + 20.0) < 1e-9;
+                st->clipboardOk = cb && ur;
+                logLine(std::string("SMOKE_V09_CLIPBOARD ok=") + tf(st->clipboardOk) + " copy_paste=" + tf(cb) + " paste_attrs=" + tf(st->pasteAttrsOk) +
+                    " cross_kind_refused=" + tf(crossRefused) + " undo_redo=" + tf(ur) + " zoom_clips=" + std::to_string(zooms()) +
+                    " 3d_clips=" + std::to_string(d3s()) + " has_clipboard=" + tf(ed->HasMotionClipboard()) + " can_redo=" + tf(ed->CanRedo()) +
+                    " status=" + ed->StatusUtf8());
+                if (!st->clipboardOk || !st->pasteAttrsOk) { failNow("clipboard_failed"); return; }
+                st->step = 7;
+                st->wait = 0;
+                return;
+            }
+            case 7:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                // Live preview inside the opening + the automatic zoom + 3D
+                // clip (3D over Auto-Zoom), between the two 3D keyframes so the
+                // frame is moving: the motion blur really samples several
+                // sub-frames (a static frame collapses to one) and the focus
+                // board annotates the 3D pose.
+                ed->SetPlayhead100ns(sec(0.8));
+                st->framesBefore = ed->FramesRendered();
+                st->step = 8;
+                st->wait = 0;
+                return;
+            }
+            case 8:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() <= st->framesBefore)
+                {
+                    if (++st->wait > 48) { failNow("preview_motion_timeout"); }
+                    return;
+                }
+                st->motionSubframes = ed->LastFrameMotionSubframes();
+                st->motionSupersample = ed->LastFrameMotionSupersample();
+                st->overlayMode = ed->FocusBoardOverlayVisible();
+                st->previewMotionOk = ed->LastFrameMotionApplied() && st->motionSubframes >= 2 && st->motionSubframes <= 8 &&
+                    ed->MonitorWidth() > 0 && ed->MonitorHeight() > 0 && st->overlayMode == 2;
+                logLine(std::string("SMOKE_V09_PREVIEW_MOTION ok=") + tf(st->previewMotionOk) + " applied=" + tf(ed->LastFrameMotionApplied()) +
+                    " subframes=" + std::to_string(st->motionSubframes) + " supersample=" + std::to_string(st->motionSupersample) +
+                    " overlay_mode=" + std::to_string(st->overlayMode) + " gpu=" + tf(ed->LastFrameUsedGpu()) +
+                    " w=" + std::to_string(ed->MonitorWidth()) + " h=" + std::to_string(ed->MonitorHeight()) +
+                    " quality_hint=" + ed->MotionQualityHintUtf8() + " frames=" + std::to_string(ed->FramesRendered()));
+                if (!st->previewMotionOk) { failNow("preview_motion_failed"); return; }
+                // Manual (pasted) zoom clip only, past the 3D clips: anchor + reach overlay.
+                ed->SelectMotionClip(MotionClipKind::Zoom, st->pastedZoomId);
+                ed->SetPlayhead100ns(sec(3.1));
+                st->framesBefore = ed->FramesRendered();
+                st->step = 9;
+                st->wait = 0;
+                return;
+            }
+            case 9:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() <= st->framesBefore)
+                {
+                    if (++st->wait > 48) { failNow("preview_zoom_timeout"); }
+                    return;
+                }
+                const bool zoomFrame = ed->LastFrameMotionApplied() && ed->FocusBoardOverlayVisible() == 1 && ed->MonitorWidth() > 0 &&
+                    ed->LastFrameMotionSubframes() >= 1;
+                st->previewMotionOk = st->previewMotionOk && zoomFrame;
+                logLine(std::string("SMOKE_V09_PREVIEW_ZOOM ok=") + tf(zoomFrame) + " applied=" + tf(ed->LastFrameMotionApplied()) +
+                    " overlay_mode=" + std::to_string(ed->FocusBoardOverlayVisible()) + " subframes=" + std::to_string(ed->LastFrameMotionSubframes()) +
+                    " supersample=" + std::to_string(ed->LastFrameMotionSupersample()) + " frames=" + std::to_string(ed->FramesRendered()));
+                if (!st->previewMotionOk) { failNow("preview_zoom_failed"); return; }
+                st->step = 10;
+                st->wait = 0;
+                return;
+            }
+            case 10:
+            {
+                // Save -> schema-2 edit_timeline.json that mirrors the editor state.
+                if (!alive) { failNow("editor_lost"); return; }
+                const bool saved = ed->SaveNow();
+                const auto fileText = mortalsc::ReadLocalTextFileUtf8(st->timelinePathUtf8);
+                auto parsed = mortalsc::ParseEditTimelineJson(fileText.Ok() ? fileText.value : std::string());
+                st->zoomCount = ed->MotionClipCount(MotionClipKind::Zoom);
+                st->d3Count = ed->MotionClipCount(MotionClipKind::ThreeD);
+                const auto tl = ed->Timeline();
+                const bool fileSchema2 = fileText.Ok() && parsed.Ok() && fileText.value.find("\"schemaVersion\": 2") != std::string::npos &&
+                    fileText.value.find("\"motion\"") != std::string::npos && parsed.value.schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion &&
+                    parsed.value.motion.zooms.size() == 3 && parsed.value.motion.clips3d.size() == 2 && parsed.value.motion.opening.duration100ns == sec(1.0);
+                st->serializedBeforeClose = parsed.Ok() ? mortalsc::SerializeEditTimelineJson(parsed.value) : std::string();
+                const bool memMatches = parsed.Ok() && tl && st->serializedBeforeClose == mortalsc::SerializeEditTimelineJson(*tl);
+                st->saveOk = saved && !ed->IsDirty() && fileSchema2 && memMatches && st->zoomCount == 3 && st->d3Count == 2;
+                logLine(std::string("SMOKE_V09_SAVE ok=") + tf(st->saveOk) + " saved=" + tf(saved) + " file_schema2=" + tf(fileSchema2) +
+                    " mem_matches_file=" + tf(memMatches) + " dirty=" + tf(ed->IsDirty()) + " zoom_clips=" + std::to_string(st->zoomCount) +
+                    " 3d_clips=" + std::to_string(st->d3Count) + " bytes=" + std::to_string(fileText.Ok() ? fileText.value.size() : 0) +
+                    " status=" + ed->StatusUtf8());
+                if (!st->saveOk) { failNow("save_failed"); return; }
+                ed->Close(true);
+                st->step = 11;
+                st->wait = 0;
+                return;
+            }
+            case 11:
+            {
+                // The host's onClosed callback releases its reference once the window is gone.
+                if (m_timelineEditor)
+                {
+                    if (++st->wait > 40) { failNow("editor_close_timeout"); return; }
+                    return;
+                }
+                logLine(std::string("SMOKE_V09_CLOSE ok=true host_released=true timeline_saved=") + tf(mortalsc::HasEditTimelineFile(st->projPath)));
+                // Reopen: schema 2 with every motion edit intact.
+                OpenTimelineEditorForProject(st->projPath);
+                if (!m_timelineEditor) { failNow("editor_reopen_failed"); return; }
+                const std::shared_ptr<Editor> ed2 = m_timelineEditor;
+                const auto tl = ed2->Timeline();
+                bool ok = tl && tl->schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion && !tl->derivedFromLegacyProject && !ed2->IsDirty() &&
+                    ed2->ClipCount() == 1 && tl->motion.zooms.size() == 3 && tl->motion.clips3d.size() == 2 && !ed2->MotionClipSelected() &&
+                    !ed2->CanUndo() && ed2->MotionClipCount(MotionClipKind::Zoom) == 3;
+                if (ok)
+                {
+                    const auto& m = tl->motion;
+                    int autoN = 0;
+                    for (const auto& z : m.zooms) if (z.automatic) ++autoN;
+                    ok = autoN == 1 && m.zooms[0].automatic && m.zooms[0].start100ns == sec(0.4) && m.zooms[0].End100ns() == std::min<int64_t>(sec(1.6), ed2->Duration100ns()) &&
+                        !m.zooms[1].automatic && m.zooms[1].start100ns == sec(1.7) && m.zooms[1].duration100ns == sec(0.9) &&
+                        std::abs(m.zooms[1].zoom - 4.0) < 1e-9 && std::abs(m.zooms[1].focusX - 0.6) < 1e-9 && std::abs(m.zooms[1].focusY - 0.4) < 1e-9 &&
+                        m.zooms[1].easing == mortalsc::MotionEasing::Cubic && m.zooms[1].holdMode == mortalsc::ZoomHoldMode::Hold &&
+                        m.zooms[1].transitionIn100ns == sec(0.3) && m.zooms[1].transitionOut100ns == sec(0.2) && m.zooms[1].label == "手动缩放" &&
+                        m.zooms[2].start100ns == sec(2.6) && m.zooms[2].duration100ns == sec(0.9) && std::abs(m.zooms[2].zoom - 4.0) < 1e-9 &&
+                        std::abs(m.zooms[2].focusX - 0.6) < 1e-9 && m.zooms[2].label == "手动缩放" &&
+                        m.clips3d[0].start100ns == sec(0.4) && m.clips3d[0].duration100ns == sec(1.2) && m.clips3d[0].keyframes.size() == 2 &&
+                        std::abs(m.clips3d[0].keyframes[0].values.pitchDeg + 20.0) < 1e-9 && std::abs(m.clips3d[0].keyframes[0].values.perspective - 0.6) < 1e-9 &&
+                        m.clips3d[0].keyframes[0].easing == mortalsc::MotionEasing::Quint && m.clips3d[0].keyframes[1].time100ns == sec(0.6) &&
+                        std::abs(m.clips3d[0].keyframes[1].values.yawDeg - 10.0) < 1e-9 &&
+                        m.clips3d[1].start100ns == sec(1.6) && m.clips3d[1].duration100ns == sec(1.2) && m.clips3d[1].keyframes.size() == 2 &&
+                        std::abs(m.clips3d[1].keyframes[0].values.pitchDeg + 20.0) < 1e-9 && std::abs(m.clips3d[1].keyframes[1].values.yawDeg - 10.0) < 1e-9 &&
+                        m.parallax.enabled && std::abs(m.parallax.strengthDeg - 7.0) < 1e-9 && m.vignette.enabled && std::abs(m.vignette.strength - 0.4) < 1e-9 &&
+                        m.motionBlur.enabled && m.motionBlur.subframes == 4 && std::abs(m.motionBlur.shutter - 0.5) < 1e-9 && m.dof.enabled &&
+                        std::abs(m.dof.strength - 0.6) < 1e-9 && std::abs(m.edgeSafeInset - 0.03) < 1e-9 &&
+                        m.opening.preset == mortalsc::OpeningPreset::Slide && m.opening.duration100ns == sec(1.0) && m.opening.stagger100ns == sec(0.25) &&
+                        m.opening.animateScreen && m.opening.animateCamera && m.opening.showPoster;
+                }
+                // Identical normalized serialization before close / after reopen.
+                st->roundTripOk = ok && !st->serializedBeforeClose.empty() && tl && st->serializedBeforeClose == mortalsc::SerializeEditTimelineJson(*tl);
+                st->reopenOk = ok;
+                logLine(std::string("SMOKE_V09_REOPEN ok=") + tf(st->reopenOk) + " round_trip=" + tf(st->roundTripOk) +
+                    " schema=" + (tl ? std::to_string(tl->schemaVersion) : "n/a") + " zoom_clips=" + std::to_string(tl ? tl->motion.zooms.size() : 0) +
+                    " 3d_clips=" + std::to_string(tl ? tl->motion.clips3d.size() : 0) + " dirty=" + tf(ed2->IsDirty()) +
+                    " can_undo=" + tf(ed2->CanUndo()) + " status=" + ed2->StatusUtf8() + " summary=" + ed2->MotionSummaryUtf8());
+                if (!st->reopenOk || !st->roundTripOk) { failNow("reopen_round_trip_failed"); return; }
+                st->step = 12;
+                st->wait = 0;
+                return;
+            }
+            case 12:
+            {
+                // Export the reopened project through the v0.9 pipeline.
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() == 0)
+                {
+                    if (++st->wait > 48) { failNow("reopen_preview_timeout"); }
+                    return;
+                }
+                if (!ed->StartExport(false)) { failNow("export_start_failed:" + ed->ExportErrorUtf8()); return; }
+                st->step = 13;
+                st->wait = 0;
+                return;
+            }
+            case 13:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                st->exportPercent = ed->ExportLastPercent();
+                if (ed->GetExportState() == Editor::ExportState::Running)
+                {
+                    if (++st->wait > 400) { ed->CancelExport(); failNow("export_timeout"); return; }
+                    return;
+                }
+                st->exportPath = ed->ExportOutputPathUtf8();
+                const auto state = ed->GetExportState();
+                const bool exists = !st->exportPath.empty() && std::filesystem::exists(mortalsc::PathFromUtf8(st->exportPath), ec);
+                st->exportSize = exists ? std::filesystem::file_size(mortalsc::PathFromUtf8(st->exportPath), ec) : 0;
+                auto ver = exists ? mortalsc::VerifyMp4File(st->exportPath) : mortalsc::MediaVerificationResult{};
+                const bool insideWork = st->exportPath.find("smoke_v09_work") != std::string::npos;
+                st->exportOk = state == Editor::ExportState::Completed && ver.valid && st->exportSize > 0 && st->exportPercent == 100 && insideWork;
+                logLine(std::string("SMOKE_V09_EXPORT ok=") + tf(st->exportOk) + " state=" + std::to_string(static_cast<int>(state)) +
+                    " percent=" + std::to_string(st->exportPercent) + " valid=" + tf(ver.valid) + " size=" + std::to_string(st->exportSize) +
+                    " inside_work_dir=" + tf(insideWork) + " error=" + ed->ExportErrorUtf8());
+                if (!st->exportOk) { failNow("export_failed"); return; }
+                ed->Close(true);
+                st->step = 14;
+                st->wait = 0;
+                return;
+            }
+            case 14:
+            {
+                if (m_timelineEditor)
+                {
+                    if (++st->wait > 40) { failNow("editor_close_timeout"); return; }
+                }
+                st->closeOk = !m_timelineEditor && !(ed && ed->ExportThreadRunning());
+                logLine(std::string("SMOKE_V09_FINAL_CLOSE ok=") + tf(st->closeOk) + " host_released=" + tf(!m_timelineEditor) +
+                    " export_thread_running=" + tf(ed && ed->ExportThreadRunning()));
+                if (!st->closeOk) { failNow("close_failed"); return; }
+                st->step = 15;
+                return;
+            }
+            case 15:
+            {
+                const bool allOk = st->schema1Ok && st->openOk && st->previewOk && st->autoZoomOk && st->zoomEditOk && st->undoRedoOk && st->d3Ok &&
+                    st->settingsOk && st->openingOk && st->liveCommitOk && st->clipboardOk && st->pasteAttrsOk && st->saveOk && st->reopenOk &&
+                    st->roundTripOk && st->previewMotionOk && st->exportOk && st->closeOk;
+                logLine(std::string("SMOKE_V09_SUMMARY schema1=") + tf(st->schema1Ok) + " open=" + tf(st->openOk) + " preview=" + tf(st->previewOk) +
+                    " auto_zoom=" + tf(st->autoZoomOk) + " zoom_edit=" + tf(st->zoomEditOk) + " undo_redo=" + tf(st->undoRedoOk) + " 3d=" + tf(st->d3Ok) +
+                    " settings=" + tf(st->settingsOk) + " opening=" + tf(st->openingOk) + " live_commit=" + tf(st->liveCommitOk) +
+                    " clipboard=" + tf(st->clipboardOk) + " paste_attrs=" + tf(st->pasteAttrsOk) + " save=" + tf(st->saveOk) + " reopen=" + tf(st->reopenOk) +
+                    " round_trip=" + tf(st->roundTripOk) + " preview_motion=" + tf(st->previewMotionOk) + " export=" + tf(st->exportOk) +
+                    " close=" + tf(st->closeOk) + " all=" + tf(allOk));
+                finish(allOk, allOk ? "" : "v09_smoke_check_failed");
                 return;
             }
             default:
