@@ -1189,6 +1189,11 @@ int RunTimelineMotionCommand(const MotionArgs& ma) {
                      std::abs(ma.offsetX) <= kMotionMaxOffset && std::abs(ma.offsetY) <= kMotionMaxOffset,
                      "Invalid 3D pose (pitch/yaw/roll -45..45, --motion-perspective 0-1, --motion-offset -1..1).")) return 1;
     }
+    if (!require(!ma.op.empty(),
+                  "--timeline-motion requires one operation: --motion-add-zoom | --motion-add-3d | --motion-remove <id> | "
+                  "--motion-copy <zoom|3d>:<id> | --motion-settings.")) {
+        return 1;
+    }
     if (ma.op == "remove" && !require(!ma.removeId.empty(), "--motion-remove requires <id>.")) return 1;
     if (ma.pasteOp == "paste-at" && !require(ma.hasAt, "--motion-paste-at requires <sec>.")) return 1;
     if (ma.pasteOp == "paste-attrs" && !require(!ma.pasteAttrsRef.empty(), "--motion-paste-attrs requires <zoom|3d>:<id>.")) return 1;
@@ -1327,7 +1332,7 @@ int RunTimelineMotionCommand(const MotionArgs& ma) {
         return 1;
     }
     std::cout << "TIMELINE_MOTION op=" << ma.op << (ma.pasteOp.empty() ? "" : "+" + ma.pasteOp)
-              << " ok=1 saved=1 file=" << EditTimelinePathUtf8(dir) << detail << "\n";
+              << " ok=1 saved=1" << detail << " file=" << EditTimelinePathUtf8(dir) << "\n";
     return 0;
 }
 
@@ -1396,7 +1401,7 @@ int RunTimelineOpeningCommand(const OpeningArgs& oa) {
         std::cerr << "Save edit_timeline.json failed [" << ToString(saveErr.code) << "]: " << saveErr.message << "\n";
         return 1;
     }
-    std::cout << "TIMELINE_OPENING ok=1 saved=1 file=" << EditTimelinePathUtf8(dir) << state << "\n";
+    std::cout << "TIMELINE_OPENING ok=1 saved=1" << state << " file=" << EditTimelinePathUtf8(dir) << "\n";
     return 0;
 }
 
@@ -2634,8 +2639,12 @@ int wmain(int argc, wchar_t* argv[]) {
     if (!timelineInfoPath.empty()) return RunTimelineInfoCommand(timelineInfoPath);
     if (!autoZoomArgs.packagePath.empty()) return RunTimelineAutoZoomCommand(autoZoomArgs);
     if (!motionArgs.packagePath.empty()) {
-        motionArgs.hasAt = hasAtSec;
-        motionArgs.atSec = hasAtSec ? atSec : 0.0;
+        // --at-sec positions add-zoom / add-3d; --motion-paste-at carries its
+        // own position (already stored in motionArgs) and wins when both are given.
+        if (hasAtSec && motionArgs.pasteOp != "paste-at") {
+            motionArgs.hasAt = true;
+            motionArgs.atSec = atSec;
+        }
         motionArgs.hasDuration = hasDurationArg;
         motionArgs.durationSec = hasDurationArg ? durationSec : 2.0;
         return RunTimelineMotionCommand(motionArgs);
