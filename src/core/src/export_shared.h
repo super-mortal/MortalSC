@@ -93,6 +93,14 @@ HRESULT BuildPcmSample(
     int64_t dur100ns,
     ComPtr<IMFSample>& outSample);
 
+// v0.11 audio-only export: an MPEG-4 container with a single AAC stream
+// (same stream parameters as the MP4 export's audio track). videoStreamIdx
+// stays 0 and must not be written to.
+ErrorInfo TryCreateAudioOnlySink(
+    const std::wstring& wideOutPath,
+    bool enableHardwareTransforms,
+    ExportSink& out);
+
 // Wraps a tight top-down NV12 buffer into an MF sample.
 HRESULT BuildNv12SampleFromBuffer(
     const uint8_t* nv12,
@@ -188,10 +196,14 @@ bool HasCameraFrame(const CameraFrameReader& cam);
 
 std::string SanitizeExportStem(const std::string& rawName);
 
+// Resolves the export output path: empty request or a directory ->
+// <project parent>/<stem><extension>; a file path keeps its name and gets
+// the requested extension when it differs (case-insensitive).
 Result<std::string> ResolveExportOutputPath(
     const std::string& projectDirUtf8,
     const std::string& manifestName,
-    const std::string& requestedPathUtf8);
+    const std::string& requestedPathUtf8,
+    const wchar_t* extension = L".mp4");
 
 // ---------------------------------------------------------------------------
 // v0.8: CPU NV12 scaler with letterbox (bilinear Y/UV, BT.709 neutral borders)

@@ -512,6 +512,8 @@ ScenePreset BuildScenePresetFromTimeline(
     preset.mockup = timeline.scene.mockup;
     preset.camera = timeline.scene.cameraPost;
     preset.beauty = timeline.scene.beauty;
+    // v0.11: the procedural sound-effect settings travel with the scene.
+    ApplySoundSynthToPreset(preset, timeline.audio.synth);
     return preset;
 }
 
@@ -679,6 +681,11 @@ Result<EditTimeline> ApplyScenePresetToTimeline(
     next.scene.cameraPostCustomized = true;
     next.scene.beauty = preset.beauty;
     next.scene.clipPresets.clear();
+    // v0.11: presets saved by this version carry sound-synth settings.
+    SoundSynthSettings synth{};
+    if (SoundSynthFromPreset(preset, synth)) {
+        next.audio.synth = synth;
+    }
     return NormalizeEditTimeline(std::move(next));
 }
 

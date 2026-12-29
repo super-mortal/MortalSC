@@ -113,6 +113,10 @@ namespace mortalsc::ui
             SetStatus(status.empty() ? std::string("已更新画布场景") : status);
         }
         m_sceneLiveBase.reset();
+        // v0.11: a committed audio slider gesture is bound by the preview
+        // session while idle (or at the next play when it is running).
+        if (m_audioLive) AudioPreviewReopen();
+        m_audioLive = false;
         UpdateToolbarState();
         UpdateInspector();
     }
@@ -1414,6 +1418,12 @@ namespace mortalsc::ui
         if (!m_timeline || !te_scene::FindCameraMotion(*m_timeline, id)) return false;
         m_camMotionSelId = id;
         m_motionSel.Clear();
+        // v0.11: exclusive with the audio clip selection.
+        if (!m_audioSelId.empty())
+        {
+            m_audioSelId.clear();
+            m_timelineCtl.SetAudioSelection(std::string());
+        }
         m_timelineCtl.SetCameraMotionSelection(id);
         const CameraMotionClip* cm = te_scene::FindCameraMotion(*m_timeline, id);
         if (cm && (m_playhead100ns < cm->start100ns || m_playhead100ns >= cm->End100ns()))

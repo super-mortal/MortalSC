@@ -1,6 +1,11 @@
 #include "mortalsc/app_config.h"
 #include "mortalsc/app_paths.h"
+#include "mortalsc/audio_file_reader.h"
+#include "mortalsc/audio_loudness_cache.h"
+#include "mortalsc/audio_mix.h"
+#include "mortalsc/audio_mix_engine.h"
 #include "mortalsc/audio_mixer.h"
+#include "mortalsc/audio_session.h"
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
 #include "mortalsc/config.h"
@@ -38,6 +43,7 @@
 #include "mortalsc/mockup_frame.h"
 #include "mortalsc/scene_preset.h"
 #include "mortalsc/scene_timeline.h"
+#include "mortalsc/sound_synth.h"
 #include "mortalsc/timeline_export.h"
 #include "mortalsc/timeline_preview.h"
 
@@ -8459,7 +8465,7 @@ void TestV08TimelineModel() {
         EXPECT_FALSE(ParseImportMediaMode("link", mode));
         EXPECT_EQ(std::string(ToString(ImportMediaMode::Reference)), std::string("reference"));
         EXPECT_TRUE(std::string(kEditTimelineFileName) == "edit_timeline.json");
-        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 3);
+        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 4);
         EXPECT_EQ(kEditTimeUnitsPerSecond, 10'000'000LL);
     }
 
@@ -9239,7 +9245,7 @@ void TestV08Persistence() {
         auto noSchema = ParseEditTimelineJson(R"({"sources":[],"clips":[],"markers":[]})");
         EXPECT_FALSE(noSchema.Ok());
         EXPECT_TRUE(noSchema.error.code == ErrorCode::InvalidArgument);
-        auto newer = ParseEditTimelineJson(R"({"schemaVersion": 4, "sources":[], "clips":[], "markers":[]})");
+        auto newer = ParseEditTimelineJson(R"({"schemaVersion": 5, "sources":[], "clips":[], "markers":[]})");
         EXPECT_FALSE(newer.Ok());
         EXPECT_TRUE(newer.error.code == ErrorCode::SchemaUnsupported);
         EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion": 0, "sources":[], "clips":[],"markers":[]})").Ok());
@@ -17270,7 +17276,7 @@ void TestV09Schema() {
     }
     EXPECT_TRUE(ValidateEditTimeline(rich).empty());
     EXPECT_EQ(rich.schemaVersion, kCurrentEditTimelineSchemaVersion);
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 3);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 4);
     {
         const std::string json = SerializeEditTimelineJson(rich, 2);
         Result<EditTimeline> parsed = ParseEditTimelineJson(json);
@@ -17400,7 +17406,8 @@ void TestV09Schema() {
             EXPECT_EQ(p.value.Duration100ns(), 5 * kSec);
             EXPECT_EQ(p.value.clips.size(), 1u);
             EXPECT_TRUE(p.value.clips[0].timelineStart100ns == 0);
-            EXPECT_TRUE(SerializeEditTimelineJson(p.value).find("\"schemaVersion\": 3") != npos);
+            EXPECT_TRUE(SerializeEditTimelineJson(p.value).find(
+                            "\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion)) != npos);
             EXPECT_TRUE(SerializeEditTimelineJson(p.value).find("\"motion\"") == npos);
         }
         const std::string base = R"({"schemaVersion": 2, "sources": [{"id":"src-screen","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":50000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-screen","sourceIn100ns":0,"sourceOut100ns":50000000,"speed":1}], "markers": [])";
@@ -17485,7 +17492,7 @@ void TestV09Schema() {
         EXPECT_FALSE(oor.Ok());
         EXPECT_TRUE(HasProblem({oor.error}, "缩放片段 \"z\" 超出时间线范围。"));
         // Schema guard.
-        Result<EditTimeline> sFuture = ParseEditTimelineJson("{\"schemaVersion\": 4, \"sources\": [], \"clips\": [], \"markers\": []}");
+        Result<EditTimeline> sFuture = ParseEditTimelineJson("{\"schemaVersion\": 5, \"sources\": [], \"clips\": [], \"markers\": []}");
         EXPECT_FALSE(sFuture.Ok());
         EXPECT_EQ(sFuture.error.code, ErrorCode::SchemaUnsupported);
         Result<EditTimeline> s0 = ParseEditTimelineJson("{\"schemaVersion\": 0, \"sources\": [], \"clips\": [], \"markers\": []}");
@@ -17648,7 +17655,7 @@ void TestV09Schema() {
         ErrorInfo e = SaveEditTimeline(dir, s1, true);
         EXPECT_FALSE(e.Ok());
         EXPECT_EQ(e.code, ErrorCode::InvalidArgument);
-        EXPECT_TRUE(e.message.find("schemaVersion 必须为 3") != npos);
+        EXPECT_TRUE(e.message.find("schemaVersion 必须为 " + std::to_string(kCurrentEditTimelineSchemaVersion)) != npos);
         EditTimeline sFuture = rich;
         sFuture.schemaVersion = kCurrentEditTimelineSchemaVersion + 1;
         e = SaveEditTimeline(dir, sFuture, true);
@@ -19031,7 +19038,7 @@ void MeanRegionRgb(
 }
 
 void TestV10Schema() {
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 3);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 4);
 
     // Schema 1 & 2 backward compatibility: load with identity scene, omit "scene" when identity.
     const std::string v1 = R"({"schemaVersion": 1, "sources": [{"id":"src-1","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":30000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-1","sourceIn100ns":0,"sourceOut100ns":30000000,"speed":1}], "markers": []})";
@@ -19041,19 +19048,32 @@ void TestV10Schema() {
     EXPECT_TRUE(p1.Ok());
     EXPECT_TRUE(p2.Ok());
     if (p1.Ok()) {
-        EXPECT_EQ(p1.value.schemaVersion, 3);
+        EXPECT_EQ(p1.value.schemaVersion, 4);
         EXPECT_TRUE(IsSceneIdentity(p1.value.scene));
         EXPECT_TRUE(SerializeEditTimelineJson(p1.value).find("\"scene\"") == std::string::npos);
+        EXPECT_TRUE(IsAudioIdentity(p1.value.audio));
+        EXPECT_TRUE(SerializeEditTimelineJson(p1.value).find("\"audio\"") == std::string::npos);
     }
     if (p2.Ok()) {
-        EXPECT_EQ(p2.value.schemaVersion, 3);
+        EXPECT_EQ(p2.value.schemaVersion, 4);
         EXPECT_TRUE(IsSceneIdentity(p2.value.scene));
     }
 
-    // Future schema 4 rejected with SchemaUnsupported
-    auto p4 = ParseEditTimelineJson(R"({"schemaVersion": 4, "sources": [], "clips": [], "markers": []})");
+    // Future schema 5 rejected with SchemaUnsupported
+    auto p4 = ParseEditTimelineJson(R"({"schemaVersion": 5, "sources": [], "clips": [], "markers": []})");
     EXPECT_FALSE(p4.Ok());
     EXPECT_EQ(p4.error.code, ErrorCode::SchemaUnsupported);
+
+    // Schema 3 (v0.10) loads with an identity audio mix and re-serializes as 4 without an "audio" key.
+    {
+        auto p3 = ParseEditTimelineJson(R"({"schemaVersion": 3, "sources": [{"id":"src-1","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":30000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-1","sourceIn100ns":0,"sourceOut100ns":30000000,"speed":1}], "markers": []})");
+        EXPECT_TRUE(p3.Ok());
+        if (p3.Ok()) {
+            EXPECT_EQ(p3.value.schemaVersion, 4);
+            EXPECT_TRUE(IsAudioIdentity(p3.value.audio));
+            EXPECT_TRUE(SerializeEditTimelineJson(p3.value).find("\"audio\"") == std::string::npos);
+        }
+    }
 
     // Rich Schema 3 JSON round-trip (deterministic)
     EditTimeline tl = MakeV10PaperTimeline(6.0);
@@ -19137,7 +19157,7 @@ void TestV10Schema() {
     tl = std::move(r.value);
 
     const std::string json1 = SerializeEditTimelineJson(tl, 2);
-    EXPECT_TRUE(json1.find("\"schemaVersion\": 3") != std::string::npos);
+    EXPECT_TRUE(json1.find("\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion)) != std::string::npos);
     EXPECT_TRUE(json1.find("\"scene\"") != std::string::npos);
     auto parsed = ParseEditTimelineJson(json1);
     EXPECT_TRUE(parsed.Ok());
@@ -19842,7 +19862,7 @@ void TestV10Cli() {
         "--cut-transition", "0.35"
     }));
     EXPECT_TRUE(out.find("TIMELINE_CANVAS ok=1 saved=1") != std::string::npos);
-    EXPECT_TRUE(out.find("schema=3") != std::string::npos);
+    EXPECT_TRUE(out.find("schema=4") != std::string::npos);
 
     // Add camera motion clip
     EXPECT_TRUE(runOk({
@@ -19946,17 +19966,3195 @@ int RunV10Tests(const char* filter) {
 
 } // namespace v10
 
+// ===========================================================================
+// v0.11 Audio Mix Tests (schema 4 `audio` block, bus / microphone DSP, voice
+// ducking envelope, EBU R128 loudness + cache, multi-track clips + ripple
+// remapping, procedural sound synth determinism, .m4a export, editor session
+// parity, CLI)
+// ===========================================================================
+namespace v11 {
+
+using namespace v08;
+using v09::CliExePath;
+using v09::Ev;
+using v09::ExpectNearValue;
+using v09::MakeZoom;
+using v09::PaperTimeline3;
+using v09::RunCli;
+
+inline int64_t S(double sec) { return static_cast<int64_t>(std::llround(sec * 1e7)); }
+// Identical conversion to the engine, so expected samples are exact.
+inline double DbToLin(double db) { return std::pow(10.0, db / 20.0); }
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr uint32_t kRate = 48000;
+constexpr int64_t kHop = static_cast<int64_t>(AudioMixEngine::kHopFrames);
+
+// COM + Media Foundation on the test thread (package readers / probes need it).
+struct MfGuard {
+    bool comInited = false;
+    bool mfStarted = false;
+    MfGuard() {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        comInited = SUCCEEDED(hr);
+        if (!comInited && hr != RPC_E_CHANGED_MODE) return;
+        mfStarted = SUCCEEDED(MFStartup(MF_VERSION));
+    }
+    ~MfGuard() {
+        if (mfStarted) MFShutdown();
+        if (comInited) CoUninitialize();
+    }
+    MfGuard(const MfGuard&) = delete;
+    MfGuard& operator=(const MfGuard&) = delete;
+};
+
+// Isolates %USERPROFILE% (.mortalsc/cache) for the loudness cache tests and
+// restores the previous value; the CLI child processes inherit it.
+struct ProfileRootScope {
+    std::wstring previous;
+    bool hadPrevious = false;
+    explicit ProfileRootScope(const fs::path& root) {
+        wchar_t buf[2048];
+        const DWORD n = GetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", buf, 2048);
+        hadPrevious = n > 0 && n < 2048;
+        if (hadPrevious) previous = buf;
+        std::error_code ec;
+        fs::create_directories(root, ec);
+        SetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", root.c_str());
+    }
+    ~ProfileRootScope() {
+        if (hadPrevious) SetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", previous.c_str());
+        else SetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", nullptr);
+    }
+    ProfileRootScope(const ProfileRootScope&) = delete;
+    ProfileRootScope& operator=(const ProfileRootScope&) = delete;
+};
+
+inline int16_t ToI16(double v) {
+    return static_cast<int16_t>(std::clamp<long>(std::lround(v), -32768L, 32767L));
+}
+
+// Deterministic signals: pure functions of the absolute frame index, so every
+// fetch pattern of the bus source yields identical samples.
+inline int16_t ToneSample(double hz, double amp, int64_t frame) {
+    return ToI16(amp * 32767.0 * std::sin(2.0 * kPi * hz * static_cast<double>(frame) / kRate));
+}
+inline int16_t NoiseSample(uint32_t seed, double amp, int64_t frame) {
+    uint32_t s = seed + static_cast<uint32_t>(frame) * 2654435761u;
+    s ^= s >> 13;
+    s *= 0x5bd1e995u;
+    s ^= s >> 15;
+    return ToI16((static_cast<double>(s % 200001u) / 100000.0 - 1.0) * amp * 32767.0);
+}
+
+int32_t PeakAbs(const std::vector<int16_t>& pcm) {
+    int32_t peak = 0;
+    for (int16_t v : pcm) peak = std::max<int32_t>(peak, std::abs(static_cast<int32_t>(v)));
+    return peak;
+}
+
+// Normalized RMS (full scale = 1.0) over frames [a, b) of interleaved stereo.
+double WindowRms(const std::vector<int16_t>& pcm, int64_t a, int64_t b) {
+    a = std::max<int64_t>(0, a);
+    b = std::min<int64_t>(b, static_cast<int64_t>(pcm.size() / 2));
+    if (b <= a) return 0.0;
+    double sum = 0.0;
+    for (int64_t f = a; f < b; ++f) {
+        const double l = static_cast<double>(pcm[static_cast<size_t>(f) * 2]) / 32768.0;
+        const double r = static_cast<double>(pcm[static_cast<size_t>(f) * 2 + 1]) / 32768.0;
+        sum += l * l + r * r;
+    }
+    return std::sqrt(sum / static_cast<double>((b - a) * 2));
+}
+
+// True when every 40 ms window of frames [fromFrame, toFrame) of the decoded
+// audio peaks at `hz` (+- `tolHz`). GoertzelDominantHz sweeps a 25 Hz coarse
+// grid first, so the windows must stay short: a multi-second window is narrower
+// than that grid and a pure tone falls between its points.
+bool ToneOnlyEverywhere(const mortalsc_test::DecodedAudio& d, int64_t fromFrame, int64_t toFrame, double hz, double tolHz) {
+    constexpr int64_t win = 1920; // 40 ms at 48 kHz
+    const int64_t total = static_cast<int64_t>(d.Frames());
+    for (int64_t f = fromFrame; f + win <= std::min<int64_t>(toFrame, total); f += win) {
+        const double dom = GoertzelDominantHz(d.pcm.data() + static_cast<size_t>(f) * 2, static_cast<size_t>(win),
+                                              d.sampleRate, 100.0, 1000.0);
+        if (std::abs(dom - hz) > tolHz) return false;
+    }
+    return true;
+}
+
+// System / microphone bus source for the engine tests.
+struct TestBusSource : IBusSource {
+    double sysHz = 0.0, sysAmp = 0.0;
+    double micHz = 0.0, micAmp = 0.0;
+    bool micNoise = false;
+    double micNoiseAmp = 0.0;
+    int64_t totalFrames = 0;
+    // When non-empty the microphone tone is only audible inside these frame gates.
+    std::vector<std::pair<int64_t, int64_t>> micGates;
+    int64_t fetchCalls = 0;
+
+    bool MicOn(int64_t f) const {
+        if (micGates.empty()) return true;
+        for (const auto& g : micGates) {
+            if (f >= g.first && f < g.second) return true;
+        }
+        return false;
+    }
+    uint32_t Fetch(int64_t startFrame, uint32_t frames, int16_t* system, int16_t* microphone) override {
+        ++fetchCalls;
+        for (uint32_t i = 0; i < frames; ++i) {
+            const int64_t f = startFrame + static_cast<int64_t>(i);
+            const bool inside = f >= 0 && f < totalFrames;
+            const int16_t s = inside ? ToneSample(sysHz, sysAmp, f) : 0;
+            int16_t m = 0;
+            if (inside) {
+                double v = micNoise ? static_cast<double>(NoiseSample(12345u, micNoiseAmp, f)) : 0.0;
+                if (MicOn(f)) v += static_cast<double>(ToneSample(micHz, micAmp, f));
+                m = ToI16(v);
+            }
+            system[i * 2] = s;
+            system[i * 2 + 1] = s;
+            microphone[i * 2] = m;
+            microphone[i * 2 + 1] = m;
+        }
+        return 3;
+    }
+};
+
+// In-memory 48 kHz stereo source with linear interpolation at fractional positions.
+struct BufferPcmSource : IPcmSource {
+    std::vector<int16_t> pcm; // interleaved stereo
+    int64_t frames = 0;
+    bool Valid() const noexcept override { return true; }
+    int64_t FrameCount() const noexcept override { return frames; }
+
+    static std::shared_ptr<BufferPcmSource> Make(int64_t frameCount, double amp, uint32_t seed, double hz = 0.0) {
+        auto p = std::make_shared<BufferPcmSource>();
+        p->frames = frameCount;
+        p->pcm.resize(static_cast<size_t>(frameCount) * 2);
+        for (int64_t f = 0; f < frameCount; ++f) {
+            const int16_t v = hz > 0.0 ? ToneSample(hz, amp, f) : NoiseSample(seed, amp, f);
+            p->pcm[static_cast<size_t>(f) * 2] = v;
+            p->pcm[static_cast<size_t>(f) * 2 + 1] = v;
+        }
+        return p;
+    }
+    bool Sample(double pos, int16_t& outL, int16_t& outR) override {
+        if (pos < 0.0 || pos >= static_cast<double>(frames)) return false;
+        const int64_t i0 = static_cast<int64_t>(pos);
+        const int64_t i1 = std::min<int64_t>(i0 + 1, frames - 1);
+        const double t = pos - static_cast<double>(i0);
+        outL = ToI16(static_cast<double>(pcm[static_cast<size_t>(i0) * 2]) * (1.0 - t) +
+                     static_cast<double>(pcm[static_cast<size_t>(i1) * 2]) * t);
+        outR = ToI16(static_cast<double>(pcm[static_cast<size_t>(i0) * 2 + 1]) * (1.0 - t) +
+                     static_cast<double>(pcm[static_cast<size_t>(i1) * 2 + 1]) * t);
+        return true;
+    }
+    uint32_t ReadFrames(int64_t startFrame, uint32_t count, int16_t* outStereo) override {
+        const int64_t a = std::max<int64_t>(0, startFrame);
+        const int64_t b = std::min<int64_t>(frames, startFrame + static_cast<int64_t>(count));
+        if (b <= a) return 0;
+        std::memcpy(outStereo, pcm.data() + static_cast<size_t>(a) * 2,
+                    static_cast<size_t>(b - a) * 2 * sizeof(int16_t));
+        return static_cast<uint32_t>(b - a);
+    }
+};
+
+struct EngineRig {
+    AudioMixEngine engine;
+    TestBusSource buses;
+    std::map<std::string, std::shared_ptr<BufferPcmSource>> sources;
+    int64_t duration100ns = 0;
+
+    void AddSource(const char* id, std::shared_ptr<BufferPcmSource> src) { sources[id] = std::move(src); }
+    ErrorInfo Open(const AudioTrack& track, int64_t dur100ns, const std::vector<SynthEvent>& synth = {}) {
+        duration100ns = dur100ns;
+        buses.totalFrames = static_cast<int64_t>(std::llround(static_cast<double>(dur100ns) * kRate / 1e7));
+        auto srcs = sources;
+        return engine.Open(
+            track, dur100ns,
+            [srcs](const std::string& id) -> IPcmSource* {
+                auto it = srcs.find(id);
+                return it == srcs.end() ? nullptr : it->second.get();
+            },
+            synth);
+    }
+    // Sequential whole-timeline render (RenderRange chunks of 1 s).
+    bool RenderAll(std::vector<int16_t>& out) { return engine.RenderRange(0, engine.TotalFrames(), out, buses).Ok(); }
+};
+
+AudioFileSource PaperSource(const char* id, int64_t duration100ns) {
+    AudioFileSource s{};
+    s.id = id;
+    s.path = "media/bgm.wav";
+    s.displayName = "BGM";
+    s.duration100ns = duration100ns;
+    s.sampleRate = 48000;
+    s.channels = 2;
+    s.codec = "pcm";
+    return s;
+}
+
+AudioClip PaperClip(const char* id, const char* sourceId, double startSec, double inSec, double outSec, int lane,
+                    AudioClipKind kind = AudioClipKind::Music) {
+    AudioClip c{};
+    c.id = id;
+    c.sourceId = sourceId;
+    c.kind = kind;
+    c.start100ns = S(startSec);
+    c.sourceIn100ns = S(inSec);
+    c.sourceOut100ns = S(outSec);
+    c.speed = 1.0;
+    c.duration100ns = AudioClipDuration100ns(c);
+    c.lane = lane;
+    return c;
+}
+
+bool ReplaceOnce(std::string& text, const std::string& from, const std::string& to) {
+    const size_t at = text.find(from);
+    if (at == std::string::npos) return false;
+    text.replace(at, from.size(), to);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Schema 4 persistence, validation, edit operations, preset bridge
+// ---------------------------------------------------------------------------
+
+void TestV11SchemaAndJson() {
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 4);
+    EXPECT_TRUE(IsAudioIdentity(AudioTrack{}));
+    EXPECT_TRUE(IsSoundSynthIdentity(SoundSynthSettings{}));
+    {
+        AudioTrack a{};
+        a.synth.enabled = true;
+        EXPECT_FALSE(IsAudioIdentity(a));
+        const JsonValue j = AudioTrackToJson(AudioTrack{});
+        EXPECT_TRUE(j.IsObject());
+        EXPECT_TRUE(j.objectVal.empty());
+        const JsonValue js = SoundSynthSettingsToJson(SoundSynthSettings{});
+        EXPECT_TRUE(js.IsObject() && js.objectVal.size() == 12);
+        SoundSynthSettings parsedSynth{};
+        parsedSynth.pitch = 1.5;
+        EXPECT_TRUE(ParseSoundSynthSettingsJson(js, parsedSynth).Ok() && parsedSynth == SoundSynthSettings{});
+        EXPECT_FALSE(AudioTrackToJson(AudioTrack{}).Find("soundSynth"));
+    }
+    const EditTimeline tl0 = PaperTimeline3();
+    EXPECT_TRUE(IsAudioIdentity(tl0.audio));
+    const std::string json0 = SerializeEditTimelineJson(tl0);
+    EXPECT_TRUE(json0.find("\"schemaVersion\": 4") != std::string::npos);
+    EXPECT_TRUE(json0.find("\"audio\"") == std::string::npos);
+    auto p0 = ParseEditTimelineJson(json0);
+    EXPECT_TRUE(p0.Ok());
+    EXPECT_TRUE(p0.value.audio == tl0.audio);
+    // v0.10 (schema 3) documents without an audio block stay readable.
+    {
+        std::string json3 = json0;
+        EXPECT_TRUE(ReplaceOnce(json3, "\"schemaVersion\": 4", "\"schemaVersion\": 3"));
+        auto p3 = ParseEditTimelineJson(json3);
+        EXPECT_TRUE(p3.Ok());
+        EXPECT_TRUE(IsAudioIdentity(p3.value.audio));
+        // A newer schema is refused, never silently upgraded.
+        std::string json5 = json0;
+        EXPECT_TRUE(ReplaceOnce(json5, "\"schemaVersion\": 4", "\"schemaVersion\": 5"));
+        auto p5 = ParseEditTimelineJson(json5);
+        EXPECT_FALSE(p5.Ok());
+        EXPECT_EQ(p5.error.code, ErrorCode::SchemaUnsupported);
+    }
+
+    // Settings edits persist inside the audio block (identity sub-objects stay omitted).
+    EditTimeline tl = tl0;
+    {
+        AudioBusSettings sys{};
+        sys.gainDb = -6.0;
+        auto r = SetTimelineAudioBus(tl, AudioBusRole::System, sys);
+        EXPECT_TRUE(r.Ok());
+        tl = r.value;
+        EXPECT_TRUE(tl.audio.system.gainDb == -6.0 && !tl.audio.system.muted);
+        EXPECT_TRUE(tl0.audio.system.gainDb == 0.0); // pure
+        AudioBusSettings bad{};
+        bad.gainDb = -61.0;
+        EXPECT_FALSE(SetTimelineAudioBus(tl, AudioBusRole::System, bad).Ok());
+        AudioBusSettings denoiseOnSystem{};
+        denoiseOnSystem.denoise = AudioDenoiseMode::Light;
+        EXPECT_FALSE(SetTimelineAudioBus(tl, AudioBusRole::System, denoiseOnSystem).Ok());
+        AudioBusSettings mic{};
+        mic.gainDb = 3.0;
+        mic.denoise = AudioDenoiseMode::Standard;
+        auto rm = SetTimelineAudioBus(tl, AudioBusRole::Microphone, mic);
+        EXPECT_TRUE(rm.Ok());
+        tl = rm.value;
+        EXPECT_TRUE(tl.audio.microphone.denoise == AudioDenoiseMode::Standard);
+        AudioDuckingSettings d{};
+        d.enabled = true;
+        d.depthDb = 9.0;
+        d.attackMs = 5.0;
+        d.releaseMs = 800.0;
+        d.thresholdDb = -50.0;
+        auto rd = SetTimelineAudioDucking(tl, d);
+        EXPECT_TRUE(rd.Ok());
+        tl = rd.value;
+        AudioDuckingSettings dBad{};
+        dBad.attackMs = 0.0;
+        EXPECT_FALSE(SetTimelineAudioDucking(tl, dBad).Ok());
+        dBad = AudioDuckingSettings{};
+        dBad.releaseMs = 6000.0;
+        EXPECT_FALSE(SetTimelineAudioDucking(tl, dBad).Ok());
+        dBad = AudioDuckingSettings{};
+        dBad.depthDb = 30.0;
+        EXPECT_FALSE(SetTimelineAudioDucking(tl, dBad).Ok());
+        AudioLoudnessSettings ls{};
+        ls.enabled = true;
+        ls.targetLufs = -18.0;
+        auto rl = SetTimelineAudioLoudness(tl, ls);
+        EXPECT_TRUE(rl.Ok());
+        tl = rl.value;
+        AudioLoudnessSettings lsBad{};
+        lsBad.targetLufs = -2.0;
+        EXPECT_FALSE(SetTimelineAudioLoudness(tl, lsBad).Ok());
+        AudioLimiterSettings lim{};
+        lim.enabled = true;
+        lim.ceilingDb = -2.0;
+        auto rlim = SetTimelineAudioLimiter(tl, lim);
+        EXPECT_TRUE(rlim.Ok());
+        tl = rlim.value;
+        AudioLimiterSettings limBad{};
+        limBad.ceilingDb = 1.0;
+        EXPECT_FALSE(SetTimelineAudioLimiter(tl, limBad).Ok());
+        SoundSynthSettings syn{};
+        syn.enabled = true;
+        syn.whooshEnabled = true;
+        syn.typingSound = SynthTypingSound::Soft;
+        syn.typingGainDb = -20.0;
+        syn.pitch = 1.25;
+        syn.typingMinGapMs = 45.0;
+        auto rs = SetTimelineSoundSynth(tl, syn);
+        EXPECT_TRUE(rs.Ok());
+        tl = rs.value;
+        SoundSynthSettings synBad{};
+        synBad.pitch = 3.0;
+        EXPECT_FALSE(SetTimelineSoundSynth(tl, synBad).Ok());
+        synBad = SoundSynthSettings{};
+        synBad.clickGainDb = 7.0;
+        EXPECT_FALSE(SetTimelineSoundSynth(tl, synBad).Ok());
+        synBad = SoundSynthSettings{};
+        synBad.typingMinGapMs = 2000.0;
+        EXPECT_FALSE(SetTimelineSoundSynth(tl, synBad).Ok());
+    }
+    EXPECT_FALSE(IsAudioIdentity(tl.audio));
+    EXPECT_TRUE((tl.audio.ducking == AudioDuckingSettings{true, 5.0, 800.0, 9.0, -50.0}));
+    EXPECT_TRUE(ValidateEditTimeline(tl).empty());
+    const std::string jsonA = SerializeEditTimelineJson(tl);
+    EXPECT_TRUE(jsonA.find("\"audio\"") != std::string::npos);
+    EXPECT_TRUE(jsonA.find("\"denoise\": \"standard\"") != std::string::npos);
+    EXPECT_TRUE(jsonA.find("\"typingSound\": \"soft\"") != std::string::npos);
+    EXPECT_TRUE(jsonA.find("\"whooshEnabled\": true") != std::string::npos);
+    EXPECT_TRUE(jsonA.find("\"targetLufs\": -18") != std::string::npos);
+    auto pA = ParseEditTimelineJson(jsonA);
+    EXPECT_TRUE(pA.Ok());
+    EXPECT_TRUE(pA.value.audio == tl.audio);
+    // Strict: unknown enum strings / wrong types / out-of-range numbers are rejected.
+    {
+        std::string jb = jsonA;
+        EXPECT_TRUE(ReplaceOnce(jb, "\"denoise\": \"standard\"", "\"denoise\": \"turbo\""));
+        EXPECT_FALSE(ParseEditTimelineJson(jb).Ok());
+        jb = jsonA;
+        EXPECT_TRUE(ReplaceOnce(jb, "\"typingSound\": \"soft\"", "\"typingSound\": 3"));
+        EXPECT_FALSE(ParseEditTimelineJson(jb).Ok());
+        jb = jsonA;
+        EXPECT_TRUE(ReplaceOnce(jb, "\"gainDb\": -6", "\"gainDb\": -61"));
+        EXPECT_FALSE(ParseEditTimelineJson(jb).Ok());
+        jb = jsonA;
+        EXPECT_TRUE(ReplaceOnce(jb, "\"enabled\": true", "\"enabled\": \"yes\""));
+        EXPECT_FALSE(ParseEditTimelineJson(jb).Ok());
+        jb = jsonA;
+        EXPECT_TRUE(ReplaceOnce(jb, "\"audio\": {", "\"audio\": ["));
+        EXPECT_FALSE(ParseEditTimelineJson(jb).Ok());
+    }
+    // Direct strict parse of the block (hand-built values).
+    {
+        JsonValue o = JsonValue::MakeObject();
+        o["system"] = JsonValue::MakeString("loud");
+        EXPECT_FALSE(ParseAudioTrackJson(o).Ok());
+        o = JsonValue::MakeObject();
+        JsonValue mic = JsonValue::MakeObject();
+        mic["denoise"] = JsonValue::MakeString("turbo");
+        o["microphone"] = mic;
+        EXPECT_FALSE(ParseAudioTrackJson(o).Ok());
+        o = JsonValue::MakeObject();
+        o["clips"] = JsonValue::MakeString("nope");
+        EXPECT_FALSE(ParseAudioTrackJson(o).Ok());
+        o = JsonValue::MakeObject();
+        JsonValue clip = JsonValue::MakeObject();
+        clip["id"] = JsonValue::MakeString("a-1");
+        clip["source"] = JsonValue::MakeString("asrc-1");
+        clip["kind"] = JsonValue::MakeString("bogus");
+        o["clips"] = JsonValue::MakeArray();
+        o["clips"].Push(clip);
+        EXPECT_FALSE(ParseAudioTrackJson(o).Ok());
+        o = JsonValue::MakeObject();
+        o["soundSynth"] = JsonValue::MakeNumber(1.0);
+        EXPECT_FALSE(ParseAudioTrackJson(o).Ok());
+        o = JsonValue::MakeObject();
+        JsonValue sys = JsonValue::MakeObject();
+        sys["gainDb"] = JsonValue::MakeNumber(-3.0);
+        sys["muted"] = JsonValue::MakeBool(true);
+        o["system"] = sys;
+        JsonValue mic2 = JsonValue::MakeObject();
+        mic2["denoise"] = JsonValue::MakeString("light");
+        o["microphone"] = mic2;
+        auto ok = ParseAudioTrackJson(o);
+        EXPECT_TRUE(ok.Ok());
+        EXPECT_TRUE(ok.value.system.gainDb == -3.0 && ok.value.system.muted);
+        EXPECT_TRUE(ok.value.microphone.denoise == AudioDenoiseMode::Light && ok.value.microphone.gainDb == 0.0);
+        EXPECT_TRUE(ok.value.ducking == AudioDuckingSettings{});
+        EXPECT_TRUE(ok.value.clips.empty() && ok.value.sources.empty());
+        EXPECT_TRUE(IsSoundSynthIdentity(ok.value.synth));
+        sys["gainDb"] = JsonValue::MakeString("-3");
+        o["system"] = sys;
+        EXPECT_FALSE(ParseAudioTrackJson(o).Ok());
+        // Sources / clips round trip with the identity fields omitted
+        o = JsonValue::MakeObject();
+        JsonValue srcs = JsonValue::MakeArray();
+        JsonValue src = JsonValue::MakeObject();
+        src["id"] = JsonValue::MakeString("asrc-1");
+        src["path"] = JsonValue::MakeString("media/bgm.wav");
+        srcs.Push(src);
+        o["sources"] = srcs;
+        JsonValue clips = JsonValue::MakeArray();
+        clip = JsonValue::MakeObject();
+        clip["id"] = JsonValue::MakeString("a-1");
+        clip["source"] = JsonValue::MakeString("asrc-1");
+        clip["start100ns"] = JsonValue::MakeNumber(10000000.0);
+        clip["sourceOut100ns"] = JsonValue::MakeNumber(20000000.0);
+        clips.Push(clip);
+        o["clips"] = clips;
+        ok = ParseAudioTrackJson(o);
+        EXPECT_TRUE(ok.Ok());
+        EXPECT_TRUE(ok.value.sources.size() == 1 && ok.value.sources[0].id == "asrc-1" && !ok.value.sources[0].external);
+        EXPECT_TRUE(ok.value.clips.size() == 1);
+        EXPECT_TRUE(ok.value.clips[0].kind == AudioClipKind::Music && ok.value.clips[0].speed == 1.0);
+        EXPECT_TRUE(ok.value.clips[0].start100ns == kSec && ok.value.clips[0].sourceIn100ns == 0);
+        EXPECT_TRUE(ok.value.clips[0].duration100ns == 2 * kSec && ok.value.clips[0].lane == 0);
+        // AudioTrackToJson <-> ParseAudioTrackJson is lossless for a full block
+        const JsonValue round = AudioTrackToJson(ok.value);
+        EXPECT_TRUE(ParseAudioTrackJson(round).value == ok.value);
+    }
+
+    // Validation matrix
+    {
+        EditTimeline bad = tl0;
+        bad.audio.sources = {PaperSource("asrc-1", 10 * kSec)};
+        bad.audio.clips = {PaperClip("a-1", "asrc-1", 0.0, 0.0, 2.0, 0), PaperClip("a-2", "asrc-1", 1.0, 0.0, 1.0, 0)};
+        bad.audio.Sort();
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty()); // overlap in lane 0
+        bad.audio.clips[1].lane = 1;
+        bad.audio.Sort();
+        EXPECT_TRUE(ValidateEditTimeline(bad).empty());
+        bad.audio.clips[1].lane = kAudioMaxLanes;
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad.audio.clips[1].lane = 1;
+        bad.audio.clips[1].sourceId = "ghost";
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad.audio.clips[1].sourceId = "asrc-1";
+        bad.audio.clips[1].start100ns = 95'000'000;
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty()); // past the timeline end
+        bad.audio.clips[1].start100ns = kSec;
+        bad.audio.clips[1].id = "clip-1";
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty()); // video clip id collision
+        bad.audio.clips[1].id = "asrc-1";
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty()); // source id collision
+        bad.audio.clips[1].id = "a-2";
+        bad.audio.clips[1].gainDb = 20.0;
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad.audio.clips[1].gainDb = 0.0;
+        bad.audio.clips[1].speed = 3.0;
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad.audio.clips[1].speed = 1.0;
+        bad.audio.system.gainDb = -61.0;
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad.audio.system = AudioBusSettings{};
+        bad.audio.microphone.denoise = static_cast<AudioDenoiseMode>(7);
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad.audio.microphone = AudioBusSettings{};
+        bad.audio.sources[0].path = "../escape.wav";
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad.audio.sources[0].path = "media/ok.wav";
+        bad.audio.sources[0].id.clear();
+        EXPECT_FALSE(ValidateEditTimeline(bad).empty());
+        bad.audio.sources[0].id = "asrc-1";
+        bad.audio.microphone.gainDb = 12.0;
+        EXPECT_TRUE(ValidateEditTimeline(bad).empty()); // range boundary is inclusive
+        EXPECT_TRUE(ValidateEditTimeline(tl0).empty());
+    }
+
+    // Sources / clips CRUD, lane assignment, trimming, locks, split, compaction
+    {
+        EditTimeline t = tl0;
+        auto rs = AddAudioSource(t, PaperSource("", 10 * kSec));
+        EXPECT_TRUE(rs.Ok());
+        if (!rs.Ok()) return; // guard the indexing below: a crash would hide every later result
+        t = rs.value;
+        EXPECT_EQ(t.audio.sources.size(), 1u);
+        EXPECT_FALSE(t.audio.sources[0].id.empty());
+        const std::string srcId = t.audio.sources[0].id;
+        EXPECT_FALSE(AddAudioSource(t, PaperSource(srcId.c_str(), 10 * kSec)).Ok()); // duplicate id
+        EXPECT_FALSE(AddAudioSource(t, PaperSource("clip-1", 10 * kSec)).Ok());       // reserved id
+        AudioFileSource badSrc = PaperSource("", -5);
+        badSrc.id.clear();
+        EXPECT_FALSE(AddAudioSource(t, badSrc).Ok()); // negative duration
+        EXPECT_EQ(t.audio.sources.size(), 1u);
+        auto rc1 = AddAudioClip(t, PaperClip("", srcId.c_str(), 1.0, 0.0, 3.0, -1));
+        EXPECT_TRUE(rc1.Ok());
+        t = rc1.value;
+        EXPECT_EQ(t.audio.clips.size(), 1u);
+        EXPECT_EQ(t.audio.clips[0].lane, 0);
+        EXPECT_FALSE(t.audio.clips[0].id.empty());
+        const std::string c1Id = t.audio.clips[0].id;
+        auto rc2 = AddAudioClip(t, PaperClip("", srcId.c_str(), 1.5, 0.0, 1.0, -1));
+        EXPECT_TRUE(rc2.Ok());
+        t = rc2.value;
+        EXPECT_EQ(t.audio.clips.size(), 2u);
+        int lane2 = -1;
+        for (const AudioClip& c : t.audio.clips) {
+            if (c.id != c1Id) lane2 = c.lane;
+        }
+        EXPECT_EQ(lane2, 1); // first free lane at an occupied position
+        EXPECT_EQ(t.audio.UsedLaneCount(), 2);
+        EXPECT_FALSE(AddAudioClip(t, PaperClip("", srcId.c_str(), 1.6, 0.0, 0.4, 0)).Ok()); // lane taken
+        EXPECT_FALSE(AddAudioClip(t, PaperClip("", srcId.c_str(), 5.0, 0.0, 1.0, kAudioMaxLanes)).Ok());
+        EXPECT_FALSE(AddAudioClip(t, PaperClip("", srcId.c_str(), 10.0, 0.0, 1.0, 0)).Ok()); // at the end
+        EXPECT_FALSE(AddAudioClip(t, PaperClip("", srcId.c_str(), -1.0, 0.0, 1.0, 0)).Ok());
+        EXPECT_FALSE(AddAudioClip(t, PaperClip("", "no-such-source", 5.0, 0.0, 1.0, 0)).Ok());
+        EXPECT_FALSE(AddAudioClip(t, PaperClip("", srcId.c_str(), 5.0, 0.0, 0.0005, 0)).Ok()); // < 1 ms
+        AudioClip fast = PaperClip("", srcId.c_str(), 5.0, 0.0, 1.0, 0);
+        fast.speed = 3.0;
+        EXPECT_FALSE(AddAudioClip(t, fast).Ok());
+        AudioClip badKind = PaperClip("", srcId.c_str(), 5.0, 0.0, 1.0, 0);
+        badKind.kind = static_cast<AudioClipKind>(9);
+        EXPECT_FALSE(AddAudioClip(t, badKind).Ok());
+        EXPECT_EQ(t.audio.clips.size(), 2u); // pure: failures never mutate
+        // A clip reaching past the end is trimmed to the timeline end.
+        auto rt = AddAudioClip(t, PaperClip("a-tail", srcId.c_str(), 9.5, 0.0, 2.0, 3));
+        EXPECT_TRUE(rt.Ok());
+        t = rt.value;
+        const AudioClip* tc = t.audio.FindClip("a-tail");
+        EXPECT_TRUE(tc != nullptr && tc->End100ns() == 10 * kSec && tc->duration100ns == S(0.5));
+        // Property edits
+        auto rg = SetAudioClipGain(t, c1Id, -6.0);
+        EXPECT_TRUE(rg.Ok());
+        t = rg.value;
+        EXPECT_TRUE(t.audio.FindClip(c1Id)->gainDb == -6.0);
+        EXPECT_FALSE(SetAudioClipGain(t, c1Id, -61.0).Ok());
+        EXPECT_FALSE(SetAudioClipGain(t, "nope", -6.0).Ok());
+        auto rf = SetAudioClipFades(t, c1Id, S(0.5), S(0.5));
+        EXPECT_TRUE(rf.Ok());
+        t = rf.value;
+        EXPECT_TRUE(t.audio.FindClip(c1Id)->fadeIn100ns == S(0.5) && t.audio.FindClip(c1Id)->fadeOut100ns == S(0.5));
+        auto rsp = SetAudioClipSpeed(t, c1Id, 2.0);
+        EXPECT_TRUE(rsp.Ok());
+        t = rsp.value;
+        EXPECT_TRUE(t.audio.FindClip(c1Id)->duration100ns == S(1.5)); // 3 s source span / 2
+        EXPECT_FALSE(SetAudioClipSpeed(t, c1Id, 2.5).Ok());
+        EXPECT_FALSE(SetAudioClipSpeed(t, c1Id, 0.0).Ok());
+        auto rkind = SetAudioClipKind(t, c1Id, AudioClipKind::Sfx);
+        EXPECT_TRUE(rkind.Ok());
+        t = rkind.value;
+        auto rlab = SetAudioClipLabel(t, c1Id, "intro");
+        EXPECT_TRUE(rlab.Ok());
+        t = rlab.value;
+        EXPECT_TRUE(t.audio.FindClip(c1Id)->label == "intro" && t.audio.FindClip(c1Id)->kind == AudioClipKind::Sfx);
+        auto rlane = SetAudioClipLane(t, c1Id, 4);
+        EXPECT_TRUE(rlane.Ok());
+        t = rlane.value;
+        EXPECT_TRUE(t.audio.FindClip(c1Id)->lane == 4);
+        EXPECT_FALSE(SetAudioClipLane(t, c1Id, 1).Ok());  // occupied by the other clip
+        EXPECT_FALSE(SetAudioClipLane(t, c1Id, 9).Ok());
+        auto rmute = SetAudioClipMuted(t, c1Id, true);
+        EXPECT_TRUE(rmute.Ok());
+        t = rmute.value;
+        EXPECT_TRUE(t.audio.FindClip(c1Id)->muted);
+        EXPECT_TRUE(SetAudioClipMuted(t, c1Id, false).Ok());
+        // Locked clips refuse every content / layout edit
+        auto rlock = SetAudioClipLocked(t, c1Id, true);
+        EXPECT_TRUE(rlock.Ok());
+        t = rlock.value;
+        EXPECT_FALSE(SetAudioClipGain(t, c1Id, 0.0).Ok());
+        EXPECT_FALSE(SetAudioClipFades(t, c1Id, 0, 0).Ok());
+        EXPECT_FALSE(SetAudioClipSpeed(t, c1Id, 1.0).Ok());
+        EXPECT_FALSE(SetAudioClipKind(t, c1Id, AudioClipKind::Music).Ok());
+        EXPECT_FALSE(SetAudioClipLane(t, c1Id, 2).Ok());
+        EXPECT_FALSE(SplitAudioClip(t, c1Id, S(1.5)).Ok());
+        EXPECT_FALSE(TrimAudioClip(t, c1Id, EditTrimSide::Before, S(1.25)).Ok());
+        EXPECT_FALSE(MoveAudioClip(t, c1Id, S(6)).Ok());
+        EXPECT_TRUE(SetAudioClipMuted(t, c1Id, true).Ok());
+        t = SetAudioClipLocked(t, c1Id, false).value;
+        // Split [1, 2.5) at 1.5 s (speed 2): left plays 0.5 s of source, right the rest
+        auto rsplit = SplitAudioClip(t, c1Id, S(1.5));
+        EXPECT_TRUE(rsplit.Ok());
+        t = rsplit.value;
+        EXPECT_EQ(t.audio.clips.size(), 4u);
+        const AudioClip* left = t.audio.FindClip(c1Id);
+        EXPECT_TRUE(left != nullptr && left->duration100ns == S(0.5) && left->sourceOut100ns == kSec);
+        const AudioClip* right = nullptr;
+        for (const AudioClip& c : t.audio.clips) {
+            if (c.lane == 4 && c.start100ns == S(1.5)) right = &c;
+        }
+        EXPECT_TRUE(right != nullptr && right->duration100ns == S(1.0));
+        EXPECT_TRUE(right->sourceIn100ns == kSec && right->sourceOut100ns == 3 * kSec);
+        EXPECT_FALSE(SplitAudioClip(t, c1Id, S(1.0)).Ok());
+        EXPECT_FALSE(SplitAudioClip(t, c1Id, S(1.5)).Ok());
+        // Non-ripple trim: head trim moves the in-point with the speed
+        const std::string rightId = right->id;
+        auto rtr = TrimAudioClip(t, c1Id, EditTrimSide::Before, S(1.25));
+        EXPECT_TRUE(rtr.Ok());
+        t = rtr.value;
+        left = t.audio.FindClip(c1Id);
+        EXPECT_TRUE(left && left->start100ns == S(1.25) && left->sourceIn100ns == S(0.5) && left->End100ns() == S(1.5));
+        auto rtr2 = TrimAudioClip(t, rightId, EditTrimSide::After, S(2.25));
+        EXPECT_TRUE(rtr2.Ok());
+        t = rtr2.value;
+        right = t.audio.FindClip(rightId);
+        EXPECT_TRUE(right && right->End100ns() == S(2.25) && right->sourceOut100ns == 2'500'0000);
+        EXPECT_FALSE(TrimAudioClip(t, rightId, EditTrimSide::After, S(1.5)).Ok()); // would be empty
+        // Move keeps the lane; moving onto an occupied lane fails
+        auto rmv = MoveAudioClip(t, rightId, S(6));
+        EXPECT_TRUE(rmv.Ok());
+        t = rmv.value;
+        right = t.audio.FindClip(rightId);
+        EXPECT_TRUE(right && right->start100ns == S(6) && right->lane == 4 && right->sourceIn100ns == kSec);
+        EXPECT_FALSE(MoveAudioClip(t, rightId, S(9.6), 3).Ok()); // a-tail [9.5, 10) lane 3
+        EXPECT_FALSE(MoveAudioClip(t, rightId, 10 * kSec).Ok());
+        // Remove + prune
+        std::string otherId;
+        for (const AudioClip& c : t.audio.clips) {
+            if (c.lane == 1) otherId = c.id;
+        }
+        auto rm1 = RemoveAudioClip(t, otherId);
+        EXPECT_TRUE(rm1.Ok());
+        t = rm1.value;
+        auto prune = RemoveUnusedAudioSources(t);
+        EXPECT_TRUE(prune.Ok());
+        EXPECT_EQ(prune.value.audio.sources.size(), 1u); // still referenced
+        EXPECT_FALSE(RemoveAudioClip(t, otherId).Ok());
+        EditTimeline empty = t;
+        for (;;) {
+            const AudioClip* c = empty.audio.clips.empty() ? nullptr : &empty.audio.clips[0];
+            if (!c) break;
+            empty = RemoveAudioClip(empty, c->id).value;
+        }
+        auto prune2 = RemoveUnusedAudioSources(empty);
+        EXPECT_TRUE(prune2.Ok());
+        EXPECT_TRUE(prune2.value.audio.sources.empty());
+        EXPECT_TRUE(IsAudioIdentity(prune2.value.audio));
+        // One-click tidy: re-bins into the lowest free lanes (deterministic)
+        AudioTrack a{};
+        a.sources = {PaperSource("asrc-1", 10 * kSec)};
+        a.clips = {PaperClip("a", "asrc-1", 2.0, 0.0, 1.0, 0), PaperClip("b", "asrc-1", 0.0, 0.0, 1.0, 2),
+                   PaperClip("c", "asrc-1", 2.5, 0.0, 1.5, 5)};
+        a.Sort();
+        EXPECT_EQ(a.UsedLaneCount(), 3);
+        EXPECT_EQ(CompactAudioLanes(a), 2);
+        EXPECT_TRUE(a.clips[0].id == "b" && a.clips[0].lane == 0);
+        EXPECT_TRUE(a.clips[1].id == "a" && a.clips[1].lane == 0);
+        EXPECT_TRUE(a.clips[2].id == "c" && a.clips[2].lane == 1);
+        EXPECT_EQ(a.FirstFreeLane(S(0.5), S(1.5)), 1);
+        EXPECT_EQ(a.FirstFreeLane(S(1.5), S(1.6)), 0); // free gap between b and a
+        EXPECT_EQ(a.FirstFreeLane(S(0.5), S(0.5)), 1); // a zero-length range still touches b
+        EXPECT_EQ(a.FirstFreeLane(S(3), S(4)), 0);
+        EditTimeline tt = tl0;
+        auto addA = AddAudioSource(tt, a.sources[0]);
+        EXPECT_TRUE(addA.Ok());
+        tt = addA.value;
+        // Restore the spread lanes (sorted order b, a, c) before adding them.
+        a.clips[0].lane = 2;
+        a.clips[1].lane = 0;
+        a.clips[2].lane = 5;
+        for (const AudioClip& c : a.clips) {
+            auto r = AddAudioClip(tt, c);
+            EXPECT_TRUE(r.Ok());
+            tt = r.value;
+        }
+        EXPECT_EQ(tt.audio.UsedLaneCount(), 3);
+        auto compact = CompactTimelineAudioLanes(tt);
+        EXPECT_TRUE(compact.Ok());
+        EXPECT_EQ(compact.value.audio.UsedLaneCount(), 2);
+        EXPECT_EQ(compact.value.audio.clips[0].lane, 0);
+        EXPECT_EQ(compact.value.audio.clips[2].lane, 1);
+        // AudioClipDuration100ns / speed helpers
+        AudioClip pc = PaperClip("x", "asrc-1", 0.0, 0.0, 3.0, 0);
+        pc.speed = 2.0;
+        EXPECT_TRUE(AudioClipDuration100ns(pc) == S(1.5));
+        EXPECT_TRUE(IsAudioClipSpeedValid(0.5) && IsAudioClipSpeedValid(2.0));
+        EXPECT_FALSE(IsAudioClipSpeedValid(0.49) || IsAudioClipSpeedValid(2.01));
+        EXPECT_TRUE(IsAudioLaneValid(0) && IsAudioLaneValid(7) && !IsAudioLaneValid(8) && !IsAudioLaneValid(-1));
+        AudioClip rng = PaperClip("x", "asrc-1", 2.0, 1.0, 3.0, 0);
+        EXPECT_TRUE(SetAudioClipRange(rng, S(2), S(3.5)));
+        EXPECT_TRUE(rng.duration100ns == S(1.5) && rng.sourceOut100ns - rng.sourceIn100ns == S(1.5));
+        EXPECT_FALSE(SetAudioClipRange(rng, S(2), S(2)));
+        // Resolved paths are lexically_normal with native separators.
+        auto slash = [](std::string s) {
+            std::replace(s.begin(), s.end(), '\\', '/');
+            return s;
+        };
+        auto pkgPath = ResolveAudioSourcePathUtf8(PaperSource("s", 0), "C:/pkg");
+        EXPECT_TRUE(pkgPath.Ok() && slash(pkgPath.value) == "C:/pkg/media/bgm.wav");
+        AudioFileSource ext = PaperSource("s", 0);
+        ext.external = true;
+        ext.path = "D:/ext/loop.wav";
+        auto extPath = ResolveAudioSourcePathUtf8(ext, "C:/pkg");
+        EXPECT_TRUE(extPath.Ok() && slash(extPath.value) == "D:/ext/loop.wav");
+    }
+
+    // Strings, synth metadata, synth settings JSON, preset bridge
+    {
+        EXPECT_EQ(std::string(ToString(AudioDenoiseMode::Strong)), "strong");
+        EXPECT_EQ(std::string(ToString(AudioBusRole::Microphone)), "microphone");
+        EXPECT_EQ(std::string(ToString(AudioClipKind::Voiceover)), "voiceover");
+        EXPECT_EQ(std::string(ToString(ImportMediaMode::Reference)), "reference");
+        EXPECT_EQ(std::string(ToString(SynthSoundKind::Whoosh)), "whoosh");
+        AudioDenoiseMode m = AudioDenoiseMode::Off;
+        EXPECT_TRUE(ParseAudioDenoiseMode("light", m) && m == AudioDenoiseMode::Light);
+        EXPECT_FALSE(ParseAudioDenoiseMode("turbo", m));
+        AudioClipKind k = AudioClipKind::Music;
+        EXPECT_TRUE(ParseAudioClipKind("sfx", k) && k == AudioClipKind::Sfx);
+        EXPECT_TRUE(ParseAudioClipKind("bgm", k) && k == AudioClipKind::Music); // alias
+        EXPECT_TRUE(ParseAudioClipKind("narration", k) && k == AudioClipKind::Voiceover); // alias
+        EXPECT_FALSE(ParseAudioClipKind("boom", k));
+        AudioBusRole role = AudioBusRole::System;
+        EXPECT_TRUE(ParseAudioBusRole("microphone", role) && role == AudioBusRole::Microphone);
+        SynthSoundKind sk = SynthSoundKind::Typing;
+        EXPECT_TRUE(ParseSynthSoundKind("whoosh", sk) && sk == SynthSoundKind::Whoosh);
+        EXPECT_FALSE(ParseSynthSoundKind("boom", sk));
+        EXPECT_EQ(SynthVariantCount(SynthSoundKind::Typing), 4);
+        EXPECT_EQ(SynthVariantCount(SynthSoundKind::Click), 3);
+        EXPECT_EQ(SynthVariantCount(SynthSoundKind::Whoosh), 2);
+        EXPECT_EQ(std::string(SynthVariantName(SynthSoundKind::Click, 2)), "deep");
+        EXPECT_EQ(std::string(SynthVariantName(SynthSoundKind::Click, 0)), "crisp");
+        EXPECT_EQ(std::string(SynthVariantName(SynthSoundKind::Typing, 3)), "typewriter");
+        EXPECT_EQ(std::string(SynthVariantName(SynthSoundKind::Whoosh, 1)), "cinematic");
+        EXPECT_EQ(std::string(SynthVariantName(SynthSoundKind::Whoosh, 99)), "airy"); // out of range -> first
+        EXPECT_EQ(std::string(ToString(SynthTypingSound::Membrane)), "membrane");
+        EXPECT_EQ(std::string(ToString(SynthWhooshSound::Cinematic)), "cinematic");
+        SynthTypingSound ts = SynthTypingSound::Mechanical;
+        EXPECT_TRUE(ParseSynthTypingSound("typewriter", ts) && ts == SynthTypingSound::Typewriter);
+        EXPECT_FALSE(ParseSynthTypingSound("noisy", ts));
+        SynthClickSound cs = SynthClickSound::Crisp;
+        EXPECT_TRUE(ParseSynthClickSound("deep", cs) && cs == SynthClickSound::Deep);
+        EXPECT_FALSE(ParseSynthClickSound("loud", cs));
+        SynthWhooshSound ws = SynthWhooshSound::Airy;
+        EXPECT_TRUE(ParseSynthWhooshSound("cinematic", ws) && ws == SynthWhooshSound::Cinematic);
+        EXPECT_FALSE(ParseSynthWhooshSound("wind", ws));
+
+        SoundSynthSettings s{};
+        s.enabled = true;
+        s.clickEnabled = false;
+        s.whooshEnabled = true;
+        s.typingSound = SynthTypingSound::Typewriter;
+        s.clickSound = SynthClickSound::Deep;
+        s.whooshSound = SynthWhooshSound::Cinematic;
+        s.typingGainDb = -60.0;
+        s.clickGainDb = 6.0;
+        s.whooshGainDb = -3.5;
+        s.pitch = 1.75;
+        s.typingMinGapMs = 120.0;
+        EXPECT_TRUE(ValidateSoundSynthSettings(s).Ok());
+        SoundSynthSettings back{};
+        EXPECT_TRUE(ParseSoundSynthSettingsJson(SoundSynthSettingsToJson(s), back).Ok());
+        EXPECT_TRUE(back == s);
+        JsonValue bad = SoundSynthSettingsToJson(s);
+        bad["typingSound"] = JsonValue::MakeString("noisy");
+        EXPECT_FALSE(ParseSoundSynthSettingsJson(bad, back).Ok());
+        bad = SoundSynthSettingsToJson(s);
+        bad["pitch"] = JsonValue::MakeString("1.0");
+        EXPECT_FALSE(ParseSoundSynthSettingsJson(bad, back).Ok());
+        SoundSynthSettings rangeBad = s;
+        rangeBad.pitch = 2.5;
+        EXPECT_FALSE(ValidateSoundSynthSettings(rangeBad).Ok());
+        rangeBad = s;
+        rangeBad.typingMinGapMs = 1001.0;
+        EXPECT_FALSE(ValidateSoundSynthSettings(rangeBad).Ok());
+
+        ScenePreset preset{};
+        SoundSynthSettings bridge{};
+        bridge.enabled = true;
+        bridge.typingSound = SynthTypingSound::Typewriter;
+        ApplySoundSynthToPreset(preset, bridge);
+        SoundSynthSettings out{};
+        EXPECT_TRUE(SoundSynthFromPreset(preset, out));
+        EXPECT_TRUE(out == bridge);
+        ScenePreset plain{};
+        EXPECT_FALSE(SoundSynthFromPreset(plain, out));
+    }
+
+    // File persistence: schema 4 on disk, audio block byte-stable, newer schema never overwritten
+    {
+        Fixture fx(L"mortalsc_v11_json");
+        EXPECT_TRUE(fx.ready);
+        const std::string pkg = PathToUtf8(fx.pkg);
+        EXPECT_FALSE(HasEditTimelineFile(pkg));
+        ErrorInfo e = SaveEditTimeline(pkg, tl);
+        EXPECT_TRUE(e.Ok());
+        EXPECT_TRUE(HasEditTimelineFile(pkg));
+        std::vector<uint8_t> bytes;
+        EXPECT_TRUE(ReadFileBytes(fx.pkg / L"edit_timeline.json", bytes));
+        const std::string text(bytes.begin(), bytes.end());
+        EXPECT_TRUE(text.find("\"schemaVersion\": 4") != std::string::npos);
+        EXPECT_TRUE(text.find("\"audio\"") != std::string::npos);
+        auto loaded = LoadEditTimeline(pkg);
+        EXPECT_TRUE(loaded.Ok());
+        EXPECT_FALSE(loaded.value.derivedFromLegacyProject);
+        EXPECT_TRUE(loaded.value.audio == tl.audio);
+        EXPECT_EQ(SerializeEditTimelineJson(loaded.value), SerializeEditTimelineJson(tl));
+        EXPECT_FALSE(SaveEditTimeline(pkg, tl, false).Ok()); // allowOverwrite == false
+        // Saving an untouched timeline drops the block again (identity omitted)
+        EXPECT_TRUE(SaveEditTimeline(pkg, tl0).Ok());
+        EXPECT_TRUE(ReadFileBytes(fx.pkg / L"edit_timeline.json", bytes));
+        EXPECT_TRUE(std::string(bytes.begin(), bytes.end()).find("\"audio\"") == std::string::npos);
+        auto reloaded = LoadEditTimeline(pkg);
+        EXPECT_TRUE(reloaded.Ok() && IsAudioIdentity(reloaded.value.audio));
+        // A file with a newer schemaVersion is never overwritten
+        std::string newer = SerializeEditTimelineJson(tl);
+        EXPECT_TRUE(ReplaceOnce(newer, "\"schemaVersion\": 4", "\"schemaVersion\": 5"));
+        {
+            std::ofstream f(fx.pkg / L"edit_timeline.json", std::ios::binary | std::ios::trunc);
+            f.write(newer.data(), static_cast<std::streamsize>(newer.size()));
+        }
+        ErrorInfo ne = SaveEditTimeline(pkg, tl);
+        EXPECT_FALSE(ne.Ok());
+        EXPECT_EQ(ne.code, ErrorCode::SchemaUnsupported);
+        EXPECT_TRUE(ReadFileBytes(fx.pkg / L"edit_timeline.json", bytes));
+        EXPECT_TRUE(std::string(bytes.begin(), bytes.end()) == newer);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ripple remapping of audio clips (delete / insert / speed) + clamping
+// ---------------------------------------------------------------------------
+
+// PaperTimeline3() (clips [0,4) [4,7) [7,10) of a 10 s screen source) plus an
+// audio source and: a-1 [1.5,4) lane 0, a-2 [4.5,6.5) lane 1, a-3 locked
+// [4.5,5.5) lane 2, a-4 [0.5,1.5) lane 0, a-5 [2,3) lane 1.
+EditTimeline BuildRemapTimeline(const std::vector<AudioClip>& extra = {}) {
+    EditTimeline t = PaperTimeline3();
+    auto rs = AddAudioSource(t, PaperSource("asrc-1", 10 * kSec));
+    EXPECT_TRUE(rs.Ok());
+    if (!rs.Ok()) return t;
+    t = rs.value;
+    AudioClip defs[] = {
+        PaperClip("a-1", "asrc-1", 1.5, 0.0, 4.0, 0),
+        PaperClip("a-2", "asrc-1", 4.5, 1.0, 3.0, 1),
+        PaperClip("a-3", "asrc-1", 4.5, 0.0, 1.0, 2),
+        PaperClip("a-4", "asrc-1", 0.5, 0.0, 1.0, 0),
+        PaperClip("a-5", "asrc-1", 2.0, 0.0, 1.0, 1),
+    };
+    defs[2].locked = true;
+    defs[1].fadeOut100ns = S(0.3);
+    for (const AudioClip& c : defs) {
+        auto r = AddAudioClip(t, c);
+        EXPECT_TRUE(r.Ok());
+        if (r.Ok()) t = r.value;
+    }
+    for (const AudioClip& c : extra) {
+        auto r = AddAudioClip(t, c);
+        EXPECT_TRUE(r.Ok());
+        if (r.Ok()) t = r.value;
+    }
+    EXPECT_TRUE(ValidateEditTimeline(t).empty());
+    return t;
+}
+
+void TestV11AudioRemap() {
+    const EditTimeline t = BuildRemapTimeline();
+    EXPECT_EQ(t.audio.clips.size(), 5u);
+
+    // Ripple delete [2 s, 3 s): straddler splits, inside vanishes, later shifts, locked stays
+    {
+        auto r = RippleDeleteRange(t, S(2), S(3));
+        EXPECT_TRUE(r.Ok());
+        const EditTimeline& n = r.value;
+        EXPECT_TRUE(n.Duration100ns() == 9 * kSec);
+        EXPECT_EQ(n.audio.clips.size(), 5u);
+        EXPECT_TRUE(n.audio.FindClip("a-5") == nullptr);
+        EXPECT_TRUE(ValidateEditTimeline(n).empty());
+        const AudioClip* a1 = n.audio.FindClip("a-1");
+        EXPECT_TRUE(a1 && a1->start100ns == S(1.5) && a1->End100ns() == S(2) && a1->sourceOut100ns == S(0.5));
+        const AudioClip* a2 = n.audio.FindClip("a-2");
+        EXPECT_TRUE(a2 && a2->start100ns == S(3.5) && a2->duration100ns == S(2) && a2->lane == 1);
+        EXPECT_TRUE(a2 && a2->fadeOut100ns == S(0.3) && a2->sourceIn100ns == kSec);
+        const AudioClip* a3 = n.audio.FindClip("a-3");
+        EXPECT_TRUE(a3 && a3->start100ns == S(4.5) && a3->duration100ns == kSec && a3->locked);
+        const AudioClip* a4 = n.audio.FindClip("a-4");
+        EXPECT_TRUE(a4 && a4->start100ns == S(0.5) && a4->duration100ns == kSec);
+        const AudioClip* tail = nullptr;
+        for (const AudioClip& c : n.audio.clips) {
+            if (c.lane == 0 && c.start100ns == S(2)) tail = &c;
+        }
+        EXPECT_TRUE(tail != nullptr);
+        if (tail) {
+            EXPECT_TRUE(tail->id != "a-1" && tail->id.rfind("aclip-", 0) == 0);
+            EXPECT_TRUE(tail->sourceIn100ns == S(1.5) && tail->sourceOut100ns == 4 * kSec && tail->duration100ns == S(2.5));
+            EXPECT_TRUE(tail->fadeIn100ns == 0 && !tail->locked);
+        }
+        // Serialized round trip keeps the split layout
+        auto p = ParseEditTimelineJson(SerializeEditTimelineJson(n));
+        EXPECT_TRUE(p.Ok() && p.value.audio == n.audio);
+    }
+    // Ripple delete [0.5 s, 1.0 s) starting exactly at a-4's start: only the
+    // tail survives (source in advances, fade-in is gone)
+    {
+        auto r = RippleDeleteRange(t, S(0.5), S(1.0));
+        EXPECT_TRUE(r.Ok());
+        const AudioClip* a4 = r.value.audio.FindClip("a-4");
+        EXPECT_TRUE(a4 && a4->start100ns == S(0.5) && a4->sourceIn100ns == S(0.5) && a4->sourceOut100ns == kSec &&
+                      a4->duration100ns == S(0.5));
+        EXPECT_EQ(r.value.audio.clips.size(), 5u);
+    }
+    // Ripple delete of a range that covers exactly one whole clip == removing it
+    {
+        EditTimeline t3 = PaperTimeline3();
+        t3 = AddAudioSource(t3, PaperSource("asrc-1", 10 * kSec)).value;
+        t3 = AddAudioClip(t3, PaperClip("a-4", "asrc-1", 0.5, 0.0, 1.0, 0)).value;
+        t3 = AddAudioClip(t3, PaperClip("a-5", "asrc-1", 2.0, 0.0, 1.0, 1)).value;
+        auto r = RippleDeleteRange(t3, S(2), S(3));
+        auto r2 = RemoveAudioClip(t3, "a-5");
+        EXPECT_TRUE(r.Ok() && r2.Ok());
+        EXPECT_TRUE(r.value.audio == r2.value.audio);
+        EXPECT_EQ(r.value.audio.clips.size(), 1u);
+        EXPECT_EQ(r2.value.clips.size(), 3u); // no ripple: the video clips stay
+        EXPECT_EQ(r.value.clips.size(), 4u);  // ripple: the video straddler splits
+    }
+    // Insert 1 s of black at 2 s: straddler keeps playing (source out grows), later clips shift
+    {
+        auto r = InsertBlack(t, S(2), kSec);
+        EXPECT_TRUE(r.Ok());
+        const EditTimeline& n = r.value;
+        EXPECT_TRUE(n.Duration100ns() == 11 * kSec);
+        EXPECT_EQ(n.audio.clips.size(), 5u);
+        EXPECT_TRUE(ValidateEditTimeline(n).empty());
+        const AudioClip* a1 = n.audio.FindClip("a-1");
+        // Straddler keeps playing through the black: its tail grows by the gap (source 4 s -> 5 s).
+        EXPECT_TRUE(a1 && a1->start100ns == S(1.5) && a1->End100ns() == 6'500'0000 && a1->sourceOut100ns == 5 * kSec);
+        const AudioClip* a2 = n.audio.FindClip("a-2");
+        EXPECT_TRUE(a2 && a2->start100ns == S(5.5) && a2->duration100ns == S(2));
+        const AudioClip* a3 = n.audio.FindClip("a-3");
+        EXPECT_TRUE(a3 && a3->start100ns == S(4.5) && a3->duration100ns == kSec && a3->locked);
+        const AudioClip* a4 = n.audio.FindClip("a-4");
+        EXPECT_TRUE(a4 && a4->start100ns == S(0.5) && a4->End100ns() == S(1.5));
+        const AudioClip* a5 = n.audio.FindClip("a-5");
+        EXPECT_TRUE(a5 && a5->start100ns == 3 * kSec && a5->duration100ns == kSec);
+    }
+    // Insert inside a clip whose source is exhausted: the clip cannot grow past the probe
+    {
+        std::vector<AudioClip> extra;
+        AudioClip a9 = PaperClip("a-9", "asrc-1", 9.0, 9.0, 10.0, 3); // source exhausted at its end
+        extra.push_back(a9);
+        const EditTimeline t2 = BuildRemapTimeline(extra);
+        auto r = InsertBlack(t2, S(9.5), kSec);
+        EXPECT_TRUE(r.Ok());
+        EXPECT_TRUE(r.value.Duration100ns() == 11 * kSec);
+        const AudioClip* a9r = r.value.audio.FindClip("a-9");
+        EXPECT_TRUE(a9r && a9r->start100ns == 9 * kSec && a9r->End100ns() == 10 * kSec && a9r->sourceOut100ns == 10 * kSec);
+    }
+    // Speed change of clip-2 [4,7) to 2x: inside re-times, straddler keeps speed, later shifts, locked stays
+    {
+        std::vector<AudioClip> extra;
+        extra.push_back(PaperClip("a-7", "asrc-1", 9.0, 0.0, 0.5, 4));   // locked, past the new end -> dropped
+        extra.push_back(PaperClip("a-8", "asrc-1", 3.5, 2.0, 3.0, 3));   // straddles the range start
+        const EditTimeline t2 = BuildRemapTimeline(extra);
+        auto lock = SetAudioClipLocked(t2, "a-7", true);
+        EXPECT_TRUE(lock.Ok());
+        auto r = SetClipSpeed(lock.value, "clip-2", 2.0);
+        EXPECT_TRUE(r.Ok());
+        const EditTimeline& n = r.value;
+        EXPECT_TRUE(n.Duration100ns() == 8'500'0000);
+        EXPECT_TRUE(ValidateEditTimeline(n).empty());
+        const AudioClip* a1 = n.audio.FindClip("a-1");
+        // Straddler: the part inside the re-timed range shrinks with it (tail 4.75 s), speed kept.
+        EXPECT_TRUE(a1 && a1->start100ns == S(1.5) && a1->End100ns() == 4'750'0000 && a1->speed == 1.0);
+        EXPECT_TRUE(a1 && a1->sourceOut100ns == S(3.25));
+        const AudioClip* a2 = n.audio.FindClip("a-2");
+        EXPECT_TRUE(a2 && a2->start100ns == 4'250'0000 && a2->duration100ns == kSec && a2->speed == 2.0);
+        EXPECT_TRUE(a2 && a2->sourceIn100ns == kSec && a2->sourceOut100ns == 3 * kSec);
+        const AudioClip* a3 = n.audio.FindClip("a-3");
+        EXPECT_TRUE(a3 && a3->start100ns == S(4.5) && a3->duration100ns == kSec && a3->speed == 1.0 && a3->locked);
+        const AudioClip* a5 = n.audio.FindClip("a-5");
+        EXPECT_TRUE(a5 && a5->start100ns == S(2) && a5->End100ns() == 3 * kSec);
+        const AudioClip* a8 = n.audio.FindClip("a-8");
+        EXPECT_TRUE(a8 && a8->start100ns == S(3.5) && a8->End100ns() == 4'250'0000 && a8->speed == 1.0);
+        EXPECT_TRUE(a8 && a8->sourceIn100ns == 2 * kSec && a8->sourceOut100ns == 2'750'0000);
+        EXPECT_TRUE(n.audio.FindClip("a-7") == nullptr);
+        // Speeding up clip-1 [0, 4) to 2x (media clips only go faster): clips inside
+        // follow it (start, end and speed), later clips shift left, locked stays
+        auto r3 = SetClipSpeed(t, "clip-1", 2.0);
+        EXPECT_TRUE(r3.Ok());
+        const EditTimeline& n3 = r3.value;
+        EXPECT_TRUE(n3.Duration100ns() == 8 * kSec);
+        const AudioClip* a2s = n3.audio.FindClip("a-2");
+        EXPECT_TRUE(a2s && a2s->start100ns == 2'500'0000 && a2s->duration100ns == S(2) && a2s->speed == 1.0);
+        const AudioClip* a3s = n3.audio.FindClip("a-3");
+        EXPECT_TRUE(a3s && a3s->start100ns == S(4.5) && a3s->duration100ns == kSec && a3s->locked);
+        const AudioClip* a5s = n3.audio.FindClip("a-5");
+        EXPECT_TRUE(a5s && a5s->start100ns == kSec && a5s->End100ns() == S(1.5) && a5s->speed == 2.0);
+        EXPECT_TRUE(a5s && a5s->sourceIn100ns == 0 && a5s->sourceOut100ns == kSec);
+        // a-1 straddles the range end: its start scales with the content (1.5 s -> 0.75 s), the
+        // tail keeps the speed and shrinks with the range (source 4 s -> 2.75 s).
+        const AudioClip* a1s = n3.audio.FindClip("a-1");
+        EXPECT_TRUE(a1s && a1s->start100ns == S(0.75) && a1s->End100ns() == S(3.5) && a1s->speed == 1.0);
+        EXPECT_TRUE(a1s && a1s->sourceIn100ns == 0 && a1s->sourceOut100ns == S(2.75));
+        const AudioClip* a4s = n3.audio.FindClip("a-4");
+        EXPECT_TRUE(a4s && a4s->start100ns == S(0.25) && a4s->End100ns() == S(0.75) && a4s->speed == 2.0);
+        EXPECT_TRUE(a4s && a4s->sourceOut100ns == kSec);
+        EXPECT_TRUE(ValidateEditTimeline(n3).empty());
+        EXPECT_FALSE(SetClipSpeed(t, "clip-1", 0.5).Ok()); // media clips cannot be slowed down
+    }
+    // Remnants below 1 ms vanish with the removed content
+    {
+        EditTimeline t2 = PaperTimeline3();
+        auto rs = AddAudioSource(t2, PaperSource("asrc-1", 10 * kSec));
+        t2 = rs.value;
+        auto rc = AddAudioClip(t2, PaperClip("", "asrc-1", 2.0, 0.0, 1.0, 0));
+        EXPECT_TRUE(rc.Ok());
+        t2 = rc.value;
+        auto rd = RippleDeleteRange(t2, S(2), S(3));
+        EXPECT_TRUE(rd.Ok() && rd.value.audio.clips.empty());
+        EXPECT_TRUE(IsAudioIdentity(RemoveUnusedAudioSources(rd.value).value.audio));
+        // 0.5 ms remnant of a 1 ms clip
+        EditTimeline t3 = PaperTimeline3();
+        t3 = AddAudioSource(t3, PaperSource("asrc-1", 10 * kSec)).value;
+        t3 = AddAudioClip(t3, PaperClip("", "asrc-1", 5.0, 0.0, 0.001, 0)).value;
+        EXPECT_EQ(t3.audio.clips.size(), 1u);
+        auto rd3 = RippleDeleteRange(t3, S(5.0) + 50, S(6)); // removes the last 0.5 ms
+        EXPECT_TRUE(rd3.Ok());
+        EXPECT_TRUE(rd3.value.audio.clips.empty());
+    }
+    // Locked clips never move; unlocked ones follow ripple-delete of a whole video clip
+    {
+        auto r = RippleDeleteClip(t, "clip-1"); // removes [0, 4)
+        EXPECT_TRUE(r.Ok());
+        const EditTimeline& n = r.value;
+        EXPECT_TRUE(n.Duration100ns() == 6 * kSec);
+        // a-1 [1.5 s, 5.5 s) straddles [0, 4): its tail survives at 0 with source in 2.5 s
+        const AudioClip* a1t = n.audio.FindClip("a-1");
+        EXPECT_TRUE(a1t && a1t->start100ns == 0 && a1t->End100ns() == S(1.5) && a1t->sourceIn100ns == S(2.5) && a1t->sourceOut100ns == 4 * kSec);
+        EXPECT_TRUE(n.audio.FindClip("a-4") == nullptr);
+        EXPECT_TRUE(n.audio.FindClip("a-5") == nullptr);
+        const AudioClip* a2 = n.audio.FindClip("a-2");
+        EXPECT_TRUE(a2 && a2->start100ns == S(0.5) && a2->duration100ns == S(2));
+        const AudioClip* a3 = n.audio.FindClip("a-3");
+        EXPECT_TRUE(a3 && a3->start100ns == S(4.5) && a3->locked);
+    }
+    // ClampAudioTrackToDuration / direct remap helpers
+    {
+        AudioTrack a{};
+        a.sources = {PaperSource("asrc-1", 10 * kSec)};
+        a.clips = {PaperClip("a", "asrc-1", 8.0, 0.0, 4.0, 0), PaperClip("b", "asrc-1", 12.0, 0.0, 1.0, 0)};
+        a.Sort();
+        ClampAudioTrackToDuration(a, 10 * kSec);
+        EXPECT_TRUE(a.clips.size() == 1 && a.clips[0].id == "a" && a.clips[0].End100ns() == 10 * kSec);
+        a.clips = {PaperClip("a", "asrc-1", 8.0, 0.0, 4.0, 0)};
+        a.Sort();
+        ClampAudioTrackToDuration(a, S(8.0005));
+        EXPECT_TRUE(a.clips.empty());
+        RemapAudioTrackInserted(a, 0, kSec);
+        EXPECT_TRUE(a.clips.empty()); // no-op on an empty track
+        RemapAudioTrackRescaled(a, 0, kSec, 2 * kSec);
+        EXPECT_TRUE(a.clips.empty());
+        RemapAudioTrackRemoved(a, 0, kSec, [] { return std::string("fresh"); });
+        EXPECT_TRUE(a.clips.empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sound synth: deterministic, normalized, event alignment
+// ---------------------------------------------------------------------------
+
+void TestV11SynthRenderDeterminism() {
+    const SynthSoundKind kinds[] = {SynthSoundKind::Typing, SynthSoundKind::Click, SynthSoundKind::Whoosh};
+    const int64_t durationsMs[3][4] = {{90, 130, 170, 200}, {45, 70, 100, 0}, {750, 950, 0, 0}};
+    for (SynthSoundKind kind : kinds) {
+        const int n = SynthVariantCount(kind);
+        for (int v = 0; v < n; ++v) {
+            const SynthSound a = RenderSynthSound(kind, v, 1.0);
+            const SynthSound b = RenderSynthSound(kind, v, 1.0);
+            const int64_t ms = durationsMs[static_cast<int>(kind)][static_cast<size_t>(v)];
+            EXPECT_TRUE(a.frames == static_cast<uint32_t>(ms * 48));
+            EXPECT_TRUE(a.pcm.size() == static_cast<size_t>(a.frames) * 2);
+            EXPECT_TRUE(a.Duration100ns() == ms * kMs);
+            EXPECT_TRUE(a.pcm == b.pcm); // bit-identical
+            EXPECT_TRUE(PeakAbs(a.pcm) == 22937); // normalized to 0.7 full scale (0.7 * 32767)
+            EXPECT_TRUE(a.pcm[a.pcm.size() - 2] == 0 && a.pcm.back() == 0); // tail fade ends in silence
+            EXPECT_TRUE(WindowRms(a.pcm, static_cast<int64_t>(a.frames) / 4, static_cast<int64_t>(a.frames) / 2) > 0.05);
+            if (v + 1 < n) EXPECT_TRUE(RenderSynthSound(kind, v + 1, 1.0).pcm != a.pcm);
+            EXPECT_TRUE(RenderSynthSound(kind, v, 1.5).pcm != a.pcm);
+            EXPECT_TRUE(RenderSynthSound(kind, v, 0.5).pcm != RenderSynthSound(kind, v, 2.0).pcm);
+            // Pitch scales the spectrum: a higher pitch moves energy up
+            const SynthSound hi = RenderSynthSound(kind, v, 2.0);
+            EXPECT_TRUE(hi.frames == a.frames);
+            EXPECT_TRUE(PeakAbs(hi.pcm) == 22937);
+        }
+        // Every variant is distinct
+        for (int v = 0; v < n; ++v) {
+            for (int w = v + 1; w < n; ++w) {
+                EXPECT_TRUE(RenderSynthSound(kind, v, 1.0).pcm != RenderSynthSound(kind, w, 1.0).pcm);
+            }
+        }
+    }
+    // Stronger frequency check on the typing sounds: the mechanical variant carries a
+    // low tonal component that shifts with pitch.
+    {
+        const SynthSound base = RenderSynthSound(SynthSoundKind::Typing, 0, 1.0);
+        const SynthSound hi = RenderSynthSound(SynthSoundKind::Typing, 0, 2.0);
+        EXPECT_TRUE(base.frames > 0 && hi.frames == base.frames);
+        double centroidBase = 0.0;
+        double centroidHi = 0.0;
+        auto centroid = [&](const SynthSound& s) {
+            // Zero-crossing rate over the loudest 20 ms as a crude pitch proxy.
+            int64_t best = 0;
+            double bestRms = 0.0;
+            for (int64_t f = 0; f + 960 < static_cast<int64_t>(s.frames); f += 480) {
+                const double r = WindowRms(s.pcm, f, f + 960);
+                if (r > bestRms) {
+                    bestRms = r;
+                    best = f;
+                }
+            }
+            int crossings = 0;
+            for (int64_t f = best + 1; f < best + 960; ++f) {
+                const int32_t p = s.pcm[static_cast<size_t>(f - 1) * 2];
+                const int32_t q = s.pcm[static_cast<size_t>(f) * 2];
+                if ((p < 0 && q >= 0) || (p >= 0 && q < 0)) ++crossings;
+            }
+            return static_cast<double>(crossings);
+        };
+        centroidBase = centroid(base);
+        centroidHi = centroid(hi);
+        EXPECT_TRUE(centroidHi > centroidBase);
+    }
+
+    // Event list rendering == rendering the sounds one by one and summing (bit-exact)
+    {
+        std::vector<SynthEvent> events;
+        SynthEvent e{};
+        e.time100ns = S(0.5);
+        e.kind = SynthSoundKind::Click;
+        e.variant = 1;
+        e.gainDb = -3.0;
+        e.pitch = 1.2;
+        events.push_back(e);
+        e.time100ns = S(0.55);
+        e.kind = SynthSoundKind::Whoosh;
+        e.variant = 0;
+        e.gainDb = -10.0;
+        e.pitch = 0.9;
+        events.push_back(e);
+        e.time100ns = S(1.98); // truncated by the timeline end
+        e.kind = SynthSoundKind::Typing;
+        e.variant = 3;
+        e.gainDb = 0.0;
+        e.pitch = 1.0;
+        events.push_back(e);
+        e.time100ns = -7; // ignored
+        events.push_back(e);
+        const int64_t dur = S(2.0);
+        const SynthSound track = RenderSynthEventTrack(events, dur);
+        EXPECT_TRUE(track.frames == 96000);
+        std::vector<double> acc(96000 * 2, 0.0);
+        for (const SynthEvent& ev : events) {
+            if (ev.time100ns < 0) continue;
+            const SynthSound s = RenderSynthSound(ev.kind, ev.variant, ev.pitch);
+            const double g = DbToLin(ev.gainDb);
+            const int64_t start = static_cast<int64_t>(std::llround(static_cast<double>(ev.time100ns) * 48000.0 / 1e7));
+            for (uint32_t i = 0; i < s.frames && start + i < 96000; ++i) {
+                acc[static_cast<size_t>(start + i) * 2] += static_cast<double>(s.pcm[i * 2]) * g;
+                acc[static_cast<size_t>(start + i) * 2 + 1] += static_cast<double>(s.pcm[i * 2 + 1]) * g;
+            }
+        }
+        bool exact = true;
+        for (size_t i = 0; i < acc.size(); ++i) exact = exact && track.pcm[i] == ToI16(acc[i]);
+        EXPECT_TRUE(exact);
+        // The engine renders the same events identically (voices on the wet bus)
+        EngineRig rig;
+        EXPECT_TRUE(rig.Open(AudioTrack{}, dur, events).Ok());
+        std::vector<int16_t> pcm;
+        EXPECT_TRUE(rig.RenderAll(pcm));
+        EXPECT_TRUE(pcm == track.pcm);
+        // Empty list -> silence; nothing before the first onset
+        EXPECT_TRUE(PeakAbs(RenderSynthEventTrack({}, dur).pcm) == 0);
+        EXPECT_TRUE(RenderSynthEventTrack({}, dur).frames == 96000);
+        // Category gain and pitch travel with the event
+        EXPECT_TRUE(events[0].gainDb == -3.0 && events[1].pitch == 0.9);
+    }
+
+    // BuildSynthEvents: throttling, category switches, time limits, pitch jitter, sorting
+    {
+        SoundSynthSettings s{};
+        s.enabled = true;
+        s.whooshEnabled = true;
+        std::vector<KeyEventRecord> keys;
+        for (int64_t ms : {0LL, 10LL, 70LL, 130LL, 1000LL}) {
+            KeyEventRecord k{};
+            k.tMs = ms;
+            k.kind = "combo";
+            keys.push_back(k);
+        }
+        std::vector<MouseEventRecord> mouse = {Ev(50, "down", 0, 0, "left"), Ev(60, "up", 0, 0, "left"),
+                                               Ev(70, "down", 0, 0, "right"), Ev(80, "move", 1, 1)};
+        std::vector<std::pair<int64_t, int64_t>> zooms = {{S(2), S(3)}, {S(5), S(5)}, {S(9), S(10)}};
+        SynthEventInputs in;
+        in.keyEvents = &keys;
+        in.mouseEvents = &mouse;
+        in.zoomIntervals = &zooms;
+        in.timelineDuration100ns = S(10);
+        auto ev = BuildSynthEvents(s, in);
+        EXPECT_TRUE(ev.size() == 8); // typing 0/70/130/1000 (10 ms throttled), clicks 50/70, whoosh 2 s + 9 s
+        bool sorted = true;
+        for (size_t i = 1; i < ev.size(); ++i) sorted = sorted && ev[i - 1].time100ns <= ev[i].time100ns;
+        EXPECT_TRUE(sorted);
+        if (ev.size() == 8) {
+            EXPECT_TRUE(ev[0].kind == SynthSoundKind::Typing && ev[0].time100ns == 0);
+            EXPECT_TRUE(ev[1].kind == SynthSoundKind::Click && ev[1].time100ns == 50 * kMs);
+            EXPECT_TRUE(ev[2].kind == SynthSoundKind::Typing && ev[2].time100ns == 70 * kMs);
+            EXPECT_TRUE(ev[3].kind == SynthSoundKind::Click && ev[3].time100ns == 70 * kMs);
+            EXPECT_TRUE(ev[4].kind == SynthSoundKind::Typing && ev[4].time100ns == 130 * kMs);
+            EXPECT_TRUE(ev[5].kind == SynthSoundKind::Typing && ev[5].time100ns == 1000 * kMs);
+            EXPECT_TRUE(ev[6].kind == SynthSoundKind::Whoosh && ev[6].time100ns == S(2));
+            EXPECT_TRUE(ev[7].kind == SynthSoundKind::Whoosh && ev[7].time100ns == S(9));
+            EXPECT_TRUE(ev[0].gainDb == -14.0 && ev[1].gainDb == -12.0 && ev[6].gainDb == -16.0);
+            EXPECT_TRUE(ev[0].variant == 0 && ev[1].variant == 0 && ev[6].variant == 0);
+            EXPECT_TRUE(ev[0].duration100ns == 90 * kMs && ev[1].duration100ns == 45 * kMs && ev[6].duration100ns == 750 * kMs);
+            EXPECT_NEAR(ev[0].pitch, 1.0, 1e-12);
+            EXPECT_NEAR(ev[2].pitch, 1.04, 1e-12);
+            EXPECT_NEAR(ev[4].pitch, 0.97, 1e-12);
+            EXPECT_NEAR(ev[5].pitch, 1.02, 1e-12);
+            EXPECT_NEAR(ev[1].pitch, 1.0, 1e-12);
+            EXPECT_NEAR(ev[3].pitch, 1.04, 1e-12);
+            EXPECT_NEAR(ev[6].pitch, 1.0, 1e-12);
+            EXPECT_NEAR(ev[7].pitch, 1.04, 1e-12);
+        }
+        // Settings travel into the events
+        s.typingSound = SynthTypingSound::Typewriter;
+        s.clickSound = SynthClickSound::Deep;
+        s.whooshSound = SynthWhooshSound::Cinematic;
+        s.typingGainDb = -5.0;
+        s.pitch = 1.5;
+        ev = BuildSynthEvents(s, in);
+        EXPECT_TRUE(ev.size() == 8);
+        if (ev.size() == 8) {
+            EXPECT_TRUE(ev[0].variant == 3 && ev[1].variant == 2 && ev[6].variant == 1);
+            EXPECT_TRUE(ev[0].gainDb == -5.0);
+            EXPECT_NEAR(ev[0].pitch, 1.5, 1e-12);
+        }
+        // Timeline limit drops events at/after the end
+        in.timelineDuration100ns = S(0.1);
+        ev = BuildSynthEvents(s, in);
+        EXPECT_TRUE(ev.size() == 4); // typing 0/70 (10 ms throttled, 130 ms dropped), clicks 50/70
+        in.timelineDuration100ns = S(10);
+        // Category switches
+        s.typingEnabled = false;
+        ev = BuildSynthEvents(s, in);
+        EXPECT_TRUE(ev.size() == 4); // 2 clicks + 2 whooshes
+        s.clickEnabled = false;
+        ev = BuildSynthEvents(s, in);
+        EXPECT_TRUE(ev.size() == 2);
+        EXPECT_TRUE(ev[0].kind == SynthSoundKind::Whoosh && ev[1].kind == SynthSoundKind::Whoosh);
+        s.whooshEnabled = false;
+        EXPECT_TRUE(BuildSynthEvents(s, in).empty());
+        // No throttling with a 0 ms gap: every key event sounds (5 typing + 2 clicks)
+        s = SoundSynthSettings{};
+        s.enabled = true;
+        s.typingMinGapMs = 0.0;
+        ev = BuildSynthEvents(s, in);
+        EXPECT_TRUE(ev.size() == 7);
+        if (ev.size() == 7) EXPECT_TRUE(ev[ev.size() - 1].time100ns == 1000 * kMs);
+        // Pitch stays inside [0.1, 4.0]
+        s.pitch = 2.0;
+        ev = BuildSynthEvents(s, in);
+        for (const SynthEvent& e : ev) EXPECT_TRUE(e.pitch <= 4.0 && e.pitch >= 0.1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sound-synth onsets on the output clock + engine placement
+// ---------------------------------------------------------------------------
+
+void TestV11SynthEvents() {
+    EditTimeline tl = PaperTimeline3(); // clips [0,4) [4,7) [7,10) of the screen source
+    tl.audio.synth.enabled = true;
+    tl.audio.synth.whooshEnabled = true;
+    std::vector<KeyEventRecord> keys;
+    auto key = [&](int64_t ms) {
+        KeyEventRecord k{};
+        k.tMs = ms;
+        k.kind = "combo";
+        k.combo = "Ctrl+S";
+        keys.push_back(k);
+    };
+    key(500);
+    key(510);
+    key(530);
+    key(600);
+    key(4500);
+    key(7500);
+    key(10500);
+    std::vector<MouseEventRecord> mouse = {Ev(1000, "down", 10, 20, "left"), Ev(1100, "up", 10, 20, "left"),
+                                           Ev(1200, "move", 12, 22)};
+    tl.motion.zooms = {MakeZoom("zoom-1", 2.0, 1.0, 2.0, 0.5, 0.5)};
+    auto ev = BuildTimelineSynthEvents(tl, keys, mouse);
+    EXPECT_TRUE(ev.size() == 6); // typing 500/600/4500/7500, click 1000, whoosh 2000
+    if (ev.size() == 6) {
+        EXPECT_TRUE(ev[0].kind == SynthSoundKind::Typing && ev[0].time100ns == 500 * kMs);
+        EXPECT_TRUE(ev[1].kind == SynthSoundKind::Typing && ev[1].time100ns == 600 * kMs);
+        EXPECT_TRUE(ev[2].kind == SynthSoundKind::Click && ev[2].time100ns == 1000 * kMs);
+        EXPECT_TRUE(ev[3].kind == SynthSoundKind::Whoosh && ev[3].time100ns == S(2));
+        EXPECT_TRUE(ev[4].kind == SynthSoundKind::Typing && ev[4].time100ns == 4500 * kMs);
+        EXPECT_TRUE(ev[5].kind == SynthSoundKind::Typing && ev[5].time100ns == 7500 * kMs);
+    }
+    // Removed content is silent: ripple-delete [4, 5) drops the 4.5 s key, 7.5 s -> 6.5 s
+    {
+        auto r = RippleDeleteRange(tl, S(4), S(5));
+        EXPECT_TRUE(r.Ok());
+        auto ev2 = BuildTimelineSynthEvents(r.value, keys, mouse);
+        EXPECT_TRUE(ev2.size() == 5);
+        if (ev2.size() == 5) {
+            EXPECT_TRUE(ev2[4].time100ns == 6500 * kMs && ev2[4].kind == SynthSoundKind::Typing);
+        }
+        // Inserted black shifts the later events; nothing lands on the Black segment
+        auto rb = InsertBlack(r.value, S(0.9), S(0.3)); // black over [0.9 s, 1.2 s)
+        EXPECT_TRUE(rb.Ok());
+        auto ev3 = BuildTimelineSynthEvents(rb.value, keys, mouse);
+        EXPECT_TRUE(ev3.size() == 5);
+        if (ev3.size() == 5) {
+            EXPECT_TRUE(ev3[0].time100ns == 500 * kMs && ev3[1].time100ns == 600 * kMs);
+            EXPECT_TRUE(ev3[2].kind == SynthSoundKind::Click && ev3[2].time100ns == 1300 * kMs);
+            EXPECT_TRUE(ev3[3].kind == SynthSoundKind::Whoosh && ev3[3].time100ns == 2300 * kMs);
+            EXPECT_TRUE(ev3[4].kind == SynthSoundKind::Typing && ev3[4].time100ns == 6800 * kMs);
+        }
+    }
+    // Switches
+    {
+        EditTimeline t = tl;
+        t.audio.synth.typingEnabled = false;
+        EXPECT_TRUE(BuildTimelineSynthEvents(t, keys, mouse).size() == 2);
+        t.audio.synth.whooshEnabled = false;
+        EXPECT_TRUE(BuildTimelineSynthEvents(t, keys, mouse).size() == 1);
+        t.audio.synth.enabled = false;
+        EXPECT_TRUE(BuildTimelineSynthEvents(t, keys, mouse).empty());
+        // No motion track -> no whoosh even when enabled
+        EditTimeline t2 = tl;
+        t2.motion.zooms.clear();
+        auto e2 = BuildTimelineSynthEvents(t2, keys, mouse);
+        EXPECT_TRUE(e2.size() == 5);
+        for (const SynthEvent& e : e2) EXPECT_TRUE(e.kind != SynthSoundKind::Whoosh);
+    }
+    // Engine placement: identical to RenderSynthEventTrack through the wet bus
+    {
+        EngineRig rig;
+        std::vector<SynthEvent> events;
+        SynthEvent e1{};
+        e1.time100ns = S(1.0);
+        e1.kind = SynthSoundKind::Typing;
+        e1.variant = 1;
+        e1.gainDb = 0.0;
+        e1.pitch = 1.0;
+        SynthEvent e2{};
+        e2.time100ns = S(1.05);
+        e2.kind = SynthSoundKind::Click;
+        e2.variant = 0;
+        e2.gainDb = -6.0;
+        e2.pitch = 1.1;
+        SynthEvent e3{};
+        e3.time100ns = S(5.0); // beyond the 2 s timeline
+        SynthEvent e4{};
+        e4.time100ns = -5;
+        events = {e3, e1, e4, e2}; // unsorted on purpose
+        EXPECT_TRUE(rig.Open(AudioTrack{}, 2 * kSec, events).Ok());
+        std::vector<int16_t> pcm;
+        EXPECT_TRUE(rig.RenderAll(pcm));
+        const SynthSound s1 = RenderSynthSound(SynthSoundKind::Typing, 1, 1.0);
+        const SynthSound s2 = RenderSynthSound(SynthSoundKind::Click, 0, 1.1);
+        EXPECT_TRUE(s1.frames == 6240 && s2.frames == 2160);
+        const int64_t st1 = 48000;
+        const int64_t st2 = static_cast<int64_t>(std::llround(static_cast<double>(S(1.05)) * 48000.0 / 1e7));
+        EXPECT_TRUE(st2 == 50400);
+        // Before the first onset: silence; the first 50 ms: exactly the typing sound
+        bool exact = true;
+        for (int64_t f = 0; f < st1; ++f) exact = exact && pcm[static_cast<size_t>(f) * 2] == 0 && pcm[static_cast<size_t>(f) * 2 + 1] == 0;
+        exact = exact && std::memcmp(pcm.data() + static_cast<size_t>(st1) * 2, s1.pcm.data(),
+                                     static_cast<size_t>(st2 - st1) * 2 * sizeof(int16_t)) == 0;
+        // Overlap region: click at -6 dB summed over the ringing typing sound
+        const double g2 = DbToLin(-6.0);
+        for (int64_t f = st2; f < st2 + static_cast<int64_t>(s2.frames); ++f) {
+            const size_t rel = static_cast<size_t>(f - st2) * 2;
+            double l = static_cast<double>(s2.pcm[rel]) * g2;
+            double r = static_cast<double>(s2.pcm[rel + 1]) * g2;
+            if (f - st1 < static_cast<int64_t>(s1.frames)) {
+                l += static_cast<double>(s1.pcm[static_cast<size_t>(f - st1) * 2]);
+                r += static_cast<double>(s1.pcm[static_cast<size_t>(f - st1) * 2 + 1]);
+            }
+            exact = exact && pcm[static_cast<size_t>(f) * 2] == ToI16(l) && pcm[static_cast<size_t>(f) * 2 + 1] == ToI16(r);
+        }
+        // After the click: the rest of the typing sound alone, then silence
+        for (int64_t f = st2 + static_cast<int64_t>(s2.frames); f < st1 + static_cast<int64_t>(s1.frames); ++f) {
+            const size_t rel = static_cast<size_t>(f - st1) * 2;
+            exact = exact && pcm[static_cast<size_t>(f) * 2] == s1.pcm[rel] && pcm[static_cast<size_t>(f) * 2 + 1] == s1.pcm[rel + 1];
+        }
+        for (size_t i = static_cast<size_t>(st1 + static_cast<int64_t>(s1.frames)) * 2; i < pcm.size(); ++i) {
+            exact = exact && pcm[i] == 0;
+        }
+        EXPECT_TRUE(exact);
+        EXPECT_TRUE(PeakAbs(pcm) > 0);
+        // Synth voices sit on the ducked (wet) bus: a full-depth envelope attenuates them
+        AudioTrack ducked{};
+        ducked.ducking.enabled = true;
+        ducked.ducking.depthDb = 12.0;
+        EngineRig rig2;
+        EXPECT_TRUE(rig2.Open(ducked, 2 * kSec, events).Ok());
+        std::vector<float> env(static_cast<size_t>((96000 + kHop - 1) / kHop + 1), 1.0f);
+        rig2.engine.SetDuckEnvelope(env);
+        EXPECT_TRUE(rig2.engine.HasDuckEnvelope());
+        EXPECT_TRUE(rig2.engine.Render(st1, 100, pcm.data(), rig2.buses));
+        const double dg = DbToLin(-12.0);
+        exact = true;
+        for (int i = 0; i < 100; ++i) {
+            exact = exact && pcm[static_cast<size_t>(i) * 2] == ToI16(static_cast<double>(s1.pcm[static_cast<size_t>(i) * 2]) * dg);
+        }
+        EXPECT_TRUE(exact);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mix engine DSP: bus gains, limiter, loudness, ducking, denoise random access,
+// clip sampling
+// ---------------------------------------------------------------------------
+
+void TestV11MixEngineDsp() {
+    // Soft-knee limiter shape
+    {
+        const double c = DbToLin(-1.0) * 32767.0;
+        EXPECT_TRUE(AudioMixEngine::SoftLimit(100.0, c) == 100.0);
+        EXPECT_TRUE(AudioMixEngine::SoftLimit(-100.0, c) == -100.0);
+        EXPECT_TRUE(AudioMixEngine::SoftLimit(0.7 * c, c) == 0.7 * c);
+        // tanh saturates to exactly 1.0, so the ceiling is approached asymptotically
+        EXPECT_TRUE(AudioMixEngine::SoftLimit(1e9, c) <= c);
+        EXPECT_TRUE(AudioMixEngine::SoftLimit(1e9, c) > 0.99 * c);
+        EXPECT_TRUE(AudioMixEngine::SoftLimit(-1e9, c) == -AudioMixEngine::SoftLimit(1e9, c));
+        EXPECT_TRUE(AudioMixEngine::SoftLimit(1e9, 0.0) == 0.0);
+        EXPECT_TRUE(AudioMixEngine::SoftLimit(-5.0, c) == -5.0);
+        EXPECT_TRUE(AudioMixEngine::SoftLimit(std::numeric_limits<double>::quiet_NaN(), c) == 0.0);
+        bool mono = true;
+        double prev = -1e300;
+        for (double x = 0.7 * c; x < 3.0 * c; x += 0.01 * c) {
+            const double y = AudioMixEngine::SoftLimit(x, c);
+            mono = mono && y >= prev && y <= c;
+            prev = y;
+        }
+        EXPECT_TRUE(mono);
+    }
+    // Bus gains / mutes are exact: lround(sample * 10^(dB/20)), buses sum sample-wise
+    {
+        EngineRig rig;
+        rig.buses.sysHz = 220.0;
+        rig.buses.sysAmp = 0.25;
+        rig.buses.micHz = 660.0;
+        rig.buses.micAmp = 0.2;
+        AudioTrack track{};
+        track.system.gainDb = -6.0;
+        track.microphone.gainDb = 4.0;
+        EXPECT_TRUE(rig.Open(track, 4 * kSec).Ok());
+        EXPECT_TRUE(rig.engine.IsOpen());
+        EXPECT_TRUE(rig.engine.TotalFrames() == 192000);
+        EXPECT_TRUE(rig.engine.Duration100ns() == 4 * kSec);
+        EXPECT_TRUE(rig.engine.warnings().empty());
+        std::vector<int16_t> pcm;
+        EXPECT_TRUE(rig.RenderAll(pcm));
+        EXPECT_TRUE(pcm.size() == 192000 * 2);
+        EXPECT_TRUE(rig.buses.fetchCalls > 0);
+        const double sg = DbToLin(-6.0);
+        const double mg = DbToLin(4.0);
+        bool exact = true;
+        for (int64_t f = 0; f < 192000; f += 37) {
+            const int16_t s = ToneSample(220.0, 0.25, f);
+            const int16_t m = ToneSample(660.0, 0.2, f);
+            const int16_t want = ToI16(static_cast<double>(s) * sg + static_cast<double>(m) * mg);
+            exact = exact && pcm[static_cast<size_t>(f) * 2] == want && pcm[static_cast<size_t>(f) * 2 + 1] == want;
+        }
+        EXPECT_TRUE(exact);
+        // Mute system / mute mic
+        AudioTrack t2 = track;
+        t2.system.muted = true;
+        EngineRig rig2;
+        rig2.buses = rig.buses;
+        EXPECT_TRUE(rig2.Open(t2, 4 * kSec).Ok());
+        std::vector<int16_t> pcm2;
+        EXPECT_TRUE(rig2.RenderAll(pcm2));
+        exact = true;
+        for (int64_t f = 0; f < 192000; f += 37) {
+            exact = exact && pcm2[static_cast<size_t>(f) * 2] == ToI16(static_cast<double>(ToneSample(660.0, 0.2, f)) * mg);
+        }
+        EXPECT_TRUE(exact);
+        AudioTrack t3 = track;
+        t3.microphone.muted = true;
+        EngineRig rig3;
+        rig3.buses = rig.buses;
+        EXPECT_TRUE(rig3.Open(t3, 4 * kSec).Ok());
+        std::vector<int16_t> pcm3;
+        EXPECT_TRUE(rig3.RenderAll(pcm3));
+        exact = true;
+        for (int64_t f = 0; f < 192000; f += 37) {
+            exact = exact && pcm3[static_cast<size_t>(f) * 2] == ToI16(static_cast<double>(ToneSample(220.0, 0.25, f)) * sg);
+        }
+        EXPECT_TRUE(exact);
+        // Gain at the range boundaries is accepted (+12 dB / -60 dB)
+        AudioTrack t4 = track;
+        t4.system.gainDb = 12.0;
+        t4.microphone.gainDb = -60.0;
+        EngineRig rig4;
+        rig4.buses = rig.buses;
+        EXPECT_TRUE(rig4.Open(t4, kSec).Ok());
+    }
+    // Peak limiter: transparent below the knee, soft above it, exact maths
+    {
+        EngineRig rig;
+        rig.buses.sysHz = 220.0;
+        rig.buses.sysAmp = 0.6;
+        rig.buses.micHz = 220.0;
+        rig.buses.micAmp = 0.6;
+        AudioTrack plain{};
+        EXPECT_TRUE(rig.Open(plain, kSec).Ok());
+        std::vector<int16_t> raw;
+        EXPECT_TRUE(rig.RenderAll(raw));
+        // hard clipped (1.2 x full scale): the negative peak hits -32768
+        EXPECT_TRUE(PeakAbs(raw) == 32768);
+        AudioTrack limited = plain;
+        limited.limiter.enabled = true; // ceiling -1 dBFS
+        EngineRig rigL;
+        rigL.buses = rig.buses;
+        EXPECT_TRUE(rigL.Open(limited, kSec).Ok());
+        std::vector<int16_t> lim;
+        EXPECT_TRUE(rigL.RenderAll(lim));
+        const double ceilingLin = DbToLin(-1.0) * 32767.0;
+        const int32_t peak = PeakAbs(lim);
+        EXPECT_TRUE(peak <= static_cast<int32_t>(std::ceil(ceilingLin)));
+        EXPECT_TRUE(peak > 0.9 * ceilingLin);
+        bool exact = true;
+        for (size_t i = 0; i < lim.size(); ++i) {
+            const int64_t f = static_cast<int64_t>(i / 2);
+            const int16_t s = ToneSample(220.0, 0.6, f);
+            const double x = static_cast<double>(s) + static_cast<double>(s);
+            exact = exact && lim[i] == ToI16(AudioMixEngine::SoftLimit(x, ceilingLin));
+        }
+        EXPECT_TRUE(exact);
+        EXPECT_TRUE(lim[0] == 0 && raw[0] == 0);
+        limited.limiter.ceilingDb = -12.0;
+        EngineRig rigC;
+        rigC.buses = rig.buses;
+        EXPECT_TRUE(rigC.Open(limited, kSec).Ok());
+        std::vector<int16_t> limC;
+        EXPECT_TRUE(rigC.RenderAll(limC));
+        EXPECT_TRUE(PeakAbs(limC) <= static_cast<int32_t>(std::ceil(DbToLin(-12.0) * 32767.0)));
+        EXPECT_TRUE(PeakAbs(limC) > 0.9 * DbToLin(-12.0) * 32767.0);
+    }
+    // EBU R128 loudness: measurement, static gain, cached gain, ducking-only pass
+    {
+        EngineRig rig;
+        rig.buses.sysHz = 220.0;
+        rig.buses.sysAmp = 0.25;
+        AudioTrack off{};
+        EXPECT_TRUE(rig.Open(off, 4 * kSec).Ok());
+        const AudioMixLoudness l = rig.engine.AnalyzeLoudness(rig.buses, true);
+        EXPECT_TRUE(l.analyzed && !l.cancelled);
+        EXPECT_TRUE(l.gated);
+        EXPECT_TRUE(l.analyzedFrames == 192000);
+        EXPECT_FALSE(l.gainFromCache);
+        // 0.25 amplitude stereo sine: -0.691 + 10 log10(2 * 0.25^2 / 2) = -12.73 LUFS
+        // (BS.1770 sums the channel mean squares; K-weighting is flat at 220 Hz)
+        EXPECT_NEAR(l.integratedLufs, -12.73, 0.5);
+        EXPECT_NEAR(l.gainDb, -16.0 - l.integratedLufs, 1e-9);
+        EXPECT_NEAR(l.samplePeakDbfs, 20.0 * std::log10(0.25 * 32767.0 / 32768.0), 0.05);
+        EXPECT_TRUE(l.momentaryMaxLufs > -70.0 && l.shortTermMaxLufs > -70.0);
+        EXPECT_TRUE(rig.engine.Loudness().integratedLufs == l.integratedLufs);
+        // Normalization off: the gain is reported but not applied
+        std::vector<int16_t> pcmOff;
+        EXPECT_TRUE(rig.RenderAll(pcmOff));
+        bool exact = true;
+        for (int64_t f = 0; f < 192000; f += 37) {
+            exact = exact && pcmOff[static_cast<size_t>(f) * 2] == ToneSample(220.0, 0.25, f) &&
+                    pcmOff[static_cast<size_t>(f) * 2 + 1] == ToneSample(220.0, 0.25, f);
+        }
+        EXPECT_TRUE(exact);
+        // Enabled: every sample is scaled by exactly 10^(gain/20)
+        AudioTrack on{};
+        on.loudness.enabled = true;
+        EngineRig rigOn;
+        rigOn.buses = rig.buses;
+        EXPECT_TRUE(rigOn.Open(on, 4 * kSec).Ok());
+        const AudioMixLoudness lOn = rigOn.engine.AnalyzeLoudness(rigOn.buses, true);
+        EXPECT_TRUE(lOn.analyzed && lOn.gated);
+        EXPECT_NEAR(lOn.gainDb, l.gainDb, 1e-9);
+        EXPECT_TRUE(rigOn.engine.Loudness().gainDb == lOn.gainDb);
+        std::vector<int16_t> pcmOn;
+        EXPECT_TRUE(rigOn.RenderAll(pcmOn));
+        const double g = DbToLin(lOn.gainDb);
+        exact = true;
+        for (int64_t f = 0; f < 192000; f += 37) {
+            const int16_t want = ToI16(static_cast<double>(ToneSample(220.0, 0.25, f)) * g);
+            exact = exact && pcmOn[static_cast<size_t>(f) * 2] == want && pcmOn[static_cast<size_t>(f) * 2 + 1] == want;
+        }
+        EXPECT_TRUE(exact);
+        // Target change moves the gain by exactly the difference
+        AudioTrack on2 = on;
+        on2.loudness.targetLufs = -24.0;
+        EngineRig rigOn2;
+        rigOn2.buses = rig.buses;
+        EXPECT_TRUE(rigOn2.Open(on2, 4 * kSec).Ok());
+        const AudioMixLoudness lOn2 = rigOn2.engine.AnalyzeLoudness(rigOn2.buses, true);
+        EXPECT_NEAR(lOn2.integratedLufs, lOn.integratedLufs, 1e-12);
+        EXPECT_NEAR(lOn2.gainDb - lOn.gainDb, -8.0, 1e-9);
+        // Cached gain replaces the measurement (clamped to [-30, 20] dB)
+        rigOn.engine.SetLoudnessGainDb(-3.25, -20.0);
+        EXPECT_TRUE(rigOn.engine.Loudness().gainFromCache);
+        EXPECT_TRUE(rigOn.engine.Loudness().gainDb == -3.25 && rigOn.engine.Loudness().integratedLufs == -20.0);
+        std::vector<int16_t> pcmCache;
+        EXPECT_TRUE(rigOn.RenderAll(pcmCache));
+        exact = true;
+        for (int64_t f = 0; f < 192000; f += 37) {
+            exact = exact && pcmCache[static_cast<size_t>(f) * 2] == ToI16(static_cast<double>(ToneSample(220.0, 0.25, f)) * DbToLin(-3.25));
+        }
+        EXPECT_TRUE(exact);
+        rigOn.engine.SetLoudnessGainDb(50.0, 0.0);
+        EXPECT_TRUE(rigOn.engine.Loudness().gainDb == 20.0);
+        rigOn.engine.SetLoudnessGainDb(-50.0, 0.0);
+        EXPECT_TRUE(rigOn.engine.Loudness().gainDb == -30.0);
+        // A ducking-only pass keeps the cached gain and its momentary / short-term maxima
+        AudioTrack onDuck = on;
+        onDuck.ducking.enabled = true;
+        EXPECT_TRUE(rigOn.Open(onDuck, 4 * kSec).Ok());
+        rigOn.engine.SetLoudnessGainDb(2.5, -18.0, -19.5, -20.25);
+        EXPECT_TRUE(rigOn.engine.Loudness().momentaryMaxLufs == -19.5 && rigOn.engine.Loudness().shortTermMaxLufs == -20.25);
+        const AudioMixLoudness lDuck = rigOn.engine.AnalyzeLoudness(rigOn.buses, false);
+        EXPECT_TRUE(lDuck.analyzed && rigOn.engine.HasDuckEnvelope());
+        EXPECT_TRUE(lDuck.gainDb == 2.5 && lDuck.gainFromCache && lDuck.integratedLufs == -18.0);
+        EXPECT_TRUE(lDuck.momentaryMaxLufs == -19.5 && lDuck.shortTermMaxLufs == -20.25);
+        // A measuring pass replaces the cached numbers with fresh ones
+        const AudioMixLoudness lReduck = rigOn.engine.AnalyzeLoudness(rigOn.buses, true);
+        EXPECT_TRUE(lReduck.analyzed && !lReduck.gainFromCache && lReduck.gainDb != 2.5);
+        EXPECT_TRUE(lReduck.momentaryMaxLufs > -70.0 && lReduck.shortTermMaxLufs > -70.0 && lReduck.momentaryMaxLufs != -19.5);
+        // A loud tone gets attenuated, a quiet one amplified, both clamped
+        EngineRig loud;
+        loud.buses.sysHz = 220.0;
+        loud.buses.sysAmp = 0.9;
+        AudioTrack onL{};
+        onL.loudness.enabled = true;
+        EXPECT_TRUE(loud.Open(onL, 2 * kSec).Ok());
+        const AudioMixLoudness lL = loud.engine.AnalyzeLoudness(loud.buses, true);
+        EXPECT_TRUE(lL.gainDb < -3.0);
+        EngineRig quiet;
+        quiet.buses.sysHz = 220.0;
+        quiet.buses.sysAmp = 0.001;
+        AudioTrack onQ{};
+        onQ.loudness.enabled = true;
+        EXPECT_TRUE(quiet.Open(onQ, 2 * kSec).Ok());
+        const AudioMixLoudness lQ = quiet.engine.AnalyzeLoudness(quiet.buses, true);
+        EXPECT_TRUE(lQ.gainDb > 10.0);
+        // Silence is never gated and gets no gain
+        EngineRig silent;
+        EXPECT_TRUE(silent.Open(on, 2 * kSec).Ok());
+        const AudioMixLoudness ls = silent.engine.AnalyzeLoudness(silent.buses, true);
+        EXPECT_TRUE(ls.analyzed && !ls.gated && ls.integratedLufs == -70.0 && ls.gainDb == 0.0);
+        std::vector<int16_t> zeros;
+        EXPECT_TRUE(silent.RenderAll(zeros));
+        EXPECT_TRUE(PeakAbs(zeros) == 0);
+        // Cancellation
+        std::atomic<bool> cancel{true};
+        EngineRig rigC;
+        rigC.buses = rig.buses;
+        EXPECT_TRUE(rigC.Open(on, 4 * kSec).Ok());
+        const AudioMixLoudness lc = rigC.engine.AnalyzeLoudness(rigC.buses, true, &cancel);
+        EXPECT_TRUE(lc.cancelled && !lc.analyzed);
+        EXPECT_FALSE(rigC.engine.HasDuckEnvelope());
+        std::vector<int16_t> tmp(4800 * 2, 1);
+        EXPECT_FALSE(rigC.engine.Render(0, 4800, tmp.data(), rigC.buses, &cancel));
+        // RenderRange contract
+        std::vector<int16_t> rr;
+        EXPECT_FALSE(rigC.engine.RenderRange(-1, 10, rr, rigC.buses).Ok());
+        EXPECT_FALSE(rigC.engine.RenderRange(10, 5, rr, rigC.buses).Ok());
+        EXPECT_TRUE(rigC.engine.RenderRange(100, 100, rr, rigC.buses).Ok() && rr.empty());
+        EXPECT_TRUE(rigC.engine.RenderRange(191990, 192500, rr, rigC.buses).Ok() && rr.size() == 10 * 2);
+        AudioMixEngine closed;
+        EXPECT_FALSE(closed.RenderRange(0, 10, rr, rigC.buses).Ok());
+        EXPECT_FALSE(closed.IsOpen());
+        std::vector<int16_t> z(20, 1);
+        EXPECT_TRUE(closed.Render(0, 10, z.data(), rigC.buses));
+        EXPECT_TRUE(PeakAbs(z) == 0);
+    }
+    // Voice ducking: envelope arithmetic, gain curve, dry / wet separation, transfer
+    {
+        EngineRig rig;
+        rig.buses.micHz = 440.0;
+        rig.buses.micAmp = 0.5;
+        rig.buses.micGates = {{48000, 96000}}; // voice in [1 s, 2 s)
+        rig.AddSource("m", BufferPcmSource::Make(288000, 0.3, 7));
+        AudioTrack track{};
+        track.ducking.enabled = true; // attack 20 ms / release 300 ms / depth 12 dB / threshold -40 dB
+        track.sources = {PaperSource("m", 6 * kSec)};
+        track.clips = {PaperClip("c-m", "m", 0.0, 0.0, 6.0, 0)};
+        track.Sort();
+        EXPECT_TRUE(rig.Open(track, 6 * kSec).Ok());
+        EXPECT_FALSE(rig.engine.HasDuckEnvelope());
+        EXPECT_TRUE(rig.engine.DuckGainAt(72000) == 1.0); // no envelope -> no ducking
+        const AudioMixLoudness l = rig.engine.AnalyzeLoudness(rig.buses, false);
+        EXPECT_TRUE(l.analyzed && !l.gated && l.gainDb == 0.0);
+        EXPECT_TRUE(rig.engine.HasDuckEnvelope());
+        const std::vector<float> env = rig.engine.DuckEnvelope();
+        const int64_t blocks = (288000 + kHop - 1) / kHop;
+        EXPECT_TRUE(blocks == 563);
+        EXPECT_TRUE(env.size() == static_cast<size_t>(blocks + 1));
+        EXPECT_TRUE(env.size() == 564);
+        EXPECT_TRUE(env[0] == 0.0f && env[50] == 0.0f && env[92] == 0.0f);
+        const double hopMs = 512.0 * 1000.0 / 48000.0;
+        EXPECT_NEAR(env[93], 1.0 - std::exp(-hopMs / 20.0), 1e-5); // first block touching the voice
+        EXPECT_NEAR(env[100], 1.0 - std::exp(-8.0 * hopMs / 20.0), 1e-4);
+        EXPECT_TRUE(env[100] > 0.95f && env[187] > 0.99f);
+        EXPECT_TRUE(env[188] < env[187]);
+        EXPECT_NEAR(env[188], env[187] * std::exp(-hopMs / 300.0), 1e-5);
+        EXPECT_TRUE(env[282] < 0.05f); // 1 s after the voice
+        EXPECT_TRUE(env.back() < 1e-3f);
+        EXPECT_TRUE(env.back() == env[env.size() - 2]); // held
+        bool mono = true;
+        for (size_t b = 94; b <= 187; ++b) mono = mono && env[b] >= env[b - 1];
+        for (size_t b = 189; b < env.size(); ++b) mono = mono && env[b] <= env[b - 1];
+        EXPECT_TRUE(mono);
+        // Gain curve: depth * state, interpolated linearly between block anchors
+        auto duckGain = [&](const std::vector<float>& e, int64_t frame) {
+            const int64_t b = frame / kHop;
+            if (b >= static_cast<int64_t>(e.size()) - 1) return DbToLin(-12.0 * std::clamp(static_cast<double>(e.back()), 0.0, 1.0));
+            const double frac = static_cast<double>(frame - b * kHop) / static_cast<double>(kHop);
+            const double d = e[static_cast<size_t>(b)] + (e[static_cast<size_t>(b) + 1] - e[static_cast<size_t>(b)]) * frac;
+            return DbToLin(-12.0 * std::clamp(d, 0.0, 1.0));
+        };
+        EXPECT_NEAR(rig.engine.DuckGainAt(0), 1.0, 1e-12);
+        EXPECT_NEAR(rig.engine.DuckGainAt(-5), 1.0, 1e-12);
+        for (int64_t f : {0LL, 47616LL, 48000LL, 72000LL, 72256LL, 95744LL, 96000LL, 150000LL, 287744LL, 288000LL, 300000LL}) {
+            EXPECT_NEAR(rig.engine.DuckGainAt(f), duckGain(env, f), 1e-12);
+        }
+        EXPECT_TRUE(rig.engine.DuckGainAt(72000) < 0.26 && rig.engine.DuckGainAt(72000) > 0.24);
+        EXPECT_TRUE(rig.engine.DuckGainAt(287999) > 0.99);
+        // Rendered: music (wet) is ducked, the voice (microphone, dry) is not -- sample-exact
+        std::vector<int16_t> pcm;
+        EXPECT_TRUE(rig.RenderAll(pcm));
+        BufferPcmSource& m = *rig.sources["m"];
+        bool exact = true;
+        for (int64_t f = 0; f < 288000; f += 11) {
+            const int64_t t = AudioFrameTime100ns(f);
+            int16_t l = 0;
+            int16_t r = 0;
+            m.Sample(static_cast<double>(t) * 48000.0 / 1e7, l, r);
+            const int16_t mic = (f >= 48000 && f < 96000) ? ToneSample(440.0, 0.5, f) : 0;
+            const int16_t want = ToI16(static_cast<double>(mic) + static_cast<double>(l) * rig.engine.DuckGainAt(f));
+            exact = exact && pcm[static_cast<size_t>(f) * 2] == want && pcm[static_cast<size_t>(f) * 2 + 1] == want;
+        }
+        EXPECT_TRUE(exact);
+        // Transfer to a second engine (background analysis -> playback engine) is exact
+        EngineRig rig2;
+        rig2.buses = rig.buses;
+        rig2.sources = rig.sources;
+        EXPECT_TRUE(rig2.Open(track, 6 * kSec).Ok());
+        rig2.engine.SetDuckEnvelope(env);
+        EXPECT_TRUE(rig2.engine.HasDuckEnvelope());
+        EXPECT_TRUE(rig2.engine.DuckEnvelope() == env);
+        std::vector<int16_t> a(2000 * 2), b(2000 * 2);
+        EXPECT_TRUE(rig.engine.Render(100000, 2000, a.data(), rig.buses));
+        EXPECT_TRUE(rig2.engine.Render(100000, 2000, b.data(), rig2.buses));
+        EXPECT_TRUE(a == b);
+        rig2.engine.SetDuckEnvelope({0.5f, 0.5f}); // wrong size -> ignored
+        EXPECT_FALSE(rig2.engine.HasDuckEnvelope());
+        EXPECT_TRUE(rig2.engine.DuckGainAt(72000) == 1.0);
+        // Depth 0 dB or a threshold above the voice level: no attenuation
+        AudioTrack shallow = track;
+        shallow.ducking.depthDb = 0.0;
+        EngineRig rig3;
+        rig3.buses = rig.buses;
+        rig3.sources = rig.sources;
+        EXPECT_TRUE(rig3.Open(shallow, 6 * kSec).Ok());
+        rig3.engine.AnalyzeLoudness(rig3.buses, false);
+        EXPECT_TRUE(rig3.engine.HasDuckEnvelope());
+        EXPECT_TRUE(rig3.engine.DuckGainAt(72000) == 1.0);
+        EXPECT_TRUE(rig3.engine.DuckEnvelope()[100] > 0.95f); // depth 0 dB still tracks the envelope
+        AudioTrack deaf = track;
+        deaf.ducking.thresholdDb = -6.0; // voice RMS -9 dB is below the threshold
+        EngineRig rig4;
+        rig4.buses = rig.buses;
+        rig4.sources = rig.sources;
+        EXPECT_TRUE(rig4.Open(deaf, 6 * kSec).Ok());
+        rig4.engine.AnalyzeLoudness(rig4.buses, false);
+        EXPECT_TRUE(rig4.engine.DuckGainAt(72000) == 1.0);
+        EXPECT_TRUE(rig4.engine.DuckEnvelope()[100] == 0.0f);
+        // Ducking disabled: the pass neither builds an envelope nor touches the gain
+        AudioTrack noDuck = track;
+        noDuck.ducking.enabled = false;
+        EngineRig rig5;
+        rig5.buses = rig.buses;
+        rig5.sources = rig.sources;
+        EXPECT_TRUE(rig5.Open(noDuck, 6 * kSec).Ok());
+        const AudioMixLoudness l5 = rig5.engine.AnalyzeLoudness(rig5.buses, false);
+        EXPECT_TRUE(l5.analyzed && !rig5.engine.HasDuckEnvelope());
+    }
+    // Voice-over clips drive the side-chain and stay on the dry bus
+    {
+        EngineRig rig;
+        rig.AddSource("v", BufferPcmSource::Make(144000, 0.4, 9, 880.0));
+        AudioTrack track{};
+        track.ducking.enabled = true;
+        track.sources = {PaperSource("v", 3 * kSec)};
+        AudioClip vo = PaperClip("c-vo", "v", 1.0, 0.0, 1.0, 0, AudioClipKind::Voiceover);
+        AudioClip music = PaperClip("c-m", "v", 0.0, 0.0, 3.0, 1);
+        track.clips = {vo, music};
+        track.Sort();
+        EXPECT_TRUE(rig.Open(track, 3 * kSec).Ok());
+        rig.engine.AnalyzeLoudness(rig.buses, false);
+        EXPECT_TRUE(rig.engine.DuckGainAt(72000) < 0.3);
+        // Block 92 = [47104, 47616) is still fully before the voice: its anchor is
+        // the state after block 92 (0), so the gain at the block start is exactly 1.
+        EXPECT_TRUE(rig.engine.DuckGainAt(47104) > 0.99);
+        EXPECT_TRUE(rig.engine.DuckGainAt(48000 - 512) < 0.7); // inside block 92 the curve already descends
+        EXPECT_TRUE(rig.engine.DuckGainAt(143000) > 0.9); // released after the voice-over
+        std::vector<int16_t> pcm;
+        EXPECT_TRUE(rig.RenderAll(pcm));
+        BufferPcmSource& v = *rig.sources["v"];
+        bool exact = true;
+        for (int64_t f = 0; f < 144000; ++f) {
+            const int64_t t = AudioFrameTime100ns(f);
+            double dry = 0.0;
+            double wet = 0.0;
+            int16_t vl = 0;
+            int16_t vr = 0;
+            int16_t ml = 0;
+            int16_t mr = 0;
+            if (t >= vo.start100ns && t < vo.End100ns() &&
+                v.Sample(static_cast<double>(t - vo.start100ns + vo.sourceIn100ns) * 48000.0 / 1e7, vl, vr)) {
+                dry += static_cast<double>(vl);
+            }
+            if (t >= music.start100ns && t < music.End100ns() &&
+                v.Sample(static_cast<double>(t - music.start100ns + music.sourceIn100ns) * 48000.0 / 1e7, ml, mr)) {
+                wet += static_cast<double>(ml);
+            }
+            exact = exact && pcm[static_cast<size_t>(f) * 2] == ToI16(dry + wet * rig.engine.DuckGainAt(f));
+        }
+        EXPECT_TRUE(exact);
+        // A muted voice-over no longer ducks
+        AudioTrack muted = track;
+        for (AudioClip& c : muted.clips) {
+            if (c.id == "c-vo") c.muted = true;
+        }
+        EngineRig rig2;
+        rig2.sources = rig.sources;
+        EXPECT_TRUE(rig2.Open(muted, 3 * kSec).Ok());
+        rig2.engine.AnalyzeLoudness(rig2.buses, false);
+        EXPECT_TRUE(rig2.engine.DuckGainAt(72000) == 1.0);
+        // A music clip at the same position does not duck either (side-chain = mic + voice-over only)
+        AudioTrack musicOnly = track;
+        for (AudioClip& c : musicOnly.clips) {
+            if (c.id == "c-vo") c.kind = AudioClipKind::Sfx;
+        }
+        EngineRig rig3;
+        rig3.sources = rig.sources;
+        EXPECT_TRUE(rig3.Open(musicOnly, 3 * kSec).Ok());
+        rig3.engine.AnalyzeLoudness(rig3.buses, false);
+        EXPECT_TRUE(rig3.engine.DuckGainAt(72000) == 1.0);
+    }
+    // Microphone denoise: random access reproduces the sequential render bit-exactly
+    {
+        EngineRig rig;
+        rig.buses.micNoise = true;
+        rig.buses.micNoiseAmp = 0.08;
+        rig.buses.micHz = 3000.0;
+        rig.buses.micAmp = 0.3;
+        rig.buses.micGates = {{24000, 36000}, {72000, 90000}, {130000, 144000}};
+        rig.buses.sysHz = 220.0;
+        rig.buses.sysAmp = 0.0; // system bus silent: the RMS ratios below measure the mic path only
+        AudioTrack track{};
+        track.microphone.denoise = AudioDenoiseMode::Standard;
+        EXPECT_TRUE(rig.Open(track, 3 * kSec).Ok());
+        std::vector<int16_t> full;
+        EXPECT_TRUE(rig.RenderAll(full));
+        std::vector<int16_t> chunk;
+        bool same = true;
+        uint32_t seed = 99u;
+        auto rnd = [&]() {
+            seed = seed * 1664525u + 1013904223u;
+            return seed;
+        };
+        for (int n = 0; n < 60; ++n) {
+            const int64_t start = static_cast<int64_t>(rnd() % 144000);
+            const uint32_t len = static_cast<uint32_t>(rnd() % 20000) + 1;
+            chunk.assign(static_cast<size_t>(len) * 2, 0x7BAD);
+            EXPECT_TRUE(rig.engine.Render(start, len, chunk.data(), rig.buses));
+            const size_t avail = static_cast<size_t>(std::min<int64_t>(len, 144000 - start));
+            same = same && std::memcmp(chunk.data(), full.data() + static_cast<size_t>(start) * 2,
+                                       avail * 2 * sizeof(int16_t)) == 0;
+            for (size_t i = avail; i < len; ++i) same = same && chunk[i * 2] == 0 && chunk[i * 2 + 1] == 0;
+        }
+        EXPECT_TRUE(same);
+        // Boundary handling: negative start is zero-padded, past the end is silent
+        chunk.assign(300 * 2, 1);
+        EXPECT_TRUE(rig.engine.Render(-100, 300, chunk.data(), rig.buses));
+        bool pad = true;
+        for (int i = 0; i < 100; ++i) pad = pad && chunk[static_cast<size_t>(i) * 2] == 0 && chunk[static_cast<size_t>(i) * 2 + 1] == 0;
+        pad = pad && std::memcmp(chunk.data() + 100 * 2, full.data(), 200 * 2 * sizeof(int16_t)) == 0;
+        EXPECT_TRUE(pad);
+        chunk.assign(1000 * 2, 1);
+        EXPECT_TRUE(rig.engine.Render(144000, 1000, chunk.data(), rig.buses));
+        EXPECT_TRUE(PeakAbs(chunk) == 0);
+        chunk.assign(1000 * 2, 1);
+        EXPECT_TRUE(rig.engine.Render(143500, 1000, chunk.data(), rig.buses));
+        pad = std::memcmp(chunk.data(), full.data() + 143500 * 2, 500 * 2 * sizeof(int16_t)) == 0;
+        for (size_t i = 500; i < 1000; ++i) pad = pad && chunk[i * 2] == 0 && chunk[i * 2 + 1] == 0;
+        EXPECT_TRUE(pad);
+        EXPECT_TRUE(rig.engine.Render(10, 0, nullptr, rig.buses));
+        // After a sequential analysis pass, random access still matches
+        const AudioMixLoudness la = rig.engine.AnalyzeLoudness(rig.buses, true);
+        EXPECT_TRUE(la.analyzed);
+        chunk.assign(5000 * 2, 0);
+        EXPECT_TRUE(rig.engine.Render(100000, 5000, chunk.data(), rig.buses));
+        EXPECT_TRUE(std::memcmp(chunk.data(), full.data() + 100000 * 2, 5000 * 2 * sizeof(int16_t)) == 0);
+        // Denoising removes the noise floor between the bursts but keeps the tone
+        EngineRig plain;
+        plain.buses = rig.buses;
+        EXPECT_TRUE(plain.Open(AudioTrack{}, 3 * kSec).Ok());
+        std::vector<int16_t> raw;
+        EXPECT_TRUE(plain.RenderAll(raw));
+        const double noisePlain = WindowRms(raw, 48000, 72000); // gate off: noise only
+        const double noiseDenoised = WindowRms(full, 48000, 72000);
+        EXPECT_TRUE(noisePlain > 0.04);
+        EXPECT_TRUE(noiseDenoised < 0.5 * noisePlain);
+        const double tonePlain = WindowRms(raw, 24000, 36000); // gate on: tone + noise
+        const double toneDenoised = WindowRms(full, 24000, 36000);
+        EXPECT_TRUE(toneDenoised > 0.7 * tonePlain);
+        // Stronger modes remove more noise
+        for (AudioDenoiseMode mode : {AudioDenoiseMode::Light, AudioDenoiseMode::Strong}) {
+            AudioTrack t = track;
+            t.microphone.denoise = mode;
+            EngineRig r2;
+            r2.buses = rig.buses;
+            EXPECT_TRUE(r2.Open(t, 3 * kSec).Ok());
+            std::vector<int16_t> p2;
+            EXPECT_TRUE(r2.RenderAll(p2));
+            const double n2 = WindowRms(p2, 48000, 72000);
+            if (mode == AudioDenoiseMode::Light) EXPECT_TRUE(n2 > noiseDenoised);
+            else EXPECT_TRUE(n2 < noiseDenoised);
+            // still random-access exact
+            chunk.assign(3000 * 2, 0);
+            EXPECT_TRUE(r2.engine.Render(77777, 3000, chunk.data(), r2.buses));
+            EXPECT_TRUE(std::memcmp(chunk.data(), p2.data() + 77777 * 2, 3000 * 2 * sizeof(int16_t)) == 0);
+        }
+        // Muted microphone bypasses the denoiser (silence)
+        AudioTrack muted = track;
+        muted.microphone.muted = true;
+        EngineRig r3;
+        r3.buses = rig.buses;
+        EXPECT_TRUE(r3.Open(muted, 3 * kSec).Ok());
+        std::vector<int16_t> p3;
+        EXPECT_TRUE(r3.RenderAll(p3));
+        EXPECT_TRUE(PeakAbs(p3) == 0);
+    }
+    // Clip sampling: gain, fades, speed, kind, mute, overlap on other lanes, missing sources
+    {
+        EngineRig rig;
+        rig.AddSource("s", BufferPcmSource::Make(240000, 0.5, 42));
+        auto src2 = BufferPcmSource::Make(240000, 0.5, 43, 880.0);
+        rig.AddSource("s2", src2);
+        AudioTrack track{};
+        track.sources = {PaperSource("s", 5 * kSec), PaperSource("s2", 5 * kSec)};
+        AudioClip c1 = PaperClip("c1", "s", 1.0, 0.5, 3.5, 0); // 3 s of source at 1.5x -> [1, 3)
+        c1.speed = 1.5;
+        c1.duration100ns = AudioClipDuration100ns(c1);
+        c1.gainDb = -6.0;
+        c1.fadeIn100ns = S(0.5);
+        c1.fadeOut100ns = S(0.25);
+        AudioClip c2 = PaperClip("c2", "s", 1.5, 0.0, 1.0, 1);
+        c2.muted = true;
+        AudioClip c3 = PaperClip("c3", "missing", 4.0, 0.0, 1.0, 0);
+        AudioClip c4 = PaperClip("c4", "s2", 1.5, 0.0, 1.0, 2);
+        track.clips = {c1, c2, c3, c4};
+        track.Sort();
+        EXPECT_TRUE(rig.Open(track, 6 * kSec).Ok());
+        EXPECT_TRUE(rig.engine.warnings().size() == 1);
+        EXPECT_TRUE(rig.engine.warnings()[0].find("missing") != std::string::npos);
+        std::vector<int16_t> pcm;
+        EXPECT_TRUE(rig.RenderAll(pcm));
+        BufferPcmSource& s1 = *rig.sources["s"];
+        const double g1 = DbToLin(-6.0);
+        bool exact = true;
+        for (int64_t f = 0; f < 288000; ++f) {
+            const int64_t t = AudioFrameTime100ns(f);
+            double wet = 0.0;
+            if (t >= c1.start100ns && t < c1.End100ns()) {
+                const double srcT = static_cast<double>(c1.sourceIn100ns) + static_cast<double>(t - c1.start100ns) * 1.5;
+                int16_t l = 0;
+                int16_t r = 0;
+                if (s1.Sample(srcT * 48000.0 / 1e7, l, r)) {
+                    double fade = 1.0;
+                    if (t - c1.start100ns < c1.fadeIn100ns) fade = static_cast<double>(t - c1.start100ns) / static_cast<double>(c1.fadeIn100ns);
+                    if (c1.End100ns() - t < c1.fadeOut100ns) {
+                        fade = std::min(fade, static_cast<double>(c1.End100ns() - t) / static_cast<double>(c1.fadeOut100ns));
+                    }
+                    wet += static_cast<double>(l) * (g1 * fade);
+                }
+            }
+            if (t >= c4.start100ns && t < c4.End100ns()) {
+                int16_t l = 0;
+                int16_t r = 0;
+                if (src2->Sample(static_cast<double>(t - c4.start100ns + c4.sourceIn100ns) * 48000.0 / 1e7, l, r)) {
+                    wet += static_cast<double>(l);
+                }
+            }
+            exact = exact && pcm[static_cast<size_t>(f) * 2] == ToI16(wet) && pcm[static_cast<size_t>(f) * 2 + 1] == ToI16(wet);
+        }
+        EXPECT_TRUE(exact);
+        EXPECT_TRUE(WindowRms(pcm, 48000, 54000) < 0.5 * WindowRms(pcm, 72000, 78000)); // fade-in region is quieter
+        // Chunked rendering == single shot (accumulation order never depends on chunking)
+        std::vector<int16_t> chunked(pcm.size(), 0);
+        for (int64_t f = 0; f < 288000; f += 777) {
+            const uint32_t n = static_cast<uint32_t>(std::min<int64_t>(777, 288000 - f));
+            EXPECT_TRUE(rig.engine.Render(f, n, chunked.data() + static_cast<size_t>(f) * 2, rig.buses));
+        }
+        EXPECT_TRUE(chunked == pcm);
+        // Invalid track refused at Open; duration must be positive
+        AudioTrack bad = track;
+        bad.clips[0].gainDb = 99.0;
+        EngineRig rigBad;
+        EXPECT_FALSE(rigBad.Open(bad, 6 * kSec).Ok());
+        EXPECT_FALSE(rigBad.engine.IsOpen());
+        EXPECT_FALSE(rig.engine.Open(track, 0, nullptr, {}).Ok());
+        EXPECT_FALSE(rig.engine.IsOpen());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Package-level mix: analysis + loudness cache, .m4a export, session parity,
+// import / voice-over placement, MP4 export sharing the pipeline
+// ---------------------------------------------------------------------------
+
+void TestV11PackageMixAndExport() {
+    MfGuard mf;
+    EXPECT_TRUE(mf.mfStarted);
+    if (!mf.mfStarted) return;
+    Fixture fx(L"mortalsc_v11_pkg");
+    EXPECT_TRUE(fx.MakeScreen(30, 120, 320, 180)); // 4.0 s: system 220 Hz @ 0.25, mic silent
+    if (!fx.ready) return;
+    const std::string pkg = PathToUtf8(fx.pkg);
+    auto tlRes = LoadEditTimeline(pkg);
+    EXPECT_TRUE(tlRes.Ok());
+    if (!tlRes.Ok()) return;
+    const EditTimeline tl = tlRes.value;
+    EXPECT_TRUE(tl.derivedFromLegacyProject);
+    EXPECT_TRUE(IsAudioIdentity(tl.audio));
+    EXPECT_TRUE(tl.Duration100ns() == 4 * kSec);
+    auto manifestRes = ReadProjectManifest(pkg);
+    EXPECT_TRUE(manifestRes.Ok());
+
+    // Cache directory follows MORTALSC_PROFILE_ROOT (<root>\.mortalsc\cache\loudness)
+    const std::string cacheDir = GetLoudnessCacheDirUtf8();
+    EXPECT_FALSE(cacheDir.empty());
+    EXPECT_TRUE(fs::exists(PathFromUtf8(cacheDir)));
+    {
+        wchar_t rootBuf[2048]{};
+        const DWORD rootLen = GetEnvironmentVariableW(L"MORTALSC_PROFILE_ROOT", rootBuf, 2048);
+        EXPECT_TRUE(rootLen > 0 && rootLen < 2048);
+        if (rootLen > 0 && rootLen < 2048) {
+            const std::wstring root = fs::path(std::wstring(rootBuf, rootLen)).lexically_normal().wstring();
+            const std::wstring dir = fs::path(PathFromUtf8(cacheDir)).lexically_normal().wstring();
+            EXPECT_TRUE(dir.rfind(root, 0) == 0);
+            EXPECT_TRUE(dir.size() > root.size());
+            EXPECT_TRUE(dir.find(L".mortalsc") != std::wstring::npos);
+            EXPECT_TRUE(dir.rfind(L"loudness") == dir.size() - 8);
+        }
+        const std::string expectedTail = ".mortalsc\\cache\\loudness";
+        EXPECT_TRUE(cacheDir.size() > expectedTail.size());
+        EXPECT_TRUE(cacheDir.rfind(expectedTail) == cacheDir.size() - expectedTail.size());
+    }
+    // Fingerprint key: 16 hex chars, deterministic, sensitive to settings / layout / files
+    const std::vector<std::string> files = CollectTimelineAudioFingerprintFiles(tl, manifestRes.value, pkg);
+    EXPECT_FALSE(files.empty());
+    bool hasWav = false;
+    bool hasKeys = false;
+    for (const std::string& f : files) {
+        if (f.find("system_audio.wav") != std::string::npos) hasWav = true;
+        if (f.find("keys.jsonl") != std::string::npos) hasKeys = true;
+    }
+    EXPECT_TRUE(hasWav && hasKeys);
+    const std::string key0 = BuildTimelineLoudnessCacheKey(tl, pkg, files);
+    EXPECT_TRUE(key0.size() == 16);
+    for (char c : key0) EXPECT_TRUE((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+    EXPECT_TRUE(key0 == BuildTimelineLoudnessCacheKey(tl, pkg, files));
+    AudioBusSettings sys{};
+    sys.gainDb = -3.0;
+    const EditTimeline tlGain = SetTimelineAudioBus(tl, AudioBusRole::System, sys).value;
+    EXPECT_TRUE(BuildTimelineLoudnessCacheKey(tlGain, pkg, files) != key0);
+    // File stats (size + mtime) are part of the fingerprint
+    {
+        std::error_code ec;
+        const fs::file_time_type mtime = fs::last_write_time(fx.systemWav, ec) + std::chrono::hours(1);
+        fs::last_write_time(fx.systemWav, mtime, ec);
+        EXPECT_TRUE(!ec);
+        EXPECT_TRUE(BuildTimelineLoudnessCacheKey(tl, pkg, files) != key0);
+        fs::last_write_time(fx.systemWav, mtime - std::chrono::hours(1), ec);
+        EXPECT_TRUE(BuildTimelineLoudnessCacheKey(tl, pkg, files) == key0);
+    }
+
+    // Analysis with the normalization off (measured for display)
+    const TimelineAudioAnalysis a = AnalyzeTimelineAudioMix(pkg, tl, nullptr, true);
+    EXPECT_TRUE(a.success);
+    if (!a.success) {
+        std::cerr << "[v0.11] analysis failed: " << a.error.message << "\n";
+        return;
+    }
+    EXPECT_TRUE(a.totalFrames == 192000);
+    EXPECT_FALSE(a.duckingApplied);
+    EXPECT_TRUE(a.duckEnvelope.size() == 376);
+    for (float g : a.duckEnvelope) EXPECT_TRUE(g == 0.0f);
+    EXPECT_FALSE(a.loudnessApplied);
+    EXPECT_FALSE(a.loudnessFromCache);
+    EXPECT_TRUE(a.gated);
+    // Stereo 0.25 sine at -12.73 LUFS (channel-summed mean square, see the engine test)
+    EXPECT_NEAR(a.integratedLufs, -12.73, 0.5);
+    EXPECT_NEAR(a.loudnessGainDb, -16.0 - a.integratedLufs, 1e-6);
+    EXPECT_TRUE(a.samplePeakDbfs > -13.0 && a.samplePeakDbfs < -11.5);
+    EXPECT_TRUE(a.momentaryMaxLufs > -70.0 && a.shortTermMaxLufs > -70.0);
+    EXPECT_TRUE(a.warnings.empty());
+    // The cache document was written under the isolated profile and serves the next analysis
+    const std::string cacheFile = LoudnessCacheFilePathFor(key0);
+    EXPECT_TRUE(fs::exists(PathFromUtf8(cacheFile)));
+    EXPECT_TRUE(cacheFile.find(key0) != std::string::npos);
+    EXPECT_TRUE(cacheFile.rfind(cacheDir) == 0);
+    LoudnessCacheEntry entry{};
+    EXPECT_TRUE(TryReadLoudnessCache(key0, -16.0, entry));
+    EXPECT_TRUE(entry.valid && entry.gated && entry.analyzedFrames == 192000);
+    EXPECT_NEAR(entry.gainDb, a.loudnessGainDb, 1e-6);
+    EXPECT_NEAR(entry.integratedLufs, a.integratedLufs, 1e-6);
+    EXPECT_FALSE(TryReadLoudnessCache(key0, -20.0, entry)); // the gain depends on the target
+    EXPECT_FALSE(TryReadLoudnessCache("0000000000000000", -16.0, entry));
+    const TimelineAudioAnalysis a2 = AnalyzeTimelineAudioMix(pkg, tl, nullptr, true);
+    EXPECT_TRUE(a2.success);
+    EXPECT_TRUE(a2.loudnessFromCache);
+    EXPECT_NEAR(a2.loudnessGainDb, a.loudnessGainDb, 1e-6);
+    EXPECT_NEAR(a2.integratedLufs, a.integratedLufs, 1e-6);
+    EXPECT_TRUE(a2.totalFrames == a.totalFrames);
+    // The cached entry carries the momentary / short-term maxima of the measuring pass
+    EXPECT_NEAR(a2.momentaryMaxLufs, a.momentaryMaxLufs, 1e-6);
+    EXPECT_NEAR(a2.shortTermMaxLufs, a.shortTermMaxLufs, 1e-6);
+    // Write / read round trip of the cache document
+    {
+        LoudnessCacheEntry w{};
+        w.integratedLufs = -23.5;
+        w.gainDb = 4.5;
+        w.targetLufs = -19.0;
+        w.gated = true;
+        w.analyzedFrames = 48000;
+        w.momentaryMaxLufs = -20.0;
+        w.shortTermMaxLufs = -22.0;
+        w.samplePeakDbfs = -6.0;
+        const std::string k = "0123456789abcdef";
+        const std::string file = LoudnessCacheFilePathFor(k);
+        EXPECT_TRUE(file.rfind(cacheDir) == 0 && file.size() == cacheDir.size() + 1 + 16 + 5);
+        std::error_code ec;
+        fs::remove(PathFromUtf8(file), ec);
+        EXPECT_TRUE(WriteLoudnessCache(k, w).Ok());
+        LoudnessCacheEntry r{};
+        EXPECT_TRUE(TryReadLoudnessCache(k, -19.0, r));
+        EXPECT_TRUE(r.valid && r.integratedLufs == -23.5 && r.gainDb == 4.5 && r.targetLufs == -19.0 && r.gated &&
+                    r.analyzedFrames == 48000 && r.momentaryMaxLufs == -20.0 && r.shortTermMaxLufs == -22.0 &&
+                    r.samplePeakDbfs == -6.0 && r.createdAtUnixSec > 0);
+        EXPECT_FALSE(TryReadLoudnessCache(k, -16.0, r));
+        fs::remove(PathFromUtf8(file), ec);
+        EXPECT_FALSE(TryReadLoudnessCache(k, -19.0, r));
+    }
+
+    // Normalization on (new key: enabled + target), then the .m4a export served from the cache
+    AudioLoudnessSettings ls{};
+    ls.enabled = true;
+    ls.targetLufs = -20.0;
+    EditTimeline tlLoud = SetTimelineAudioLoudness(tl, ls).value;
+    const std::string keyLoud = BuildTimelineLoudnessCacheKey(
+        tlLoud, pkg, CollectTimelineAudioFingerprintFiles(tlLoud, manifestRes.value, pkg));
+    EXPECT_TRUE(keyLoud != key0);
+    const TimelineAudioAnalysis aL = AnalyzeTimelineAudioMix(pkg, tlLoud, nullptr, false);
+    EXPECT_TRUE(aL.success);
+    EXPECT_TRUE(aL.loudnessApplied);
+    EXPECT_FALSE(aL.loudnessFromCache);
+    EXPECT_NEAR(aL.loudnessGainDb, -20.0 - aL.integratedLufs, 1e-6);
+    EXPECT_NEAR(aL.loudnessGainDb, -20.0 - a.integratedLufs, 1e-3);
+    EXPECT_TRUE(fs::exists(PathFromUtf8(LoudnessCacheFilePathFor(keyLoud))));
+    const fs::path m4a = fx.root / L"mix.m4a";
+    const TimelineAudioExportResult r = ExportEditTimelineToM4a(pkg, tlLoud, PathToUtf8(m4a), nullptr);
+    EXPECT_TRUE(r.success);
+    if (!r.success) {
+        std::cerr << "[v0.11] m4a export failed: " << r.error.message << "\n";
+        return;
+    }
+    EXPECT_TRUE(r.outputPath == PathToUtf8(m4a));
+    EXPECT_TRUE(r.fileSizeBytes > 1000);
+    EXPECT_TRUE(r.duration100ns == 4 * kSec);
+    EXPECT_TRUE(r.audioFramesWritten == 192000);
+    EXPECT_TRUE(r.audioKbps > 0);
+    EXPECT_FALSE(r.audioDuckingApplied);
+    EXPECT_TRUE(r.audioLoudnessApplied);
+    EXPECT_TRUE(r.audioLoudnessFromCache);
+    EXPECT_NEAR(r.audioLoudnessGainDb, aL.loudnessGainDb, 1e-6);
+    EXPECT_TRUE(r.warnings.empty());
+    EXPECT_FALSE(fs::exists(PathFromUtf8(PathToUtf8(m4a) + ".partial.m4a")));
+    {
+        const MediaVerificationResult v = VerifyMp4File(PathToUtf8(m4a));
+        EXPECT_TRUE(v.valid);
+        EXPECT_TRUE(v.audioOnly);
+        EXPECT_TRUE(v.hasAudio);
+        EXPECT_FALSE(v.hasVideo);
+        EXPECT_TRUE(v.audioSampleRate == 48000 && v.audioChannels == 2);
+        EXPECT_TRUE(v.decodedAudioFrames >= 192000 - 2048);
+        EXPECT_TRUE(LowerAscii(v.audioCodec).find("aac") != std::string::npos);
+    }
+    mortalsc_test::DecodedAudio dec;
+    EXPECT_TRUE(DecodeMp4Audio(m4a, dec));
+    EXPECT_TRUE(dec.valid && dec.sampleRate == 48000 && dec.channels == 2);
+    EXPECT_TRUE(dec.Frames() >= 192000 - 2048 && dec.Frames() <= 192000 + 2048);
+    {
+        const size_t start = 24000; // 0.5 s
+        const size_t n = std::min<size_t>(144000, dec.Frames() - start);
+        EXPECT_TRUE(ToneOnlyEverywhere(dec, 24000, 168000, 220.0, 3.0));
+        const double expectedRms = 0.25 / std::sqrt(2.0) * DbToLin(aL.loudnessGainDb);
+        const double rms = RmsLinear(dec.pcm.data() + start * 2, n);
+        EXPECT_NEAR(rms, expectedRms, 0.03 * expectedRms);
+        // level follows the target within a dB
+        const double lufs = -0.691 + 10.0 * std::log10(rms * rms * 2.0); // sine: mean square = rms^2*2/2... (both channels) -> A^2/2
+        EXPECT_NEAR(lufs, -20.0, 1.0);
+    }
+    // Editor session (preview) renders the same samples the export encoded
+    {
+        TimelineAudioSession session;
+        std::vector<std::string> warnings;
+        EXPECT_FALSE(session.IsOpen());
+        const ErrorInfo so = session.Open(pkg, tlLoud, {}, {}, &warnings);
+        EXPECT_TRUE(so.Ok());
+        EXPECT_TRUE(session.IsOpen());
+        EXPECT_TRUE(session.TotalFrames() == 192000);
+        EXPECT_TRUE(session.Duration100ns() == 4 * kSec);
+        EXPECT_FALSE(session.HasDuckEnvelope());
+        EXPECT_TRUE(session.LoudnessGainDb() == 0.0); // no analysis applied yet: 0 dB
+        std::vector<int16_t> pcm(192000 * 2, 0);
+        for (int64_t f = 0; f < 192000; f += 4800) {
+            EXPECT_TRUE(session.Render(f, 4800, pcm.data() + static_cast<size_t>(f) * 2));
+        }
+        EXPECT_TRUE(PeakAbs(pcm) > 8000 && PeakAbs(pcm) <= 8192); // 0.25 full scale, unity gain
+        EXPECT_TRUE(session.ApplyAnalysis(aL));
+        EXPECT_NEAR(session.LoudnessGainDb(), aL.loudnessGainDb, 1e-9);
+        EXPECT_FALSE(session.HasDuckEnvelope());
+        std::vector<int16_t> pcm2(192000 * 2, 0);
+        for (int64_t f = 0; f < 192000; f += 2400) {
+            EXPECT_TRUE(session.Render(f, 2400, pcm2.data() + static_cast<size_t>(f) * 2));
+        }
+        // exact: the applied static gain scales every sample
+        const double g = DbToLin(session.LoudnessGainDb());
+        bool exact = true;
+        for (size_t i = 0; i < pcm.size(); ++i) exact = exact && pcm2[i] == ToI16(static_cast<double>(pcm[i]) * g);
+        EXPECT_TRUE(exact);
+        // Preview == export: the decoded .m4a matches the session PCM up to AAC noise
+        // (search the encoder delay within +/- 2048 frames).
+        double bestErr = 1e300;
+        for (int64_t off = -2048; off <= 2048; off += 1) {
+            double sum = 0.0;
+            int64_t count = 0;
+            for (int64_t f = 24000; f < 168000; f += 4) {
+                const int64_t d = f + off;
+                if (d < 0 || d >= static_cast<int64_t>(dec.Frames())) continue;
+                const double e = static_cast<double>(pcm2[static_cast<size_t>(f) * 2]) - static_cast<double>(dec.pcm[static_cast<size_t>(d) * 2]);
+                sum += e * e;
+                ++count;
+            }
+            if (count > 0) bestErr = std::min(bestErr, std::sqrt(sum / static_cast<double>(count)));
+        }
+        EXPECT_TRUE(bestErr < 0.02 * 8192.0);
+        // An analysis of another timeline length is refused
+        TimelineAudioAnalysis other = aL;
+        other.totalFrames += 1;
+        EXPECT_FALSE(session.ApplyAnalysis(other));
+        EXPECT_NEAR(session.LoudnessGainDb(), aL.loudnessGainDb, 1e-9);
+        session.Close();
+        EXPECT_FALSE(session.IsOpen());
+    }
+    // Range export [1, 3): 96000 frames, same level
+    const fs::path m4aRange = fx.root / L"range.m4a";
+    {
+        TimelineExportOptions opts{};
+        opts.rangeStart100ns = kSec;
+        opts.rangeEnd100ns = 3 * kSec;
+        const TimelineAudioExportResult rr = ExportEditTimelineToM4a(pkg, tlLoud, PathToUtf8(m4aRange), &opts);
+        EXPECT_TRUE(rr.success);
+        EXPECT_TRUE(rr.duration100ns == 2 * kSec);
+        EXPECT_TRUE(rr.audioFramesWritten == 96000);
+        EXPECT_TRUE(rr.audioLoudnessFromCache && rr.audioLoudnessApplied);
+        mortalsc_test::DecodedAudio decR;
+        EXPECT_TRUE(DecodeMp4Audio(m4aRange, decR));
+        EXPECT_TRUE(decR.Frames() >= 96000 - 2048 && decR.Frames() <= 96000 + 2048);
+        const size_t n = std::min<size_t>(48000, decR.Frames() - 24000);
+        EXPECT_TRUE(ToneOnlyEverywhere(decR, 24000, 72000, 220.0, 3.0));
+        EXPECT_NEAR(RmsLinear(decR.pcm.data() + 24000 * 2, n), RmsLinear(dec.pcm.data() + 72000 * 2, n), 0.03);
+    }
+    // Default output path: <manifest name>.m4a next to the package; wrong extensions are fixed
+    {
+        const TimelineAudioExportResult rd = ExportEditTimelineToM4a(pkg, tlLoud, "", nullptr);
+        EXPECT_TRUE(rd.success);
+        EXPECT_TRUE(PathFromUtf8(rd.outputPath).lexically_normal() == (fx.root / L"V08.m4a").lexically_normal());
+        EXPECT_TRUE(fs::exists(fx.root / L"V08.m4a"));
+        const fs::path wrongExt = fx.root / L"renamed.mp3";
+        const TimelineAudioExportResult rw = ExportEditTimelineToM4a(pkg, tlLoud, PathToUtf8(wrongExt), nullptr);
+        EXPECT_TRUE(rw.success);
+        EXPECT_TRUE(PathFromUtf8(rw.outputPath).lexically_normal() == (fx.root / L"renamed.m4a").lexically_normal());
+        EXPECT_TRUE(fs::exists(fx.root / L"renamed.m4a"));
+        EXPECT_FALSE(fs::exists(wrongExt));
+        const fs::path outDir = fx.root / L"out";
+        const TimelineAudioExportResult rdir = ExportEditTimelineToM4a(pkg, tlLoud, PathToUtf8(outDir) + "/", nullptr);
+        EXPECT_TRUE(rdir.success);
+        EXPECT_TRUE(fs::exists(outDir / L"V08.m4a"));
+    }
+    // Rejections: range, cancellation, source collisions
+    {
+        TimelineExportOptions bad{};
+        bad.rangeStart100ns = 5 * kSec;
+        const TimelineAudioExportResult rb = ExportEditTimelineToM4a(pkg, tlLoud, PathToUtf8(fx.root / L"bad.m4a"), &bad);
+        EXPECT_FALSE(rb.success && !rb.cancelled);
+        EXPECT_FALSE(fs::exists(fx.root / L"bad.m4a"));
+        std::atomic<bool> cancel{true};
+        TimelineExportOptions co{};
+        co.cancelFlag = &cancel;
+        const TimelineAudioExportResult rcan = ExportEditTimelineToM4a(pkg, tlLoud, PathToUtf8(fx.root / L"cancel.m4a"), &co);
+        EXPECT_FALSE(rcan.success);
+        EXPECT_TRUE(rcan.cancelled);
+        EXPECT_FALSE(fs::exists(fx.root / L"cancel.m4a"));
+    }
+    // Imports: copy / reference / in-package / out-of-range, voice-over placement
+    const fs::path bgm = fx.root / L"bgm.wav";
+    const fs::path sfx = fx.root / L"sfx.wav";
+    EXPECT_TRUE(WriteToneWav(bgm, 3.0, 330.0, 0.2));
+    EXPECT_TRUE(WriteToneWav(sfx, 1.0, 880.0, 0.3));
+    EditTimeline tlRef = tl;
+    std::string bgmStored;
+    {
+        AudioImportRequest req{};
+        req.packageDirUtf8 = pkg;
+        req.mediaPathUtf8 = PathToUtf8(bgm);
+        req.mode = ImportMediaMode::Copy;
+        req.atTimeline100ns = kSec;
+        req.lane = 2;
+        req.displayName = "BGM";
+        req.label = "bed";
+        const auto rc = ImportAudioFile(tl, req);
+        EXPECT_TRUE(rc.Ok());
+        if (!rc.Ok()) return;
+        EXPECT_TRUE(rc.value.copied);
+        EXPECT_TRUE(rc.value.storedPathUtf8.rfind("media/", 0) == 0);
+        bgmStored = rc.value.storedPathUtf8;
+        EXPECT_TRUE(fs::exists(fx.pkg / PathFromUtf8(bgmStored)));
+        EXPECT_TRUE(fs::exists(fx.pkg / L"media"));
+        EXPECT_TRUE(rc.value.probe.valid && rc.value.probe.sampleRate == 48000 && rc.value.probe.channels == 2);
+        EXPECT_NEAR(static_cast<double>(rc.value.probe.duration100ns) / 1e7, 3.0, 0.01);
+        const AudioClip* bc = rc.value.timeline.audio.FindClip(rc.value.clipId);
+        EXPECT_TRUE(bc && bc->lane == 2 && bc->start100ns == kSec && bc->End100ns() == 4 * kSec && bc->label == "bed");
+        EXPECT_TRUE(bc && bc->kind == AudioClipKind::Music);
+        const AudioFileSource* bs = rc.value.timeline.audio.FindSource(rc.value.sourceId);
+        EXPECT_TRUE(bs && !bs->external && bs->displayName == "BGM" && bs->path == bgmStored);
+        EXPECT_TRUE(bs && bs->originalPath.find("bgm.wav") != std::string::npos);
+        EXPECT_TRUE(ValidateEditTimeline(rc.value.timeline).empty());
+        // Importing a file already inside the package references it in place (no copy)
+        AudioImportRequest inReq = req;
+        inReq.mediaPathUtf8 = PathToUtf8(fx.pkg / PathFromUtf8(bgmStored));
+        inReq.atTimeline100ns = 0;
+        inReq.lane = 3;
+        const auto rin = ImportAudioFile(tl, inReq);
+        EXPECT_TRUE(rin.Ok());
+        EXPECT_FALSE(rin.value.copied);
+        EXPECT_TRUE(rin.value.storedPathUtf8 == bgmStored);
+        EXPECT_TRUE(fs::exists(fx.pkg / PathFromUtf8(bgmStored)));
+        // Dry run: probed and reported (source + clip), but nothing is copied
+        const fs::path dryWav = fx.root / L"dry.wav";
+        EXPECT_TRUE(WriteToneWav(dryWav, 1.0, 660.0, 0.2));
+        AudioImportRequest dryReq = req;
+        dryReq.mediaPathUtf8 = PathToUtf8(dryWav);
+        dryReq.displayName = "dry";
+        dryReq.atTimeline100ns = 2 * kSec;
+        dryReq.lane = 4;
+        dryReq.dryRun = true;
+        const auto rd = ImportAudioFile(tl, dryReq);
+        EXPECT_TRUE(rd.Ok());
+        if (rd.Ok()) {
+            EXPECT_FALSE(rd.value.copied);
+            EXPECT_TRUE(rd.value.storedPathUtf8 == "media/dry.wav");
+            EXPECT_FALSE(fs::exists(fx.pkg / L"media" / L"dry.wav"));
+            EXPECT_TRUE(rd.value.probe.valid && rd.value.probe.sampleRate == 48000);
+            const AudioClip* dc = rd.value.timeline.audio.FindClip(rd.value.clipId);
+            EXPECT_TRUE(dc && dc->lane == 4 && dc->start100ns == 2 * kSec && dc->End100ns() == 3 * kSec);
+            const AudioFileSource* ds = rd.value.timeline.audio.FindSource(rd.value.sourceId);
+            EXPECT_TRUE(ds && !ds->external && ds->path == "media/dry.wav" && ds->displayName == "dry");
+            EXPECT_TRUE(ValidateEditTimeline(rd.value.timeline).empty());
+        }
+        // A dry run never creates the media/ folder of a package without one
+        {
+            const fs::path bareRoot = fx.root / L"bare";
+            const fs::path barePkg = bareRoot / L"bare.mortalsc";
+            EXPECT_TRUE(fs::create_directories(barePkg));
+            AudioImportRequest bareReq = dryReq;
+            bareReq.packageDirUtf8 = PathToUtf8(barePkg);
+            const auto rb = ImportAudioFile(tl, bareReq);
+            EXPECT_TRUE(rb.Ok() && !rb.value.copied && rb.value.storedPathUtf8 == "media/dry.wav");
+            EXPECT_FALSE(fs::exists(barePkg / L"media"));
+        }
+    }
+    {
+        // Reference mode keeps the file where it is (external source)
+        const fs::path loopM4a = fx.root / L"loop.m4a";
+        EXPECT_TRUE(ExportEditTimelineToM4a(pkg, tlLoud, PathToUtf8(loopM4a), nullptr).success);
+        AudioImportRequest req{};
+        req.packageDirUtf8 = pkg;
+        req.mediaPathUtf8 = PathToUtf8(loopM4a);
+        req.mode = ImportMediaMode::Reference;
+        req.atTimeline100ns = S(0.5);
+        req.kind = AudioClipKind::Music;
+        const auto ri = ImportAudioFile(tl, req);
+        EXPECT_TRUE(ri.Ok());
+        if (ri.Ok()) {
+            EXPECT_FALSE(ri.value.copied);
+            EXPECT_TRUE(ri.value.storedPathUtf8 == PathToUtf8(loopM4a));
+            EXPECT_TRUE(ri.value.probe.valid && ri.value.probe.sampleRate == 48000 && ri.value.probe.channels == 2);
+            const AudioClip* c = ri.value.timeline.audio.FindClip(ri.value.clipId);
+            EXPECT_TRUE(c && c->start100ns == S(0.5) && c->End100ns() == 4 * kSec && c->lane == 0);
+            const AudioFileSource* s = ri.value.timeline.audio.FindSource(ri.value.sourceId);
+            EXPECT_TRUE(s && s->external);
+            tlRef = ri.value.timeline;
+            // Exporting over a referenced file is refused
+            const TimelineAudioExportResult rcol = ExportEditTimelineToM4a(pkg, tlRef, PathToUtf8(loopM4a), nullptr);
+            EXPECT_FALSE(rcol.success);
+            EXPECT_TRUE(rcol.error.code == ErrorCode::InvalidArgument);
+            EXPECT_TRUE(fs::exists(loopM4a));
+            // ... and the reference renders (sample-exact through the session vs. the engine)
+            TimelineAudioSession session;
+            std::vector<std::string> warnings;
+            EXPECT_TRUE(session.Open(pkg, tlRef, {}, {}, &warnings).Ok());
+            EXPECT_TRUE(warnings.empty());
+            EXPECT_TRUE(session.TotalFrames() == 192000);
+            std::vector<int16_t> pcm(4800 * 2, 0);
+            EXPECT_TRUE(session.Render(48000, 4800, pcm.data()));
+            EXPECT_TRUE(PeakAbs(pcm) > 1000); // the loop (0.25 tone normalized) is audible from 0.5 s on
+        }
+    }
+    {
+        // Invalid placements fail before anything is copied
+        AudioImportRequest req{};
+        req.packageDirUtf8 = pkg;
+        req.mediaPathUtf8 = PathToUtf8(sfx);
+        req.atTimeline100ns = 4 * kSec;
+        const auto r1 = ImportAudioFile(tl, req);
+        EXPECT_FALSE(r1.Ok());
+        EXPECT_TRUE(r1.error.code == ErrorCode::InvalidArgument);
+        EXPECT_TRUE(r1.error.message.find("超出") != std::string::npos);
+        req.atTimeline100ns = -1;
+        EXPECT_FALSE(ImportAudioFile(tl, req).Ok());
+        req.atTimeline100ns = 0;
+        req.mediaPathUtf8 = PathToUtf8(fx.root / L"missing.wav");
+        const auto r3 = ImportAudioFile(tl, req);
+        EXPECT_FALSE(r3.Ok());
+        EXPECT_FALSE(fs::exists(fx.pkg / L"media" / L"sfx.wav"));
+        req.mediaPathUtf8 = PathToUtf8(sfx);
+        req.lane = kAudioMaxLanes;
+        EXPECT_FALSE(ImportAudioFile(tl, req).Ok());
+        req.lane = 0;
+        req.duration100ns = 500; // < 1 ms
+        EXPECT_FALSE(ImportAudioFile(tl, req).Ok());
+        // Copy with a duration limit
+        req.duration100ns = S(0.25);
+        req.kind = AudioClipKind::Sfx;
+        const auto r4 = ImportAudioFile(tl, req);
+        EXPECT_TRUE(r4.Ok());
+        if (r4.Ok()) {
+            EXPECT_TRUE(r4.value.copied);
+            const AudioClip* c = r4.value.timeline.audio.FindClip(r4.value.clipId);
+            EXPECT_TRUE(c && c->duration100ns == S(0.25) && c->sourceOut100ns == S(0.25) && c->kind == AudioClipKind::Sfx);
+            EXPECT_TRUE(fs::exists(fx.pkg / L"media" / L"sfx.wav"));
+        }
+        // Voice-over placement from <package>/audio/
+        const fs::path voWav = fx.pkg / L"audio" / L"voiceover_1.wav";
+        std::error_code ec;
+        fs::create_directories(voWav.parent_path(), ec);
+        EXPECT_TRUE(WriteToneWav(voWav, 1.0, 660.0, 0.3));
+        const auto rvo = PlaceVoiceoverClip(tl, pkg, PathToUtf8(voWav), 2 * kSec, "narration");
+        EXPECT_TRUE(rvo.Ok());
+        if (rvo.Ok()) {
+            const AudioClip* vc = rvo.value.timeline.audio.FindClip(rvo.value.clipId);
+            EXPECT_TRUE(vc && vc->kind == AudioClipKind::Voiceover && vc->start100ns == 2 * kSec && vc->End100ns() == 3 * kSec);
+            EXPECT_TRUE(vc && vc->label == "narration" && vc->lane == 0);
+            const AudioFileSource* vs = rvo.value.timeline.audio.FindSource(rvo.value.sourceId);
+            EXPECT_TRUE(vs && !vs->external && vs->path == "audio/voiceover_1.wav");
+            EXPECT_FALSE(rvo.value.copied);
+            EXPECT_TRUE(ValidateEditTimeline(rvo.value.timeline).empty());
+            EXPECT_FALSE(fs::exists(fx.pkg / L"media" / L"voiceover_1.wav"));
+        }
+        EXPECT_FALSE(PlaceVoiceoverClip(tl, pkg, PathToUtf8(voWav), 4 * kSec).Ok());
+        EXPECT_FALSE(PlaceVoiceoverClip(tl, pkg, PathToUtf8(fx.root / L"missing.wav"), 0).Ok());
+    }
+    // Ducking on a package with a silent microphone: envelope exists, all unity
+    {
+        AudioDuckingSettings d{};
+        d.enabled = true;
+        const EditTimeline tlDuck = SetTimelineAudioDucking(tlLoud, d).value;
+        const TimelineAudioAnalysis ad = AnalyzeTimelineAudioMix(pkg, tlDuck, nullptr, false);
+        EXPECT_TRUE(ad.success);
+        EXPECT_TRUE(ad.duckingApplied && ad.loudnessApplied);
+        EXPECT_TRUE(ad.duckEnvelope.size() == 376);
+        for (float g : ad.duckEnvelope) EXPECT_TRUE(g == 0.0f);
+        TimelineAudioSession session;
+        std::vector<std::string> warnings;
+        EXPECT_TRUE(session.Open(pkg, tlDuck, {}, {}, &warnings).Ok());
+        EXPECT_FALSE(session.HasDuckEnvelope());
+        EXPECT_TRUE(session.ApplyAnalysis(ad));
+        EXPECT_TRUE(session.HasDuckEnvelope());
+        EXPECT_TRUE(session.LoudnessGainDb() == ad.loudnessGainDb);
+        std::vector<int16_t> pcm(4800 * 2, 0);
+        EXPECT_TRUE(session.Render(96000, 4800, pcm.data()));
+        // The 0.25 system tone scaled by the loudness gain (the envelope is unity)
+        const double wantPeak = 0.25 * 32767.0 * DbToLin(ad.loudnessGainDb);
+        EXPECT_TRUE(std::abs(PeakAbs(pcm) - wantPeak) < 48.0);
+        // Saving the timeline with ducking + loudness keeps schema 4 and reloads identically
+        EXPECT_TRUE(SaveEditTimeline(pkg, tlDuck).Ok());
+        const auto re = LoadEditTimeline(pkg);
+        EXPECT_TRUE(re.Ok() && re.value.audio == tlDuck.audio && !re.value.derivedFromLegacyProject);
+        EXPECT_EQ(SerializeEditTimelineJson(re.value), SerializeEditTimelineJson(tlDuck));
+        const TimelineAudioAnalysis ad2 = AnalyzeTimelineAudioMix(pkg, re.value, nullptr, true);
+        EXPECT_TRUE(ad2.success && ad2.duckingApplied && ad2.duckEnvelope.size() == 376);
+    }
+    // MP4 export shares the pipeline: loudness gain served from the .m4a export's cache entry
+    {
+        const fs::path mp4 = fx.root / L"mix.mp4";
+        const TimelineExportResult rm = ExportEditTimelineToMp4(pkg, tlLoud, PathToUtf8(mp4), nullptr);
+        EXPECT_TRUE(rm.success);
+        if (rm.success) {
+            EXPECT_TRUE(rm.audioFramesWritten == 192000);
+            EXPECT_TRUE(rm.audioLoudnessApplied);
+            EXPECT_TRUE(rm.audioLoudnessFromCache);
+            EXPECT_NEAR(rm.audioLoudnessGainDb, aL.loudnessGainDb, 1e-6);
+            mortalsc_test::DecodedAudio decMp4;
+            EXPECT_TRUE(DecodeMp4Audio(mp4, decMp4));
+            const size_t n = std::min<size_t>(96000, decMp4.Frames() - 48000);
+            EXPECT_TRUE(n > 0);
+            EXPECT_NEAR(RmsLinear(decMp4.pcm.data() + 48000 * 2, n), RmsLinear(dec.pcm.data() + 48000 * 2, n), 0.02);
+            EXPECT_TRUE(ToneOnlyEverywhere(decMp4, 48000, 144000, 220.0, 3.0));
+        }
+        // Saving tlLoud and re-analysing hits the same cache entry
+        EXPECT_TRUE(SaveEditTimeline(pkg, tlLoud).Ok());
+        const auto re = LoadEditTimeline(pkg);
+        EXPECT_TRUE(re.Ok() && re.value.audio == tlLoud.audio);
+        const TimelineAudioAnalysis aRe = AnalyzeTimelineAudioMix(pkg, re.value, nullptr, true);
+        EXPECT_TRUE(aRe.success && aRe.loudnessFromCache);
+        EXPECT_NEAR(aRe.loudnessGainDb, aL.loudnessGainDb, 1e-6);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI: --timeline-audio*, --export-audio-m4a, --sound-synth-render, --verify
+// ---------------------------------------------------------------------------
+
+void TestV11Cli() {
+    const std::wstring exe = CliExePath();
+    if (exe.empty()) {
+        std::cout << "[v0.11] mortalsc-cli.exe not found; CLI checks skipped" << std::endl;
+        return;
+    }
+    MfGuard mf; // VerifyMp4File / probes self-initialize; keep MF warm for the session checks
+    Fixture fx(L"mortalsc_v11_cli");
+    EXPECT_TRUE(fx.MakeScreen(30, 120, 320, 180)); // 4.0 s
+    if (!fx.ready) return;
+    const std::string pkg = PathToUtf8(fx.pkg);
+    const fs::path tlPath = fx.pkg / L"edit_timeline.json";
+    std::string out;
+    auto runOk = [&](std::vector<std::string> args) {
+        const int rc = RunCli(out, args);
+        if (rc != 0) std::cerr << "[v0.11] cli exit " << rc << " for " << args[0] << ":\n" << out << "\n";
+        EXPECT_EQ(rc, 0);
+        return rc == 0;
+    };
+    auto runFail = [&](std::vector<std::string> args) {
+        const int rc = RunCli(out, args);
+        if (rc != 1) {
+            std::string joined;
+            for (const auto& a : args) joined += (joined.empty() ? "" : " ") + a;
+            std::cerr << "[v0.11] cli expected exit 1, got " << rc << " for: " << joined << "\n" << out << "\n";
+        }
+        EXPECT_EQ(rc, 1);
+        return rc == 1;
+    };
+    auto has = [&](const std::string& needle) { return out.find(needle) != std::string::npos; };
+    auto clipIdFromListing = [&](const char* marker) {
+        const size_t at = out.find(std::string(marker) + " ");
+        if (at == std::string::npos) return std::string();
+        const size_t s = at + std::string(marker).size() + 1;
+        const size_t e = out.find(' ', s);
+        return out.substr(s, e == std::string::npos ? std::string::npos : e - s);
+    };
+
+    // --help advertises the v0.11 commands
+    EXPECT_TRUE(runOk({"--help"}));
+    EXPECT_TRUE(has("v0.11"));
+    EXPECT_TRUE(has("--timeline-audio"));
+    EXPECT_TRUE(has("--timeline-audio-import"));
+    EXPECT_TRUE(has("--timeline-audio-clip"));
+    EXPECT_TRUE(has("--timeline-audio-compact"));
+    EXPECT_TRUE(has("--timeline-audio-loudness"));
+    EXPECT_TRUE(has("--export-audio-m4a"));
+    EXPECT_TRUE(has("--sound-synth-render"));
+    EXPECT_TRUE(has("--synth-kind"));
+    EXPECT_TRUE(has("--audio-duck-depth"));
+    EXPECT_TRUE(has("--audio-synth-typing-sound"));
+
+    // --sound-synth-render: WAV identical to the core renderer, deterministic across runs
+    const fs::path synthWav = fx.root / L"click.wav";
+    const fs::path synthWav2 = fx.root / L"click2.wav";
+    EXPECT_TRUE(runOk({"--sound-synth-render", PathToUtf8(synthWav), "--synth-kind", "click", "--synth-variant", "2", "--synth-pitch", "1.5"}));
+    EXPECT_TRUE(has("SYNTH_RENDER success=1"));
+    EXPECT_TRUE(has("kind=click variant=2 variantName=deep pitch=1.50 frames=4800"));
+    EXPECT_TRUE(has("sampleRate=48000 channels=2"));
+    EXPECT_TRUE(fs::exists(synthWav));
+    {
+        const SynthSound s = RenderSynthSound(SynthSoundKind::Click, 2, 1.5);
+        EXPECT_TRUE(s.frames == 4800);
+        const WavInfo wi = ParseWavFileInfo(PathToUtf8(synthWav));
+        EXPECT_TRUE(wi.valid && wi.sampleRate == 48000 && wi.channels == 2 && wi.bitsPerSample == 16);
+        std::vector<uint8_t> bytes;
+        EXPECT_TRUE(ReadFileBytes(synthWav, bytes));
+        EXPECT_TRUE(bytes.size() >= wi.dataOffset + s.pcm.size() * 2);
+        EXPECT_TRUE(std::memcmp(bytes.data() + wi.dataOffset, s.pcm.data(), s.pcm.size() * 2) == 0);
+        EXPECT_TRUE(has("peak=" + std::to_string(PeakAbs(s.pcm))));
+    }
+    EXPECT_TRUE(runOk({"--sound-synth-render", PathToUtf8(synthWav2), "--synth-kind", "click", "--synth-variant", "2", "--synth-pitch", "1.5"}));
+    {
+        std::vector<uint8_t> b1;
+        std::vector<uint8_t> b2;
+        EXPECT_TRUE(ReadFileBytes(synthWav, b1) && ReadFileBytes(synthWav2, b2));
+        EXPECT_TRUE(b1 == b2);
+    }
+    EXPECT_TRUE(runOk({"--sound-synth-render", PathToUtf8(fx.root / L"whoosh.wav"), "--synth-kind", "whoosh"}));
+    EXPECT_TRUE(has("variant=0 variantName=airy pitch=1.00 frames=36000"));
+    runFail({"--sound-synth-render", PathToUtf8(fx.root / L"x.wav")}); // no kind
+    runFail({"--sound-synth-render", PathToUtf8(fx.root / L"x.wav"), "--synth-kind", "boom"});
+    runFail({"--sound-synth-render", PathToUtf8(fx.root / L"x.wav"), "--synth-kind", "click", "--synth-variant", "3"});
+    runFail({"--sound-synth-render", PathToUtf8(fx.root / L"x.wav"), "--synth-kind", "click", "--synth-variant", "-1"});
+    runFail({"--sound-synth-render", PathToUtf8(fx.root / L"x.wav"), "--synth-kind", "click", "--synth-pitch", "3"});
+    runFail({"--synth-kind", "typing"});
+    runFail({"--synth-variant", "1"});
+    runFail({"--sound-synth-render", PathToUtf8(fx.root / L"x.wav"), "--synth-kind", "typing", "--timeline-audio", pkg, "--audio-duck", "1"});
+    EXPECT_FALSE(fs::exists(fx.root / L"x.wav"));
+
+    // --timeline-audio settings: first save creates edit_timeline.json (schema 4)
+    EXPECT_FALSE(fs::exists(tlPath));
+    EXPECT_TRUE(runOk({"--timeline-audio", pkg, "--audio-system-gain", "-6", "--audio-mic-denoise", "standard",
+                       "--audio-loudness", "1", "--audio-loudness-target", "-20", "--audio-limiter", "1",
+                       "--audio-synth", "1", "--audio-synth-whoosh", "1"}));
+    EXPECT_TRUE(has("TIMELINE_AUDIO op=settings ok=1 saved=1 file=" + PathToUtf8(tlPath)));
+    EXPECT_TRUE(has("schema=4"));
+    EXPECT_TRUE(has("audioClips=0 audioSources=0 audioActive=1 synth=1"));
+    EXPECT_TRUE(has("mix={system -6.0 dB | mic +0.0 dB (denoise standard) | duck off | loudness on (target -20.0 LUFS) | limiter on (ceiling -1.0 dBFS) | synth on (typing mechanical, click crisp, whoosh airy, pitch 1.0)}"));
+    EXPECT_TRUE(fs::exists(tlPath));
+    {
+        const auto tl = LoadEditTimeline(pkg);
+        EXPECT_TRUE(tl.Ok());
+        EXPECT_TRUE(tl.value.audio.system.gainDb == -6.0);
+        EXPECT_TRUE(tl.value.audio.microphone.denoise == AudioDenoiseMode::Standard);
+        EXPECT_TRUE(tl.value.audio.loudness.enabled && tl.value.audio.loudness.targetLufs == -20.0);
+        EXPECT_TRUE(tl.value.audio.limiter.enabled && tl.value.audio.limiter.ceilingDb == -1.0);
+        EXPECT_TRUE(tl.value.audio.synth.enabled && tl.value.audio.synth.whooshEnabled && tl.value.audio.synth.typingEnabled);
+        EXPECT_TRUE(tl.value.clips.size() == 1 && !tl.value.derivedFromLegacyProject);
+    }
+    // Dry run lists the result but does not save
+    std::vector<uint8_t> before;
+    EXPECT_TRUE(ReadFileBytes(tlPath, before));
+    EXPECT_TRUE(runOk({"--timeline-audio", pkg, "--audio-duck", "1", "--audio-duck-depth", "9", "--audio-synth-typing-sound", "typewriter",
+                       "--audio-synth-pitch", "1.2", "--dry-run"}));
+    EXPECT_TRUE(has("TIMELINE_AUDIO op=settings ok=1 saved=0 (dry run)"));
+    EXPECT_TRUE(has("duck on (20.0/300.0 ms, 9.0 dB, threshold -40.0 dB)"));
+    EXPECT_TRUE(has("typing typewriter"));
+    EXPECT_TRUE(has("pitch 1.2"));
+    std::vector<uint8_t> after;
+    EXPECT_TRUE(ReadFileBytes(tlPath, after));
+    EXPECT_TRUE(before == after);
+    // Real save of the ducking settings
+    EXPECT_TRUE(runOk({"--timeline-audio", pkg, "--audio-duck", "1", "--audio-duck-depth", "9", "--audio-synth-typing-sound", "typewriter"}));
+    EXPECT_TRUE(has("TIMELINE_AUDIO op=settings ok=1 saved=1"));
+    EXPECT_TRUE(has("duck on (20.0/300.0 ms, 9.0 dB, threshold -40.0 dB)"));
+    // Settings rejections (nothing is written)
+    EXPECT_TRUE(ReadFileBytes(tlPath, before));
+    runFail({"--timeline-audio", pkg});                                       // no --audio-* option
+    runFail({"--timeline-audio", pkg, "--audio-system-gain", "-61"});        // out of range
+    runFail({"--timeline-audio", pkg, "--audio-mic-gain", "13"});
+    runFail({"--timeline-audio", pkg, "--audio-loudness-target", "-2"});
+    runFail({"--timeline-audio", pkg, "--audio-duck-release", "5"});
+    runFail({"--timeline-audio", pkg, "--audio-duck-attack", "501"});
+    runFail({"--timeline-audio", pkg, "--audio-duck-depth", "25"});
+    runFail({"--timeline-audio", pkg, "--audio-duck-threshold", "-81"});
+    runFail({"--timeline-audio", pkg, "--audio-limiter-ceiling", "1"});
+    runFail({"--timeline-audio", pkg, "--audio-synth-typing-gain", "7"});
+    runFail({"--timeline-audio", pkg, "--audio-synth-gap", "1001"});
+    runFail({"--timeline-audio", pkg, "--audio-mic-denoise", "turbo"});
+    runFail({"--timeline-audio", pkg, "--audio-synth-click-sound", "noisy"});
+    runFail({"--timeline-audio", pkg, "--audio-synth-whoosh-sound", "wind"});
+    runFail({"--timeline-audio", pkg, "--audio-duck", "maybe"});
+    runFail({"--timeline-audio", pkg, "--audio-duck"});
+    runFail({"--timeline-audio", pkg, "--audio-bogus", "1"});
+    runFail({"--audio-duck", "1"});                                           // orphan setting
+    runFail({"--audio-duck", "1", "--timeline-motion", pkg, "--motion-add-zoom"}); // settings with another command
+    runFail({"--timeline-audio", pkg, "--audio-duck", "1", "--timeline-export", pkg, PathToUtf8(fx.root / L"x.mp4")});
+    runFail({"--timeline-audio", pkg, "--audio-duck", "1", "--timeline-audio-loudness", pkg}); // two commands
+    runFail({"--timeline-audio", pkg, "--audio-duck", "1", "--clip-id", "aclip-1"});           // --clip-id is for --timeline-audio-clip
+    EXPECT_TRUE(ReadFileBytes(tlPath, after));
+    EXPECT_TRUE(before == after);
+
+    // --timeline-audio-import (copy) + listing
+    const fs::path bgm = fx.root / L"bgm.wav";
+    EXPECT_TRUE(WriteToneWav(bgm, 2.0, 440.0, 0.2));
+    EXPECT_TRUE(runOk({"--timeline-audio-import", pkg, "--media", PathToUtf8(bgm), "--at-sec", "1", "--audio-kind", "music", "--audio-lane", "2"}));
+    EXPECT_TRUE(has("TIMELINE_AUDIO op=import ok=1 saved=1 file=" + PathToUtf8(tlPath)));
+    EXPECT_TRUE(has("copied=1 storedPath=media/bgm.wav"));
+    EXPECT_TRUE(has("probe=pcm 48000Hz 2ch 2.000s"));
+    EXPECT_TRUE(has("audioClips=1 audioSources=1 audioActive=1 synth=1"));
+    EXPECT_TRUE(has("Audio Sources:"));
+    EXPECT_TRUE(has("asrc-1 media/bgm.wav | 2.000 s | 48000 Hz 2ch | pcm | in-package"));
+    EXPECT_TRUE(has("Audio Clips:"));
+    EXPECT_TRUE(has("#0 [music] aclip-1 1.000 - 3.000 (2.000 s) | asrc-1 in 0.000 out 2.000 speed 1.00x | lane 2 | gain +0.00 dB | fade 0.000/0.000 s"));
+    EXPECT_TRUE(fs::exists(fx.pkg / L"media" / L"bgm.wav"));
+    const std::string clipId = clipIdFromListing("#0 [music]");
+    EXPECT_TRUE(clipId == "aclip-1");
+
+    // Clip edits: gain + fades + speed in one call
+    EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-gain", "-3", "--audio-clip-fade-in", "0.5",
+                       "--audio-clip-speed", "1.5"}));
+    EXPECT_TRUE(has("TIMELINE_AUDIO op=clip ok=1 saved=1 file=" + PathToUtf8(tlPath)));
+    EXPECT_TRUE(has("edited=" + clipId));
+    EXPECT_TRUE(has("speed 1.50x | lane 2 | gain -3.00 dB | fade 0.500/0.000 s"));
+    {
+        const auto tl = LoadEditTimeline(pkg);
+        EXPECT_TRUE(tl.Ok());
+        const AudioClip* c = tl.value.audio.FindClip(clipId);
+        EXPECT_TRUE(c && c->gainDb == -3.0 && c->fadeIn100ns == S(0.5) && c->speed == 1.5);
+        EXPECT_TRUE(c && c->duration100ns == S(2.0 / 1.5) && c->End100ns() == S(1.0) + S(2.0 / 1.5));
+    }
+    // Lock: content / layout edits refused, mute allowed, unlock restores
+    EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-lock", "1"}));
+    EXPECT_TRUE(has("| locked"));
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-gain", "0"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-fade-in", "0"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-speed", "1"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-kind", "sfx"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-lane", "1"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-start", "0.5"});
+    EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-mute", "1"}));
+    EXPECT_TRUE(has("| muted | locked"));
+    EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-mute", "0"}));
+    EXPECT_FALSE(has("| muted"));
+    EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-lock", "0"}));
+    EXPECT_FALSE(has("| locked"));
+    // Editing and (un)locking in one call: unlocking is applied first, locking last.
+    EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-gain", "-3", "--audio-clip-lane", "1", "--audio-clip-lock", "1"}));
+    EXPECT_TRUE(has("| locked"));
+    EXPECT_TRUE(has("gain -3.00 dB"));
+    EXPECT_TRUE(has("| lane 1"));
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-gain", "0"});
+    EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-lock", "0", "--audio-clip-gain", "0"}));
+    EXPECT_FALSE(has("| locked"));
+    EXPECT_TRUE(has("gain +0.00 dB"));
+    // Start / kind / lane edits, then compact
+    EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-kind", "sfx", "--audio-clip-lane", "5", "--audio-clip-start", "0.5"}));
+    EXPECT_TRUE(has("#0 [sfx] " + clipId + " 0.500 - "));
+    EXPECT_TRUE(has("| lane 5"));
+    EXPECT_TRUE(runOk({"--timeline-audio-compact", pkg}));
+    EXPECT_TRUE(has("TIMELINE_AUDIO op=compact ok=1 saved=1 file=" + PathToUtf8(tlPath)));
+    EXPECT_TRUE(has("lanes=1"));
+    EXPECT_TRUE(has("| lane 0"));
+    // Clip rejections
+    EXPECT_TRUE(ReadFileBytes(tlPath, before));
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", "nope", "--audio-clip-gain", "0"});
+    runFail({"--timeline-audio-clip", pkg, "--audio-clip-gain", "0"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-remove", "--audio-clip-gain", "0"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-gain", "-70"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-fade-out", "-1"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-speed", "3"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-lane", "8"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-kind", "bogus"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-start", "99"});
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-clip-mute", "maybe"});
+    runFail({"--timeline-audio-clip", pkg, "--audio-clip-gain", "0"});                 // missing --clip-id
+    runFail({"--audio-clip-gain", "0"});                                           // orphan
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--audio-duck", "1"}); // settings option with clip
+    runFail({"--timeline-audio-clip", pkg, "--clip-id", clipId, "--at-sec", "1"});     // --at-sec is for import
+    EXPECT_TRUE(ReadFileBytes(tlPath, after));
+    EXPECT_TRUE(before == after);
+    // Reference import (external) + remove with source pruning
+    const fs::path sfxWav = fx.root / L"sfx.wav";
+    EXPECT_TRUE(WriteToneWav(sfxWav, 1.0, 880.0, 0.3));
+    EXPECT_TRUE(runOk({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--import-mode", "reference", "--at-sec", "0.2",
+                       "--audio-kind", "sfx", "--duration", "0.5"}));
+    EXPECT_TRUE(has("op=import ok=1 saved=1"));
+    EXPECT_TRUE(has("copied=0"));
+    EXPECT_TRUE(has("audioClips=2 audioSources=2"));
+    EXPECT_TRUE(has("| external"));
+    EXPECT_TRUE(has("#0 [sfx] aclip-2 0.200 - 0.700 (0.500 s)"));
+    EXPECT_FALSE(fs::exists(fx.pkg / L"media" / L"sfx.wav"));
+    const std::string clipId2 = clipIdFromListing("#0 [sfx]");
+    EXPECT_TRUE(clipId2 == "aclip-2");
+    EXPECT_TRUE(runOk({"--timeline-audio-clip", pkg, "--clip-id", clipId2, "--audio-clip-remove"}));
+    EXPECT_TRUE(has("removed=" + clipId2));
+    EXPECT_TRUE(has("prunedSources=1"));
+    EXPECT_TRUE(has("audioClips=1 audioSources=1"));
+    // Import rejections (nothing is copied)
+    runFail({"--timeline-audio-import", pkg, "--at-sec", "1"}); // no --media
+    runFail({"--timeline-audio-import", pkg, "--media", PathToUtf8(fx.root / L"missing.wav")});
+    runFail({"--timeline-audio-import", pkg, "--media", PathToUtf8(fx.pkg / L"project.json")}); // not audio
+    runFail({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--at-sec", "99"});  // beyond the 4 s timeline
+    runFail({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--at-sec", "-1"});
+    runFail({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--audio-lane", "8"});
+    runFail({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--audio-kind", "bogus"});
+    runFail({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--import-mode", "link"});
+    runFail({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--duration", "0"});
+    runFail({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--duration", "-1"});
+    runFail({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--at-sec", "abc"});
+    runFail({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--audio-duck", "1"});
+    runFail({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--clip-id", clipId});
+    runFail({"--audio-kind", "music"}); // orphan
+    runFail({"--audio-lane", "1"});
+    EXPECT_FALSE(fs::exists(fx.pkg / L"media" / L"sfx.wav"));
+    // Dry run of an import copies nothing
+    EXPECT_TRUE(runOk({"--timeline-audio-import", pkg, "--media", PathToUtf8(sfxWav), "--at-sec", "3", "--dry-run"}));
+    EXPECT_TRUE(has("TIMELINE_AUDIO op=import ok=1 saved=0 (dry run)"));
+    EXPECT_FALSE(fs::exists(fx.pkg / L"media" / L"sfx.wav"));
+
+    // --timeline-audio-loudness: analysis with cache (second run served from the cache)
+    EXPECT_TRUE(runOk({"--timeline-audio-loudness", pkg}));
+    EXPECT_TRUE(has("TIMELINE_AUDIO_ANALYSIS success=1 totalFrames=192000 durationSec=4.000"));
+    EXPECT_TRUE(has("loudnessApplied=1"));
+    EXPECT_TRUE(has("fromCache=0"));
+    EXPECT_TRUE(has("duckingApplied=1"));
+    EXPECT_TRUE(has("duckBlocks=376"));
+    EXPECT_TRUE(has("duckMinGain=0.00"));
+    EXPECT_TRUE(has("cacheDir="));
+    EXPECT_TRUE(out.find(".mortalsc\\cache\\loudness") != std::string::npos);
+    EXPECT_TRUE(has("Loudness:  integrated="));
+    EXPECT_TRUE(has("Ducking:   on"));
+    EXPECT_TRUE(runOk({"--timeline-audio-loudness", pkg}));
+    EXPECT_TRUE(has("fromCache=1"));
+    // --export-audio-m4a: explicit path, range, default path, extension fix
+    const fs::path m4a = fx.root / L"cli.m4a";
+    EXPECT_TRUE(runOk({"--export-audio-m4a", pkg, PathToUtf8(m4a)}));
+    EXPECT_TRUE(has("EXPORT_M4A success=1 path=" + PathToUtf8(m4a)));
+    EXPECT_TRUE(has("audioFrames=192000"));
+    EXPECT_TRUE(has("durationSec=4.000"));
+    EXPECT_TRUE(has("ducking=1"));
+    EXPECT_TRUE(has("loudness=1"));
+    EXPECT_TRUE(has("fromCache=1"));
+    EXPECT_TRUE(has("=== MortalSC Audio Export (.m4a) ==="));
+    EXPECT_TRUE(fs::exists(m4a));
+    {
+        const MediaVerificationResult v = VerifyMp4File(PathToUtf8(m4a));
+        EXPECT_TRUE(v.valid && v.audioOnly);
+    }
+    const fs::path m4aRange = fx.root / L"cli_range.m4a";
+    EXPECT_TRUE(runOk({"--export-audio-m4a", pkg, PathToUtf8(m4aRange), "--export-range", "1-3"}));
+    EXPECT_TRUE(has("audioFrames=96000"));
+    EXPECT_TRUE(has("durationSec=2.000"));
+    EXPECT_TRUE(fs::exists(m4aRange));
+    EXPECT_TRUE(runOk({"--export-audio-m4a", pkg}));
+    EXPECT_TRUE(has("EXPORT_M4A success=1 path=" + PathToUtf8(fx.root / L"V08.m4a")));
+    EXPECT_TRUE(fs::exists(fx.root / L"V08.m4a"));
+    EXPECT_TRUE(runOk({"--export-audio-m4a", pkg, PathToUtf8(fx.root / L"renamed.mp3")}));
+    EXPECT_TRUE(fs::exists(fx.root / L"renamed.m4a"));
+    EXPECT_FALSE(fs::exists(fx.root / L"renamed.mp3"));
+    // --verify accepts the audio-only file
+    EXPECT_TRUE(runOk({"--verify", PathToUtf8(m4a)}));
+    EXPECT_TRUE(has("Audio Only:       YES"));
+    EXPECT_TRUE(has("Verification:       PASS"));
+    // Export rejections
+    runFail({"--export-audio-m4a", pkg, PathToUtf8(fx.root / L"x.m4a"), "--export-range", "9-10"});
+    runFail({"--export-audio-m4a", pkg, PathToUtf8(fx.root / L"x.m4a"), "--export-range", "3-1"});
+    runFail({"--export-audio-m4a", pkg, PathToUtf8(fx.root / L"x.m4a"), "--export-range", "abc"});
+    runFail({"--export-audio-m4a", pkg, PathToUtf8(fx.root / L"x.m4a"), "--export-range", "-1-2"});
+    runFail({"--export-audio-m4a", pkg, PathToUtf8(fx.root / L"x.m4a"), "--export-quality", "compact"});
+    runFail({"--export-audio-m4a", pkg, PathToUtf8(fx.root / L"x.m4a"), "--export-audio", "0"});
+    runFail({"--export-audio-m4a", pkg, PathToUtf8(fx.root / L"x.m4a"), "--timeline-export", pkg, PathToUtf8(fx.root / L"y.mp4")});
+    runFail({"--export-audio-m4a", pkg, PathToUtf8(fx.root / L"x.m4a"), "--timeline-audio", pkg, "--audio-duck", "1"});
+    runFail({"--export-audio-m4a", PathToUtf8(fx.root / L"no_such_package.mortalsc"), PathToUtf8(fx.root / L"x.m4a")});
+    runFail({"--export-audio-m4a", pkg, PathToUtf8(fx.root / L"x.m4a"), "--export-range"});
+    EXPECT_FALSE(fs::exists(fx.root / L"x.m4a"));
+    // --timeline-info lists the audio block
+    EXPECT_TRUE(runOk({"--timeline-info", pkg}));
+    EXPECT_TRUE(has("Audio:           system -6.0 dB | mic +0.0 dB (denoise standard) | duck on"));
+    EXPECT_TRUE(has("Audio Sources:"));
+    EXPECT_TRUE(has("Audio Clips:"));
+    EXPECT_TRUE(has("audioClips=1 audioSources=1 audioActive=1 synth=1"));
+    EXPECT_TRUE(has("valid=1"));
+    // Legacy package without edit_timeline.json: info still lists the default mix
+    {
+        Fixture fx2(L"mortalsc_v11_cli_legacy");
+        EXPECT_TRUE(fx2.MakeScreen(30, 30, 320, 180));
+        EXPECT_TRUE(runOk({"--timeline-info", PathToUtf8(fx2.pkg)}));
+        EXPECT_TRUE(has("Audio:           (default mix; the package carries no audio block)"));
+        EXPECT_TRUE(has("audioActive=0 synth=0"));
+        EXPECT_TRUE(runOk({"--timeline-audio", PathToUtf8(fx2.pkg), "--audio-mic-mute", "1", "--dry-run"}));
+        EXPECT_TRUE(has("mix={system +0.0 dB | mic muted (denoise off)"));
+        EXPECT_FALSE(fs::exists(fx2.pkg / L"edit_timeline.json"));
+        EXPECT_TRUE(runOk({"--timeline-audio", PathToUtf8(fx2.pkg), "--audio-mic-mute", "1"}));
+        EXPECT_TRUE(fs::exists(fx2.pkg / L"edit_timeline.json"));
+        EXPECT_TRUE(has("schema=4"));
+    }
+}
+
+// A playhead / export range inside the last display interval of the timeline
+// but past the end time of the last encoded sample (a recording's manifest
+// duration is its wall-clock length, which exceeds its last frame) must show
+// the last frame like the sequential path does, in the preview and the export
+// alike. Before the fix the first seek of a fresh decoder landed on EOS and the
+// render failed with "源视频未解码出任何视频帧" (no monitor frame at all).
+void TestV11TailSeekHoldsLastFrame() {
+    MfGuard mf;
+    EXPECT_TRUE(mf.mfStarted);
+    if (!mf.mfStarted) return;
+    // 150 luma-coded frames (5.0 s of media) in the recorder's fragmented MP4
+    // layout. The recorder's Stop overwrites the container durations with the
+    // wall-clock active duration (the first captured frame arrives a few tens
+    // of ms after the clock started), so the declared duration exceeds the
+    // sample table; the manifest carries the same wall-clock duration.
+    Fixture fx(L"mortalsc_v11_tail_seek");
+    SynthMp4Spec spec;
+    spec.fps = 30;
+    spec.frameCount = 150;
+    spec.fragmentedMp4 = true;
+    EXPECT_TRUE(fx.MakeScreenWithSpec(spec, 5.2));
+    if (!fx.ready) return;
+    const Mp4DurationFinalizeResult fin = FinalizeMp4ContainerDurations(PathToUtf8(fx.screenMp4), 5.2, false);
+    EXPECT_TRUE(fin.success && fin.patched);
+    const Mp4DurationInfo info = InspectMp4Durations(PathToUtf8(fx.screenMp4));
+    EXPECT_TRUE(info.foundMoov && info.hasMvhd && info.tracks.size() == 1u);
+    if (!info.foundMoov || !info.hasMvhd || info.tracks.size() != 1u) return;
+    const EditTimeline tl = LegacyTimeline(fx);
+    if (tl.clips.size() != 1 || tl.sources.size() != 1) return;
+    EXPECT_TRUE(tl.Duration100ns() == 52 * kMs * 100);
+    const std::string pkg = PathToUtf8(fx.pkg);
+    SourceCodeMap codes;
+    EXPECT_TRUE(RegisterCodes(codes, tl.sources[0].id, fx.screenMp4, 0));
+    const SourceCodeMap::Entry* entry = codes.Find(tl.sources[0].id);
+    if (!entry || entry->ts100ns.size() != 150u) return;
+    const int64_t lastTs = entry->ts100ns.back();
+    const int64_t gapStart = lastTs + kSec / 30; // end of the last sample's display interval
+    // Declared track duration == manifest duration, well past the sample table:
+    // this is the tail gap a restored playhead (or an export range) can land in.
+    const auto& track = info.tracks[0];
+    const int64_t declared100ns = static_cast<int64_t>(
+        static_cast<double>(track.mdhdDurationTicks) * 1e7 / static_cast<double>(track.mdhdTimescale) + 0.5);
+    EXPECT_TRUE(std::abs(declared100ns - tl.Duration100ns()) <= kMs);
+    EXPECT_TRUE(declared100ns > gapStart + 100 * kMs);
+    // Mid-gap: inside the declared duration (no clamping to the end by the
+    // source), past the last sample's display interval on both encoder
+    // timelines (hardware: frames at n/30, software: one frame late).
+    const int64_t tail = (gapStart + tl.Duration100ns()) / 2;
+    EXPECT_TRUE(tail > lastTs + kSec / 30);
+    EXPECT_EQ(SourceCodeMap::FrameIndexAt(*entry, tail), 149);
+
+    CompositorSettings off;
+    off.cursorEnabled = false;
+    off.clickEffect = ClickEffectStyle::None;
+    off.keyHintsVisible = false;
+    TimelinePreviewOpenOptions noCam;
+    noCam.includeCamera = false;
+    auto open = [&](TimelinePreviewSession& s) {
+        EXPECT_TRUE(s.Open(pkg, tl, noCam).Ok());
+    };
+
+    // Reference: the last source frame, reached at its own timestamp.
+    TimelinePreviewSession ref;
+    open(ref);
+    const TimelinePreviewFrameResult last = ref.RenderFrame(lastTs, &off);
+    EXPECT_TRUE(last.success);
+    if (!last.success) {
+        std::cerr << "[v0.11] tail seek: reference render failed: " << last.error.message << "\n";
+        return;
+    }
+    EXPECT_FALSE(last.blackFrame);
+    EXPECT_TRUE(last.source100ns == lastTs);
+    EXPECT_TRUE(last.bgraPixels.size() == static_cast<size_t>(last.width) * last.height * 4u);
+
+    // A: the very first request of a fresh session lands in the tail.
+    {
+        TimelinePreviewSession a;
+        open(a);
+        const TimelinePreviewFrameResult r = a.RenderFrame(tail, &off);
+        EXPECT_TRUE(r.success);
+        if (!r.success) std::cerr << "[v0.11] tail seek (fresh session) failed: " << r.error.message << "\n";
+        EXPECT_FALSE(r.blackFrame);
+        EXPECT_TRUE(r.timeline100ns == tail);
+        EXPECT_TRUE(r.source100ns == tail);
+        EXPECT_TRUE(r.bgraPixels == last.bgraPixels);
+        // The recovered decoder keeps serving ordinary positions afterwards.
+        const TimelinePreviewFrameResult back = a.RenderFrame(kSec, &off);
+        EXPECT_TRUE(back.success);
+        EXPECT_TRUE(back.source100ns == kSec);
+        EXPECT_FALSE(back.bgraPixels == last.bgraPixels);
+        const TimelinePreviewFrameResult again = a.RenderFrame(tail, &off);
+        EXPECT_TRUE(again.success);
+        EXPECT_TRUE(again.bgraPixels == last.bgraPixels);
+        // A restored playhead a few ms before the end of the declared duration
+        // (the smoke scenario: 11 ms before the end of a 2.64 s recording).
+        const int64_t nearEnd = tl.Duration100ns() - 11 * kMs;
+        EXPECT_TRUE(nearEnd > gapStart);
+        const TimelinePreviewFrameResult ne = a.RenderFrame(nearEnd, &off);
+        EXPECT_TRUE(ne.success);
+        if (!ne.success) std::cerr << "[v0.11] tail seek (near end) failed: " << ne.error.message << "\n";
+        EXPECT_TRUE(ne.source100ns == nearEnd);
+        EXPECT_TRUE(ne.bgraPixels == last.bgraPixels);
+        // The recovered state clamps like any other position (to the last
+        // timeline position, inside the tail gap).
+        const TimelinePreviewFrameResult clamped = a.RenderFrame(99 * kSec, &off);
+        EXPECT_TRUE(clamped.success);
+        EXPECT_TRUE(clamped.timeline100ns == tl.Duration100ns() - 1);
+        EXPECT_TRUE(clamped.source100ns == tl.Duration100ns() - 1);
+        EXPECT_TRUE(clamped.bgraPixels == last.bgraPixels);
+    }
+    // B: a forward jump of more than the seek gap from mid-clip into the tail.
+    {
+        TimelinePreviewSession b;
+        open(b);
+        const TimelinePreviewFrameResult mid = b.RenderFrame(kSec / 2, &off);
+        EXPECT_TRUE(mid.success);
+        EXPECT_TRUE(mid.source100ns == kSec / 2);
+        EXPECT_FALSE(mid.bgraPixels == last.bgraPixels);
+        const TimelinePreviewFrameResult r = b.RenderFrame(tail, &off);
+        EXPECT_TRUE(r.success);
+        if (!r.success) std::cerr << "[v0.11] tail seek (forward jump) failed: " << r.error.message << "\n";
+        EXPECT_TRUE(r.bgraPixels == last.bgraPixels);
+        EXPECT_TRUE(b.RenderFrame(kSec / 2, &off).bgraPixels == mid.bgraPixels);
+    }
+    // C: the sequential path holds the same pixels (seek / sequential parity).
+    {
+        TimelinePreviewSession c;
+        open(c);
+        for (int64_t t = 0; t <= lastTs; t += kSec / 10) {
+            const TimelinePreviewFrameResult r = c.RenderFrame(t, &off);
+            EXPECT_TRUE(r.success);
+        }
+        const TimelinePreviewFrameResult r = c.RenderFrame(tail, &off);
+        EXPECT_TRUE(r.success);
+        EXPECT_TRUE(r.bgraPixels == last.bgraPixels);
+        // The source really ends before the tail: nothing was fabricated beyond
+        // the last frame (a position one frame before it shows frame 148).
+        const TimelinePreviewFrameResult prev = ref.RenderFrame(entry->ts100ns[148], &off);
+        EXPECT_TRUE(prev.success);
+        EXPECT_FALSE(prev.bgraPixels == last.bgraPixels);
+    }
+    // Export: a range that starts inside the tail (not fast-path eligible) opens
+    // a fresh decoder on the tail position and must produce the held frames.
+    {
+        TimelineExportOptions o;
+        o.rangeStart100ns = 51 * kMs * 100;
+        o.includeAudio = false;
+        EXPECT_TRUE(ValidateTimelineExportOptions(o, tl).Ok());
+        const fs::path out = fx.root / L"tail_range.mp4";
+        const TimelineExportResult r = ExportEditTimelineToMp4(pkg, tl, PathToUtf8(out), &o);
+        EXPECT_TRUE(r.success);
+        if (!r.success) {
+            std::cerr << "[v0.11] tail range export failed: " << r.error.message << "\n";
+            return;
+        }
+        EXPECT_FALSE(r.usedFastPath);
+        EXPECT_TRUE(r.videoFramesWritten == 3u);
+        EXPECT_TRUE(r.estimate.duration100ns == kMs * 100);
+        DecodedVideo dv;
+        EXPECT_TRUE(DecodeMp4Frames(out, dv, 0));
+        EXPECT_TRUE(dv.frames.size() == 3u);
+        for (const auto& f : dv.frames) {
+            EXPECT_EQ(f.encodedFrameIndex, 149);
+        }
+        // Whole-timeline export (composited path) still ends on the held frame:
+        // output frames from the last source timestamp on all show frame 149
+        // whatever the encoder's timeline origin.
+        TimelineExportOptions whole;
+        whole.includeAudio = false;
+        const fs::path outWhole = fx.root / L"tail_whole.mp4";
+        const TimelineExportResult w = ExportEditTimelineToMp4(pkg, tl, PathToUtf8(outWhole), &whole);
+        EXPECT_TRUE(w.success);
+        EXPECT_FALSE(w.usedFastPath);
+        if (w.success) {
+            DecodedVideo dw;
+            EXPECT_TRUE(DecodeMp4Frames(outWhole, dw, 0));
+            EXPECT_TRUE(dw.frames.size() == 156u);
+            if (dw.frames.size() == 156u) {
+                for (size_t n = 150; n < 156; ++n) EXPECT_EQ(dw.frames[n].encodedFrameIndex, 149);
+            }
+        }
+    }
+}
+
+struct V11TestEntry {
+    const char* name;
+    void (*fn)();
+};
+
+const V11TestEntry kV11Tests[] = {
+    {"schema_json_edits", TestV11SchemaAndJson},
+    {"ripple_remap", TestV11AudioRemap},
+    {"synth_determinism", TestV11SynthRenderDeterminism},
+    {"synth_events", TestV11SynthEvents},
+    {"mix_engine_dsp", TestV11MixEngineDsp},
+    {"package_mix_export", TestV11PackageMixAndExport},
+    {"tail_seek_hold", TestV11TailSeekHoldsLastFrame},
+    {"cli", TestV11Cli},
+};
+
+int RunV11Tests(const char* filter) {
+    const int failed0 = g_failed;
+    const std::string f = filter ? LowerAscii(std::string(filter)) : std::string();
+    // Loudness cache isolation: %USERPROFILE% -> temp dir for this process and
+    // the CLI child processes (MORTALSC_PROFILE_ROOT is inherited).
+    std::error_code ec;
+    const fs::path profileRoot = fs::temp_directory_path() / "mortalsc_v11_profile";
+    fs::remove_all(profileRoot, ec);
+    ProfileRootScope profile(profileRoot);
+    for (const auto& t : kV11Tests) {
+        if (!f.empty() && LowerAscii(std::string(t.name)).find(f) == std::string::npos) continue;
+        std::cout << "[v0.11] " << t.name << " ..." << std::endl;
+        const int p0 = g_passed;
+        const int f0 = g_failed;
+        t.fn();
+        std::cout << "[v0.11] " << t.name << " done: +" << (g_passed - p0) << " passed, +"
+                  << (g_failed - f0) << " failed" << std::endl;
+    }
+    return g_failed - failed0;
+}
+
+} // namespace v11
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::cout << "=== Running MortalSC Core Unit Tests ===" << std::endl;
-    // `--v08-only [filter]` / `--v09-only [filter]` / `--v10-only [filter]` run one NLE test group.
+    // `--v08-only [filter]` / `--v09-only [filter]` / `--v10-only [filter]` / `--v11-only [filter]` run one NLE test group.
     const bool v08Only = (argc > 1 && std::string(argv[1]) == "--v08-only");
     const bool v09Only = (argc > 1 && std::string(argv[1]) == "--v09-only");
     const bool v10Only = (argc > 1 && std::string(argv[1]) == "--v10-only");
+    const bool v11Only = (argc > 1 && std::string(argv[1]) == "--v11-only");
     const char* v08Filter = (v08Only && argc > 2) ? argv[2] : nullptr;
     const char* v09Filter = (v09Only && argc > 2) ? argv[2] : nullptr;
     const char* v10Filter = (v10Only && argc > 2) ? argv[2] : nullptr;
+    const char* v11Filter = (v11Only && argc > 2) ? argv[2] : nullptr;
+    if (v11Only) {
+        std::cout << "[v0.11] Running v0.11 audio mix core tests..." << std::endl;
+        v11::RunV11Tests(v11Filter);
+        std::cout << "[v0.11] Audio mix core tests done." << std::endl;
+        std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
+        return (g_failed == 0) ? 0 : 1;
+    }
     if (v10Only) {
         std::cout << "[v0.10] Running v0.10 visual scene core tests..." << std::endl;
         v10::RunV10Tests(v10Filter);
@@ -19985,6 +23183,9 @@ int main(int argc, char** argv) {
     std::cout << "[v0.10] Running v0.10 visual scene core tests..." << std::endl;
     v10::RunV10Tests(nullptr);
     std::cout << "[v0.10] Visual scene core tests done." << std::endl;
+    std::cout << "[v0.11] Running v0.11 audio mix core tests..." << std::endl;
+    v11::RunV11Tests(nullptr);
+    std::cout << "[v0.11] Audio mix core tests done." << std::endl;
     TestUtf8RoundtripAndPaths();
     TestConfigValidation();
     TestDimensionsAndAspectFit();

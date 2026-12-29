@@ -227,16 +227,9 @@ void PruneSceneOverridesForTimeline(EditTimeline& t) {
     PruneSceneClipOverrides(t.scene, ids);
 }
 
-// Shift map for a removed interval [a, b): positions inside are dropped,
-// positions at/after b shift left by (b - a).
-std::optional<int64_t> MapRemoved(int64_t p, int64_t a, int64_t b) {
-    if (p < a) return p;
-    if (p < b) return std::nullopt;
-    return p - (b - a);
-}
-
-// Smallest free "<prefix>-<n>" id (n >= 1) not used by any clip/source/marker.
-std::string MakeUniqueId(const EditTimeline& t, const char* prefix) {
+// Smallest free "<prefix>-<n>" id (n >= 1) not used by any clip/source/marker
+// (optionally also none of `extra`).
+std::string MakeUniqueId(const EditTimeline& t, const char* prefix, const std::vector<std::string>* extra = nullptr) {
     std::vector<bool> used;
     auto note = [&](const std::string& id) {
         const std::string p = std::string(prefix) + "-";
@@ -258,11 +251,36 @@ std::string MakeUniqueId(const EditTimeline& t, const char* prefix) {
     for (const auto& z : t.motion.zooms) note(z.id);
     for (const auto& c : t.motion.clips3d) note(c.id);
     for (const auto& cm : t.scene.cameraMotions) note(cm.id);
+    for (const auto& c : t.audio.clips) note(c.id);
+    for (const auto& s : t.audio.sources) note(s.id);
+    if (extra) {
+        for (const auto& id : *extra) note(id);
+    }
     for (size_t n = 1;; ++n) {
         if (n >= used.size() || !used[n]) {
             return std::string(prefix) + "-" + std::to_string(n);
         }
     }
+}
+
+// v0.11: unlocked audio clips follow the content like the motion clips; a
+// clip straddling a removed range is split, so fresh ids come from the
+// timeline-wide generator (and never repeat within one edit).
+void RemapAudioRemoved(EditTimeline& t, int64_t a, int64_t b) {
+    std::vector<std::string> fresh;
+    RemapAudioTrackRemoved(t.audio, a, b, [&] {
+        std::string id = MakeUniqueId(t, "aclip", &fresh);
+        fresh.push_back(id);
+        return id;
+    });
+}
+
+// Shift map for a removed interval [a, b): positions inside are dropped,
+// positions at/after b shift left by (b - a).
+std::optional<int64_t> MapRemoved(int64_t p, int64_t a, int64_t b) {
+    if (p < a) return p;
+    if (p < b) return std::nullopt;
+    return p - (b - a);
 }
 
 int ClipIndexById(const EditTimeline& t, const std::string& clipId) {
@@ -594,6 +612,12 @@ std::vector<ErrorInfo> ValidateEditTimeline(const EditTimeline& timeline) {
         for (const ErrorInfo& e : ValidateSceneTrack(timeline.scene, total, clipIds, reserved)) {
             add(e.message);
         }
+        // v0.11 audio mix (audio ids must not collide with any other element;
+        // scene camera motion ids are reserved for audio ids as well).
+        for (const auto& cm : timeline.scene.cameraMotions) reserved.push_back(cm.id);
+        for (const ErrorInfo& e : ValidateAudioTrack(timeline.audio, total, reserved)) {
+            add(e.message);
+        }
     }
     return problems;
 }
@@ -614,6 +638,8 @@ Result<EditTimeline> NormalizeEditTimeline(EditTimeline timeline) {
     SortMarkers(timeline.markers);
     timeline.motion.Sort();
     timeline.scene.Sort();
+    // Audio clips never reach past the timeline end.
+    ClampAudioTrackToDuration(timeline.audio, timeline.Duration100ns());
 
     const std::vector<ErrorInfo> problems = ValidateEditTimeline(timeline);
     if (!problems.empty()) {
@@ -832,6 +858,7 @@ Result<EditTimeline> RippleTrimClip(
         RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, a, timeline100ns); });
         RemapMotionRemoved(next.motion, a, timeline100ns);
         RemapSceneRemoved(next.scene, a, timeline100ns);
+        RemapAudioRemoved(next, a, timeline100ns);
     } else {
         if (clip.kind == EditClipKind::Media) {
             const int64_t cut = MediaSourceTimeAt(clip, timeline100ns);
@@ -846,6 +873,7 @@ Result<EditTimeline> RippleTrimClip(
         RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, timeline100ns, b); });
         RemapMotionRemoved(next.motion, timeline100ns, b);
         RemapSceneRemoved(next.scene, timeline100ns, b);
+        RemapAudioRemoved(next, timeline100ns, b);
     }
     if (clip.duration100ns < kEditMinClipDuration100ns) {
         return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "修剪后片段时长不足 1 ms。");
@@ -865,6 +893,7 @@ Result<EditTimeline> RippleDeleteClip(const EditTimeline& timeline, const std::s
     RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, a, b); });
     RemapMotionRemoved(next.motion, a, b);
     RemapSceneRemoved(next.scene, a, b);
+    RemapAudioRemoved(next, a, b);
     PruneSceneOverridesForTimeline(next);
     Relayout(next.clips);
     return Finish(std::move(next));
@@ -909,6 +938,7 @@ Result<EditTimeline> RippleDeleteRange(
     RemapMarkers(next.markers, [&](int64_t p) -> std::optional<int64_t> { return MapRemoved(p, start100ns, end100ns); });
     RemapMotionRemoved(next.motion, start100ns, end100ns);
     RemapSceneRemoved(next.scene, start100ns, end100ns);
+    RemapAudioRemoved(next, start100ns, end100ns);
     PruneSceneOverridesForTimeline(next);
     Relayout(next.clips);
     return Finish(std::move(next));
@@ -1031,6 +1061,7 @@ Result<EditTimeline> InsertClipAt(EditTimeline next, int64_t pos100ns, EditClip 
     });
     RemapMotionInserted(next.motion, pos100ns, dur);
     RemapSceneInserted(next.scene, pos100ns, dur);
+    RemapAudioTrackInserted(next.audio, pos100ns, dur);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -1175,6 +1206,7 @@ Result<EditTimeline> SetClipSpeed(
     });
     RemapMotionRescaled(next.motion, a, oldDur, newDur);
     RemapSceneRescaled(next.scene, a, oldDur, newDur);
+    RemapAudioTrackRescaled(next.audio, a, oldDur, newDur);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -1248,7 +1280,8 @@ Result<std::string> CopyMediaIntoPackage(
     const std::string& packageDirUtf8,
     const std::string& mediaPathUtf8,
     const std::atomic<bool>* cancelFlag,
-    bool* outCreatedNew)
+    bool* outCreatedNew,
+    bool dryRun)
 {
     if (outCreatedNew) *outCreatedNew = false;
     if (packageDirUtf8.empty()) {
@@ -1267,6 +1300,11 @@ Result<std::string> CopyMediaIntoPackage(
     if (IsPathInside(src, pkg)) {
         // Already stored inside the package: reference it as-is (no duplicate copy).
         return Result<std::string>::Success(PackageRelativeUtf8(src, pkg));
+    }
+    if (dryRun) {
+        // Nothing is written: report the collision-free destination a copy would use.
+        return Result<std::string>::Success(PackageRelativeUtf8(
+            PathFromUtf8(BuildUniqueExportFilePath(mediaPathUtf8, PathToUtf8(mediaDir))), pkg));
     }
     ErrorInfo dirErr = EnsureDirectoryExists(PathToUtf8(mediaDir));
     if (!dirErr.Ok()) return Result<std::string>::Failure(dirErr);
@@ -1662,6 +1700,15 @@ Result<EditTimeline> ParseEditTimelineJson(const std::string& jsonText) {
         t.scene = std::move(parsed.value);
     }
 
+    // v0.11 (schema 4): optional audio mix; absent = identity mix.
+    if (const JsonValue* audio = root.Find("audio")) {
+        Result<AudioTrack> parsed = ParseAudioTrackJson(*audio);
+        if (!parsed.Ok()) {
+            return fail("edit_timeline.json 内容无效：" + parsed.error.message);
+        }
+        t.audio = std::move(parsed.value);
+    }
+
     auto normalized = NormalizeEditTimeline(std::move(t));
     if (!normalized.Ok()) {
         return Result<EditTimeline>::Failure(
@@ -1733,6 +1780,9 @@ std::string SerializeEditTimelineJson(const EditTimeline& timeline, int indent) 
     }
     if (!IsSceneIdentity(timeline.scene)) {
         root["scene"] = SceneTrackToJson(timeline.scene);
+    }
+    if (!IsAudioIdentity(timeline.audio)) {
+        root["audio"] = AudioTrackToJson(timeline.audio);
     }
     return SerializeJson(root, indent);
 }

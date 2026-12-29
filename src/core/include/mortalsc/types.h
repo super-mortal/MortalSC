@@ -394,6 +394,8 @@ struct MediaVerificationResult {
     uint64_t decodedAudioFrames = 0;
     double decodedAudioDurationSec = 0.0;
     double audioPeakAmplitude = 0.0;
+    // v0.11: the file has an audio stream but no video stream (.m4a).
+    bool audioOnly = false;
     // Waveform content diagnostics (decoded mono mix, 16-bit PCM normalized):
     // a healthy sine has blockStdRatio ~= 1, small blockDcRatio, and a
     // frequency close to the source tone. A 4096-frame staircase has a very

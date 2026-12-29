@@ -1,4 +1,5 @@
 #include "mortalsc/app_paths.h"
+#include "mortalsc/audio_loudness_cache.h"
 #include "mortalsc/camera_capture.h"
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
@@ -15,8 +16,10 @@
 #include "mortalsc/scene_preset.h"
 #include "mortalsc/scene_timeline.h"
 #include "mortalsc/space_estimate.h"
+#include "mortalsc/sound_synth.h"
 #include "mortalsc/timeline_export.h"
 #include "mortalsc/types.h"
+#include "mortalsc/wav_writer.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -226,6 +229,63 @@ void PrintUsage() {
         << "  mortalsc-cli --scene-preset-save <project.mortalsc> --scene-preset-id <id> [--scene-preset-name <name>] [--scene-preset-default <0|1>] [--scene-preset-dir <dir>]\n"
         << "  mortalsc-cli --scene-preset-apply <project.mortalsc> --scene-preset-id <id> [--clip-id <id>] [--scene-preset-dir <dir>] [--dry-run]\n"
         << "  mortalsc-cli --scene-preset-delete <id> [--scene-preset-dir <dir>]\n\n"
+
+        << "v0.11 Audio Mix (edits the optional audio block of edit_timeline.json; --dry-run applies):\n"
+        << "  mortalsc-cli --timeline-audio <project.mortalsc> (--audio-system-* | --audio-mic-* | --audio-duck* |\n"
+        << "      --audio-loudness* | --audio-limiter* | --audio-synth*) [--dry-run]\n"
+        << "  --audio-system-gain <db>        System (loopback) bus gain, -60..12 dB\n"
+        << "  --audio-system-mute <0|1>       Mute the system bus\n"
+        << "  --audio-mic-gain <db>           Microphone bus gain, -60..12 dB\n"
+        << "  --audio-mic-mute <0|1>          Mute the microphone bus\n"
+        << "  --audio-mic-denoise <mode>      off | light | standard | strong (spectral subtraction)\n"
+        << "  --audio-duck <0|1>              Voice ducking of music / sfx / synth under the microphone bus\n"
+        << "  --audio-duck-attack <ms>        Ducking attack, 1-500 ms (default: 20)\n"
+        << "  --audio-duck-release <ms>       Ducking release, 10-5000 ms (default: 300)\n"
+        << "  --audio-duck-depth <db>         Ducking depth, 0-24 dB (default: 12)\n"
+        << "  --audio-duck-threshold <db>     Voice threshold, -80..0 dB (default: -40)\n"
+        << "  --audio-loudness <0|1>          Whole-timeline EBU R128 loudness normalization\n"
+        << "  --audio-loudness-target <lufs>  Target integrated loudness, -30..-6 LUFS (default: -16)\n"
+        << "  --audio-limiter <0|1>           Master peak soft limiter\n"
+        << "  --audio-limiter-ceiling <db>    Limiter ceiling, -24..0 dBFS (default: -1)\n"
+        << "  --audio-synth <0|1>             Procedural operation sounds on the recorded key / click / zoom events\n"
+        << "  --audio-synth-typing <0|1>      Typing sounds on key events (default: 1)\n"
+        << "  --audio-synth-click <0|1>       Click sounds on mouse button presses (default: 1)\n"
+        << "  --audio-synth-whoosh <0|1>      Whoosh sounds on zoom segments (default: 0)\n"
+        << "  --audio-synth-typing-sound <s>  mechanical | membrane | soft | typewriter\n"
+        << "  --audio-synth-click-sound <s>   crisp | soft | deep\n"
+        << "  --audio-synth-whoosh-sound <s>  airy | cinematic\n"
+        << "  --audio-synth-typing-gain <db>  Typing gain, -60..6 dB (default: -14)\n"
+        << "  --audio-synth-click-gain <db>   Click gain, -60..6 dB (default: -12)\n"
+        << "  --audio-synth-whoosh-gain <db>  Whoosh gain, -60..6 dB (default: -16)\n"
+        << "  --audio-synth-pitch <0.5-2.0>   Pitch scale of every synthesized sound (default: 1)\n"
+        << "  --audio-synth-gap <ms>          Minimum spacing of typing sounds, 0-1000 ms (default: 60)\n"
+        << "  mortalsc-cli --timeline-audio-import <project.mortalsc> --media <audio> [--import-mode copy|reference]\n"
+        << "      [--at-sec <sec>] [--duration <sec>] [--audio-kind music|sfx|voiceover] [--audio-lane <0-7>]\n"
+        << "  mortalsc-cli --timeline-audio-clip <project.mortalsc> --clip-id <id> (--audio-clip-gain | --audio-clip-fade-in |\n"
+        << "      --audio-clip-fade-out | --audio-clip-speed | --audio-clip-mute | --audio-clip-lock | --audio-clip-kind |\n"
+        << "      --audio-clip-start | --audio-clip-lane | --audio-clip-remove) [--dry-run]\n"
+        << "  --audio-clip-gain <db>          Clip gain, -60..12 dB\n"
+        << "  --audio-clip-fade-in <sec>      Linear fade-in from the clip start, >= 0 s\n"
+        << "  --audio-clip-fade-out <sec>     Linear fade-out towards the clip end, >= 0 s\n"
+        << "  --audio-clip-speed <0.5-2.0>    Playback speed (source range kept; the clip gets shorter / longer)\n"
+        << "  --audio-clip-mute <0|1>         Mute the clip\n"
+        << "  --audio-clip-lock <0|1>         Lock the clip against ripple edits (unlocking is applied first, locking last)\n"
+        << "  --audio-clip-kind <kind>        music | sfx | voiceover\n"
+        << "  --audio-clip-start <sec>        Move the clip start on the output clock\n"
+        << "  --audio-clip-lane <0-7>         Move the clip to another lane\n"
+        << "  --audio-clip-remove             Remove the clip (sources left unreferenced are dropped)\n"
+        << "  mortalsc-cli --timeline-audio-compact <project.mortalsc> [--dry-run]\n"
+        << "  mortalsc-cli --timeline-audio-loudness <project.mortalsc>\n"
+        << "      Whole-timeline analysis (EBU R128 loudness, gain, ducking envelope); result cached under\n"
+        << "      <profile>\\.mortalsc\\cache\\loudness\n"
+        << "  Output lines: TIMELINE_AUDIO op=<settings|import|clip|compact> ok=1 saved=<0|1> ... |\n"
+        << "      TIMELINE_AUDIO_ANALYSIS success=1 ...\n\n"
+        << "v0.11 Audio Export & Sound Synth:\n"
+        << "  mortalsc-cli --export-audio-m4a <project.mortalsc> [<output.m4a>] [--export-range <start>-<end>]\n"
+        << "                                  Audio-only export (AAC-LC 48 kHz stereo) through the exact mix of the MP4 export\n"
+        << "  mortalsc-cli --sound-synth-render <output.wav> --synth-kind <typing|click|whoosh> [--synth-variant <n>] [--synth-pitch <0.5-2.0>]\n"
+        << "                                  Render one procedural sound to a 48 kHz stereo 16-bit WAV\n"
+        << "  Output lines: EXPORT_M4A success=1 ... | SYNTH_RENDER success=1 ...\n\n"
 
         << "v0.8 Timeline Export (--timeline-export <project.mortalsc> <output.mp4> [options]; compositor options apply):\n"
         << "  --export-resolution <preset>    original | 1080p | 1440p | 4k (default: original)\n"
@@ -556,6 +616,9 @@ int RunVerifyCommand(const std::string& mp4Path) {
                   << " | Freq=" << v.audioEstimatedFrequencyHz << " Hz\n";
         std::cout << "Audio Duration:     Tkhd=" << v.audioTkhdDurationSec << " s | Mdhd="
                   << v.audioMdhdDurationSec << " s | Deviation=" << v.audioDurationDeviationSec << " s\n";
+        if (v.audioOnly) {
+            std::cout << "Audio Only:       YES (no video stream; valid when the audio frames decode)\n";
+        }
     } else {
         std::cout << "Audio Stream:       NONE\n";
     }
@@ -711,6 +774,46 @@ struct CliCompositorOverrides {
     }
 };
 
+// v0.11 audio mix listing helpers (English, like the rest of the CLI listing).
+std::string FormatAudioBusLine(const AudioBusSettings& b) {
+    if (b.muted) return "muted";
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(1) << std::showpos << b.gainDb << std::noshowpos << " dB";
+    return os.str();
+}
+
+std::string FormatAudioSettingsLine(const AudioTrack& a) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(1);
+    os << "system " << FormatAudioBusLine(a.system) << " | mic " << FormatAudioBusLine(a.microphone)
+       << " (denoise " << ToString(a.microphone.denoise) << ")";
+    if (a.ducking.enabled) {
+        os << " | duck on (" << a.ducking.attackMs << "/" << a.ducking.releaseMs << " ms, "
+           << a.ducking.depthDb << " dB, threshold " << a.ducking.thresholdDb << " dB)";
+    } else {
+        os << " | duck off";
+    }
+    if (a.loudness.enabled) {
+        os << " | loudness on (target " << a.loudness.targetLufs << " LUFS)";
+    } else {
+        os << " | loudness off";
+    }
+    if (a.limiter.enabled) {
+        os << " | limiter on (ceiling " << a.limiter.ceilingDb << " dBFS)";
+    } else {
+        os << " | limiter off";
+    }
+    if (a.synth.enabled) {
+        os << " | synth on (typing " << (a.synth.typingEnabled ? ToString(a.synth.typingSound) : "off")
+           << ", click " << (a.synth.clickEnabled ? ToString(a.synth.clickSound) : "off")
+           << ", whoosh " << (a.synth.whooshEnabled ? ToString(a.synth.whooshSound) : "off")
+           << ", pitch " << a.synth.pitch << ")";
+    } else {
+        os << " | synth off";
+    }
+    return os.str();
+}
+
 // Machine-readable summary line (also appended by --project-info). `filePresent`
 // describes the state the caller is reporting (an edit that is about to be saved
 // already counts as persisted).
@@ -734,7 +837,12 @@ std::string TimelineInfoLine(const EditTimeline& tl, const std::vector<ErrorInfo
           }()
        << " motion3d=" << tl.motion.clips3d.size()
        << " opening=" << ToString(tl.motion.opening.preset)
-       << " motionActive=" << (IsMotionIdentity(tl.motion) ? 0 : 1);
+       << " motionActive=" << (IsMotionIdentity(tl.motion) ? 0 : 1)
+       // v0.11 audio mix (appended; earlier fields keep their positions)
+       << " audioClips=" << tl.audio.clips.size()
+       << " audioSources=" << tl.audio.sources.size()
+       << " audioActive=" << (IsAudioIdentity(tl.audio) ? 0 : 1)
+       << " synth=" << (tl.audio.synth.enabled ? 1 : 0);
     return os.str();
 }
 
@@ -842,6 +950,45 @@ bool PrintTimelineInfo(const std::string& packageDirUtf8, const EditTimeline& tl
     }
     if (IsMotionIdentity(tl.motion)) {
         std::cout << "              (none; v0.8 flat look)\n";
+    }
+    // v0.11 audio mix
+    if (IsAudioIdentity(tl.audio)) {
+        std::cout << "Audio:           (default mix; the package carries no audio block)\n";
+    } else {
+        std::cout << "Audio:           " << FormatAudioSettingsLine(tl.audio) << "\n";
+        if (!tl.audio.sources.empty()) {
+            std::cout << "Audio Sources:\n";
+            for (const auto& s : tl.audio.sources) {
+                std::cout << "  " << s.id << " " << s.path
+                          << " | " << (s.duration100ns > 0 ? FormatSec3(static_cast<double>(s.duration100ns) / 1e7) + std::string(" s") : std::string("duration unknown"))
+                          << " | " << (s.sampleRate > 0 ? std::to_string(s.sampleRate) + " Hz " + std::to_string(s.channels) + "ch" : std::string("format unknown"))
+                          << " | " << (s.codec.empty() ? "-" : s.codec)
+                          << " | " << (s.external ? "external" : "in-package")
+                          << (s.displayName.empty() ? "" : " | '" + s.displayName + "'") << "\n";
+            }
+        }
+        if (!tl.audio.clips.empty()) {
+            std::cout << "Audio Clips:\n";
+            for (size_t i = 0; i < tl.audio.clips.size(); ++i) {
+                const AudioClip& c = tl.audio.clips[i];
+                std::cout << "  #" << i << " [" << ToString(c.kind) << "] " << c.id
+                          << " " << FormatSec3(static_cast<double>(c.start100ns) / 1e7) << " - "
+                          << FormatSec3(static_cast<double>(c.End100ns()) / 1e7)
+                          << " (" << FormatSec3(static_cast<double>(c.duration100ns) / 1e7) << " s)"
+                          << " | " << c.sourceId
+                          << " in " << FormatSec3(static_cast<double>(c.sourceIn100ns) / 1e7)
+                          << " out " << FormatSec3(static_cast<double>(c.sourceOut100ns) / 1e7)
+                          << std::setprecision(2)
+                          << " speed " << c.speed << "x"
+                          << " | lane " << c.lane
+                          << " | gain " << std::showpos << c.gainDb << std::noshowpos << " dB"
+                          << " | fade " << FormatSec3(static_cast<double>(c.fadeIn100ns) / 1e7)
+                          << "/" << FormatSec3(static_cast<double>(c.fadeOut100ns) / 1e7) << " s"
+                          << (c.muted ? " | muted" : "")
+                          << (c.locked ? " | locked" : "")
+                          << (c.label.empty() ? "" : " | '" + c.label + "'") << std::setprecision(3) << "\n";
+            }
+        }
     }
     if (!fileProblems.empty()) {
         std::cout << "Source Files:\n";
@@ -2742,7 +2889,13 @@ int RunTimelineExportCommand(
               << " maxSubframes=" << r.motionMaxSubframes
               << " poster=" << (r.posterCaptured ? 1 : 0)
               << " scene=" << (r.sceneApplied ? 1 : 0)
-              << " clampedForCodec=" << (r.clampedForCodec ? 1 : 0) << "\n";
+              << " clampedForCodec=" << (r.clampedForCodec ? 1 : 0)
+              // v0.11 audio mix (appended)
+              << " audioDucking=" << (r.audioDuckingApplied ? 1 : 0)
+              << " audioLoudness=" << (r.audioLoudnessApplied ? 1 : 0)
+              << " audioLoudnessGainDb=" << r.audioLoudnessGainDb
+              << " audioIntegratedLufs=" << r.audioIntegratedLufs
+              << " audioLoudnessFromCache=" << (r.audioLoudnessFromCache ? 1 : 0) << "\n";
     return 0;
 }
 
@@ -2868,6 +3021,706 @@ int RunThumbnailsCommand(const std::string& mediaPath, const std::string& outDir
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// v0.11 audio mix commands: bus / ducking / loudness / limiter / sound-synth
+// settings, music / sfx import, audio clip edits, lane compaction, the
+// whole-timeline loudness analysis, the audio-only .m4a export and the
+// procedural sound renderer. Edit commands keep the v0.8 contract (pure core
+// operation -> listing -> atomic save, or --dry-run); unknown or out-of-range
+// sub-options are refused like any other unknown option.
+// ---------------------------------------------------------------------------
+
+struct AudioArgs {
+    std::string op;             // settings | import | clip | compact | loudness
+    std::string packagePath;
+    bool dryRun = false;
+
+    // Shared edit options (filled from --clip-id / --media / --import-mode /
+    // --at-sec / --duration at dispatch time).
+    std::string clipId;
+    std::string mediaPath;
+    ImportMediaMode importMode = ImportMediaMode::Copy;
+    bool hasAt = false;
+    double atSec = 0.0;
+    bool hasDuration = false;
+    double durationSec = 0.0;
+    AudioClipKind kind = AudioClipKind::Music; // --audio-kind (import)
+    int lane = -1;                             // --audio-lane (import)
+
+    // --audio-* mix settings (nullopt = keep the stored value)
+    bool anySettings = false;
+    std::optional<double> systemGainDb;
+    std::optional<bool> systemMuted;
+    std::optional<double> micGainDb;
+    std::optional<bool> micMuted;
+    std::optional<AudioDenoiseMode> micDenoise;
+    std::optional<bool> duckEnabled;
+    std::optional<double> duckAttackMs;
+    std::optional<double> duckReleaseMs;
+    std::optional<double> duckDepthDb;
+    std::optional<double> duckThresholdDb;
+    std::optional<bool> loudnessEnabled;
+    std::optional<double> loudnessTargetLufs;
+    std::optional<bool> limiterEnabled;
+    std::optional<double> limiterCeilingDb;
+    std::optional<bool> synthEnabled;
+    std::optional<bool> synthTyping;
+    std::optional<bool> synthClick;
+    std::optional<bool> synthWhoosh;
+    std::optional<SynthTypingSound> synthTypingSound;
+    std::optional<SynthClickSound> synthClickSound;
+    std::optional<SynthWhooshSound> synthWhooshSound;
+    std::optional<double> synthTypingGainDb;
+    std::optional<double> synthClickGainDb;
+    std::optional<double> synthWhooshGainDb;
+    std::optional<double> synthPitch;
+    std::optional<double> synthTypingMinGapMs;
+
+    // --audio-clip-* edits (nullopt = keep)
+    int clipEditCount = 0;
+    bool clipRemove = false;
+    std::optional<double> clipGainDb;
+    std::optional<int64_t> clipFadeIn100ns;
+    std::optional<int64_t> clipFadeOut100ns;
+    std::optional<double> clipSpeed;
+    std::optional<bool> clipMuted;
+    std::optional<bool> clipLocked;
+    std::optional<AudioClipKind> clipKind;
+    std::optional<int64_t> clipStart100ns;
+    std::optional<int> clipLane;
+
+    // --export-audio-m4a
+    std::string m4aPackagePath;
+    std::string m4aOutputPath;
+
+    // --sound-synth-render
+    std::string synthRenderOut;
+    bool synthKindSet = false;
+    SynthSoundKind synthRenderKind = SynthSoundKind::Typing;
+    int synthRenderVariant = 0;
+    double synthRenderPitch = 1.0;
+};
+
+// Options routed to the v0.11 audio parser. The recording options
+// --audio-source / --audio-app-pid / --audio-offset-ms keep their v0.6
+// meaning and are matched further down the chain.
+bool IsV011AudioOption(const std::string& a) {
+    if (a.rfind("--timeline-audio", 0) == 0) return true;
+    if (a == "--export-audio-m4a" || a == "--sound-synth-render") return true;
+    if (a.rfind("--synth-", 0) == 0) return true;
+    if (a.rfind("--audio-", 0) == 0 && a != "--audio-source" && a != "--audio-app-pid" &&
+        a != "--audio-offset-ms") {
+        return true;
+    }
+    return false;
+}
+
+ArgParse ParseV011AudioArgs(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    size_t& i,
+    AudioArgs& aa,
+    std::vector<std::string>& settingsOnlyOptions,
+    std::vector<std::string>& importOnlyOptions,
+    std::vector<std::string>& clipOnlyOptions,
+    std::vector<std::string>& synthRenderOnlyOptions)
+{
+    auto needVal = [&](std::string& out) -> bool {
+        if (i + 1 >= args.size()) {
+            std::cerr << "Missing value for option: " << a << "\n";
+            return false;
+        }
+        out = args[++i];
+        return true;
+    };
+    std::string val;
+    auto needValTmp = [&]() -> bool { return needVal(val); };
+    auto parseDouble = [&](double& out, double lo, double hi, const char* range) -> bool {
+        if (!needValTmp() || !ParseDoubleStrict(val, out) || !(out >= lo && out <= hi)) {
+            std::cerr << "Invalid " << a << " (expected " << range << "): " << val << "\n";
+            return false;
+        }
+        return true;
+    };
+    auto parseBool = [&](bool& out) -> bool {
+        if (!needValTmp() || !ParseBoolFlag(val, out)) {
+            std::cerr << "Invalid " << a << " flag (expected 0|1): " << val << "\n";
+            return false;
+        }
+        return true;
+    };
+    auto parseLane = [&](int& out) -> bool {
+        uint32_t n = 0;
+        if (!needValTmp() || !ParseUInt32Strict(val, n) || n >= static_cast<uint32_t>(kAudioMaxLanes)) {
+            std::cerr << "Invalid " << a << " (expected 0-" << (kAudioMaxLanes - 1) << "): " << val << "\n";
+            return false;
+        }
+        out = static_cast<int>(n);
+        return true;
+    };
+    auto setOp = [&](const char* op) -> bool {
+        if (!aa.op.empty()) {
+            std::cerr << "Error: only one --timeline-audio* command per invocation.\n";
+            return false;
+        }
+        aa.op = op;
+        return true;
+    };
+
+    // Commands
+    if (a.rfind("--timeline-audio", 0) == 0) {
+        const char* op = a == "--timeline-audio" ? "settings"
+                         : a == "--timeline-audio-import" ? "import"
+                         : a == "--timeline-audio-clip" ? "clip"
+                         : a == "--timeline-audio-compact" ? "compact"
+                         : a == "--timeline-audio-loudness" ? "loudness" : nullptr;
+        if (!op) return ArgParse::NotHandled;
+        return (setOp(op) && needVal(aa.packagePath)) ? ArgParse::Ok : ArgParse::Error;
+    }
+    if (a == "--export-audio-m4a") {
+        if (!aa.m4aPackagePath.empty()) {
+            std::cerr << "Error: --export-audio-m4a specified more than once.\n";
+            return ArgParse::Error;
+        }
+        if (!needVal(aa.m4aPackagePath)) return ArgParse::Error;
+        // The output path is optional (defaults to <name>.m4a next to the package).
+        if (i + 1 < args.size() && !args[i + 1].empty() && args[i + 1][0] != '-') {
+            aa.m4aOutputPath = args[++i];
+        }
+        return ArgParse::Ok;
+    }
+    if (a == "--sound-synth-render") {
+        if (!aa.synthRenderOut.empty()) {
+            std::cerr << "Error: --sound-synth-render specified more than once.\n";
+            return ArgParse::Error;
+        }
+        return needVal(aa.synthRenderOut) ? ArgParse::Ok : ArgParse::Error;
+    }
+
+    // --sound-synth-render sub-options (the variant range is checked once the
+    // kind is known, so the options may be given in any order)
+    if (a.rfind("--synth-", 0) == 0) {
+        if (a == "--synth-kind") {
+            SynthSoundKind kind{};
+            if (!needValTmp() || !ParseSynthSoundKind(val, kind)) {
+                std::cerr << "Invalid --synth-kind (expected typing|click|whoosh): " << val << "\n";
+                return ArgParse::Error;
+            }
+            aa.synthRenderKind = kind;
+            aa.synthKindSet = true;
+        } else if (a == "--synth-variant") {
+            uint32_t n = 0;
+            if (!needValTmp() || !ParseUInt32Strict(val, n) || n > 1000) {
+                std::cerr << "Invalid --synth-variant (expected a 0-based variant index): " << val << "\n";
+                return ArgParse::Error;
+            }
+            aa.synthRenderVariant = static_cast<int>(n);
+        } else if (a == "--synth-pitch") {
+            double p = 0.0;
+            if (!parseDouble(p, kSynthPitchMin, kSynthPitchMax, "0.5-2.0")) return ArgParse::Error;
+            aa.synthRenderPitch = p;
+        } else {
+            return ArgParse::NotHandled;
+        }
+        synthRenderOnlyOptions.push_back(a);
+        return ArgParse::Ok;
+    }
+
+    // --audio-clip-* edits
+    if (a.rfind("--audio-clip-", 0) == 0) {
+        double d = 0.0;
+        bool b = false;
+        if (a == "--audio-clip-remove") {
+            aa.clipRemove = true;
+        } else if (a == "--audio-clip-gain") {
+            if (!parseDouble(d, kAudioClipGainMinDb, kAudioClipGainMaxDb, "-60..12 dB")) return ArgParse::Error;
+            aa.clipGainDb = d;
+        } else if (a == "--audio-clip-fade-in" || a == "--audio-clip-fade-out") {
+            if (!parseDouble(d, 0.0, 43200.0, "0-43200 s")) return ArgParse::Error;
+            (a == "--audio-clip-fade-in" ? aa.clipFadeIn100ns : aa.clipFadeOut100ns) = SecTo100ns(d);
+        } else if (a == "--audio-clip-speed") {
+            if (!parseDouble(d, kAudioClipSpeedMin, kAudioClipSpeedMax, "0.5-2.0")) return ArgParse::Error;
+            aa.clipSpeed = d;
+        } else if (a == "--audio-clip-mute" || a == "--audio-clip-lock") {
+            if (!parseBool(b)) return ArgParse::Error;
+            (a == "--audio-clip-mute" ? aa.clipMuted : aa.clipLocked) = b;
+        } else if (a == "--audio-clip-kind") {
+            AudioClipKind k{};
+            if (!needValTmp() || !ParseAudioClipKind(val, k)) {
+                std::cerr << "Invalid --audio-clip-kind (expected music|sfx|voiceover): " << val << "\n";
+                return ArgParse::Error;
+            }
+            aa.clipKind = k;
+        } else if (a == "--audio-clip-start") {
+            if (!parseDouble(d, 0.0, 43200.0, "0-43200 s")) return ArgParse::Error;
+            aa.clipStart100ns = SecTo100ns(d);
+        } else if (a == "--audio-clip-lane") {
+            int lane = 0;
+            if (!parseLane(lane)) return ArgParse::Error;
+            aa.clipLane = lane;
+        } else {
+            return ArgParse::NotHandled;
+        }
+        aa.clipEditCount += 1;
+        clipOnlyOptions.push_back(a);
+        return ArgParse::Ok;
+    }
+
+    // --timeline-audio-import placement options
+    if (a == "--audio-kind") {
+        AudioClipKind k{};
+        if (!needValTmp() || !ParseAudioClipKind(val, k)) {
+            std::cerr << "Invalid --audio-kind (expected music|sfx|voiceover): " << val << "\n";
+            return ArgParse::Error;
+        }
+        aa.kind = k;
+        importOnlyOptions.push_back(a);
+        return ArgParse::Ok;
+    }
+    if (a == "--audio-lane") {
+        int lane = 0;
+        if (!parseLane(lane)) return ArgParse::Error;
+        aa.lane = lane;
+        importOnlyOptions.push_back(a);
+        return ArgParse::Ok;
+    }
+
+    // --timeline-audio mix settings
+    if (a.rfind("--audio-", 0) == 0) {
+        double d = 0.0;
+        bool b = false;
+        if (a == "--audio-system-gain" || a == "--audio-mic-gain") {
+            if (!parseDouble(d, kAudioBusGainMinDb, kAudioBusGainMaxDb, "-60..12 dB")) return ArgParse::Error;
+            (a == "--audio-system-gain" ? aa.systemGainDb : aa.micGainDb) = d;
+        } else if (a == "--audio-system-mute" || a == "--audio-mic-mute") {
+            if (!parseBool(b)) return ArgParse::Error;
+            (a == "--audio-system-mute" ? aa.systemMuted : aa.micMuted) = b;
+        } else if (a == "--audio-mic-denoise") {
+            AudioDenoiseMode m{};
+            if (!needValTmp() || !ParseAudioDenoiseMode(val, m)) {
+                std::cerr << "Invalid --audio-mic-denoise (expected off|light|standard|strong): " << val << "\n";
+                return ArgParse::Error;
+            }
+            aa.micDenoise = m;
+        } else if (a == "--audio-duck" || a == "--audio-loudness" || a == "--audio-limiter" || a == "--audio-synth" ||
+                   a == "--audio-synth-typing" || a == "--audio-synth-click" || a == "--audio-synth-whoosh") {
+            if (!parseBool(b)) return ArgParse::Error;
+            if (a == "--audio-duck") aa.duckEnabled = b;
+            else if (a == "--audio-loudness") aa.loudnessEnabled = b;
+            else if (a == "--audio-limiter") aa.limiterEnabled = b;
+            else if (a == "--audio-synth") aa.synthEnabled = b;
+            else if (a == "--audio-synth-typing") aa.synthTyping = b;
+            else if (a == "--audio-synth-click") aa.synthClick = b;
+            else aa.synthWhoosh = b;
+        } else if (a == "--audio-duck-attack") {
+            if (!parseDouble(d, kAudioDuckingAttackMinMs, kAudioDuckingAttackMaxMs, "1-500 ms")) return ArgParse::Error;
+            aa.duckAttackMs = d;
+        } else if (a == "--audio-duck-release") {
+            if (!parseDouble(d, kAudioDuckingReleaseMinMs, kAudioDuckingReleaseMaxMs, "10-5000 ms")) return ArgParse::Error;
+            aa.duckReleaseMs = d;
+        } else if (a == "--audio-duck-depth") {
+            if (!parseDouble(d, kAudioDuckingDepthMinDb, kAudioDuckingDepthMaxDb, "0-24 dB")) return ArgParse::Error;
+            aa.duckDepthDb = d;
+        } else if (a == "--audio-duck-threshold") {
+            if (!parseDouble(d, kAudioDuckingThresholdMinDb, kAudioDuckingThresholdMaxDb, "-80..0 dB")) return ArgParse::Error;
+            aa.duckThresholdDb = d;
+        } else if (a == "--audio-loudness-target") {
+            if (!parseDouble(d, kAudioLoudnessTargetMinLufs, kAudioLoudnessTargetMaxLufs, "-30..-6 LUFS")) return ArgParse::Error;
+            aa.loudnessTargetLufs = d;
+        } else if (a == "--audio-limiter-ceiling") {
+            if (!parseDouble(d, kAudioLimiterCeilingMinDb, kAudioLimiterCeilingMaxDb, "-24..0 dBFS")) return ArgParse::Error;
+            aa.limiterCeilingDb = d;
+        } else if (a == "--audio-synth-typing-sound" || a == "--audio-synth-click-sound" ||
+                   a == "--audio-synth-whoosh-sound") {
+            if (!needValTmp()) return ArgParse::Error;
+            if (a == "--audio-synth-typing-sound") {
+                SynthTypingSound s{};
+                if (!ParseSynthTypingSound(val, s)) {
+                    std::cerr << "Invalid --audio-synth-typing-sound (expected mechanical|membrane|soft|typewriter): " << val << "\n";
+                    return ArgParse::Error;
+                }
+                aa.synthTypingSound = s;
+            } else if (a == "--audio-synth-click-sound") {
+                SynthClickSound s{};
+                if (!ParseSynthClickSound(val, s)) {
+                    std::cerr << "Invalid --audio-synth-click-sound (expected crisp|soft|deep): " << val << "\n";
+                    return ArgParse::Error;
+                }
+                aa.synthClickSound = s;
+            } else {
+                SynthWhooshSound s{};
+                if (!ParseSynthWhooshSound(val, s)) {
+                    std::cerr << "Invalid --audio-synth-whoosh-sound (expected airy|cinematic): " << val << "\n";
+                    return ArgParse::Error;
+                }
+                aa.synthWhooshSound = s;
+            }
+        } else if (a == "--audio-synth-typing-gain" || a == "--audio-synth-click-gain" ||
+                   a == "--audio-synth-whoosh-gain") {
+            if (!parseDouble(d, kSynthGainMinDb, kSynthGainMaxDb, "-60..6 dB")) return ArgParse::Error;
+            if (a == "--audio-synth-typing-gain") aa.synthTypingGainDb = d;
+            else if (a == "--audio-synth-click-gain") aa.synthClickGainDb = d;
+            else aa.synthWhooshGainDb = d;
+        } else if (a == "--audio-synth-pitch") {
+            if (!parseDouble(d, kSynthPitchMin, kSynthPitchMax, "0.5-2.0")) return ArgParse::Error;
+            aa.synthPitch = d;
+        } else if (a == "--audio-synth-gap") {
+            if (!parseDouble(d, kSynthTypingGapMinMs, kSynthTypingGapMaxMs, "0-1000 ms")) return ArgParse::Error;
+            aa.synthTypingMinGapMs = d;
+        } else {
+            return ArgParse::NotHandled;
+        }
+        aa.anySettings = true;
+        settingsOnlyOptions.push_back(a);
+        return ArgParse::Ok;
+    }
+    return ArgParse::NotHandled;
+}
+
+int RunTimelineAudioCommand(const AudioArgs& aa) {
+    auto require = [](bool ok, const std::string& message) {
+        if (!ok) std::cerr << "Error: " << message << "\n";
+        return ok;
+    };
+    if (aa.op == "settings" && !require(aa.anySettings, "--timeline-audio requires at least one --audio-* option.")) return 1;
+    if (aa.op == "import" && !require(!aa.mediaPath.empty(), "--timeline-audio-import requires --media <path>.")) return 1;
+    if (aa.op == "import" && aa.hasDuration &&
+        !require(std::isfinite(aa.durationSec) && aa.durationSec > 0.0 &&
+                 SecTo100ns(aa.durationSec) >= kAudioMinClipDuration100ns &&
+                 SecTo100ns(aa.durationSec) <= kAudioMaxClipDuration100ns,
+                 "Invalid --duration for --timeline-audio-import (expected a positive length up to 12 h): " +
+                     FormatSec3(aa.durationSec))) {
+        return 1;
+    }
+    if (aa.op == "clip" && !require(!aa.clipId.empty(), "--timeline-audio-clip requires --clip-id <id>.")) return 1;
+    if (aa.op == "clip" && !require(aa.clipEditCount > 0, "--timeline-audio-clip requires at least one --audio-clip-* option.")) return 1;
+    if (aa.op == "clip" && !require(!(aa.clipRemove && aa.clipEditCount > 1),
+                                    "--audio-clip-remove cannot be combined with other --audio-clip-* edits.")) {
+        return 1;
+    }
+
+    const std::string dir = ResolvePackageDirUtf8(aa.packagePath);
+    Result<EditTimeline> loaded = LoadEditTimeline(dir);
+    if (!loaded.Ok()) {
+        std::cerr << "Timeline load failed [" << ToString(loaded.error.code) << "]: " << loaded.error.message << "\n";
+        return 1;
+    }
+    const EditTimeline& tl = loaded.value;
+    Result<EditTimeline> next = Result<EditTimeline>::Failure(ErrorCode::RuntimeError, "unhandled audio operation");
+    std::string detail;
+    // Applies `fn` to the current result unless an earlier step failed.
+    auto apply = [&](auto fn) {
+        if (next.Ok()) next = fn(next.value);
+    };
+
+    if (aa.op == "settings") {
+        AudioTrack track = tl.audio;
+        if (aa.systemGainDb) track.system.gainDb = *aa.systemGainDb;
+        if (aa.systemMuted) track.system.muted = *aa.systemMuted;
+        if (aa.micGainDb) track.microphone.gainDb = *aa.micGainDb;
+        if (aa.micMuted) track.microphone.muted = *aa.micMuted;
+        if (aa.micDenoise) track.microphone.denoise = *aa.micDenoise;
+        if (aa.duckEnabled) track.ducking.enabled = *aa.duckEnabled;
+        if (aa.duckAttackMs) track.ducking.attackMs = *aa.duckAttackMs;
+        if (aa.duckReleaseMs) track.ducking.releaseMs = *aa.duckReleaseMs;
+        if (aa.duckDepthDb) track.ducking.depthDb = *aa.duckDepthDb;
+        if (aa.duckThresholdDb) track.ducking.thresholdDb = *aa.duckThresholdDb;
+        if (aa.loudnessEnabled) track.loudness.enabled = *aa.loudnessEnabled;
+        if (aa.loudnessTargetLufs) track.loudness.targetLufs = *aa.loudnessTargetLufs;
+        if (aa.limiterEnabled) track.limiter.enabled = *aa.limiterEnabled;
+        if (aa.limiterCeilingDb) track.limiter.ceilingDb = *aa.limiterCeilingDb;
+        if (aa.synthEnabled) track.synth.enabled = *aa.synthEnabled;
+        if (aa.synthTyping) track.synth.typingEnabled = *aa.synthTyping;
+        if (aa.synthClick) track.synth.clickEnabled = *aa.synthClick;
+        if (aa.synthWhoosh) track.synth.whooshEnabled = *aa.synthWhoosh;
+        if (aa.synthTypingSound) track.synth.typingSound = *aa.synthTypingSound;
+        if (aa.synthClickSound) track.synth.clickSound = *aa.synthClickSound;
+        if (aa.synthWhooshSound) track.synth.whooshSound = *aa.synthWhooshSound;
+        if (aa.synthTypingGainDb) track.synth.typingGainDb = *aa.synthTypingGainDb;
+        if (aa.synthClickGainDb) track.synth.clickGainDb = *aa.synthClickGainDb;
+        if (aa.synthWhooshGainDb) track.synth.whooshGainDb = *aa.synthWhooshGainDb;
+        if (aa.synthPitch) track.synth.pitch = *aa.synthPitch;
+        if (aa.synthTypingMinGapMs) track.synth.typingMinGapMs = *aa.synthTypingMinGapMs;
+        next = Result<EditTimeline>::Success(tl);
+        // Every setter validates its own range, so an out-of-range combination
+        // is reported by the core instead of being clamped silently.
+        apply([&](const EditTimeline& t) { return SetTimelineAudioBus(t, AudioBusRole::System, track.system); });
+        apply([&](const EditTimeline& t) { return SetTimelineAudioBus(t, AudioBusRole::Microphone, track.microphone); });
+        apply([&](const EditTimeline& t) { return SetTimelineAudioDucking(t, track.ducking); });
+        apply([&](const EditTimeline& t) { return SetTimelineAudioLoudness(t, track.loudness); });
+        apply([&](const EditTimeline& t) { return SetTimelineAudioLimiter(t, track.limiter); });
+        apply([&](const EditTimeline& t) { return SetTimelineSoundSynth(t, track.synth); });
+        detail = " mix={" + FormatAudioSettingsLine(track) + "}";
+    } else if (aa.op == "import") {
+        AudioImportRequest req;
+        req.packageDirUtf8 = dir;
+        req.mediaPathUtf8 = aa.mediaPath;
+        req.mode = aa.importMode;
+        req.atTimeline100ns = aa.hasAt ? SecTo100ns(aa.atSec) : 0;
+        req.sourceIn100ns = 0;
+        req.duration100ns = aa.hasDuration ? SecTo100ns(aa.durationSec) : -1;
+        req.kind = aa.kind;
+        req.lane = aa.lane;
+        req.dryRun = aa.dryRun;
+        Result<AudioImportOutcome> imp = ImportAudioFile(tl, req, &g_stopRequested);
+        if (!imp.Ok()) {
+            std::cerr << "Audio import failed [" << ToString(imp.error.code) << "]: " << imp.error.message << "\n";
+            return imp.error.code == ErrorCode::Cancelled ? 4 : 1;
+        }
+        next = Result<EditTimeline>::Success(imp.value.timeline);
+        detail = " newSource=" + imp.value.sourceId + " newClip=" + imp.value.clipId +
+                 " copied=" + std::to_string(imp.value.copied ? 1 : 0) +
+                 " storedPath=" + imp.value.storedPathUtf8 +
+                 " probe=" + (imp.value.probe.codec.empty() ? std::string("-") : imp.value.probe.codec) +
+                 " " + std::to_string(imp.value.probe.sampleRate) + "Hz " + std::to_string(imp.value.probe.channels) +
+                 "ch " + FormatSec3(static_cast<double>(imp.value.probe.duration100ns) / 1e7) + "s";
+    } else if (aa.op == "clip") {
+        if (aa.clipRemove) {
+            const size_t sourcesBefore = tl.audio.sources.size();
+            next = RemoveAudioClip(tl, aa.clipId);
+            apply([](const EditTimeline& t) { return RemoveUnusedAudioSources(t); });
+            detail = " removed=" + aa.clipId;
+            if (next.Ok() && tl.audio.sources.size() > next.value.audio.sources.size()) {
+                detail += " prunedSources=" + std::to_string(sourcesBefore - next.value.audio.sources.size());
+            }
+        } else {
+            const AudioClip* clip = tl.audio.FindClip(aa.clipId);
+            if (!clip) {
+                std::cerr << "Error: --timeline-audio-clip: audio clip id not found: " << aa.clipId
+                          << " (see the Audio Clips listing of --timeline-info).\n";
+                return 1;
+            }
+            const std::string id = aa.clipId;
+            next = Result<EditTimeline>::Success(tl);
+            // Unlocking goes first and locking last, so one call can edit a clip it
+            // unlocks or locks in the same invocation.
+            if (aa.clipLocked && !*aa.clipLocked) apply([&](const EditTimeline& t) { return SetAudioClipLocked(t, id, false); });
+            if (aa.clipGainDb) apply([&](const EditTimeline& t) { return SetAudioClipGain(t, id, *aa.clipGainDb); });
+            if (aa.clipFadeIn100ns || aa.clipFadeOut100ns) {
+                const int64_t fadeIn = aa.clipFadeIn100ns ? *aa.clipFadeIn100ns : clip->fadeIn100ns;
+                const int64_t fadeOut = aa.clipFadeOut100ns ? *aa.clipFadeOut100ns : clip->fadeOut100ns;
+                apply([&](const EditTimeline& t) { return SetAudioClipFades(t, id, fadeIn, fadeOut); });
+            }
+            if (aa.clipSpeed) apply([&](const EditTimeline& t) { return SetAudioClipSpeed(t, id, *aa.clipSpeed); });
+            if (aa.clipMuted) apply([&](const EditTimeline& t) { return SetAudioClipMuted(t, id, *aa.clipMuted); });
+            if (aa.clipKind) apply([&](const EditTimeline& t) { return SetAudioClipKind(t, id, *aa.clipKind); });
+            if (aa.clipLane) apply([&](const EditTimeline& t) { return SetAudioClipLane(t, id, *aa.clipLane); });
+            if (aa.clipStart100ns) apply([&](const EditTimeline& t) { return MoveAudioClip(t, id, *aa.clipStart100ns, -1); });
+            if (aa.clipLocked && *aa.clipLocked) apply([&](const EditTimeline& t) { return SetAudioClipLocked(t, id, true); });
+            detail = " edited=" + id;
+        }
+    } else if (aa.op == "compact") {
+        next = CompactTimelineAudioLanes(tl);
+        if (next.Ok()) detail = " lanes=" + std::to_string(next.value.audio.UsedLaneCount());
+    }
+
+    if (!next.Ok()) {
+        std::cerr << "Audio edit (--timeline-audio" << (aa.op == "settings" ? "" : "-" + aa.op)
+                  << ") failed [" << ToString(next.error.code) << "]: " << next.error.message << "\n";
+        return next.error.code == ErrorCode::Cancelled ? 4 : 1;
+    }
+
+    // The listing reflects the state after the edit; when the edit is saved the
+    // timeline is no longer the derived single-clip view of a legacy project.
+    EditTimeline result = next.value;
+    if (!aa.dryRun) result.derivedFromLegacyProject = false;
+    PrintTimelineInfo(dir, result, aa.dryRun ? -1 : 1);
+
+    if (aa.dryRun) {
+        std::cout << "TIMELINE_AUDIO op=" << aa.op << " ok=1 saved=0 (dry run) schema=" << result.schemaVersion << detail << "\n";
+        return 0;
+    }
+    ErrorInfo saveErr = SaveEditTimeline(dir, result);
+    if (!saveErr.Ok()) {
+        std::cerr << "Save edit_timeline.json failed [" << ToString(saveErr.code) << "]: " << saveErr.message << "\n";
+        return 1;
+    }
+    std::cout << "TIMELINE_AUDIO op=" << aa.op << " ok=1 saved=1 file=" << EditTimelinePathUtf8(dir)
+              << " schema=" << result.schemaVersion << detail << "\n";
+    return 0;
+}
+
+int RunTimelineAudioLoudness(const std::string& packagePath) {
+    const std::string dir = ResolvePackageDirUtf8(packagePath);
+    Result<EditTimeline> tl = LoadEditTimeline(dir);
+    if (!tl.Ok()) {
+        std::cerr << "Timeline load failed [" << ToString(tl.error.code) << "]: " << tl.error.message << "\n";
+        return 1;
+    }
+    const std::vector<ErrorInfo> problems = ValidateEditTimeline(tl.value);
+    for (const auto& p : problems) {
+        std::cerr << "Error: timeline is invalid [" << ToString(p.code) << "]: " << p.message << "\n";
+    }
+    if (!problems.empty()) return 1;
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "=== MortalSC Timeline Audio Analysis ===\n";
+    std::cout << "Package:   " << dir << "\n";
+    std::cout << "Mix:       " << FormatAudioSettingsLine(tl.value.audio) << "\n";
+    std::cout << "Analyzing: " << FormatSec3(static_cast<double>(tl.value.Duration100ns()) / 1e7)
+              << " s (EBU R128 loudness + voice ducking envelope)...\n";
+    TimelineAudioAnalysis a = AnalyzeTimelineAudioMix(dir, tl.value, &g_stopRequested, /*measureLoudness=*/true);
+    for (const auto& w : a.warnings) {
+        std::cout << "ANALYSIS_WARNING " << w << "\n";
+    }
+    if (!a.success) {
+        std::cerr << "Audio analysis " << (a.cancelled ? "cancelled" : "failed")
+                  << " [" << ToString(a.error.code) << "]: " << a.error.message << "\n";
+        return a.cancelled ? 4 : 1;
+    }
+    float duckMin = 1.0f;
+    for (float g : a.duckEnvelope) duckMin = std::min(duckMin, g);
+    const bool duckOn = tl.value.audio.ducking.enabled;
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "Loudness:  integrated=" << a.integratedLufs << " LUFS | momentaryMax=" << a.momentaryMaxLufs
+              << " LUFS | shortTermMax=" << a.shortTermMaxLufs << " LUFS | samplePeak=" << a.samplePeakDbfs
+              << " dBFS | gated=" << (a.gated ? 1 : 0) << "\n";
+    std::cout << "Gain:      " << std::showpos << a.loudnessGainDb << std::noshowpos << " dB -> target "
+              << tl.value.audio.loudness.targetLufs << " LUFS | normalization="
+              << (a.loudnessApplied ? "on" : "off (measured for display)")
+              << " | fromCache=" << (a.loudnessFromCache ? 1 : 0) << "\n";
+    std::cout << "Ducking:   " << (duckOn ? "on" : "off") << " | blocks=" << a.duckEnvelope.size()
+              << " | minGain=" << duckMin << "\n";
+    std::cout << "Cache:     " << GetLoudnessCacheDirUtf8() << "\n";
+    std::cout << "TIMELINE_AUDIO_ANALYSIS success=1 totalFrames=" << a.totalFrames
+              << " durationSec=" << FormatSec3(static_cast<double>(tl.value.Duration100ns()) / 1e7)
+              << " integratedLufs=" << a.integratedLufs
+              << " momentaryMaxLufs=" << a.momentaryMaxLufs
+              << " shortTermMaxLufs=" << a.shortTermMaxLufs
+              << " samplePeakDbfs=" << a.samplePeakDbfs
+              << " gainDb=" << a.loudnessGainDb
+              << " targetLufs=" << tl.value.audio.loudness.targetLufs
+              << " loudnessApplied=" << (a.loudnessApplied ? 1 : 0)
+              << " fromCache=" << (a.loudnessFromCache ? 1 : 0)
+              << " duckingApplied=" << (duckOn ? 1 : 0)
+              << " duckBlocks=" << a.duckEnvelope.size()
+              << " duckMinGain=" << duckMin
+              << " cacheDir=" << GetLoudnessCacheDirUtf8() << "\n";
+    return 0;
+}
+
+int RunExportAudioM4a(const std::string& packagePath, const std::string& outputPath, TimelineExportOptions opts) {
+    const std::string dir = ResolvePackageDirUtf8(packagePath);
+    Result<EditTimeline> tl = LoadEditTimeline(dir);
+    if (!tl.Ok()) {
+        std::cerr << "Timeline load failed [" << ToString(tl.error.code) << "]: " << tl.error.message << "\n";
+        return 1;
+    }
+    // Range validation with the same wording as the MP4 export; the core
+    // re-validates the request (structure, empty timeline, range) itself.
+    ErrorInfo optErr = ValidateTimelineExportOptions(opts, tl.value);
+    const int64_t total100ns = tl.value.Duration100ns();
+    if (!optErr.Ok() && (opts.rangeStart100ns >= total100ns ||
+                         (opts.rangeEnd100ns >= 0 && opts.rangeEnd100ns > total100ns))) {
+        std::cerr << "Invalid --export-range: " << FormatSec3(static_cast<double>(opts.rangeStart100ns) / 1e7) << " - "
+                  << (opts.rangeEnd100ns >= 0 ? FormatSec3(static_cast<double>(opts.rangeEnd100ns) / 1e7) : std::string("end"))
+                  << " s lies beyond the timeline (total " << FormatSec3(static_cast<double>(total100ns) / 1e7) << " s).\n";
+        return 1;
+    }
+    if (!optErr.Ok()) {
+        std::cerr << "Invalid export options [" << ToString(optErr.code) << "]: " << optErr.message << "\n";
+        return 1;
+    }
+    const TimelineExportRange range = ResolveTimelineExportRange(tl.value, opts);
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "=== MortalSC Audio Export (.m4a) ===\n";
+    std::cout << "Package:   " << dir << "\n";
+    std::cout << "Output:    " << (outputPath.empty() ? std::string("<package name>.m4a next to the package") : outputPath) << "\n";
+    std::cout << "Mix:       " << FormatAudioSettingsLine(tl.value.audio) << "\n";
+    std::cout << "Range:     " << FormatSec3(static_cast<double>(range.start100ns) / 1e7) << " - "
+              << FormatSec3(static_cast<double>(range.end100ns) / 1e7) << " s | AAC-LC 48 kHz stereo\n";
+    int lastPct = -1;
+    opts.cancelFlag = &g_stopRequested;
+    opts.progressCallback = [&](double p) {
+        int pct = static_cast<int>(std::lround(p * 100.0));
+        if (pct >= lastPct + 20 || pct == 100) {
+            lastPct = pct;
+            std::cout << "Progress: " << pct << "%\n";
+        }
+    };
+    TimelineAudioExportResult r = ExportEditTimelineToM4a(dir, tl.value, outputPath, &opts);
+    for (const auto& w : r.warnings) {
+        std::cout << "EXPORT_WARNING " << w << "\n";
+    }
+    if (!r.success) {
+        std::cerr << "Audio export " << (r.cancelled ? "cancelled" : "failed")
+                  << " [" << ToString(r.error.code) << "]: " << r.error.message << "\n";
+        return r.cancelled ? 4 : 1;
+    }
+    const std::string durationSec = FormatSec3(static_cast<double>(r.duration100ns) / 1e7);
+    std::cout << "Result:    PASS\n";
+    std::cout << "Size:      " << r.fileSizeBytes << " bytes ("
+              << (static_cast<double>(r.fileSizeBytes) / (1024.0 * 1024.0)) << " MB)\n";
+    std::cout << "Audio:     AAC-LC 48 kHz stereo @ " << r.audioKbps << " kbps | frames=" << r.audioFramesWritten
+              << " | duration=" << durationSec << " s\n";
+    std::cout << "Ducking:   applied=" << (r.audioDuckingApplied ? 1 : 0) << "\n";
+    std::cout << std::setprecision(2);
+    std::cout << "Loudness:  applied=" << (r.audioLoudnessApplied ? 1 : 0) << " | gain=" << std::showpos
+              << r.audioLoudnessGainDb << std::noshowpos << " dB | integrated=" << r.audioIntegratedLufs
+              << " LUFS | fromCache=" << (r.audioLoudnessFromCache ? 1 : 0) << "\n";
+    std::cout << "EXPORT_M4A success=1 path=" << r.outputPath
+              << " size=" << r.fileSizeBytes
+              << " durationSec=" << durationSec
+              << " audioFrames=" << r.audioFramesWritten
+              << " audioKbps=" << r.audioKbps
+              << " ducking=" << (r.audioDuckingApplied ? 1 : 0)
+              << " loudness=" << (r.audioLoudnessApplied ? 1 : 0)
+              << " loudnessGainDb=" << r.audioLoudnessGainDb
+              << " integratedLufs=" << r.audioIntegratedLufs
+              << " fromCache=" << (r.audioLoudnessFromCache ? 1 : 0) << "\n";
+    return 0;
+}
+
+int RunSoundSynthRender(const AudioArgs& aa) {
+    if (!aa.synthKindSet) {
+        std::cerr << "Error: --sound-synth-render requires --synth-kind <typing|click|whoosh>.\n";
+        return 1;
+    }
+    const int count = SynthVariantCount(aa.synthRenderKind);
+    if (aa.synthRenderVariant < 0 || aa.synthRenderVariant >= count) {
+        std::cerr << "Invalid --synth-variant for " << ToString(aa.synthRenderKind) << " (expected 0-"
+                  << (count - 1) << "): " << aa.synthRenderVariant << "\n";
+        return 1;
+    }
+    const SynthSound s = RenderSynthSound(aa.synthRenderKind, aa.synthRenderVariant, aa.synthRenderPitch);
+    const std::filesystem::path outPath = PathFromUtf8(aa.synthRenderOut);
+    if (outPath.has_parent_path()) {
+        ErrorInfo dirErr = EnsureDirectoryExists(PathToUtf8(outPath.parent_path()));
+        if (!dirErr.Ok()) {
+            std::cerr << "Error: cannot create the output directory of --sound-synth-render: " << dirErr.message << "\n";
+            return 1;
+        }
+    }
+    WavWriter writer;
+    ErrorInfo err = writer.Open(aa.synthRenderOut);
+    if (err.Ok()) err = writer.WritePcm16(s.pcm.data(), s.frames);
+    if (err.Ok()) err = writer.Finalize();
+    if (!err.Ok()) {
+        std::error_code rmEc;
+        std::filesystem::remove(outPath, rmEc);
+        std::cerr << "Sound synth render failed [" << ToString(err.code) << "]: " << err.message << "\n";
+        return 1;
+    }
+    int32_t peak = 0;
+    for (int16_t v : s.pcm) peak = std::max<int32_t>(peak, std::abs(static_cast<int32_t>(v)));
+    const std::string durationSec = FormatSec3(static_cast<double>(s.Duration100ns()) / 1e7);
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "=== MortalSC Sound Synth Render ===\n";
+    std::cout << "Sound:     " << ToString(aa.synthRenderKind) << " variant " << aa.synthRenderVariant
+              << " (" << SynthVariantName(aa.synthRenderKind, aa.synthRenderVariant) << ")"
+              << " | pitch " << std::setprecision(2) << aa.synthRenderPitch << std::setprecision(3) << "\n";
+    std::cout << "Output:    " << aa.synthRenderOut << " | 48 kHz stereo 16-bit | frames=" << s.frames
+              << " | duration=" << durationSec << " s | peak=" << peak << "\n";
+    std::cout << "SYNTH_RENDER success=1 file=" << aa.synthRenderOut
+              << " kind=" << ToString(aa.synthRenderKind)
+              << " variant=" << aa.synthRenderVariant
+              << " variantName=" << SynthVariantName(aa.synthRenderKind, aa.synthRenderVariant)
+              << " pitch=" << std::setprecision(2) << aa.synthRenderPitch << std::setprecision(3)
+              << " frames=" << s.frames
+              << " durationSec=" << durationSec
+              << " sampleRate=48000 channels=2 peak=" << peak << "\n";
+    return 0;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
@@ -2926,6 +3779,12 @@ int wmain(int argc, wchar_t* argv[]) {
     ScenePresetCliArgs scenePresetArgs;
     std::vector<std::string> canvasOnlyOptions;
     std::vector<std::string> presetOnlyOptions;
+    // v0.11 audio mix arguments
+    AudioArgs audioArgs;
+    std::vector<std::string> audioSettingsOnlyOptions; // --audio-* settings given without --timeline-audio
+    std::vector<std::string> audioImportOnlyOptions;   // --audio-kind / --audio-lane given without --timeline-audio-import
+    std::vector<std::string> audioClipOnlyOptions;     // --audio-clip-* given without --timeline-audio-clip
+    std::vector<std::string> synthRenderOnlyOptions;   // --synth-* given without --sound-synth-render
     bool dryRunSeen = false;
     std::string timelineExportPath;
     std::string timelineExportMp4;
@@ -3201,6 +4060,7 @@ int wmain(int argc, wchar_t* argv[]) {
             openingArgs.dryRun = true;
             canvasArgs.dryRun = true;
             scenePresetArgs.dryRun = true;
+            audioArgs.dryRun = true;
             dryRunSeen = true;
         } else if (a == "--timeline-canvas" || a.rfind("--canvas-", 0) == 0 ||
                    a.rfind("--crop-", 0) == 0 || a.rfind("--bg-", 0) == 0 ||
@@ -3227,6 +4087,19 @@ int wmain(int argc, wchar_t* argv[]) {
             const ArgParse r = ParseMotionArgs(a, args, i, autoZoomArgs, motionArgs, openingArgs,
                                                autoZoomOnlyOptions, motionOnlyOptions, openingOnlyOptions,
                                                exportOpts, exportOptsSet, exportOnlyOptions);
+            if (r == ArgParse::Error) return 1;
+            if (r == ArgParse::NotHandled) {
+                std::cerr << "Unknown option: " << a << "\n";
+                PrintUsage();
+                return 1;
+            }
+        } else if (IsV011AudioOption(a)) {
+            // v0.11 audio mix options live in their own parser (same pattern as
+            // the camera motion / canvas routing); an unknown sub-option is
+            // refused instead of falling through to the default recording.
+            const ArgParse r = ParseV011AudioArgs(
+                a, args, i, audioArgs, audioSettingsOnlyOptions, audioImportOnlyOptions,
+                audioClipOnlyOptions, synthRenderOnlyOptions);
             if (r == ArgParse::Error) return 1;
             if (r == ArgParse::NotHandled) {
                 std::cerr << "Unknown option: " << a << "\n";
@@ -3604,21 +4477,66 @@ int wmain(int argc, wchar_t* argv[]) {
         std::cerr << "Error: " << opts[0] << " requires " << command << ".\n";
         return true;
     };
+    // v0.11 commands are exclusive with the other timeline edit / export commands.
+    const bool v011AudioCommand = !audioArgs.op.empty();
+    const bool v011AudioEdit = v011AudioCommand && audioArgs.op != "loudness";
+    const bool otherTimelineEdit = !editArgs.op.empty() || !autoZoomArgs.packagePath.empty() ||
+                                   !motionArgs.packagePath.empty() || !openingArgs.packagePath.empty() ||
+                                   !canvasArgs.packagePath.empty() || !scenePresetArgs.op.empty();
+    if (v011AudioCommand && (otherTimelineEdit || !timelineExportPath.empty() || !audioArgs.m4aPackagePath.empty())) {
+        std::cerr << "Error: --timeline-audio* commands cannot be combined with other --timeline-* / --scene-preset-* / export commands.\n";
+        return 1;
+    }
+    if (!audioArgs.m4aPackagePath.empty() && (otherTimelineEdit || !timelineExportPath.empty())) {
+        std::cerr << "Error: --export-audio-m4a cannot be combined with other --timeline-* / --scene-preset-* / --timeline-export commands.\n";
+        return 1;
+    }
+    if (!audioArgs.synthRenderOut.empty() &&
+        (otherTimelineEdit || v011AudioCommand || !timelineExportPath.empty() || !audioArgs.m4aPackagePath.empty())) {
+        std::cerr << "Error: --sound-synth-render cannot be combined with timeline commands.\n";
+        return 1;
+    }
+    if (v011AudioCommand) {
+        for (const auto& opt : editOnlyOptions) {
+            const bool ok = (audioArgs.op == "import" && (opt == "--media" || opt == "--import-mode")) ||
+                            (audioArgs.op == "clip" && opt == "--clip-id");
+            if (!ok) {
+                std::cerr << "Error: " << opt << " is not valid with --timeline-audio"
+                          << (audioArgs.op == "settings" ? "" : "-" + audioArgs.op) << ".\n";
+                return 1;
+            }
+        }
+    }
     if (editArgs.op.empty() && autoZoomArgs.packagePath.empty() && motionArgs.packagePath.empty() &&
         openingArgs.packagePath.empty() && canvasArgs.packagePath.empty() && scenePresetArgs.op.empty() &&
-        reportOrphans(editOnlyOptions, "a --timeline-* edit command")) return 1;
+        !v011AudioCommand && reportOrphans(editOnlyOptions, "a --timeline-* edit command")) return 1;
     if (autoZoomArgs.packagePath.empty() && reportOrphans(autoZoomOnlyOptions, "--timeline-auto-zoom")) return 1;
     if (motionArgs.packagePath.empty() && reportOrphans(motionOnlyOptions, "--timeline-motion")) return 1;
     if (openingArgs.packagePath.empty() && reportOrphans(openingOnlyOptions, "--timeline-opening")) return 1;
     if (canvasArgs.packagePath.empty() && reportOrphans(canvasOnlyOptions, "--timeline-canvas")) return 1;
     if (scenePresetArgs.op.empty() && reportOrphans(presetOnlyOptions, "a --scene-preset-* command")) return 1;
+    if (audioArgs.op != "settings" && reportOrphans(audioSettingsOnlyOptions, "--timeline-audio")) return 1;
+    if (audioArgs.op != "import" && reportOrphans(audioImportOnlyOptions, "--timeline-audio-import")) return 1;
+    if (audioArgs.op != "clip" && reportOrphans(audioClipOnlyOptions, "--timeline-audio-clip")) return 1;
+    if (audioArgs.synthRenderOut.empty() && reportOrphans(synthRenderOnlyOptions, "--sound-synth-render")) return 1;
     if (dryRunSeen && editArgs.op.empty() && autoZoomArgs.packagePath.empty() &&
         motionArgs.packagePath.empty() && openingArgs.packagePath.empty() &&
-        canvasArgs.packagePath.empty() && scenePresetArgs.op != "apply") {
+        canvasArgs.packagePath.empty() && scenePresetArgs.op != "apply" && !v011AudioEdit) {
         std::cerr << "Error: --dry-run requires a --timeline-* edit command.\n";
         return 1;
     }
-    if (timelineExportPath.empty() && reportOrphans(exportOnlyOptions, "--timeline-export")) return 1;
+    if (timelineExportPath.empty()) {
+        if (!audioArgs.m4aPackagePath.empty()) {
+            // Only the range applies to the audio-only export; anything else
+            // would be silently ignored otherwise.
+            for (const auto& opt : exportOnlyOptions) {
+                if (opt != "--export-range") {
+                    std::cerr << "Error: " << opt << " is not valid with --export-audio-m4a (only --export-range applies).\n";
+                    return 1;
+                }
+            }
+        } else if (reportOrphans(exportOnlyOptions, "--timeline-export")) return 1;
+    }
     if (waveformMedia.empty() && reportOrphans(waveformOnlyOptions, "--waveform")) return 1;
     if (thumbnailsMedia.empty() && reportOrphans(thumbnailsOnlyOptions, "--thumbnails")) return 1;
     if (!timelineInfoPath.empty()) return RunTimelineInfoCommand(timelineInfoPath);
@@ -3661,6 +4579,29 @@ int wmain(int argc, wchar_t* argv[]) {
         editArgs.hasDuration = hasDurationArg;
         editArgs.durationSec = durationSec;
         return RunTimelineEditCommand(editArgs);
+    }
+    // v0.11 audio mix commands
+    if (v011AudioCommand) {
+        if (audioArgs.op == "loudness") return RunTimelineAudioLoudness(audioArgs.packagePath);
+        audioArgs.clipId = editArgs.clipId;
+        audioArgs.mediaPath = editArgs.mediaPath;
+        audioArgs.importMode = editArgs.importMode;
+        audioArgs.hasAt = hasAtSec;
+        audioArgs.atSec = atSec;
+        audioArgs.hasDuration = hasDurationArg;
+        audioArgs.durationSec = durationSec;
+        return RunTimelineAudioCommand(audioArgs);
+    }
+    if (!audioArgs.m4aPackagePath.empty()) {
+        TimelineExportOptions m4aOpts{};
+        if (hasExportRange) {
+            m4aOpts.rangeStart100ns = SecTo100ns(exportRangeStartSec);
+            m4aOpts.rangeEnd100ns = hasExportRangeEnd ? SecTo100ns(exportRangeEndSec) : -1;
+        }
+        return RunExportAudioM4a(audioArgs.m4aPackagePath, audioArgs.m4aOutputPath, m4aOpts);
+    }
+    if (!audioArgs.synthRenderOut.empty()) {
+        return RunSoundSynthRender(audioArgs);
     }
     if (!timelineExportPath.empty()) {
         if (hasExportRange) {

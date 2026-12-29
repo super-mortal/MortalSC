@@ -534,7 +534,15 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
         }
     }
 
-    res.valid = res.hasVideo && res.decodedVideoFrames > 0 && res.containerDurationSec > 0.0;
+    // v0.11: an audio-only export (.m4a = AAC in an MP4 container) is valid
+    // when it decodes audio frames and has a container duration; every file
+    // with a video stream still needs decodable video frames.
+    res.audioOnly = !res.hasVideo && res.hasAudio;
+    if (res.audioOnly) {
+        res.valid = res.decodedAudioFrames > 0 && res.containerDurationSec > 0.0;
+    } else {
+        res.valid = res.hasVideo && res.decodedVideoFrames > 0 && res.containerDurationSec > 0.0;
+    }
     if (res.valid) {
         const ErrorInfo consistency = ValidateMp4DurationConsistency(res, robustVideoSpanSec);
         if (!consistency.Ok()) {
@@ -544,7 +552,10 @@ MediaVerificationResult VerifyMp4File(const std::string& mp4PathUtf8) {
         }
     }
     if (!res.valid) {
-        res.error = ErrorInfo::Make(ErrorCode::RuntimeError, "MP4 verification failed: no decodable video frames.");
+        res.error = ErrorInfo::Make(
+            ErrorCode::RuntimeError,
+            res.audioOnly ? "MP4 verification failed: no decodable audio frames."
+                          : "MP4 verification failed: no decodable video frames.");
     }
     return res;
 }

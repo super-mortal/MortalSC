@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mortalsc/audio_mix.h"
 #include "mortalsc/motion_track.h"
 #include "mortalsc/project.h"
 #include "mortalsc/scene_timeline.h"
@@ -37,9 +38,15 @@ namespace mortalsc {
 //       layout/beauty/motion clips, scene presets & cross-cut transitions).
 //       v1/v2 files load with an identity scene; the key is omitted when the
 //       scene is identity.
+//   4 - v0.11 adds the optional `audio` object (system/microphone bus gain,
+//       mute and denoise, voice ducking, loudness normalization, peak
+//       limiter, imported music/sfx/voiceover clips and procedural sound
+//       effects). v1..v3 files load with an identity audio mix; the key is
+//       omitted when the mix is identity, so untouched projects stay
+//       byte-identical apart from the version number.
 // ---------------------------------------------------------------------------
 
-constexpr int kCurrentEditTimelineSchemaVersion = 3;
+constexpr int kCurrentEditTimelineSchemaVersion = 4;
 constexpr const char* kEditTimelineFileName = "edit_timeline.json";
 
 constexpr int64_t kEditTimeUnitsPerSecond = 10'000'000LL;
@@ -125,6 +132,10 @@ struct EditTimeline {
     // v0.10 visual scene (canvas/crop/background/card/mockup/camera-post/presets).
     // Identity for v0.8/v0.9 projects; ripple edits remap camera motions & clip overrides.
     SceneTrack scene;
+    // v0.11 audio mix (bus gains, ducking, loudness, limiter, imported audio
+    // clips, sound synth). Identity for every v0.8..v0.10 project; ripple
+    // edits remap unlocked audio clips together with the markers.
+    AudioTrack audio;
     // Runtime-only: true when synthesized from a package without edit_timeline.json.
     bool derivedFromLegacyProject = false;
 
@@ -296,12 +307,122 @@ Result<EditTimeline> RemoveMarker(const EditTimeline& timeline, const std::strin
 Result<EditTimeline> RemoveUnusedSources(const EditTimeline& timeline);
 
 // ---------------------------------------------------------------------------
-// Multi-source import & relink
+// v0.11 audio mix operations (pure like every other edit operation; the
+// result is normalized, so clips are kept inside the timeline end).
 // ---------------------------------------------------------------------------
 
 enum class ImportMediaMode { Copy = 0, Reference = 1 };
 const char* ToString(ImportMediaMode mode) noexcept;
 bool ParseImportMediaMode(const std::string& text, ImportMediaMode& out) noexcept;
+
+Result<EditTimeline> SetTimelineAudioBus(
+    const EditTimeline& timeline,
+    AudioBusRole role,
+    const AudioBusSettings& settings);
+Result<EditTimeline> SetTimelineAudioDucking(const EditTimeline& timeline, const AudioDuckingSettings& settings);
+Result<EditTimeline> SetTimelineAudioLoudness(const EditTimeline& timeline, const AudioLoudnessSettings& settings);
+Result<EditTimeline> SetTimelineAudioLimiter(const EditTimeline& timeline, const AudioLimiterSettings& settings);
+Result<EditTimeline> SetTimelineSoundSynth(const EditTimeline& timeline, const SoundSynthSettings& settings);
+
+// Adds an audio file source (media bin); `source.id` is assigned when empty.
+Result<EditTimeline> AddAudioSource(const EditTimeline& timeline, AudioFileSource source);
+// Drops audio sources no longer referenced by any audio clip.
+Result<EditTimeline> RemoveUnusedAudioSources(const EditTimeline& timeline);
+
+// Adds an audio clip. `clip.id` is assigned when empty; `clip.lane` < 0 picks
+// the first free lane at the clip position. Fails when the lane is taken or
+// the source is unknown. The clip is trimmed to the timeline end.
+Result<EditTimeline> AddAudioClip(const EditTimeline& timeline, AudioClip clip);
+Result<EditTimeline> RemoveAudioClip(const EditTimeline& timeline, const std::string& clipId);
+// Splits the clip at an interior position into two clips (same lane).
+Result<EditTimeline> SplitAudioClip(
+    const EditTimeline& timeline,
+    const std::string& clipId,
+    int64_t timeline100ns);
+// Non-ripple trim of a single audio clip (the timeline does not move).
+Result<EditTimeline> TrimAudioClip(
+    const EditTimeline& timeline,
+    const std::string& clipId,
+    EditTrimSide side,
+    int64_t timeline100ns);
+// Moves a clip on the output clock (no ripple); newLane < 0 keeps the lane.
+Result<EditTimeline> MoveAudioClip(
+    const EditTimeline& timeline,
+    const std::string& clipId,
+    int64_t newStart100ns,
+    int newLane = -1);
+Result<EditTimeline> SetAudioClipGain(const EditTimeline& timeline, const std::string& clipId, double gainDb);
+Result<EditTimeline> SetAudioClipFades(
+    const EditTimeline& timeline,
+    const std::string& clipId,
+    int64_t fadeIn100ns,
+    int64_t fadeOut100ns);
+// Changes the playback speed; the source range is kept, so the clip gets
+// shorter or longer (no ripple).
+Result<EditTimeline> SetAudioClipSpeed(const EditTimeline& timeline, const std::string& clipId, double speed);
+Result<EditTimeline> SetAudioClipMuted(const EditTimeline& timeline, const std::string& clipId, bool muted);
+Result<EditTimeline> SetAudioClipLocked(const EditTimeline& timeline, const std::string& clipId, bool locked);
+Result<EditTimeline> SetAudioClipLane(const EditTimeline& timeline, const std::string& clipId, int lane);
+Result<EditTimeline> SetAudioClipKind(const EditTimeline& timeline, const std::string& clipId, AudioClipKind kind);
+Result<EditTimeline> SetAudioClipLabel(const EditTimeline& timeline, const std::string& clipId, const std::string& label);
+// One-click tidy: re-bins every clip into the lowest free lane.
+Result<EditTimeline> CompactTimelineAudioLanes(const EditTimeline& timeline);
+
+struct AudioImportRequest {
+    std::string packageDirUtf8;
+    std::string mediaPathUtf8;          // audio file (WAV / MP3 / M4A / MP4 ...)
+    ImportMediaMode mode = ImportMediaMode::Copy;
+    int64_t atTimeline100ns = 0;        // clip start on the output clock
+    int64_t sourceIn100ns = 0;          // source in-point
+    int64_t duration100ns = -1;         // -1 = to the end of the source
+    AudioClipKind kind = AudioClipKind::Music;
+    int lane = -1;                      // -1 = first free lane
+    std::string displayName;
+    std::string label;
+    bool dryRun = false;                // validate and report only: copies nothing
+};
+
+struct AudioImportOutcome {
+    EditTimeline timeline;
+    std::string storedPathUtf8;         // package-relative for copies, absolute otherwise
+    bool copied = false;
+    std::string sourceId;
+    std::string clipId;
+    AudioFileInfo probe;
+};
+
+// Probes an audio file via Media Foundation, copies it into the package's
+// media/ folder (or references it in place) and adds it as a source plus a
+// clip. A copy made by this call is removed again when the import fails.
+// With request.dryRun the media file is probed and the resulting source /
+// clip are reported, but nothing is copied.
+Result<AudioImportOutcome> ImportAudioFile(
+    const EditTimeline& timeline,
+    const AudioImportRequest& request,
+    const std::atomic<bool>* cancelFlag = nullptr);
+
+// Adds a recorded voice-over WAV (normally written by the editor into
+// <package>/audio/) as a source plus a Voiceover clip starting at
+// start100ns (trimmed to the timeline end).
+Result<AudioImportOutcome> PlaceVoiceoverClip(
+    const EditTimeline& timeline,
+    const std::string& packageDirUtf8,
+    const std::string& wavPathUtf8,
+    int64_t start100ns,
+    const std::string& label = {},
+    const std::atomic<bool>* cancelFlag = nullptr);
+
+// Sound-synth onsets on the output clock for a timeline: the source-clock key
+// and mouse events are remapped through the Media clips of the primary screen
+// source, zoom intervals come from the motion track.
+std::vector<SynthEvent> BuildTimelineSynthEvents(
+    const EditTimeline& timeline,
+    const std::vector<KeyEventRecord>& sourceKeyEvents,
+    const std::vector<MouseEventRecord>& sourceMouseEvents);
+
+// ---------------------------------------------------------------------------
+// Multi-source import & relink
+// ---------------------------------------------------------------------------
 
 struct ImportMediaRequest {
     // Package that receives the import (copy destination / relative base).
@@ -360,11 +481,14 @@ Result<EditTimeline> ProbeEditSource(
 // overwritten. A file already inside the package is returned as-is without
 // copying; `outCreatedNew` (optional) then reports false and is true only
 // when this call wrote a new file, so callers know which copies they own.
+// With `dryRun` nothing is written: the destination a copy would use is
+// reported and `outCreatedNew` stays false.
 Result<std::string> CopyMediaIntoPackage(
     const std::string& packageDirUtf8,
     const std::string& mediaPathUtf8,
     const std::atomic<bool>* cancelFlag = nullptr,
-    bool* outCreatedNew = nullptr);
+    bool* outCreatedNew = nullptr,
+    bool dryRun = false);
 
 // ---------------------------------------------------------------------------
 // Persistence (edit_timeline.json)
@@ -375,8 +499,9 @@ Result<std::string> CopyMediaIntoPackage(
 // - schemaVersion > kCurrentEditTimelineSchemaVersion -> SchemaUnsupported
 // - schemaVersion < 1 -> InvalidArgument
 // The result is normalized; inconsistent/invalid fields are rejected. The
-// optional `motion` object is parsed strictly (present keys must have the
-// expected type; absent keys keep their defaults) and validated.
+// optional `motion`, `scene` and `audio` objects are parsed strictly
+// (present keys must have the expected type; absent keys keep their
+// defaults) and validated.
 Result<EditTimeline> ParseEditTimelineJson(const std::string& jsonText);
 
 // Deterministic serialization (stable key order, stable number formatting).

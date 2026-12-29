@@ -12,6 +12,12 @@
 //   media cache     MediaCache::Shared() workers (waveform / thumbnails).
 //   export thread   ExportEditTimelineToMp4 (one per job).
 //   import thread   ImportMedia / RelinkSource (Media Foundation probing).
+//   audio thread    v0.11: owns the TimelineAudioSession (export mix engine)
+//                   and the WASAPI PcmPlayer; renders the playhead through the
+//                   same chain the MP4 / .m4a export uses and publishes the
+//                   played position as the playback master clock.
+//   analysis thread v0.11: AnalyzeTimelineAudioMix (ducking envelope + LUFS).
+//   m4a thread      ExportEditTimelineToM4a (one per job).
 //   Every worker marshals its result back through the window's
 //   DispatcherQueue, capturing weak_from_this() plus a shared AliveToken so a
 //   callback can never touch a destroyed window.
@@ -21,7 +27,8 @@
 // before/after the playhead, D/Delete ripple delete, F freeze frame, B black,
 // M marker, Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z undo redo, Ctrl+S save, Ctrl+E export
 // panel, Alt+X export selected range, Ctrl+/ shortcut sheet, Esc close overlay,
-// + / - zoom, Ctrl+0 fit.
+// + / - zoom, Ctrl+0 fit. v0.11: Alt+click an audio clip splits it, Space /
+// Esc end / discard a running voice-over recording.
 // ---------------------------------------------------------------------------
 
 #include "TimelineEditorCommon.h"
@@ -30,6 +37,12 @@
 #include "AppIcon.h"
 
 #include <mmsystem.h>
+#include <mfapi.h>
+
+#include "mortalsc/audio_mixer.h"
+#include "mortalsc/audio_player.h"
+#include "mortalsc/audio_session.h"
+#include "mortalsc/wav_writer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -355,6 +368,52 @@ namespace mortalsc::ui
         std::string ExportErrorUtf8() const { return m_exportLastError; }
         void DismissExportStrip();
 
+        // ---- v0.11 audio mix ----------------------------------------------
+        // Every setter is a recorded edit (ApplyTimeline) and returns false
+        // with a status line when the core rejects the value.
+        bool SetAudioBusSettings(AudioBusRole role, const AudioBusSettings& settings);
+        bool SetAudioDuckingSettings(const AudioDuckingSettings& settings);
+        bool SetAudioLoudnessSettings(const AudioLoudnessSettings& settings);
+        bool SetAudioLimiterSettings(const AudioLimiterSettings& settings);
+        bool SetSoundSynthSettings(const SoundSynthSettings& settings);
+        // Background import (copy into the package) of an audio file at the
+        // playhead (`at100ns` < 0) or at a given position; false when busy.
+        bool ImportAudioFile(const std::string& pathUtf8, AudioClipKind kind, int64_t at100ns = -1);
+        // True while a background edit (audio import / voice-over placement ...)
+        // is running; the completion is delivered through the DispatcherQueue.
+        bool BackgroundEditRunning() const noexcept { return m_bgRunning.load(); }
+        // Adds an existing voice-over WAV as a Voiceover clip at `at100ns`.
+        bool PlaceVoiceover(const std::string& wavPathUtf8, int64_t at100ns);
+        bool CompactAudioLanes();
+        bool AudioClipSelected() const noexcept { return !m_audioSelId.empty(); }
+        std::string SelectedAudioClipId() const noexcept { return m_audioSelId; }
+        bool SelectAudioClip(const std::string& clipId);
+        int AudioClipCount() const noexcept { return m_timeline ? static_cast<int>(m_timeline->audio.clips.size()) : 0; }
+        // One-line Chinese summary of the audio block (settings + counts).
+        std::string AudioSummaryUtf8() const { return m_timeline ? FormatAudioSummary(m_timeline->audio) : std::string(); }
+        bool SplitAudioClipAt(const std::string& clipId, int64_t t100ns);
+        bool RemoveAudioClipSelected();
+        // Audio-only export (.m4a, same mix chain as the MP4 export). `pathUtf8`
+        // empty picks a unique file in the export directory.
+        bool StartAudioExport(std::string pathUtf8 = {});
+        void CancelAudioExport();
+        ExportState AudioExportState() const noexcept { return m_audioExportState; }
+        int AudioExportPercent() const noexcept { return m_audioExportPercent; }
+        std::string AudioExportOutputPathUtf8() const { return m_audioExportLastPath; }
+        std::string AudioExportErrorUtf8() const { return m_audioExportLastError; }
+        bool AudioExportThreadRunning() const noexcept;
+        // Whole-timeline loudness analysis (background): 0 = not run / stale,
+        // 1 = running, 2 = done for the current timeline, 3 = failed.
+        int AudioAnalysisState() const noexcept;
+        bool AudioAnalysisValues(double& integratedLufs, double& gainDb, bool& fromCache) const noexcept;
+        // Voice-over recording through the microphone (needs a device; the
+        // automation host has none, so it reports false there).
+        bool IsVoiceoverRecording() const noexcept { return m_voJob != nullptr; }
+        // Editor audio preview (WASAPI push renderer + the export mix engine).
+        bool AudioPreviewRunning() const noexcept { return m_audioThreadRunning.load(); }
+        uint64_t AudioPreviewUnderruns() const noexcept { return m_audioUnderruns.load(); }
+        bool ToggleSoundSynth(bool enabled);
+
         // ---- persistence / diagnostics ------------------------------------
         bool SaveNow();
         bool IsDirty() const noexcept { return m_dirty; }
@@ -559,6 +618,7 @@ namespace mortalsc::ui
             std::string clipIdToSelect;          // filled by the worker
             MotionClipKind motionKind = MotionClipKind::Zoom;
             std::string motionIdToSelect;        // v0.9: motion clip to select after applying
+            std::string audioClipIdToSelect;     // v0.11: audio clip to select after applying
             std::string successMessage;
             std::string failurePrefix;
             bool copied = false;
@@ -566,6 +626,38 @@ namespace mortalsc::ui
             std::shared_ptr<const EditTimeline> timeline;   // result (worker)
             std::string error;                               // failure (worker)
             std::function<bool(BgEditJob&)> work;
+        };
+
+        // v0.11 audio-only export (.m4a) job; same lifetime rules as ExportJob.
+        struct AudioExportJob
+        {
+            std::atomic<bool> cancel{ false };
+            std::atomic<bool> finished{ false };
+            std::atomic<bool> threadDone{ false };
+            std::atomic<int> lastPercent{ 0 };
+            uint64_t generation = 0;
+            std::string packageDirUtf8;
+            std::shared_ptr<const EditTimeline> timeline;
+            std::string outputPathUtf8;
+            bool outputExistedBefore = false;
+            TimelineAudioExportResult result{};
+        };
+
+        // v0.11 voice-over take: the mixer's drain thread writes the WAV and
+        // the per-chunk peaks (mutex), the UI thread owns the job object.
+        struct VoiceoverJob
+        {
+            std::string wavPathUtf8;
+            int64_t start100ns = 0;                 // playhead when the take started
+            std::atomic<bool> cancel{ false };      // Esc / shutdown: discard the file
+            std::atomic<bool> micOk{ false };
+            std::atomic<uint64_t> frames{ 0 };
+            std::atomic<float> lastPeak{ 0.0f };
+            std::string micStatus;                   // guarded by mutex after Start()
+            std::mutex mutex;
+            std::vector<float> peaks;                // one peak per 20 ms chunk (guarded)
+            std::vector<std::string> warnings;       // mixer warnings (guarded)
+            WavWriter writer;
         };
 
         // ---- construction / UI builders ------------------------------------
@@ -873,6 +965,59 @@ namespace mortalsc::ui
             MotionSlider cutDurationSlider;
             te::ctl::ComboBox cutEasingCombo{ nullptr };
         };
+        // v0.11 audio mix inspector: buses, ducking, loudness / limiter, sound
+        // synth, the selected audio clip, track actions and the live voice-over.
+        struct AudioInspectorUi
+        {
+            te::ctl::StackPanel section{ nullptr };
+            te::ctl::TextBlock trackInfoText{ nullptr };
+            te::ctl::StackPanel busCard{ nullptr };
+            MotionSlider systemGainSlider, micGainSlider;
+            te::ctl::CheckBox systemMuteCheck{ nullptr };
+            te::ctl::CheckBox micMuteCheck{ nullptr };
+            te::ctl::ComboBox denoiseCombo{ nullptr };
+            te::ctl::CheckBox duckEnableCheck{ nullptr };
+            te::ctl::StackPanel duckBody{ nullptr };
+            MotionSlider duckAttackSlider, duckReleaseSlider, duckDepthSlider, duckThresholdSlider;
+            te::ctl::CheckBox loudEnableCheck{ nullptr };
+            MotionSlider loudTargetSlider;
+            te::ctl::TextBlock loudInfoText{ nullptr };
+            te::ctl::CheckBox limiterEnableCheck{ nullptr };
+            MotionSlider limiterCeilingSlider;
+            te::ctl::CheckBox synthEnableCheck{ nullptr };
+            te::ctl::StackPanel synthBody{ nullptr };
+            te::ctl::CheckBox synthTypingCheck{ nullptr };
+            te::ctl::CheckBox synthClickCheck{ nullptr };
+            te::ctl::CheckBox synthWhooshCheck{ nullptr };
+            te::ctl::ComboBox synthTypingCombo{ nullptr };
+            te::ctl::ComboBox synthClickCombo{ nullptr };
+            te::ctl::ComboBox synthWhooshCombo{ nullptr };
+            MotionSlider synthTypingGainSlider, synthClickGainSlider, synthWhooshGainSlider, synthPitchSlider, synthGapSlider;
+            te::ctl::Button synthAuditionTypingBtn{ nullptr };
+            te::ctl::Button synthAuditionClickBtn{ nullptr };
+            te::ctl::Button synthAuditionWhooshBtn{ nullptr };
+            te::ctl::TextBlock synthInfoText{ nullptr };
+            te::ctl::StackPanel clipCard{ nullptr };
+            te::ctl::Border clipCardBorder{ nullptr };
+            te::ctl::TextBlock clipInfoText{ nullptr };
+            te::ctl::TextBox clipLabelBox{ nullptr };
+            te::ctl::ComboBox clipKindCombo{ nullptr };
+            te::ctl::ComboBox clipLaneCombo{ nullptr };
+            MotionSlider clipGainSlider, clipFadeInSlider, clipFadeOutSlider, clipSpeedSlider;
+            te::ctl::CheckBox clipMuteCheck{ nullptr };
+            te::ctl::CheckBox clipLockCheck{ nullptr };
+            te::ctl::Button clipSplitBtn{ nullptr };
+            te::ctl::Button clipDeleteBtn{ nullptr };
+            te::ctl::Button importBtn{ nullptr };
+            te::ctl::Button compactBtn{ nullptr };
+            te::ctl::Button voiceoverBtn{ nullptr };
+            te::ctl::Button exportM4aBtn{ nullptr };
+            te::ctl::StackPanel voCard{ nullptr };
+            te::ctl::Border voCardBorder{ nullptr };
+            te::ctl::TextBlock voStatusText{ nullptr };
+            te::ctl::Canvas voCanvas{ nullptr };
+            te::shp::Polyline voWave{ nullptr };
+        };
         void BuildSceneOverlays();
         void UpdateSceneOverlays();
         void SetCanvasRectClip(te::ctl::Canvas const& canvas, double w, double h);
@@ -882,11 +1027,58 @@ namespace mortalsc::ui
         void RefreshScenePresetsList(const std::string& presetsDirOverride);
         te::xaml::UIElement MakeSceneSliderRow(const std::wstring& caption, MotionSlider& out, double min, double max, double step,
             int decimals, std::function<void(double)> onChanged);
+        // Same row layout with a value suffix ("dB", " ms", "×", " LUFS").
+        te::xaml::UIElement MakeAudioSliderRow(const std::wstring& caption, MotionSlider& out, double min, double max, double step,
+            int decimals, const std::wstring& suffix, std::function<void(double)> onChanged);
         void ApplySceneLive(EditTimeline next, const char* status);
         void CommitSceneLive();
         void OnCameraMotionClicked(const std::string& id, bool ctrl);
         void OnCameraMotionLaneCreate(int64_t start100ns, int64_t duration100ns);
         void OnCameraMotionDrag(const std::string& id, int64_t start100ns, int64_t duration100ns, bool final);
+
+        // ---- v0.11 audio mix -----------------------------------------------
+        // Inspector section (buses, ducking, loudness / limiter, sound synth,
+        // selected audio clip, track actions, live voice-over) and its refresh.
+        void BuildAudioInspector(te::ctl::StackPanel& body);
+        void UpdateAudioInspector();
+        // Slider gestures share the debounced commit funnel of the scene
+        // sliders (one history entry per gesture, committed by CommitSceneLive).
+        void ApplyAudioLive(EditTimeline next, const char* status);
+        void OnAudioClipClicked(const std::string& id, bool ctrl);
+        void OnAudioSplitAt(int64_t time100ns, const std::string& clipId);
+        void ClearAudioSelection();
+        std::wstring AudioAnalysisText();
+        // Audio preview thread (export mix engine + WASAPI push renderer).
+        void StartAudioThread();
+        void StopAudioThread();
+        void AudioThreadMain();
+        void AudioPreviewPlay();
+        void AudioPreviewStop();
+        void AudioPreviewSetMuted(bool muted);
+        void AudioPreviewReopen();
+        // Plays one synthesized sound through the preview device (idle only).
+        void AuditionSynth(SynthSoundKind kind);
+        // Background whole-timeline loudness / ducking analysis.
+        void ScheduleAudioAnalysis();
+        void RunAudioAnalysis();
+        void OnAudioAnalysisFinished(uint64_t generation, std::shared_ptr<TimelineAudioAnalysis> result,
+            std::shared_ptr<const EditTimeline> timeline);
+        // Voice-over recording through AudioCaptureMixer (microphone only).
+        bool StartVoiceoverRecording();
+        void FinishVoiceover(bool placeClip);
+        void OnVoiceoverTick();
+        void UpdateVoiceoverWave();
+        // Audio import / .m4a export.
+        void StartAudioImportDialog(AudioClipKind kind);
+        // Runs on the export thread (never touches the window: static body).
+        static void RunAudioExportJob(std::shared_ptr<AudioExportJob> job, std::weak_ptr<TimelineEditorWindow> weak,
+            std::shared_ptr<te_detail::AliveToken> alive, te::dqns::DispatcherQueue dq);
+        void OnAudioExportProgress(uint64_t generation, int percent);
+        void OnAudioExportFinished(uint64_t generation);
+        void CancelAudioExportInternal(bool waitForThread);
+        // Project switch / shutdown teardown.
+        void ResetAudioForProjectChange();
+        void ShutdownAudio();
 
     private:
         // identity / host
@@ -1144,6 +1336,70 @@ namespace mortalsc::ui
         std::vector<WallpaperEntry> m_windowsWallpapers;
         std::vector<ScenePreset> m_cachedScenePresets;
 
+        // v0.11 audio mix UI state
+        te::ctl::Button m_audioSettingsBtn{ nullptr };
+        te::ctl::Button m_voiceoverBtn{ nullptr };
+        AudioInspectorUi m_audioUi;
+        std::string m_audioSelId;
+        std::string m_pendingAudioSelId;
+        bool m_audioLive = false;                      // the live slider gesture touched the audio block
+        // audio preview thread: the thread owns the session + player; the UI
+        // only posts commands through the mutex / condition variable below and
+        // reads the published atomics.
+        std::thread m_audioThread;
+        std::mutex m_audioMutex;
+        std::condition_variable m_audioCv;
+        std::atomic<bool> m_audioStop{ false };
+        std::atomic<bool> m_audioThreadRunning{ false };
+        std::atomic<bool> m_audioPlaying{ false };
+        std::atomic<uint32_t> m_audioPlayGen{ 0 };          // generation of the current play command
+        std::atomic<uint32_t> m_audioPlayedGen{ 0 };        // generation the published position belongs to
+        std::atomic<int64_t> m_audioPlayed100ns{ -1 };       // output-clock position heard (-1 = no audio clock)
+        std::atomic<uint64_t> m_audioUnderruns{ 0 };
+        std::string m_audioLastError;                        // guarded by m_audioMutex
+        std::string m_audioErrorForUi;                       // copied under the mutex, read by the UI
+        // command slot (guarded by m_audioMutex)
+        bool m_audioCmdReopen = false;
+        bool m_audioCmdPlay = false;
+        bool m_audioCmdStop = false;
+        bool m_audioCmdAudition = false;
+        bool m_audioCmdMute = false;
+        bool m_audioCmdMutedValue = false;
+        uint32_t m_audioCmdPlayGen = 0;
+        int64_t m_audioCmdPlayStart100ns = 0;
+        SynthSoundKind m_audioCmdAuditionKind = SynthSoundKind::Typing;
+        int m_audioCmdAuditionVariant = 0;
+        double m_audioCmdAuditionGainDb = 0.0;
+        double m_audioCmdAuditionPitch = 1.0;
+        std::shared_ptr<const EditTimeline> m_audioCmdTimeline;     // timeline to bind at the next play
+        std::string m_audioCmdPackageUtf8;                          // package the timeline belongs to
+        std::shared_ptr<TimelineAudioAnalysis> m_audioCmdAnalysis;   // analysis made for that timeline
+        std::shared_ptr<const EditTimeline> m_audioCmdAnalysisTimeline;   // snapshot m_audioCmdAnalysis was made for
+        // loudness / ducking analysis (background)
+        te::dqns::DispatcherQueueTimer m_audioAnalysisTimer{ nullptr };
+        std::thread m_audioAnalysisThread;
+        std::shared_ptr<std::atomic<bool>> m_audioAnalysisCancel;
+        std::atomic<uint64_t> m_audioAnalysisGen{ 0 };
+        std::atomic<int> m_audioAnalysisState{ 0 };
+        std::shared_ptr<TimelineAudioAnalysis> m_audioAnalysis;
+        std::shared_ptr<const EditTimeline> m_audioAnalysisTimeline;   // snapshot m_audioAnalysis was made for (O(1) staleness check)
+        // .m4a export
+        std::shared_ptr<AudioExportJob> m_audioExportJob;
+        std::thread m_audioExportThread;
+        std::atomic<uint64_t> m_audioExportGen{ 0 };
+        ExportState m_audioExportState = ExportState::Idle;
+        std::string m_audioExportLastPath;
+        std::string m_audioExportLastError;
+        int m_audioExportPercent = -1;
+        // voice-over recording
+        std::shared_ptr<VoiceoverJob> m_voJob;
+        std::unique_ptr<AudioCaptureMixer> m_voMixer;
+        RecordingTimeline m_voTimeline;
+        te::dqns::DispatcherQueueTimer m_voTimer{ nullptr };
+        int64_t m_voStart100ns = 0;
+        bool m_voPlaybackStarted = false;
+        int m_voTicks = 0;
+
         // v0.9 camera motion
         te::ctl::Button m_autoZoomBtn{ nullptr };
         te::ctl::Button m_addZoomBtn{ nullptr };
@@ -1231,6 +1487,10 @@ namespace mortalsc::ui
         if (m_previewThread.joinable() && m_previewThread.get_id() != std::this_thread::get_id()) m_previewThread.join();
         if (m_bgThread.joinable() && m_bgThread.get_id() != std::this_thread::get_id()) m_bgThread.join();
         if (m_exportThread.joinable() && m_exportThread.get_id() != std::this_thread::get_id()) m_exportThread.join();
+        // v0.11 audio workers (BeginShutdown already asked them to stop).
+        if (m_audioThread.joinable() && m_audioThread.get_id() != std::this_thread::get_id()) m_audioThread.join();
+        if (m_audioAnalysisThread.joinable() && m_audioAnalysisThread.get_id() != std::this_thread::get_id()) m_audioAnalysisThread.join();
+        if (m_audioExportThread.joinable() && m_audioExportThread.get_id() != std::this_thread::get_id()) m_audioExportThread.join();
         if (m_iconBig) { DestroyIcon(m_iconBig); m_iconBig = nullptr; }
         if (m_iconSmall) { DestroyIcon(m_iconSmall); m_iconSmall = nullptr; }
     }
@@ -1298,6 +1558,26 @@ namespace mortalsc::ui
             if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
             self->CommitSceneLive();
         });
+        // v0.11: debounced whole-timeline loudness / ducking analysis.
+        m_audioAnalysisTimer = m_dq.CreateTimer();
+        m_audioAnalysisTimer.Interval(std::chrono::milliseconds(900));
+        m_audioAnalysisTimer.IsRepeating(false);
+        m_audioAnalysisTimer.Tick([weakTimer, aliveTimer](auto&&, auto&&)
+        {
+            auto self = weakTimer.lock();
+            if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->RunAudioAnalysis();
+        });
+        // v0.11: voice-over live waveform / status refresh.
+        m_voTimer = m_dq.CreateTimer();
+        m_voTimer.Interval(std::chrono::milliseconds(50));
+        m_voTimer.IsRepeating(true);
+        m_voTimer.Tick([weakTimer, aliveTimer](auto&&, auto&&)
+        {
+            auto self = weakTimer.lock();
+            if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->OnVoiceoverTick();
+        });
 
         BuildUi();
         m_window.Content(m_root);
@@ -1319,6 +1599,7 @@ namespace mortalsc::ui
         UpdateExportStrip();
         ShowOverlays();
         StartPreviewWorker();
+        StartAudioThread();
         m_window.Activate();
         // The window handle / AppWindow may only be materialised on first activation.
         RefreshWindowHandle();
@@ -1603,6 +1884,28 @@ namespace mortalsc::ui
                 if (self->m_sceneUi.section) self->m_sceneUi.section.StartBringIntoView();
             });
             bar.Children().Append(m_sceneSettingsBtn);
+        }
+        // v0.11 audio mix: inspector section + voice-over recording toggle.
+        m_audioSettingsBtn = MakeToolButton(L"\uE76F", L"音频", L"音频混音：系统声 / 麦克风、闪避、响度、限幅、合成音效、音频轨道与 .m4a 导出");
+        hook(m_audioSettingsBtn, [this]()
+        {
+            SetInspectorVisible(true);
+            if (m_audioUi.section) m_audioUi.section.StartBringIntoView();
+        });
+        bar.Children().Append(m_audioSettingsBtn);
+        {
+            auto weak = weak_from_this();
+            auto alive = m_alive;
+            m_voiceoverBtn = MakeToolButton(L"\uE767", L"旁白", L"在播放头录制旁白（原片静音播放；空格落轨，Esc 放弃）");
+            m_voiceoverBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&)
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                if (self->IsVoiceoverRecording()) self->FinishVoiceover(true);
+                else self->StartVoiceoverRecording();
+                self->FocusRoot();
+            });
+            bar.Children().Append(m_voiceoverBtn);
         }
         bar.Children().Append(separator());
 
@@ -2065,6 +2368,9 @@ namespace mortalsc::ui
         // v0.10 visual scene: canvas ratio, lossless crop, background & card, mockup, camera post/beauty/motion, presets.
         BuildSceneInspector(body);
 
+        // v0.11 audio mix: buses, ducking, loudness / limiter, sound synth, audio clip, track actions, voice-over.
+        BuildAudioInspector(body);
+
         body.Children().Append(MakeSectionTitle(L"标记"));
         m_markerEmpty = te::TeText(m_theme, L"没有标记。双击标尺或在播放头按 M 添加。", 11.0, true);
         m_markerEmpty.TextWrapping(x::TextWrapping::Wrap);
@@ -2201,8 +2507,9 @@ namespace mortalsc::ui
             {
                 auto self = weak.lock();
                 if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
-                // The control's total height = track + the three motion lanes.
-                self->m_timelineCtl.SetTrackHeight(static_cast<double>(e.NewSize().Height) - 14.0 - te::kTeTrackTop - te::kTeMotionLanesBlock);
+                // The control's total height = track + the three motion lanes
+                // + the two v0.11 audio rows.
+                self->m_timelineCtl.SetTrackHeight(static_cast<double>(e.NewSize().Height) - 14.0 - te::kTeTrackTop - te::kTeMotionLanesBlock - te::kTeAudioLanesBlock);
             });
         }
         auto controlRoot = m_timelineCtl.Root();
@@ -2494,6 +2801,11 @@ namespace mortalsc::ui
             { nullptr, L"\u70B9\u51FB / \u62D6\u62FD\u7F29\u653E\u30013D \u8F68\u9053\u7A7A\u767D\u5904", L"\u65B0\u5EFA\u8FD0\u955C\u7247\u6BB5\uFF08\u62D6\u62FD\u5B9A\u4E49\u65F6\u673A\uFF09" },
             { nullptr, L"\u62D6\u52A8\u8FD0\u955C\u7247\u6BB5\u8FB9\u7F18", L"\u8C03\u6574\u8FD0\u955C\u5F00\u59CB / \u7ED3\u675F\u65F6\u673A\uFF08\u53EF\u64A4\u9500\uFF09" },
             { nullptr, L"\u62D6\u52A8\u76D1\u89C6\u5668\u7126\u70B9\u6807\u8BB0", L"\u8C03\u6574\u7F29\u653E\u7126\u70B9\uFF08\u8FB9\u754C\u5B89\u5168\u533A\u5185\uFF09" },
+            { L"\u97F3\u9891", L"\u70B9\u51FB\u97F3\u9891\u7247\u6BB5", L"\u9009\u62E9\u97F3\u4E50 / \u97F3\u6548 / \u65C1\u767D\u7247\u6BB5\uFF08Ctrl \u5207\u6362\uFF09" },
+            { nullptr, L"Alt+\u70B9\u51FB\u97F3\u9891\u7247\u6BB5", L"\u5728\u70B9\u51FB\u4F4D\u7F6E\u5206\u5272\u97F3\u9891\u7247\u6BB5" },
+            { nullptr, L"D / Delete", L"\u9009\u4E2D\u97F3\u9891\u7247\u6BB5\u65F6\u5220\u9664\u8BE5\u7247\u6BB5" },
+            { nullptr, L"\u65C1\u767D\u5F55\u5236\u4E2D\uff1ASpace", L"\u505C\u6B62\u5E76\u628A\u65C1\u767D\u843D\u5230\u64AD\u653E\u5934\u5904\u7684\u65C1\u767D\u8F68" },
+            { nullptr, L"\u65C1\u767D\u5F55\u5236\u4E2D\uff1AEsc", L"\u653E\u5F03\u672C\u6B21\u65C1\u767D\u5F55\u5236" },
             { L"\u5386\u53F2", L"Ctrl+Z", L"\u64A4\u9500" },
             { nullptr, L"Ctrl+Y / Ctrl+Shift+Z", L"\u91CD\u505A" },
             { L"\u89C6\u56FE", L"+ / - / \u6EDA\u8F6E", L"\u653E\u5927 / \u7F29\u5C0F\u65F6\u95F4\u7EBF" },
@@ -2812,6 +3124,9 @@ namespace mortalsc::ui
         {
             OnCameraMotionDrag(id, start, dur, final);
         };
+        // v0.11 audio lanes
+        cb.onAudioClipClicked = [this](const std::string& id, bool ctrl) { OnAudioClipClicked(id, ctrl); };
+        cb.onAudioSplitAt = [this](int64_t t, const std::string& clipId) { OnAudioSplitAt(t, clipId); };
         cb.onSplitAt = [this](int64_t t, const std::string& clipId)
         {
             if (!clipId.empty()) SplitClipAt(clipId, t);
@@ -3010,6 +3325,8 @@ namespace mortalsc::ui
         m_motionLiveBase.reset();
         m_camMotionSelId.clear();
         m_pendingCamMotionSelId.clear();
+        m_audioSelId.clear();
+        m_pendingAudioSelId.clear();
         m_sceneLive = false;
         m_sceneLiveBase.reset();
         m_3dKeyframeIndex = 0;
@@ -3021,6 +3338,13 @@ namespace mortalsc::ui
         UpdateTitle();
         UpdateStatusBar();
         UpdateToolbarState();
+        // The audio session binds the new snapshot at the next play; the
+        // analysis result of the previous project is stale.
+        m_audioAnalysis.reset();
+        m_audioAnalysisTimeline.reset();
+        m_audioAnalysisState.store(0);
+        AudioPreviewReopen();
+        ScheduleAudioAnalysis();
     }
 
     inline void TimelineEditorWindow::OpenProject(std::string packageDirUtf8)
@@ -3032,6 +3356,8 @@ namespace mortalsc::ui
         if (m_dirty) FlushSave();
         CancelExportInternal(true);
         ++m_exportGen;   // stale completion callbacks of the old project are ignored
+        // v0.11: stop the voice-over, the analysis and the .m4a export of the old project.
+        ResetAudioForProjectChange();
         if (m_bgJob) m_bgJob->cancel.store(true);
         if (m_bgThread.joinable() && m_bgThread.get_id() != std::this_thread::get_id()) m_bgThread.join();
         m_bgRunning.store(false);
@@ -3166,6 +3492,35 @@ namespace mortalsc::ui
             m_camMotionSelId.clear();
             m_timelineCtl.SetCameraMotionSelection({});
         }
+        // v0.11 audio clip selection sync (pending first, then prune)
+        if (!m_pendingAudioSelId.empty())
+        {
+            if (m_timeline->audio.FindClip(m_pendingAudioSelId))
+            {
+                m_audioSelId = m_pendingAudioSelId;
+                m_selection.clear();
+                m_pendingSelection.clear();
+                m_motionSel.Clear();
+                m_camMotionSelId.clear();
+                m_timelineCtl.SetSelection({});
+                m_timelineCtl.SetMotionSelection(MotionClipKind::Zoom, std::string());
+                m_timelineCtl.SetCameraMotionSelection(std::string());
+                m_timelineCtl.SetAudioSelection(m_audioSelId);
+                if (const AudioClip* placed = m_timeline->audio.FindClip(m_audioSelId))
+                {
+                    if (m_playhead100ns < placed->start100ns || m_playhead100ns >= placed->End100ns()) m_playhead100ns = placed->start100ns;
+                }
+            }
+            m_pendingAudioSelId.clear();
+        }
+        else if (!m_audioSelId.empty() && !m_timeline->audio.FindClip(m_audioSelId))
+        {
+            m_audioSelId.clear();
+            m_timelineCtl.SetAudioSelection(std::string());
+        }
+        // The audio session cannot be hot-updated: bind the new snapshot at
+        // the next play (or now while idle) and re-run the analysis.
+        AudioPreviewReopen();
         m_timelineCtl.SetPlayhead(m_playhead100ns);
         if (structureChanged) RebuildSourceList();
         RefreshTimelineControl();
@@ -3211,6 +3566,9 @@ namespace mortalsc::ui
         if (m_closingStarted || !m_saveTimer) return;
         m_saveTimer.Stop();
         m_saveTimer.Start();
+        // v0.11: every edit can move audio (ripple remaps clips, timing
+        // changes the synth onsets), so the analysis follows the save funnel.
+        ScheduleAudioAnalysis();
     }
 
     inline void TimelineEditorWindow::FlushSave()
@@ -3423,6 +3781,9 @@ namespace mortalsc::ui
         m_playStartClock = std::chrono::steady_clock::now();
         m_playStart100ns = m_playhead100ns;
         if (m_playTimer) m_playTimer.Start();
+        // v0.11: the audio thread renders the export mix from the playhead and
+        // becomes the master clock while it reports a position.
+        AudioPreviewPlay();
         UpdateToolbarState();
     }
 
@@ -3431,6 +3792,7 @@ namespace mortalsc::ui
         if (!m_playing) return;
         m_playing = false;
         if (m_playTimer) m_playTimer.Stop();
+        AudioPreviewStop();
         UpdateToolbarState();
         RequestPreviewFrame(m_playhead100ns, false);
     }
@@ -3438,9 +3800,20 @@ namespace mortalsc::ui
     inline void TimelineEditorWindow::OnPlaybackTick()
     {
         if (!m_playing) return;
-        const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - m_playStartClock).count();
-        int64_t t = m_playStart100ns + elapsedNs / 100;
+        int64_t t = -1;
+        // Audio master clock: valid only for the current play generation.
+        {
+            const uint32_t g1 = m_audioPlayedGen.load();
+            const int64_t pos = m_audioPlayed100ns.load();
+            const uint32_t g2 = m_audioPlayedGen.load();
+            if (g1 == g2 && g1 != 0 && g1 == m_audioPlayGen.load() && pos >= 0) t = pos;
+        }
+        if (t < 0)
+        {
+            const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - m_playStartClock).count();
+            t = m_playStart100ns + elapsedNs / 100;
+        }
         const int64_t dur = Duration100ns();
         if (t >= dur)
         {
@@ -3448,6 +3821,8 @@ namespace mortalsc::ui
             m_timelineCtl.SetPlayhead(dur);
             UpdateTimeDisplay();
             StopPlayback();
+            // A voice-over take that reached the end of the timeline is placed.
+            if (m_voJob && m_voPlaybackStarted) FinishVoiceover(true);
             return;
         }
         m_playhead100ns = t;
@@ -3733,6 +4108,11 @@ namespace mortalsc::ui
             m_camMotionSelId.clear();
             m_timelineCtl.SetCameraMotionSelection(std::string());
         }
+        if (!ids.empty() && !m_audioSelId.empty())
+        {
+            m_audioSelId.clear();
+            m_timelineCtl.SetAudioSelection(std::string());
+        }
         UpdateSelectionUi();
         UpdateSceneOverlays();
         UpdateInspector();
@@ -3877,14 +4257,24 @@ namespace mortalsc::ui
         {
             m_pendingSelection.clear();
             m_pendingMotionSel.Clear();
+            m_pendingAudioSelId.clear();
             if (!job->clipIdToSelect.empty()) m_pendingSelection.push_back(job->clipIdToSelect);
             if (!job->motionIdToSelect.empty()) m_pendingMotionSel.Set(job->motionKind, job->motionIdToSelect);
+            if (!job->audioClipIdToSelect.empty()) m_pendingAudioSelId = job->audioClipIdToSelect;
             ApplyTimeline(job->timeline, true, job->successMessage.c_str());
             if (!job->clipIdToSelect.empty() && m_timeline)
             {
                 if (const EditClip* clip = m_timeline->FindClip(job->clipIdToSelect))
                 {
                     SetPlayhead100ns(clip->timelineStart100ns);
+                    m_timelineCtl.ScrollToPlayhead();
+                }
+            }
+            if (!job->audioClipIdToSelect.empty() && m_timeline)
+            {
+                if (const AudioClip* clip = m_timeline->audio.FindClip(job->audioClipIdToSelect))
+                {
+                    SetPlayhead100ns(clip->start100ns);
                     m_timelineCtl.ScrollToPlayhead();
                 }
             }
@@ -4008,6 +4398,10 @@ namespace mortalsc::ui
         if (m_speedCommitTimer) m_speedCommitTimer.Stop();
         if (m_motionCommitTimer) m_motionCommitTimer.Stop();
         if (m_sceneCommitTimer) m_sceneCommitTimer.Stop();
+        // v0.11 audio: discard a running voice-over, cancel the analysis and
+        // the .m4a export, then join the preview thread.
+        if (m_audioAnalysisTimer) m_audioAnalysisTimer.Stop();
+        ShutdownAudio();
         // Background edit: cooperative cancel + bounded wait on the worker's own
         // `done` flag (the UI thread cannot pump the completion callback here).
         if (m_bgJob)
@@ -4788,6 +5182,8 @@ namespace mortalsc::ui
         UpdateMotionInspector();
         // v0.10 scene section (nested under the same guard).
         UpdateSceneInspector();
+        // v0.11 audio mix section (nested under the same guard).
+        UpdateAudioInspector();
     }
 
     inline void TimelineEditorWindow::UpdateMarkerList()
@@ -4897,6 +5293,53 @@ namespace mortalsc::ui
         te_detail::TeSetToggle(m_monitorCropToggleBtn, m_cropOverlayActive);
         te_detail::TeSetToggle(m_monitorCamToggleBtn, m_cameraOverlayActive);
         if (m_addCamMotionBtn) m_addCamMotionBtn.IsEnabled(hasClips && !busy);
+        // v0.11 audio
+        if (m_audioSettingsBtn) m_audioSettingsBtn.IsEnabled(true);
+        if (m_voiceoverBtn)
+        {
+            const bool recording = m_voJob != nullptr;
+            m_voiceoverBtn.IsEnabled(hasClips && !busy);
+            if (recording)
+            {
+                auto sp = te::TeStack(te::ctl::Orientation::Horizontal, 6);
+                auto icon = te::TeIcon(m_theme, L"\uE71A", 12.0, m_theme.amber);
+                sp.Children().Append(icon);
+                auto text = te::TeText(m_theme, L"完成旁白", 12.0);
+                text.Foreground(m_theme.amber);
+                sp.Children().Append(text);
+                m_voiceoverBtn.Content(sp);
+            }
+            else if (m_voiceoverBtn.Content().try_as<te::ctl::StackPanel>())
+            {
+                // Restore the normal glyph + caption after a take.
+                auto sp = te::TeStack(te::ctl::Orientation::Horizontal, 6);
+                sp.Children().Append(te::TeIcon(m_theme, L"\uE767", 12.0, m_theme.textPrimary));
+                sp.Children().Append(te::TeText(m_theme, L"旁白", 12.0));
+                m_voiceoverBtn.Content(sp);
+            }
+            te::ctl::ToolTipService::SetToolTip(m_voiceoverBtn, winrt::box_value(winrt::hstring(recording
+                ? L"停止录制并把旁白落到播放头处 (Space)"
+                : L"在播放头录制旁白（原片静音播放；空格落轨，Esc 放弃）")));
+        }
+        if (m_audioUi.importBtn) m_audioUi.importBtn.IsEnabled(!m_bgRunning.load() && hasClips && m_voJob == nullptr);
+        if (m_audioUi.compactBtn) m_audioUi.compactBtn.IsEnabled(!busy && m_timeline && !m_timeline->audio.clips.empty());
+        if (m_audioUi.voiceoverBtn)
+        {
+            m_audioUi.voiceoverBtn.IsEnabled(hasClips && !busy && !m_host.automation);
+            if (m_host.automation) m_audioUi.voiceoverBtn.IsEnabled(false);
+            m_audioUi.voiceoverBtn.Content(winrt::box_value(winrt::hstring(m_voJob ? L"停止并落轨 (Space)" : L"录制旁白")));
+        }
+        if (m_audioUi.exportM4aBtn)
+        {
+            const bool m4aBusy = m_audioExportState == ExportState::Running;
+            m_audioUi.exportM4aBtn.IsEnabled(hasClips && !busy && !m4aBusy);
+            m_audioUi.exportM4aBtn.Content(winrt::box_value(winrt::hstring(m4aBusy
+                ? std::wstring(L"导出中 ") + std::to_wstring(m_audioExportPercent) + L"%"
+                : L"导出纯音频 .m4a")));
+        }
+        if (m_audioUi.synthAuditionTypingBtn) m_audioUi.synthAuditionTypingBtn.IsEnabled(!m_voJob);
+        if (m_audioUi.synthAuditionClickBtn) m_audioUi.synthAuditionClickBtn.IsEnabled(!m_voJob);
+        if (m_audioUi.synthAuditionWhooshBtn) m_audioUi.synthAuditionWhooshBtn.IsEnabled(!m_voJob);
         SetPlayButtonGlyph(m_playing ? L"\uE769" : L"\uE768",
             m_playing ? L"\u6682\u505C (Space)" : L"\u64AD\u653E / \u6682\u505C (Space)");
         if (m_exportBtn) m_exportBtn.IsEnabled(!busy && hasClips);
@@ -4932,6 +5375,11 @@ namespace mortalsc::ui
             }
             if (m_bgRunning.load()) stats += L" \u00B7 \u540E\u53F0\u4EFB\u52A1\u4E2D";
             if (m_exportState == ExportState::Running) stats += L" \u00B7 \u5BFC\u51FA\u4E2D";
+            // v0.11 audio
+            if (m_voJob) stats += L" \u00B7 \u65C1\u767D\u5F55\u5236\u4E2D";
+            if (m_audioExportState == ExportState::Running) stats += L" \u00B7 .m4a \u5BFC\u51FA\u4E2D";
+            if (m_audioAnalysisState.load() == 1) stats += L" \u00B7 \u54CD\u5EA6\u5206\u6790\u4E2D";
+            if (m_audioPlaying.load()) stats += L" \u00B7 \u97F3\u9891\u9884\u89C8";
             if (stats.empty()) stats = L"\u5C31\u7EEA";
             m_statsText.Text(winrt::hstring(stats));
         }
@@ -5112,8 +5560,16 @@ namespace mortalsc::ui
         }
         if (m_expSceneText)
         {
+            std::wstring sceneLine;
             const std::string scSummary = SceneSummaryUtf8();
-            m_expSceneText.Text(winrt::hstring(scSummary.empty() ? std::wstring() : L"\u573A\u666F\uFF1A" + mortalsc::Utf8ToWide(scSummary)));
+            if (!scSummary.empty()) sceneLine = L"\u573A\u666F\uFF1A" + mortalsc::Utf8ToWide(scSummary);
+            // v0.11: the mix chain summary travels with the scene line.
+            if (m_timeline && !IsAudioIdentity(m_timeline->audio))
+            {
+                if (!sceneLine.empty()) sceneLine += L"\n";
+                sceneLine += mortalsc::Utf8ToWide(FormatAudioSummary(m_timeline->audio));
+            }
+            m_expSceneText.Text(winrt::hstring(sceneLine));
         }
         if (m_expClampNoticeText)
         {
@@ -6147,6 +6603,15 @@ namespace mortalsc::ui
 
         if (key == VirtualKey::Escape)
         {
+            // v0.11: Esc during a voice-over take discards it.
+            if (m_voJob)
+            {
+                FinishVoiceover(false);
+                SetStatus("已放弃旁白录制");
+                FocusRoot();
+                e.Handled(true);
+                return;
+            }
             if (m_exportPanelVisible)
             {
                 SetExportPanelVisible(false);
@@ -6253,6 +6718,12 @@ namespace mortalsc::ui
         switch (vk)
         {
         case VK_SPACE:
+            // v0.11: Space during a voice-over take stops it and places the clip.
+            if (m_voJob)
+            {
+                FinishVoiceover(true);
+                return true;
+            }
             SetPlaying(!m_playing);
             return true;
         case VK_LEFT:
@@ -6276,9 +6747,10 @@ namespace mortalsc::ui
             return true;
         case 'D':
         case VK_DELETE:
-            // A selected motion or camera motion clip takes precedence over the main-track clip.
+            // A selected motion / camera motion / audio clip takes precedence over the main-track clip.
             if (!m_motionSel.Empty()) RemoveMotionClipSelected();
             else if (!m_camMotionSelId.empty()) RemoveCameraMotionClipSelected();
+            else if (!m_audioSelId.empty()) RemoveAudioClipSelected();
             else DeleteSelected();
             return true;
         case 'Q':
@@ -6488,6 +6960,12 @@ namespace mortalsc::ui
         {
             m_selection.clear();
             m_timelineCtl.SetSelection({});
+        }
+        // v0.11: likewise exclusive with the audio clip selection.
+        if (!m_audioSelId.empty())
+        {
+            m_audioSelId.clear();
+            m_timelineCtl.SetAudioSelection(std::string());
         }
         m_timelineCtl.SetMotionSelection(kind, id);
         int64_t start = 0;
@@ -8213,3 +8691,4 @@ namespace mortalsc::ui
 } // namespace mortalsc::ui
 
 #include "TimelineEditorSceneUi.h"
+#include "TimelineEditorAudioUi.h"

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(MortalSC VERSION 0.10.0 LANGUAGES CXX)
+project(MortalSC VERSION 0.11.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,6 +55,13 @@ add_library(mortal_core STATIC
     src/core/src/camera_post.cpp
     src/core/src/scene_preset.cpp
     src/core/src/scene_timeline.cpp
+    src/core/src/sound_synth.cpp
+    src/core/src/audio_mix.cpp
+    src/core/src/audio_file_reader.cpp
+    src/core/src/audio_mix_engine.cpp
+    src/core/src/audio_loudness_cache.cpp
+    src/core/src/audio_player.cpp
+    src/core/src/audio_session.cpp
 )
 
 target_include_directories(mortal_core

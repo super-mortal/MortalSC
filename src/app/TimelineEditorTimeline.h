@@ -65,6 +65,11 @@ namespace mortalsc::ui
         std::function<void(const std::string&, bool)> onCameraMotionClicked;                   // id, ctrl
         std::function<void(int64_t, int64_t)> onCameraMotionLaneCreate;                        // start, duration (0 = default)
         std::function<void(const std::string&, int64_t, int64_t, bool)> onCameraMotionDrag;    // id, start, duration, final
+        // v0.11 audio lanes (music / sfx row + voice-over row). Click selects
+        // (ctrl toggles), Alt+click splits at the clicked position; the window
+        // owns the selection, the edits and the history.
+        std::function<void(const std::string&, bool)> onAudioClipClicked;                      // id, ctrl
+        std::function<void(int64_t, const std::string&)> onAudioSplitAt;                       // time, id
     };
 
     class TimelineEditorTimelineControl
@@ -109,6 +114,10 @@ namespace mortalsc::ui
         // v0.10 camera-motion-lane selection.
         void SetCameraMotionSelection(std::string id);
         const std::string& CameraMotionSelectionId() const noexcept { return m_camMotionSelId; }
+        // v0.11 audio-clip selection (one clip; exclusive with the others).
+        void SetAudioSelection(std::string id);
+        const std::string& AudioSelectionId() const noexcept { return m_audioSelId; }
+        bool HasAudioSelection() const noexcept { return !m_audioSelId.empty(); }
 
         double Zoom() const noexcept { return m_zoom; }
         double ScrollSec() const noexcept { return m_scrollSec; }
@@ -141,6 +150,15 @@ namespace mortalsc::ui
             double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
         };
 
+        struct AudioHitRect
+        {
+            std::string id;
+            bool voiceover = false;
+            int64_t start100ns = 0;
+            int64_t duration100ns = 0;
+            double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+        };
+
         void Rebuild();
         void UpdatePlayheadVisual();
         void UpdateHoverVisual(int64_t time100ns);
@@ -154,25 +172,34 @@ namespace mortalsc::ui
         int64_t SecTo100(double s) const noexcept { return static_cast<int64_t>(std::llround(s * static_cast<double>(te::kTeSec))); }
         int HitTestClip(double x, double y) const noexcept;
         int HitTestMotion(double x, double y) const noexcept;
+        int HitTestAudio(double x, double y) const noexcept;
         bool MotionLaneAt(double y, MotionClipKind& kind, bool& isCamera, double& laneTop) const noexcept;
         bool IsSelected(const std::string& id) const;
         bool IsMotionSelected(MotionClipKind kind, const std::string& id) const noexcept;
         bool IsCameraMotionSelected(const std::string& id) const noexcept { return !m_camMotionSelId.empty() && m_camMotionSelId == id; }
+        bool IsAudioSelected(const std::string& id) const noexcept { return !m_audioSelId.empty() && m_audioSelId == id; }
         bool IsPointInTrack(double y) const noexcept;
         double TrackBottom() const noexcept { return te::kTeTrackTop + m_trackHeight; }
         double MotionZoomLaneTop() const noexcept { return TrackBottom() + 1.0; }
         double Motion3dLaneTop() const noexcept { return MotionZoomLaneTop() + te::kTeMotionLaneHeight + te::kTeMotionLaneGap; }
         double MotionCameraLaneTop() const noexcept { return Motion3dLaneTop() + te::kTeMotionLaneHeight + te::kTeMotionLaneGap; }
         double MotionLaneBottom() const noexcept { return MotionCameraLaneTop() + te::kTeMotionLaneHeight; }
-        double FullHeight() const noexcept { return te::kTeTrackTop + m_trackHeight + te::kTeMotionLanesBlock; }
+        // v0.11 audio rows: music / sfx, then voice-over.
+        double AudioMusicTop() const noexcept { return MotionLaneBottom() + 1.0; }
+        double AudioVoiceTop() const noexcept { return AudioMusicTop() + te::kTeAudioLaneHeight + te::kTeAudioLaneGap; }
+        double AudioLaneBottom() const noexcept { return AudioVoiceTop() + te::kTeAudioLaneHeight; }
+        double FullHeight() const noexcept { return te::kTeTrackTop + m_trackHeight + te::kTeMotionLanesBlock + te::kTeAudioLanesBlock; }
         void ClampScroll();
         void AddDecorative(const te::xaml::UIElement& el);
         te::xaml::UIElement BuildClipVisual(const EditTimeline& tl, const EditClip& clip, int index,
             const EditMediaSource* source, double x0, double x1, double y0, double h);
         te::xaml::UIElement BuildMotionClipVisual(MotionClipKind kind, bool isCamera, const std::string& id, const std::wstring& label,
             bool automatic, bool selected, double x0, double x1, double y0, double h);
+        te::xaml::UIElement BuildAudioClipVisual(const AudioClip& clip, const std::wstring& label, bool selected,
+            double x0, double x1, double y0, double h, const te::wui::Color& accentColor);
         void BuildRuler(const EditTimeline& tl, double width);
         void BuildMotionLanes(const EditTimeline& tl, double width);
+        void BuildAudioLanes(const EditTimeline& tl, double width);
         void BeginMotionDrag(DragMode mode, int hitIndex, double x);
         void UpdateMotionDrag(double x);
         void FinishMotionDrag(bool commit);
@@ -204,11 +231,13 @@ namespace mortalsc::ui
 
         std::vector<ClipHitRect> m_hitRects;
         std::vector<MotionHitRect> m_motionHitRects;
+        std::vector<AudioHitRect> m_audioHitRects;
         int m_mergeHoverIndex = -1;
 
         MotionClipKind m_motionSelKind = MotionClipKind::Zoom;
         std::string m_motionSelId;
         std::string m_camMotionSelId;
+        std::string m_audioSelId;
         // Live motion drag (snapshot taken at pointer press).
         MotionClipKind m_dragMotionKind = MotionClipKind::Zoom;
         bool m_dragCameraLane = false;
@@ -268,7 +297,7 @@ namespace mortalsc::ui
         m_root.RowDefinitions().Append(te::TeRow(14.0));   // horizontal scrollbar
 
         m_canvas = c::Canvas{};
-        m_canvas.Height(te::kTeTrackTop + m_trackHeight + te::kTeMotionLanesBlock);
+        m_canvas.Height(FullHeight());
         m_hitBackdrop = s::Rectangle{};
         m_hitBackdrop.Fill(m_theme.canvas);
         m_hitBackdrop.IsHitTestVisible(true);
@@ -518,6 +547,33 @@ namespace mortalsc::ui
                 UpdateHoverVisual(-1);
                 m_captured = m_canvas.CapturePointer(e.Pointer());
                 e.Handled(true);
+                return;
+            }
+            // v0.11 audio rows: click selects, Alt+click splits at the pointer.
+            if (y >= AudioMusicTop() && y <= AudioLaneBottom())
+            {
+                const int hit = HitTestAudio(x, y);
+                const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (hit >= 0)
+                {
+                    const AudioHitRect& hr = m_audioHitRects[static_cast<size_t>(hit)];
+                    if (alt)
+                    {
+                        if (callbacks.onAudioSplitAt) callbacks.onAudioSplitAt(SecTo100(XToSec(x)), hr.id);
+                    }
+                    else if (callbacks.onAudioClipClicked)
+                    {
+                        callbacks.onAudioClipClicked(hr.id, ctrl);
+                    }
+                }
+                else if (callbacks.onAudioClipClicked)
+                {
+                    callbacks.onAudioClipClicked(std::string(), false);   // empty lane: deselect
+                }
+                m_hover100ns = -1;
+                UpdateHoverVisual(-1);
+                e.Handled(true);
             }
         });
 
@@ -553,7 +609,7 @@ namespace mortalsc::ui
             }
             // Hover scrubbing: preview the hovered frame without moving the playhead.
             const bool inArea = pt.Position().Y < te::kTeRulerHeight || IsPointInTrack(pt.Position().Y)
-                || pt.Position().Y <= MotionLaneBottom();
+                || pt.Position().Y <= AudioLaneBottom();
             const int64_t hover = inArea ? SecTo100(te::TeClamp(XToSec(x), 0.0, std::max(0.0, DurationSec()))) : -1;
             if (hover != m_hover100ns)
             {
@@ -925,6 +981,21 @@ namespace mortalsc::ui
         Rebuild();
     }
 
+    inline void TimelineEditorTimelineControl::SetAudioSelection(std::string id)
+    {
+        if (m_audioSelId == id) return;
+        m_audioSelId = std::move(id);
+        if (!m_audioSelId.empty())
+        {
+            // The window keeps the selections exclusive; the control just
+            // mirrors them (the window clears its own selection first).
+            m_motionSelId.clear();
+            m_camMotionSelId.clear();
+            m_selection.clear();
+        }
+        Rebuild();
+    }
+
     // Which motion lane (if any) sits at canvas y.
     inline bool TimelineEditorTimelineControl::MotionLaneAt(double y, MotionClipKind& kind, bool& isCamera, double& laneTop) const noexcept
     {
@@ -959,6 +1030,16 @@ namespace mortalsc::ui
         for (size_t i = 0; i < m_motionHitRects.size(); ++i)
         {
             const auto& r = m_motionHitRects[i];
+            if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    inline int TimelineEditorTimelineControl::HitTestAudio(double x, double y) const noexcept
+    {
+        for (size_t i = 0; i < m_audioHitRects.size(); ++i)
+        {
+            const auto& r = m_audioHitRects[i];
             if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) return static_cast<int>(i);
         }
         return -1;
@@ -1298,6 +1379,7 @@ namespace mortalsc::ui
         m_rebuilding = true;
         m_hitRects.clear();
         m_motionHitRects.clear();
+        m_audioHitRects.clear();
         m_canvas.Children().Clear();
         m_canvas.Children().Append(m_hitBackdrop);
         const double width = m_width;
@@ -1337,6 +1419,7 @@ namespace mortalsc::ui
                 m_canvas.Children().Append(hint);
             }
             BuildMotionLanes(tl, width);
+            BuildAudioLanes(tl, width);
         }
         // Overlay stack.
         m_canvas.Children().Append(m_hoverLine);
@@ -1492,6 +1575,199 @@ namespace mortalsc::ui
             te::ctl::Canvas::SetTop(hint, camTop + 5.0);
             m_canvas.Children().Append(hint);
         }
+    }
+
+    // v0.11: audio rows under the motion lanes. Row 1 holds the music / sfx
+    // clips, row 2 the voice-over clips; overlapping clips of one row (different
+    // model lanes) are stacked into sub-rows. The sound synth is a whole-timeline
+    // property, so it only shows as a status chip on the voice-over row.
+    inline void TimelineEditorTimelineControl::BuildAudioLanes(const EditTimeline& tl, double width)
+    {
+        namespace x = te::xaml;
+        namespace c = te::ctl;
+        namespace s = te::shp;
+        const double musicTop = AudioMusicTop();
+        const double voiceTop = AudioVoiceTop();
+        const double bottom = AudioLaneBottom();
+
+        const auto laneBg = [&](double top)
+        {
+            s::Rectangle bg{};
+            bg.Width(width);
+            bg.Height(te::kTeAudioLaneHeight);
+            bg.Fill(te::TeBrush(te::TeWithAlpha(m_theme.trackBackdrop, 255)));
+            te::ctl::Canvas::SetTop(bg, top);
+            AddDecorative(bg);
+        };
+        laneBg(musicTop);
+        laneBg(voiceTop);
+        s::Line close{};
+        close.X1(0); close.Y1(bottom); close.X2(width); close.Y2(bottom);
+        close.Stroke(te::TeBrush(m_theme.rulerLine));
+        close.StrokeThickness(1);
+        AddDecorative(close);
+
+        const AudioTrack& audio = tl.audio;
+        // Sub-row layout per row: the model lane (0..7) of a clip is stacked
+        // when clips overlap; at most three sub-rows are drawn.
+        int musicLanes = 0;
+        int voiceLanes = 0;
+        int musicCount = 0;
+        int voiceCount = 0;
+        for (const AudioClip& cl : audio.clips)
+        {
+            const bool voice = cl.kind == AudioClipKind::Voiceover;
+            if (voice) { voiceLanes = (std::max)(voiceLanes, cl.lane + 1); ++voiceCount; }
+            else { musicLanes = (std::max)(musicLanes, cl.lane + 1); ++musicCount; }
+        }
+        musicLanes = (std::min)(musicLanes, 3);
+        voiceLanes = (std::min)(voiceLanes, 3);
+
+        for (const AudioClip& cl : audio.clips)
+        {
+            const double x0 = TimeToX(cl.start100ns);
+            const double x1 = TimeToX(cl.End100ns());
+            if (x1 < 0 || x0 > width) continue;
+            const bool voice = cl.kind == AudioClipKind::Voiceover;
+            const int lanes = (std::max)(1, voice ? voiceLanes : musicLanes);
+            const int sub = (std::min)(cl.lane, lanes - 1);
+            const double inner = te::kTeAudioLaneHeight - 2.0;
+            const double subH = inner / static_cast<double>(lanes);
+            const double top = voice ? voiceTop : musicTop;
+            const double y0 = top + 1.0 + static_cast<double>(sub) * subH;
+            const double h = (std::max)(3.0, subH - 1.0);
+            AudioHitRect hr{};
+            hr.id = cl.id;
+            hr.voiceover = voice;
+            hr.start100ns = cl.start100ns;
+            hr.duration100ns = cl.duration100ns;
+            hr.x0 = x0; hr.x1 = x1; hr.y0 = y0; hr.y1 = y0 + h;
+            m_audioHitRects.push_back(hr);
+
+            std::wstring label;
+            const AudioFileSource* src = audio.FindSource(cl.sourceId);
+            std::string name = !cl.label.empty() ? cl.label : (src && !src->displayName.empty() ? src->displayName : cl.id);
+            {
+                const size_t slash = name.find_last_of("/\\");
+                if (slash != std::string::npos) name = name.substr(slash + 1);
+            }
+            label = mortalsc::Utf8ToWide(name);
+            if (label.size() > 4 && label.substr(label.size() - 4) == L".wav") label.resize(label.size() - 4);
+            if (cl.muted) label += L" (静音)";
+            if (cl.locked) label += L" [锁]";
+            const te::wui::Color accentColor = voice ? m_theme.emeraldColor : (cl.kind == AudioClipKind::Sfx ? m_theme.amberColor : m_theme.cyanColor);
+            m_canvas.Children().Append(BuildAudioClipVisual(cl, label, IsAudioSelected(cl.id), x0, x1, y0, h, accentColor));
+        }
+
+        const auto chip = [&](const wchar_t* text, double top, const te::med::Brush& accent, double left)
+        {
+            c::Border b{};
+            b.Background(m_theme.card);
+            b.BorderBrush(accent);
+            b.BorderThickness(x::Thickness{ 1, 1, 1, 1 });
+            b.CornerRadius(x::CornerRadius{ 4, 4, 4, 4 });
+            b.Padding(x::Thickness{ 6, 0, 6, 0 });
+            auto t = te::TeText(m_theme, text, 10, true, false);
+            t.Foreground(m_theme.textPrimary);
+            b.Child(t);
+            b.IsHitTestVisible(false);
+            te::ctl::Canvas::SetLeft(b, left);
+            te::ctl::Canvas::SetTop(b, top + (te::kTeAudioLaneHeight - 18.0) * 0.5);
+            te::ctl::Canvas::SetZIndex(b, 30);
+            m_canvas.Children().Append(b);
+        };
+        chip(L"音乐/音效", musicTop, m_theme.cyan, 6);
+        chip(L"旁白", voiceTop, m_theme.emerald, 6);
+        if (audio.synth.enabled)
+        {
+            chip(L"合成音效 开", voiceTop, m_theme.amber, 58);
+        }
+        if (musicCount == 0 && width > 260)
+        {
+            auto hint = te::TeText(m_theme, L"「属性 › 音频混音 › 导入音频」添加背景音乐 / 音效", 10, false, false);
+            hint.Foreground(m_theme.textMuted);
+            hint.IsHitTestVisible(false);
+            te::ctl::Canvas::SetLeft(hint, 78);
+            te::ctl::Canvas::SetTop(hint, musicTop + 3.0);
+            m_canvas.Children().Append(hint);
+        }
+        if (voiceCount == 0 && width > 260)
+        {
+            auto hint = te::TeText(m_theme, L"工具栏「旁白」在播放头补录解说（空格落轨，Esc 放弃）", 10, false, false);
+            hint.Foreground(m_theme.textMuted);
+            hint.IsHitTestVisible(false);
+            te::ctl::Canvas::SetLeft(hint, audio.synth.enabled ? 130.0 : 48.0);
+            te::ctl::Canvas::SetTop(hint, voiceTop + 3.0);
+            m_canvas.Children().Append(hint);
+        }
+    }
+
+    inline te::xaml::UIElement TimelineEditorTimelineControl::BuildAudioClipVisual(
+        const AudioClip& clip, const std::wstring& label, bool selected, double x0, double x1, double y0, double h,
+        const te::wui::Color& accentColor)
+    {
+        namespace x = te::xaml;
+        namespace c = te::ctl;
+        namespace s = te::shp;
+        const double w = std::max(1.0, x1 - x0);
+        c::Canvas card{};
+        card.Width(w);
+        card.Height(h);
+        card.IsHitTestVisible(false);
+        {
+            te::med::RectangleGeometry geom{};
+            geom.Rect(te::wf::Rect{ 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) });
+            card.Clip(geom);
+        }
+        const te::med::SolidColorBrush accent = te::TeBrush(accentColor);
+        s::Rectangle bg{};
+        bg.Width(w);
+        bg.Height(h);
+        bg.RadiusX(3);
+        bg.RadiusY(3);
+        bg.Fill(te::TeBrush(te::TeWithAlpha(accentColor, clip.muted ? 28 : (selected ? 110 : 70))));
+        bg.Stroke(accent);
+        bg.StrokeThickness(selected ? 1.5 : 1);
+        card.Children().Append(bg);
+        // Fade handles: thin triangles are overkill; draw a lighter wedge bar.
+        if (clip.fadeIn100ns > 0 || clip.fadeOut100ns > 0)
+        {
+            const double pxPer100 = w / static_cast<double>((std::max)(clip.duration100ns, 1LL));
+            if (clip.fadeIn100ns > 0)
+            {
+                s::Rectangle fi{};
+                fi.Width((std::min)(w, static_cast<double>(clip.fadeIn100ns) * pxPer100));
+                fi.Height(2);
+                fi.Fill(te::TeBrush(te::TeWithAlpha(accentColor, 200)));
+                te::ctl::Canvas::SetTop(fi, h - 2.0);
+                card.Children().Append(fi);
+            }
+            if (clip.fadeOut100ns > 0)
+            {
+                const double fw = (std::min)(w, static_cast<double>(clip.fadeOut100ns) * pxPer100);
+                s::Rectangle fo{};
+                fo.Width(fw);
+                fo.Height(2);
+                fo.Fill(te::TeBrush(te::TeWithAlpha(accentColor, 200)));
+                te::ctl::Canvas::SetLeft(fo, w - fw);
+                te::ctl::Canvas::SetTop(fo, h - 2.0);
+                card.Children().Append(fo);
+            }
+        }
+        if (w > 28 && h >= 9.0)
+        {
+            auto t = te::TeText(m_theme, label, 9.5, clip.muted, false);
+            if (clip.muted) t.Foreground(m_theme.textMuted);
+            t.IsHitTestVisible(false);
+            t.Margin(x::Thickness{ 4, 0, 4, 0 });
+            t.VerticalAlignment(x::VerticalAlignment::Center);
+            t.TextTrimming(x::TextTrimming::CharacterEllipsis);
+            t.Width(w - 2);
+            card.Children().Append(t);
+        }
+        te::ctl::Canvas::SetLeft(card, x0);
+        te::ctl::Canvas::SetTop(card, y0);
+        return card;
     }
 
     inline te::xaml::UIElement TimelineEditorTimelineControl::BuildMotionClipVisual(
