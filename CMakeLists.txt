@@ -49,6 +49,11 @@ add_library(mortal_core STATIC
     src/core/src/export_shared.cpp
     src/core/src/timeline_export.cpp
     src/core/src/timeline_preview.cpp
+    src/core/src/canvas_layout.cpp
+    src/core/src/canvas_background.cpp
+    src/core/src/mockup_frame.cpp
+    src/core/src/camera_post.cpp
+    src/core/src/scene_preset.cpp
 )
 
 target_include_directories(mortal_core
@@ -153,3 +158,31 @@ endif()
 target_link_libraries(mortal_core_tests PRIVATE mortal_core)
 
 add_test(NAME mortal_core_tests COMMAND mortal_core_tests)
+
+# ---------------------------------------------------------------------------
+# mortal_v010_foundation_tests: Independent v0.10 foundation unit tests
+# ---------------------------------------------------------------------------
+add_executable(mortal_v010_foundation_tests
+    tests/v010_foundation_tests.cpp
+)
+
+target_compile_definitions(mortal_v010_foundation_tests PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(mortal_v010_foundation_tests PRIVATE
+        /W3
+        /EHsc
+        /utf-8
+        /permissive-
+        /Zc:__cplusplus
+    )
+endif()
+
+target_link_libraries(mortal_v010_foundation_tests PRIVATE mortal_core)
+
+add_test(NAME mortal_v010_foundation_tests COMMAND mortal_v010_foundation_tests)
