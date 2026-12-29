@@ -720,6 +720,201 @@ void DrawKeyHintCapsules(
     }
 }
 
+D2D1_COLOR_F ParseSubtitleHexColor(const std::string& hex, float alphaScale, D2D1_COLOR_F fallback) noexcept {
+    if (hex.size() != 7 && hex.size() != 9) return fallback;
+    if (hex[0] != '#') return fallback;
+    auto hexByte = [](char hi, char lo) -> int {
+        auto d = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        const int a = d(hi), b = d(lo);
+        return (a < 0 || b < 0) ? -1 : ((a << 4) | b);
+    };
+    const int r = hexByte(hex[1], hex[2]);
+    const int g = hexByte(hex[3], hex[4]);
+    const int b = hexByte(hex[5], hex[6]);
+    const int a = (hex.size() == 9) ? hexByte(hex[7], hex[8]) : 255;
+    if (r < 0 || g < 0 || b < 0 || a < 0) return fallback;
+    return D2D1::ColorF(
+        static_cast<float>(r) / 255.0f,
+        static_cast<float>(g) / 255.0f,
+        static_cast<float>(b) / 255.0f,
+        std::clamp((static_cast<float>(a) / 255.0f) * alphaScale, 0.0f, 1.0f));
+}
+
+void DrawSubtitleOverlay(
+    ID2D1DeviceContext* dc,
+    IDWriteFactory* dwrite,
+    uint32_t canvasW,
+    uint32_t canvasH,
+    const EvaluatedSubtitleFrame& sub)
+{
+    if (!dc || !dwrite || !sub.visible) return;
+    if (canvasW < 4 || canvasH < 4) return;
+    if (sub.primaryText.empty() && sub.secondaryText.empty()) return;
+    const float alpha = static_cast<float>(std::clamp(sub.opacity, 0.0, 1.0));
+    if (alpha <= 1e-3f) return;
+
+    const float cW = static_cast<float>(canvasW);
+    const float cH = static_cast<float>(canvasH);
+    const float maxBoxW = std::max(2.0f, cW - std::min(16.0f, cW * 0.10f));
+    const float maxBoxH = std::max(2.0f, cH - std::min(12.0f, cH * 0.10f));
+    const float scaleH = std::max(0.15f, cH / 1080.0f);
+    const float fontScale = static_cast<float>(std::clamp(sub.style.fontSizeScale, 0.5, 2.5));
+    float primaryPx = std::clamp(42.0f * scaleH * fontScale, 6.0f, 220.0f);
+    float secondaryPx = std::clamp(30.0f * scaleH * fontScale, 5.0f, 160.0f);
+    const float maxTextW = std::max(2.0f, std::min(maxBoxW - 4.0f, cW * 0.84f));
+
+    const std::wstring fontFamW = Utf8ToWide(sub.style.fontFamily.empty() ? std::string("Microsoft YaHei UI") : sub.style.fontFamily);
+    const DWRITE_FONT_WEIGHT pWeight = sub.style.bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_SEMI_BOLD;
+    const DWRITE_FONT_WEIGHT sWeight = sub.style.bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+
+    auto makeFormat = [&](float px, DWRITE_FONT_WEIGHT weight) -> ComPtr<IDWriteTextFormat> {
+        ComPtr<IDWriteTextFormat> fmt;
+        HRESULT hr = dwrite->CreateTextFormat(
+            fontFamW.c_str(), nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, L"zh-CN", &fmt);
+        if (FAILED(hr) || !fmt) {
+            hr = dwrite->CreateTextFormat(
+                L"Microsoft YaHei UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, L"zh-CN", &fmt);
+        }
+        if (FAILED(hr) || !fmt) {
+            dwrite->CreateTextFormat(
+                L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, L"en-US", &fmt);
+        }
+        if (fmt) {
+            fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        }
+        return fmt;
+    };
+
+    ComPtr<IDWriteTextLayout> primaryLayout;
+    ComPtr<IDWriteTextLayout> secondaryLayout;
+    float pW = 0.0f, pH = 0.0f;
+    float sW = 0.0f, sH = 0.0f;
+
+    auto buildLayouts = [&](float pPx, float sPx) {
+        primaryLayout.Reset();
+        secondaryLayout.Reset();
+        pW = pH = sW = sH = 0.0f;
+        const float maxLayoutH = std::max(2.0f, maxBoxH);
+        if (!sub.primaryText.empty()) {
+            auto pFmt = makeFormat(pPx, pWeight);
+            if (pFmt) {
+                const std::wstring w = Utf8ToWide(sub.primaryText);
+                if (SUCCEEDED(dwrite->CreateTextLayout(w.c_str(), static_cast<UINT32>(w.size()), pFmt.Get(), maxTextW, maxLayoutH, &primaryLayout)) && primaryLayout) {
+                    DWRITE_TEXT_METRICS m{};
+                    primaryLayout->GetMetrics(&m);
+                    pW = std::min(maxTextW, m.widthIncludingTrailingWhitespace);
+                    pH = m.height;
+                }
+            }
+        }
+        if (!sub.secondaryText.empty()) {
+            auto sFmt = makeFormat(sPx, sWeight);
+            if (sFmt) {
+                const std::wstring w = Utf8ToWide(sub.secondaryText);
+                if (SUCCEEDED(dwrite->CreateTextLayout(w.c_str(), static_cast<UINT32>(w.size()), sFmt.Get(), maxTextW, maxLayoutH, &secondaryLayout)) && secondaryLayout) {
+                    DWRITE_TEXT_METRICS m{};
+                    secondaryLayout->GetMetrics(&m);
+                    sW = std::min(maxTextW, m.widthIncludingTrailingWhitespace);
+                    sH = m.height;
+                }
+            }
+        }
+    };
+
+    buildLayouts(primaryPx, secondaryPx);
+    if (!primaryLayout && !secondaryLayout) return;
+
+    // Fit oversized text smoothly onto small canvases so boxH never exceeds maxBoxH.
+    {
+        const float estGap = (primaryLayout && secondaryLayout) ? (primaryPx * 0.22f) : 0.0f;
+        const float estPadY = std::clamp(primaryPx * 0.34f, 2.0f, 40.0f);
+        const float estBoxH = pH + estGap + sH + estPadY * 2.0f;
+        if (estBoxH > maxBoxH && estBoxH > 1.0f) {
+            const float shrink = std::clamp((maxBoxH / estBoxH) * 0.92f, 0.20f, 1.0f);
+            primaryPx = std::max(4.0f, primaryPx * shrink);
+            secondaryPx = std::max(3.5f, secondaryPx * shrink);
+            buildLayouts(primaryPx, secondaryPx);
+            if (!primaryLayout && !secondaryLayout) return;
+        }
+    }
+
+    const float lineGap = (primaryLayout && secondaryLayout) ? (primaryPx * 0.22f) : 0.0f;
+    const float contentW = std::max(1.0f, std::max(pW, sW));
+    const float contentH = std::max(1.0f, pH + lineGap + sH);
+    const float padX = std::min(maxBoxW * 0.20f, std::clamp(primaryPx * 0.62f, 2.0f, 64.0f));
+    const float padY = std::min(maxBoxH * 0.20f, std::clamp(primaryPx * 0.34f, 2.0f, 40.0f));
+    const float boxW = std::clamp(contentW + padX * 2.0f, 2.0f, maxBoxW);
+    const float boxH = std::clamp(contentH + padY * 2.0f, 2.0f, maxBoxH);
+
+    const float bottomMarginPx = cH * static_cast<float>(std::clamp(sub.style.bottomMarginRatio, 0.01, 0.45));
+    const float offsetY = static_cast<float>(sub.offsetYPxAt1080) * scaleH;
+    const float boxX = std::max(0.0f, (cW - boxW) * 0.5f);
+    const float loY = std::min(8.0f, std::max(0.0f, (cH - boxH) * 0.5f));
+    const float hiY = std::max(loY, cH - boxH - std::min(4.0f, cH * 0.05f));
+    const float boxY = std::clamp(cH - bottomMarginPx - boxH + offsetY, loY, hiY);
+
+    D2D1_MATRIX_3X2_F savedTransform{};
+    dc->GetTransform(&savedTransform);
+    const float popScale = static_cast<float>(std::clamp(sub.scale, 0.5, 1.5));
+    if (std::abs(popScale - 1.0f) > 1e-4f) {
+        const D2D1_POINT_2F center = D2D1::Point2F(boxX + boxW * 0.5f, boxY + boxH * 0.5f);
+        dc->SetTransform(D2D1::Matrix3x2F::Scale(popScale, popScale, center) * savedTransform);
+    }
+
+    const float backdropAlpha = static_cast<float>(std::clamp(sub.style.backdropOpacity, 0.0, 1.0)) * alpha;
+    const float cornerR = std::clamp(primaryPx * 0.30f, 6.0f, 28.0f);
+    if (backdropAlpha > 1e-3f) {
+        ComPtr<ID2D1SolidColorBrush> bgBrush;
+        ComPtr<ID2D1SolidColorBrush> borderBrush;
+        const D2D1_COLOR_F bgColor = ParseSubtitleHexColor(
+            sub.style.backdropColorHex, backdropAlpha, D2D1::ColorF(0.04f, 0.05f, 0.08f, backdropAlpha));
+        dc->CreateSolidColorBrush(bgColor, &bgBrush);
+        dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f * backdropAlpha), &borderBrush);
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+            D2D1::RectF(boxX, boxY, boxX + boxW, boxY + boxH), cornerR, cornerR);
+        if (bgBrush) dc->FillRoundedRectangle(rr, bgBrush.Get());
+        if (borderBrush) dc->DrawRoundedRectangle(rr, borderBrush.Get(), std::max(1.0f, scaleH));
+    }
+
+    ComPtr<ID2D1SolidColorBrush> shadowBrush;
+    ComPtr<ID2D1SolidColorBrush> primaryBrush;
+    ComPtr<ID2D1SolidColorBrush> secondaryBrush;
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.65f * alpha), &shadowBrush);
+    dc->CreateSolidColorBrush(
+        ParseSubtitleHexColor(sub.style.primaryColorHex, alpha, D2D1::ColorF(1.0f, 1.0f, 1.0f, alpha)),
+        &primaryBrush);
+    dc->CreateSolidColorBrush(
+        ParseSubtitleHexColor(sub.style.secondaryColorHex, alpha, D2D1::ColorF(0.89f, 0.91f, 0.94f, alpha)),
+        &secondaryBrush);
+
+    const float textOriginX = (static_cast<float>(canvasW) - maxTextW) * 0.5f;
+    float curY = boxY + padY;
+    const float shadowOff = std::max(1.2f, 2.0f * scaleH);
+
+    if (primaryLayout && primaryBrush) {
+        if (shadowBrush) {
+            dc->DrawTextLayout(D2D1::Point2F(textOriginX, curY + shadowOff), primaryLayout.Get(), shadowBrush.Get());
+        }
+        dc->DrawTextLayout(D2D1::Point2F(textOriginX, curY), primaryLayout.Get(), primaryBrush.Get());
+        curY += pH + lineGap;
+    }
+    if (secondaryLayout && secondaryBrush) {
+        if (shadowBrush) {
+            dc->DrawTextLayout(D2D1::Point2F(textOriginX, curY + shadowOff * 0.85f), secondaryLayout.Get(), shadowBrush.Get());
+        }
+        dc->DrawTextLayout(D2D1::Point2F(textOriginX, curY), secondaryLayout.Get(), secondaryBrush.Get());
+    }
+
+    dc->SetTransform(savedTransform);
+}
+
 struct ScopedComInit {
     bool initialized = false;
     ScopedComInit() {
@@ -1962,6 +2157,8 @@ struct SharedFrameCompositor::Impl {
 
         // Layer 3: Privacy-safe screen key-hint capsule overlay.
         DrawKeyHintCapsules(d2dContext.Get(), dwriteFactory.Get(), w, h, state.keyHints, settings);
+        // Layer 4: v0.13 bilingual subtitle overlay.
+        DrawSubtitleOverlay(d2dContext.Get(), dwriteFactory.Get(), w, h, state.subtitle);
 
         hr = d2dContext->EndDraw();
         d2dContext->SetTarget(nullptr);
@@ -2474,6 +2671,7 @@ struct SharedFrameCompositor::Impl {
             DrawCameraPip(req);
         }
         DrawKeyHintCapsules(d2dContext.Get(), dwriteFactory.Get(), w, h, req.frame.keyHints, req.settings);
+        DrawSubtitleOverlay(d2dContext.Get(), dwriteFactory.Get(), w, h, req.frame.subtitle);
         hr = d2dContext->EndDraw();
         d2dContext->SetTarget(nullptr);
         if (FAILED(hr)) {
@@ -3896,6 +4094,7 @@ struct SharedFrameCompositor::Impl {
         }
 
         DrawKeyHintCapsules(d2dContext.Get(), dwriteFactory.Get(), w, h, req.frame.keyHints, req.settings);
+        DrawSubtitleOverlay(d2dContext.Get(), dwriteFactory.Get(), w, h, req.frame.subtitle);
         hr = d2dContext->EndDraw();
         d2dContext->SetTarget(nullptr);
         if (FAILED(hr)) {

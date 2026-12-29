@@ -1438,6 +1438,8 @@ namespace mortalsc::ui
             m_visualSelId.clear();
             m_timelineCtl.SetVisualSelection(std::string());
         }
+        // v0.13: exclusive with the subtitle cue selection.
+        if (!m_subSelId.empty()) ClearSubtitleSelection();
         UpdateInspector();
         UpdateToolbarState();
         UpdateSceneOverlays();

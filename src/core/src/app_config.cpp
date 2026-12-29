@@ -1,6 +1,7 @@
 #include "mortalsc/app_config.h"
 #include "mortalsc/app_paths.h"
 #include "mortalsc/camera_tiers.h"
+#include "mortalsc/logger.h"
 
 #include <algorithm>
 #include <cctype>
@@ -14,9 +15,52 @@
 #include <sstream>
 #include <unordered_map>
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincrypt.h>
+
 namespace mortalsc {
 
 namespace {
+
+constexpr char kDpapiPrefix[] = "dpapi:";
+constexpr char kDpapiEntropy[] = "MortalSC.LocalSpeechApiKey.v1";
+
+std::string Base64EncodeBytes(const uint8_t* data, size_t len) {
+    if (!data || len == 0) return {};
+    DWORD outChars = 0;
+    if (!CryptBinaryToStringA(data, static_cast<DWORD>(len), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &outChars) || outChars == 0) {
+        return {};
+    }
+    std::string out(outChars, '\0');
+    if (!CryptBinaryToStringA(data, static_cast<DWORD>(len), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, out.data(), &outChars)) {
+        return {};
+    }
+    out.resize(outChars);
+    while (!out.empty() && out.back() == '\0') out.pop_back();
+    return out;
+}
+
+bool Base64DecodeBytes(const std::string& b64, std::vector<uint8_t>& out) {
+    out.clear();
+    if (b64.empty()) return false;
+    DWORD outLen = 0;
+    if (!CryptStringToBinaryA(b64.c_str(), static_cast<DWORD>(b64.size()), CRYPT_STRING_BASE64, nullptr, &outLen, nullptr, nullptr) || outLen == 0) {
+        return false;
+    }
+    out.resize(outLen);
+    if (!CryptStringToBinaryA(b64.c_str(), static_cast<DWORD>(b64.size()), CRYPT_STRING_BASE64, out.data(), &outLen, nullptr, nullptr)) {
+        out.clear();
+        return false;
+    }
+    out.resize(outLen);
+    return true;
+}
 
 std::string EscapeJsonString(const std::string& s) {
     std::string out;
@@ -560,8 +604,17 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
         oss << "  \"editorVisualLanesPinned\": " << (ed.visualLanesPinned ? "true" : "false") << ",\n";
         oss << "  \"editorStickerEnterAnimation\": " << ed.stickerEnterAnimation << ",\n";
         oss << "  \"editorStickerExitAnimation\": " << ed.stickerExitAnimation << ",\n";
-        oss << "  \"editorStickerHideBelow\": " << (ed.stickerHideBelow ? "true" : "false") << "\n";
+        oss << "  \"editorStickerHideBelow\": " << (ed.stickerHideBelow ? "true" : "false") << ",\n";
     }
+    oss << "  \"speechChannel\": \"" << EscapeJsonString(config.speechChannel) << "\",\n";
+    oss << "  \"speechLanguage\": \"" << EscapeJsonString(config.speechLanguage) << "\",\n";
+    oss << "  \"speechApiEnabled\": " << (config.speechApiEnabled ? "true" : "false") << ",\n";
+    oss << "  \"speechApiEndpoint\": \"" << EscapeJsonString(config.speechApiEndpoint) << "\",\n";
+    const std::string protectedKey = config.speechApiKey.empty()
+        ? std::string{}
+        : ProtectLocalSecretDpapi(config.speechApiKey);
+    oss << "  \"speechApiKeyProtected\": \"" << EscapeJsonString(protectedKey) << "\",\n";
+    oss << "  \"speechApiModel\": \"" << EscapeJsonString(config.speechApiModel) << "\"\n";
     oss << "}\n";
     return oss.str();
 }
@@ -815,6 +868,31 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
         cfg.editor = SanitizeEditorLayout(ed);
     }
 
+    // v0.13 local speech recognition & optional compatible API settings
+    {
+        std::string ch = cfg.speechChannel;
+        getStr("speechChannel", ch, false);
+        if (ch == "windows" || ch == "api") cfg.speechChannel = ch;
+        getStr("speechLanguage", cfg.speechLanguage, false);
+        getBool("speechApiEnabled", cfg.speechApiEnabled);
+        getStr("speechApiEndpoint", cfg.speechApiEndpoint, true);
+        std::string protectedKey;
+        getStr("speechApiKeyProtected", protectedKey, true);
+        if (!protectedKey.empty()) {
+            std::string plain;
+            if (UnprotectLocalSecretDpapi(protectedKey, plain)) {
+                cfg.speechApiKey = std::move(plain);
+            } else {
+                LogWarn("[app_config] Failed to decrypt speechApiKeyProtected via Windows DPAPI; ignoring stored key.");
+            }
+        } else {
+            // Backward compatibility: migrate legacy plaintext speechApiKey on load
+            // (LoadAppConfig immediately re-saves encrypted via DPAPI and drops plaintext).
+            getStr("speechApiKey", cfg.speechApiKey, true);
+        }
+        getStr("speechApiModel", cfg.speechApiModel, false);
+    }
+
     // Compact HEVC only applies to HEVC; ignore stale true value saved with H.264.
     if (cfg.codec != VideoCodec::Hevc) {
         cfg.compactHevc = false;
@@ -850,7 +928,74 @@ void ApplyHotkeySettingsToAppConfig(AppConfig& config, const HotkeySettings& set
     config.hotkeyToggleMainWindow = SerializeHotkey(settings[HotkeyAction::ToggleMainWindow]);
 }
 
-Result<AppConfig> LoadAppConfig(const std::string& configFilePathUtf8) {
+std::string ProtectLocalSecretDpapi(const std::string& plaintext) {
+    if (plaintext.empty()) return {};
+    DATA_BLOB inBlob{};
+    inBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(plaintext.data()));
+    inBlob.cbData = static_cast<DWORD>(plaintext.size());
+
+    DATA_BLOB entropyBlob{};
+    entropyBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kDpapiEntropy));
+    entropyBlob.cbData = static_cast<DWORD>(sizeof(kDpapiEntropy) - 1);
+
+    DATA_BLOB outBlob{};
+    if (!CryptProtectData(
+            &inBlob,
+            L"MortalSC Speech API Key",
+            &entropyBlob,
+            nullptr,
+            nullptr,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &outBlob)) {
+        return {};
+    }
+    const std::string b64 = Base64EncodeBytes(outBlob.pbData, outBlob.cbData);
+    SecureZeroMemory(outBlob.pbData, outBlob.cbData);
+    LocalFree(outBlob.pbData);
+    if (b64.empty()) return {};
+    return std::string(kDpapiPrefix) + b64;
+}
+
+bool UnprotectLocalSecretDpapi(const std::string& protectedBlob, std::string& outPlaintext) {
+    outPlaintext.clear();
+    const size_t prefixLen = sizeof(kDpapiPrefix) - 1;
+    if (protectedBlob.size() <= prefixLen || protectedBlob.compare(0, prefixLen, kDpapiPrefix) != 0) {
+        return false;
+    }
+    std::vector<uint8_t> cipher;
+    if (!Base64DecodeBytes(protectedBlob.substr(prefixLen), cipher) || cipher.empty()) {
+        return false;
+    }
+
+    DATA_BLOB inBlob{};
+    inBlob.pbData = cipher.data();
+    inBlob.cbData = static_cast<DWORD>(cipher.size());
+
+    DATA_BLOB entropyBlob{};
+    entropyBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kDpapiEntropy));
+    entropyBlob.cbData = static_cast<DWORD>(sizeof(kDpapiEntropy) - 1);
+
+    DATA_BLOB outBlob{};
+    if (!CryptUnprotectData(
+            &inBlob,
+            nullptr,
+            &entropyBlob,
+            nullptr,
+            nullptr,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &outBlob)) {
+        return false;
+    }
+    outPlaintext.assign(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
+    SecureZeroMemory(outBlob.pbData, outBlob.cbData);
+    LocalFree(outBlob.pbData);
+    return true;
+}
+
+Result<AppConfig> LoadAppConfig(
+    const std::string& configFilePathUtf8,
+    bool autoMigrateLegacySecrets)
+{
     const AppConfig defaults = MakeDefaultAppConfig();
     const std::string pathUtf8 = configFilePathUtf8.empty() ? GetConfigFilePathUtf8() : configFilePathUtf8;
     const std::filesystem::path filePath = PathFromUtf8(pathUtf8);
@@ -867,7 +1012,17 @@ Result<AppConfig> LoadAppConfig(const std::string& configFilePathUtf8) {
 
     std::ostringstream buffer;
     buffer << ifs.rdbuf();
-    AppConfig parsed = ParseAppConfigFromJson(buffer.str(), defaults);
+    ifs.close();
+    const std::string rawJson = buffer.str();
+    AppConfig parsed = ParseAppConfigFromJson(rawJson, defaults);
+
+    // Auto-migrate legacy plaintext "speechApiKey" to DPAPI ciphertext on disk (skipped in read-only / dry-run mode).
+    if (autoMigrateLegacySecrets && rawJson.find("\"speechApiKey\"") != std::string::npos) {
+        ErrorInfo migErr = SaveAppConfig(parsed, pathUtf8);
+        if (!migErr.Ok()) {
+            LogWarn("[app_config] Legacy plaintext speechApiKey DPAPI migration failed: " + migErr.message);
+        }
+    }
     return Result<AppConfig>::Success(std::move(parsed));
 }
 
@@ -875,6 +1030,13 @@ ErrorInfo SaveAppConfig(const AppConfig& config, const std::string& configFilePa
     const std::string pathUtf8 = configFilePathUtf8.empty() ? GetConfigFilePathUtf8() : configFilePathUtf8;
     const std::filesystem::path filePath = PathFromUtf8(pathUtf8);
     const std::filesystem::path parentDir = filePath.parent_path();
+
+    // Refuse to silently drop/corrupt a non-empty API key if DPAPI encryption fails.
+    if (!config.speechApiKey.empty() && ProtectLocalSecretDpapi(config.speechApiKey).empty()) {
+        return ErrorInfo::Make(
+            ErrorCode::RuntimeError,
+            "Windows DPAPI 加密本机语音转写 API 密钥失败，已中止保存配置。");
+    }
 
     if (!parentDir.empty()) {
         ErrorInfo dirErr = EnsureDirectoryExists(PathToUtf8(parentDir));

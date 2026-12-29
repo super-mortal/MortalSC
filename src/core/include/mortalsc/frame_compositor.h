@@ -3,6 +3,7 @@
 #include "mortalsc/cursor_motion.h"
 #include "mortalsc/motion_track.h"
 #include "mortalsc/scene_timeline.h"
+#include "mortalsc/subtitle_track.h"
 #include "mortalsc/types.h"
 #include "mortalsc/visual_timeline.h"
 
@@ -17,6 +18,7 @@ namespace mortalsc {
 struct CompositorFrameState {
     EvaluatedCursorState cursor{};
     std::vector<ActiveKeyHint> keyHints;
+    EvaluatedSubtitleFrame subtitle{};
 };
 
 // ---------------------------------------------------------------------------

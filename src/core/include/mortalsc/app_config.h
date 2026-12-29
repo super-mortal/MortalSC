@@ -118,7 +118,23 @@ struct AppConfig {
     // v0.8 timeline editor (剪辑台) layout memory. Every key is optional in
     // config.json (older configs load with defaults).
     EditorLayoutConfig editor{};
+
+    // v0.13 speech recognition preferences & optional user-configured compatible
+    // transcription API credentials. API key is encrypted at rest via current-user
+    // Windows DPAPI ("speechApiKeyProtected") in %USERPROFILE%\.mortalsc\config.json,
+    // never stored in plaintext, and never written to project packages, repositories, or logs.
+    std::string speechChannel = "windows"; // "windows" | "api"
+    std::string speechLanguage = "zh-CN";
+    bool speechApiEnabled = false;
+    std::string speechApiEndpoint;
+    std::string speechApiKey;
+    std::string speechApiModel = "whisper-1";
 };
+
+// Encrypts / decrypts a local secret using current-user Windows DPAPI (CryptProtectData).
+// Encoded format: "dpapi:<base64>". Returns empty string on empty input or failure.
+std::string ProtectLocalSecretDpapi(const std::string& plaintext);
+bool UnprotectLocalSecretDpapi(const std::string& protectedBlob, std::string& outPlaintext);
 
 
 // Resolves persisted hotkey strings into validated bindings, falling back to defaults per action.
@@ -161,7 +177,11 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
 
 // Loads AppConfig from configFilePathUtf8 (defaults to ~/.mortalsc/config.json if empty).
 // Never fails catastrophically: if file does not exist or is corrupted, returns defaults.
-Result<AppConfig> LoadAppConfig(const std::string& configFilePathUtf8 = {});
+// When autoMigrateLegacySecrets is true, any legacy plaintext speechApiKey is re-saved
+// immediately via Windows DPAPI; pass false for read-only / --dry-run paths.
+Result<AppConfig> LoadAppConfig(
+    const std::string& configFilePathUtf8 = {},
+    bool autoMigrateLegacySecrets = true);
 
 // Persists AppConfig atomically to configFilePathUtf8 (defaults to ~/.mortalsc/config.json if empty).
 // Automatically creates parent directories if needed.

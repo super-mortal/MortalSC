@@ -35,6 +35,7 @@
 #include "TimelineEditorTimeline.h"
 #include "TimelineEditorScene.h"
 #include "TimelineEditorVisual.h"
+#include "TimelineEditorSubtitle.h"
 #include "AppIcon.h"
 
 #include <mmsystem.h>
@@ -303,6 +304,22 @@ namespace mortalsc::ui
         bool CanUndo() const noexcept { return m_history.CanUndo(); }
         bool CanRedo() const noexcept { return m_history.CanRedo(); }
         bool TimelineFileExists() const;
+
+        // v0.13 subtitle workbench public controls / smoke probes
+        void SwitchLeftPaneTab(int tabIndex);
+        size_t SubtitleCueCount() const noexcept { return m_timeline ? m_timeline->subtitles.cues.size() : 0; }
+        int LeftPaneTab() const noexcept { return m_leftPaneTab; }
+        size_t DetectedPauseCount() const noexcept { return m_lastPauseReport.pauses.size(); }
+        bool ApplySubtitleEditForTest(EditTimeline next, const char* status)
+        {
+            CommitTimelineEdit(std::move(next), status);
+            return true;
+        }
+        void ApplySubtitleLiveForTest(EditTimeline next, const char* status)
+        {
+            ApplySubtitleLive(std::move(next), status);
+        }
+        bool IsSubtitleLivePending() const noexcept { return m_subLive; }
 
         // ---- transport -----------------------------------------------------
         int64_t Playhead100ns() const noexcept { return m_playhead100ns; }
@@ -1171,6 +1188,30 @@ namespace mortalsc::ui
         void SetVisualRectLive(const std::string& id, const NormalizedRect2D& rect, const char* status);
         bool SetVisualTrackSelected(int newTrack);
 
+        // ---- v0.13 subtitle workbench & acoustic pause helpers (defined in TimelineEditorSubtitleUi.h)
+        void BuildSubtitleWorkbench(te::ctl::Grid const& binLayout, te::ctl::ScrollViewer const& mediaScroll);
+        void UpdateSubtitleWorkbench();
+        void BuildSubtitleInspector(te::ctl::StackPanel const& body);
+        void UpdateSubtitleInspector();
+        void SelectSubtitleCue(const std::string& id, bool seekPlayhead = true);
+        void ClearSubtitleSelection();
+        bool RemoveSubtitleCueSelected();
+        void ApplySubtitleLive(EditTimeline next, const char* status);
+        void CommitSubtitleLive();
+        void CommitTimelineEdit(EditTimeline next, const char* status)
+        {
+            ApplyTimeline(std::make_shared<EditTimeline>(std::move(next)), true, status);
+        }
+        void SetSubtitleJobBusy(bool busy, const wchar_t* label = nullptr);
+        void CancelSubtitleBackgroundJob(bool waitBounded);
+        void StartSpeechTranscribeWorker(SpeechTranscribeOptions opts, bool appendMode);
+        AudioExtractTrackScope SelectedSubtitleAudioScope() const;
+        void InvalidateStalePausePlanIfNeeded();
+        void AnalyzeTimelinePausesUi();
+        void TightenTimelinePausesUi();
+        void RunSpeechTranscribeUi();
+        void HandleSubtitleTimelineDrag(const std::string& cueId, int64_t start100ns, int64_t duration100ns, bool finalCommit);
+
     private:
         // identity / host
         std::string m_packageDirUtf8;
@@ -1339,6 +1380,7 @@ namespace mortalsc::ui
         te::dqns::DispatcherQueueTimer m_speedCommitTimer{ nullptr };
         te::dqns::DispatcherQueueTimer m_motionCommitTimer{ nullptr };
         te::dqns::DispatcherQueueTimer m_sceneCommitTimer{ nullptr };
+        te::dqns::DispatcherQueueTimer m_subCommitTimer{ nullptr };
 
         // preview worker
         std::thread m_previewThread;
@@ -1519,6 +1561,27 @@ namespace mortalsc::ui
         bool m_voPlaybackStarted = false;
         int m_voTicks = 0;
 
+        // v0.13 subtitle workbench & acoustic pause state
+        te::ctl::Button m_subtitleToolBtn{ nullptr };
+        SubtitleWorkbenchUi m_subWorkbench;
+        SubtitleInspectorUi m_subUi;
+        int m_leftPaneTab = 0; // 0 = 媒体区, 1 = 字幕校对
+        std::string m_subSelId;
+        bool m_subLive = false;
+        std::shared_ptr<const EditTimeline> m_subLiveBase;
+        std::string m_subLiveStatus;
+        AcousticPauseReport m_lastPauseReport;
+        PauseTightenPlan m_lastPausePlan;
+        std::vector<std::string> m_systemFontFamilies;
+        struct SubtitleBgJobState
+        {
+            std::atomic<bool> cancel{ false };
+            std::atomic<bool> done{ false };
+        };
+        std::shared_ptr<SubtitleBgJobState> m_subBgJob;
+        std::thread m_subBgThread;
+        std::atomic<bool> m_subBgRunning{ false };
+
         // v0.9 camera motion
         te::ctl::Button m_autoZoomBtn{ nullptr };
         te::ctl::Button m_addZoomBtn{ nullptr };
@@ -1696,6 +1759,16 @@ namespace mortalsc::ui
             auto self = weakTimer.lock();
             if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
             self->OnVoiceoverTick();
+        });
+        // v0.13: debounced subtitle style commit timer.
+        m_subCommitTimer = m_dq.CreateTimer();
+        m_subCommitTimer.Interval(std::chrono::milliseconds(700));
+        m_subCommitTimer.IsRepeating(false);
+        m_subCommitTimer.Tick([weakTimer, aliveTimer](auto&&, auto&&)
+        {
+            auto self = weakTimer.lock();
+            if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->CommitSubtitleLive();
         });
 
         BuildUi();
@@ -2004,6 +2077,17 @@ namespace mortalsc::ui
                 if (self->m_sceneUi.section) self->m_sceneUi.section.StartBringIntoView();
             });
             bar.Children().Append(m_sceneSettingsBtn);
+            m_subtitleToolBtn = MakeToolButton(L"\uE8C1", L"字幕", L"打开左侧双语字幕校对与声学停顿工作台 (v0.13)");
+            hook(m_subtitleToolBtn, [weak, alive]()
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                self->SetMediaBinVisible(true);
+                self->SwitchLeftPaneTab(1);
+                self->SetInspectorVisible(true);
+                if (self->m_subUi.section) self->m_subUi.section.StartBringIntoView();
+            });
+            bar.Children().Append(m_subtitleToolBtn);
         }
         // v0.11 audio mix: inspector section + voice-over recording toggle.
         m_audioSettingsBtn = MakeToolButton(L"\uE76F", L"音频", L"音频混音：系统声 / 麦克风、闪避、响度、限幅、合成音效、音频轨道与 .m4a 导出");
@@ -2252,6 +2336,7 @@ namespace mortalsc::ui
         scroll.HorizontalScrollMode(c::ScrollMode::Disabled);
         c::Grid::SetRow(scroll, 1);
         layout.Children().Append(scroll);
+        BuildSubtitleWorkbench(layout, scroll);
         m_binPane.Child(layout);
 
         m_importCopyBtn.Click([this](te::wf::IInspectable const&, x::RoutedEventArgs const&)
@@ -2496,6 +2581,9 @@ namespace mortalsc::ui
 
         // v0.11 audio mix: buses, ducking, loudness / limiter, sound synth, audio clip, track actions, voice-over.
         BuildAudioInspector(body);
+
+        // v0.13 bilingual subtitle style inspector & cue actions.
+        BuildSubtitleInspector(body);
 
         body.Children().Append(MakeSectionTitle(L"标记"));
         m_markerEmpty = te::TeText(m_theme, L"没有标记。双击标尺或在播放头按 M 添加。", 11.0, true);
@@ -3275,6 +3363,39 @@ namespace mortalsc::ui
                 m_timelineCtl.SetTrackHeight(h - 14.0 - te::kTeTrackTop - te::kTeMotionLanesBlock - te::kTeAudioLanesBlock - block);
             }
         };
+        // v0.13 blue subtitle lane
+        cb.onSubtitleClicked = [this](const std::string& id, bool ctrl)
+        {
+            (void)ctrl;
+            SelectSubtitleCue(id, true);
+        };
+        cb.onSubtitleLaneCreate = [this](int64_t start, int64_t dur)
+        {
+            if (!m_timeline) return;
+            const int64_t total = m_timeline->Duration100ns();
+            const int64_t len = dur >= kSubtitleMinCueDuration100ns ? dur : 2 * te::kTeSec;
+            const int64_t end = std::min(total, start + len);
+            if (end - start < kSubtitleMinCueDuration100ns) return;
+            SubtitleCue cue{};
+            cue.start100ns = start;
+            cue.end100ns = end;
+            cue.primaryText = "新字幕内容";
+            auto r = AddTimelineSubtitleCue(*m_timeline, std::move(cue));
+            if (r.Ok())
+            {
+                std::string createdId;
+                for (const auto& c : r.value.subtitles.cues)
+                {
+                    if (c.start100ns == start) { createdId = c.id; break; }
+                }
+                CommitTimelineEdit(std::move(r.value), "已新建字幕块");
+                if (!createdId.empty()) SelectSubtitleCue(createdId, false);
+            }
+        };
+        cb.onSubtitleDrag = [this](const std::string& id, int64_t start, int64_t dur, bool final)
+        {
+            HandleSubtitleTimelineDrag(id, start, dur, final);
+        };
         cb.onSplitAt = [this](int64_t t, const std::string& clipId)
         {
             if (!clipId.empty()) SplitClipAt(clipId, t);
@@ -3557,6 +3678,8 @@ namespace mortalsc::ui
         if (m_speedLive) CommitLiveSpeed();
         if (m_motionLive) CommitMotionLive();
         if (m_sceneLive) CommitSceneLive();
+        if (m_subCommitTimer) m_subCommitTimer.Stop();
+        if (m_subLive) CommitSubtitleLive();
         if (record) m_history.Push(next);
         else if (!m_history.HasState()) m_history.Reset(next);
         m_timeline = next;
@@ -3700,6 +3823,7 @@ namespace mortalsc::ui
             m_timelineCtl.SetVisualSelection({});
         }
         m_timelineCtl.SetPlayhead(m_playhead100ns);
+        InvalidateStalePausePlanIfNeeded();
         if (structureChanged) RebuildSourceList();
         RefreshTimelineControl();
         UpdateSelectionUi();
@@ -3770,6 +3894,8 @@ namespace mortalsc::ui
     {
         CommitLiveSpeed();
         CommitMotionLive();
+        CommitSceneLive();
+        CommitSubtitleLive();
         if (m_dirty)
         {
             FlushSave();
@@ -3851,6 +3977,7 @@ namespace mortalsc::ui
         CommitLiveSpeed();
         CommitMotionLive();
         CommitSceneLive();
+        CommitSubtitleLive();
         if (!m_history.Undo())
         {
             SetStatus("没有可撤销的操作");
@@ -3868,6 +3995,7 @@ namespace mortalsc::ui
         CommitLiveSpeed();
         CommitMotionLive();
         CommitSceneLive();
+        CommitSubtitleLive();
         if (!m_history.Redo())
         {
             SetStatus("没有可重做的操作");
@@ -4297,6 +4425,11 @@ namespace mortalsc::ui
             m_visualSelId.clear();
             m_timelineCtl.SetVisualSelection(std::string());
         }
+        // v0.13: a main-track selection also replaces the subtitle cue selection.
+        if (!ids.empty() && !m_subSelId.empty())
+        {
+            ClearSubtitleSelection();
+        }
         UpdateSelectionUi();
         UpdateSceneOverlays();
         UpdateInspector();
@@ -4575,6 +4708,8 @@ namespace mortalsc::ui
         CommitLiveSpeed();
         CommitMotionLive();
         CommitSceneLive();
+        CommitSubtitleLive();
+        CancelSubtitleBackgroundJob(true);
         if (m_dirty) FlushSave();
         PersistLayout();
         if (m_saveTimer) m_saveTimer.Stop();
@@ -4586,6 +4721,7 @@ namespace mortalsc::ui
         // the .m4a export, then join the preview thread.
         if (m_audioAnalysisTimer) m_audioAnalysisTimer.Stop();
         ShutdownAudio();
+        if (m_subCommitTimer) m_subCommitTimer.Stop();
         // Background edit: cooperative cancel + bounded wait on the worker's own
         // `done` flag (the UI thread cannot pump the completion callback here).
         if (m_bgJob)
@@ -5370,6 +5506,9 @@ namespace mortalsc::ui
         UpdateAudioInspector();
         // v0.12 visual layers section (nested under the same guard).
         UpdateVisualInspector();
+        // v0.13 subtitle workbench & style inspector.
+        UpdateSubtitleWorkbench();
+        UpdateSubtitleInspector();
     }
 
     inline void TimelineEditorWindow::UpdateMarkerList()
@@ -6934,11 +7073,12 @@ namespace mortalsc::ui
             return true;
         case 'D':
         case VK_DELETE:
-            // A selected motion, camera motion or visual clip takes precedence over the main-track clip.
+            // A selected motion, camera motion, visual, audio or subtitle item takes precedence over the main-track clip.
             if (!m_motionSel.Empty()) RemoveMotionClipSelected();
             else if (!m_camMotionSelId.empty()) RemoveCameraMotionClipSelected();
             else if (!m_visualSelId.empty()) RemoveVisualClipSelected();
             else if (!m_audioSelId.empty()) RemoveAudioClipSelected();
+            else if (!m_subSelId.empty()) RemoveSubtitleCueSelected();
             else DeleteSelected();
             return true;
         case 'Q':
@@ -7161,6 +7301,11 @@ namespace mortalsc::ui
         {
             m_visualSelId.clear();
             m_timelineCtl.SetVisualSelection(std::string());
+        }
+        // v0.13: exclusive with the subtitle cue selection as well.
+        if (!m_subSelId.empty())
+        {
+            ClearSubtitleSelection();
         }
         int64_t start = 0;
         int64_t end = 0;
@@ -8888,3 +9033,4 @@ namespace mortalsc::ui
 #include "TimelineEditorSceneUi.h"
 #include "TimelineEditorAudioUi.h"
 #include "TimelineEditorVisualUi.h"
+#include "TimelineEditorSubtitleUi.h"

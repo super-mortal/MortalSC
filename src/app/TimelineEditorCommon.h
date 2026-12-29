@@ -14,6 +14,7 @@
 // qualified WinRT names.
 // ---------------------------------------------------------------------------
 
+#include "mortalsc/acoustic_pause.h"
 #include "mortalsc/app_config.h"
 #include "mortalsc/app_paths.h"
 #include "mortalsc/device_enumerator.h"
@@ -24,6 +25,8 @@
 #include "mortalsc/mp4_verifier.h"
 #include "mortalsc/recording_library.h"
 #include "mortalsc/scene_timeline.h"
+#include "mortalsc/speech_transcriber.h"
+#include "mortalsc/subtitle_track.h"
 #include "mortalsc/timeline_export.h"
 #include "mortalsc/timeline_preview.h"
 #include "mortalsc/types.h"
@@ -85,11 +88,11 @@ namespace mortalsc::ui::te
     constexpr double kTeTrackTop = kTeRulerHeight + kTeMarkerLaneHeight;
     constexpr double kTeSnapPx = 8.0;       // snap radius in DIPs
     constexpr double kTeMergePx = 6.0;      // merge affordance hit radius
-    // v0.9 + v0.10 lanes below the main track (zoom + 3D + camera motion)
+    // v0.9 + v0.10 + v0.13 lanes below the main track (zoom + 3D + camera motion + subtitle)
     constexpr double kTeMotionLaneHeight = 22.0;  // one lane, DIPs
     constexpr double kTeMotionLaneGap = 2.0;      // between lanes
-    constexpr double kTeMotionLanesBlock = 1.0 + 3.0 * kTeMotionLaneHeight + 2.0 * kTeMotionLaneGap;   // track bottom -> canvas bottom
-    // v0.11 audio lanes under the motion lanes: row 1 = music / sfx clips,
+    constexpr double kTeMotionLanesBlock = 1.0 + 4.0 * kTeMotionLaneHeight + 3.0 * kTeMotionLaneGap;   // zoom + 3D + camera + subtitle
+    // v0.11 audio lanes under the motion+subtitle lanes: row 1 = music / sfx clips,
     // row 2 = voice-over clips (+ the sound-synth indicator chip)
     constexpr double kTeAudioLaneHeight = 20.0;
     constexpr double kTeAudioLaneGap = 2.0;

@@ -3,7 +3,7 @@
 ; Never modifies or deletes user configuration data in %USERPROFILE%\.mortalsc.
 
 #define MyAppName "MortalSC"
-#define MyAppVersion "0.12.0"
+#define MyAppVersion "0.13.0"
 #define MyAppPublisher "MortalSC"
 #define MyAppExeName "MortalSC.exe"
 #ifndef PayloadDir

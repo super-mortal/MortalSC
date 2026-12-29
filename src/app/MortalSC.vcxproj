@@ -84,7 +84,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateWindowsMetadata>false</GenerateWindowsMetadata>
       <AdditionalLibraryDirectories>$(MSBuildProjectDirectory)\..\..\build\cmake\$(Configuration);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>mortal_core.lib;d3d11.lib;dxgi.lib;d2d1.lib;dwrite.lib;gdi32.lib;windowscodecs.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;mf.lib;ole32.lib;avrt.lib;mmdevapi.lib;dwmapi.lib;shcore.lib;shell32.lib;comctl32.lib;propsys.lib;strmiids.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>mortal_core.lib;d3d11.lib;dxgi.lib;d2d1.lib;dwrite.lib;gdi32.lib;windowscodecs.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;mf.lib;ole32.lib;avrt.lib;mmdevapi.lib;dwmapi.lib;shcore.lib;shell32.lib;comctl32.lib;propsys.lib;strmiids.lib;winhttp.lib;crypt32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
 

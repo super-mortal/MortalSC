@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(MortalSC VERSION 0.12.0 LANGUAGES CXX)
+project(MortalSC VERSION 0.13.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,6 +64,10 @@ add_library(mortal_core STATIC
     src/core/src/audio_session.cpp
     src/core/src/visual_timeline.cpp
     src/core/src/visual_assets.cpp
+    src/core/src/transcript_audio_source.cpp
+    src/core/src/acoustic_pause.cpp
+    src/core/src/subtitle_track.cpp
+    src/core/src/speech_transcriber.cpp
 )
 
 target_include_directories(mortal_core
@@ -112,6 +116,8 @@ target_link_libraries(mortal_core
         propsys
         strmiids
         uiautomationcore
+        winhttp
+        crypt32
 )
 
 # ---------------------------------------------------------------------------
@@ -225,3 +231,32 @@ endif()
 target_link_libraries(mortal_v012_visual_tests PRIVATE mortal_core)
 
 add_test(NAME mortal_v012_visual_tests COMMAND mortal_v012_visual_tests)
+
+# ---------------------------------------------------------------------------
+# mortal_v013_subtitle_tests: Independent v0.13 acoustic pause, subtitle & ASR unit tests
+# ---------------------------------------------------------------------------
+add_executable(mortal_v013_subtitle_tests
+    tests/v013_subtitle_tests.cpp
+    tests/media_synth.cpp
+)
+
+target_compile_definitions(mortal_v013_subtitle_tests PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(mortal_v013_subtitle_tests PRIVATE
+        /W3
+        /EHsc
+        /utf-8
+        /permissive-
+        /Zc:__cplusplus
+    )
+endif()
+
+target_link_libraries(mortal_v013_subtitle_tests PRIVATE mortal_core)
+
+add_test(NAME mortal_v013_subtitle_tests COMMAND mortal_v013_subtitle_tests)

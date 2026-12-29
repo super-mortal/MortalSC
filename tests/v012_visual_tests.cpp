@@ -74,7 +74,7 @@ void Check(bool cond, const char* expr, const char* file, int line) {
 #define EXPECT_FALSE(x) Check(!(x), "!(" #x ")", __FILE__, __LINE__)
 #define EXPECT_EQ(a, b) Check(((a) == (b)), #a " == " #b, __FILE__, __LINE__)
 #define EXPECT_NE(a, b) Check(((a) != (b)), #a " != " #b, __FILE__, __LINE__)
-#define EXPECT_NEAR(a, b, eps) Check((std::abs((a) - (b))) <= (eps), #a " ~= " #b, __FILE__, __LINE__)
+#define EXPECT_NEAR(a, b, eps) do { auto _va = (a); auto _vb = (b); bool _ok = (std::abs(_va - _vb) <= (eps)); if (!_ok) std::cerr << "  [NEAR] got=" << _va << " want=" << _vb << " diff=" << std::abs(_va - _vb) << " eps=" << (eps) << "\n"; Check(_ok, #a " ~= " #b, __FILE__, __LINE__); } while (0)
 #define EXPECT_LT(a, b) Check(((a) < (b)), #a " < " #b, __FILE__, __LINE__)
 #define EXPECT_GT(a, b) Check(((a) > (b)), #a " > " #b, __FILE__, __LINE__)
 #define EXPECT_GE(a, b) Check(((a) >= (b)), #a " >= " #b, __FILE__, __LINE__)
@@ -83,6 +83,28 @@ void Check(bool cond, const char* expr, const char* file, int line) {
 constexpr int64_t kSec = 10'000'000LL;
 
 inline int64_t S(double sec) { return static_cast<int64_t>(std::llround(sec * 1e7)); }
+
+// Floor rule matching SourceVideoReader::FrameAt: greatest timestamp <= t
+// (or frame 0 before the first frame). Works on the container's actual
+// timestamps, including software H.264 streams whose B-picture reorder delay
+// shifts the presentation timeline start by one frame duration.
+int FloorFrameIndex(const std::vector<int64_t>& ts, int64_t t) {
+    int k = -1;
+    for (size_t i = 0; i < ts.size(); ++i) {
+        if (ts[i] <= t) k = static_cast<int>(i);
+        else break;
+    }
+    return k < 0 ? (ts.empty() ? -1 : 0) : k;
+}
+
+std::vector<int64_t> DecodedFrameTimestamps(const fs::path& mp4) {
+    DecodedVideo dv;
+    if (!DecodeMp4Frames(mp4, dv, 0)) return {};
+    std::vector<int64_t> ts;
+    ts.reserve(dv.frames.size());
+    for (const auto& f : dv.frames) ts.push_back(f.ts100ns);
+    return ts;
+}
 
 bool Contains(const std::string& text, const std::string& needle) {
     return needle.empty() || text.find(needle) != std::string::npos;
@@ -1048,12 +1070,12 @@ std::string ReplaceAll(std::string text, const std::string& from, const std::str
 
 void TestJsonPersistence() {
     ++g_testCases;
-    // Identity: the visual key is omitted, schema is 5
+    // Identity: the visual key is omitted, schema is 6
     {
         EditTimeline tl = PaperTimeline(4.0);
         const std::string js = SerializeEditTimelineJson(tl);
         EXPECT_EQ(js.find("\"visual\""), std::string::npos);
-        EXPECT_TRUE(Contains(js, "\"schemaVersion\": 5"));
+        EXPECT_TRUE(Contains(js, "\"schemaVersion\": 6"));
         Result<EditTimeline> back = ParseEditTimelineJson(js);
         EXPECT_TRUE(back.Ok());
         EXPECT_TRUE(IsVisualIdentity(back.value.visual));
@@ -1176,30 +1198,31 @@ void TestJsonPersistence() {
         EXPECT_TRUE(HasEditTimelineFile(dir));
         Result<EditTimeline> loaded = LoadEditTimeline(dir);
         EXPECT_TRUE(loaded.Ok());
-        EXPECT_EQ(loaded.value.schemaVersion, 5);
+        EXPECT_EQ(loaded.value.schemaVersion, 6);
         EXPECT_FALSE(loaded.value.derivedFromLegacyProject);
         EXPECT_EQ(SerializeEditTimelineJson(loaded.value), fullJson);
     }
-    // Schema 1/2/3/4 files with a visual block load, upgrade to 5 and reserialize identically
-    for (int v = 1; v <= 4; ++v) {
-        const std::string older = ReplaceAll(fullJson, "\"schemaVersion\": 5", "\"schemaVersion\": " + std::to_string(v));
+    // Schema 1/2/3/4/5 files with a visual block load, upgrade to 6 and reserialize identically
+    for (int v = 1; v <= 5; ++v) {
+        const std::string older = ReplaceAll(fullJson, "\"schemaVersion\": 6", "\"schemaVersion\": " + std::to_string(v));
         Result<EditTimeline> o = ParseEditTimelineJson(older);
         EXPECT_TRUE(o.Ok());
-        EXPECT_EQ(o.value.schemaVersion, 5);
+        EXPECT_EQ(o.value.schemaVersion, 6);
         EXPECT_TRUE(IsAudioIdentity(o.value.audio));
+        EXPECT_TRUE(IsSubtitleTrackIdentity(o.value.subtitles));
         EXPECT_EQ(SerializeEditTimelineJson(o.value), fullJson);
     }
     // Future schema is refused
     {
-        const std::string newer = ReplaceAll(fullJson, "\"schemaVersion\": 5", "\"schemaVersion\": 6");
-        Result<EditTimeline> s6 = ParseEditTimelineJson(newer);
-        EXPECT_FALSE(s6.Ok());
-        EXPECT_EQ(s6.error.code, ErrorCode::SchemaUnsupported);
+        const std::string newer = ReplaceAll(fullJson, "\"schemaVersion\": 6", "\"schemaVersion\": 7");
+        Result<EditTimeline> s7 = ParseEditTimelineJson(newer);
+        EXPECT_FALSE(s7.Ok());
+        EXPECT_EQ(s7.error.code, ErrorCode::SchemaUnsupported);
     }
     // Malformed visual blocks
     auto bad = [](const std::string& visualJson, const std::string& needle) {
         Result<EditTimeline> r = ParseEditTimelineJson(
-            "{\"schemaVersion\": 5, \"sources\": [], \"clips\": [], \"markers\": [], \"visual\": " + visualJson + "}");
+            "{\"schemaVersion\": 6, \"sources\": [], \"clips\": [], \"markers\": [], \"visual\": " + visualJson + "}");
         EXPECT_FALSE(r.Ok());
         EXPECT_EQ(r.error.code, ErrorCode::InvalidArgument);
         EXPECT_TRUE(Contains(r.error.message, "edit_timeline.json 内容无效："));
@@ -2669,9 +2692,12 @@ void TestVisualAssetCache() {
         spec.greyCoded = true;
         spec.codeOffset = 20;
         std::array<fs::path, 3> paths = {fx.root / L"o0.mp4", fx.root / L"o1.mp4", fx.root / L"o2.mp4"};
-        for (const auto& p : paths) {
-            EXPECT_TRUE(CreateSynthMp4(p, spec));
-            EXPECT_TRUE(fs::is_regular_file(p));
+        std::array<std::vector<int64_t>, 3> trackTs;
+        for (size_t i = 0; i < paths.size(); ++i) {
+            EXPECT_TRUE(CreateSynthMp4(paths[i], spec));
+            EXPECT_TRUE(fs::is_regular_file(paths[i]));
+            trackTs[i] = DecodedFrameTimestamps(paths[i]);
+            EXPECT_EQ(trackTs[i].size(), size_t(60));
         }
         const std::string p0 = PathToUtf8(paths[0]);
         const std::string p1 = PathToUtf8(paths[1]);
@@ -2679,8 +2705,15 @@ void TestVisualAssetCache() {
         VisualAssetCache cache;
         cache.SetMaxOverlayDecoders(2);
         EXPECT_EQ(cache.GetStats().maxOverlayDecoders, size_t(2));
+        auto tsFor = [&](const std::string& path, int frame) -> int64_t {
+            const auto& ts = (path == p0) ? trackTs[0] : ((path == p1) ? trackTs[1] : trackTs[2]);
+            if (frame >= 0 && static_cast<size_t>(frame) < ts.size()) {
+                return ts[static_cast<size_t>(frame)] + 100000;
+            }
+            return S(frame / 30.0) + 100000;
+        };
         auto fetchFrame = [&](const std::string& path, int frame, VisualAssetCache::OverlayFrame& out) {
-            return cache.FetchOverlayFrame(path, S(frame / 30.0) + 100000, out);
+            return cache.FetchOverlayFrame(path, tsFor(path, frame), out);
         };
         auto meanR = [](const VisualAssetCache::OverlayFrame& f) {
             uint64_t sum = 0;
@@ -3084,7 +3117,18 @@ void TestExportVisuals() {
     EXPECT_TRUE(r0.success);
     EXPECT_TRUE(r0.visualApplied);
 
-    // Video: overlay shows the grey-coded B-Roll frame (code = f + 20), the sticker is blue
+    // Video: overlay shows the grey-coded B-Roll frame (code = srcIdx + 20), the sticker is blue.
+    // Derive expected source frame indices via the container's real timestamps and the floor rule
+    // (software H.264 B-picture reorder delay shifts container presentation start by +1 frame).
+    const std::vector<int64_t> screenTs = DecodedFrameTimestamps(fx.pkg / L"tracks" / L"screen.mp4");
+    const std::vector<int64_t> brollTs = DecodedFrameTimestamps(fx.root / L"broll.mp4");
+    EXPECT_EQ(screenTs.size(), size_t(60));
+    EXPECT_EQ(brollTs.size(), size_t(60));
+    const auto outTimeAt = [](int frame) { return (static_cast<int64_t>(frame) * kSec) / 30; };
+    const int brollIdx15 = FloorFrameIndex(brollTs, outTimeAt(15));
+    const int brollIdx30 = FloorFrameIndex(brollTs, outTimeAt(30));
+    const int screenIdx15 = FloorFrameIndex(screenTs, outTimeAt(15));
+    const int screenIdx45 = FloorFrameIndex(screenTs, outTimeAt(45));
     for (const fs::path* path : {&mp4Vol1, &mp4Vol0}) {
         LumaProbeRect probe{};
         probe.x0 = 205; probe.y0 = 118; probe.x1 = 282; probe.y1 = 157;   // inside the overlay (192..288, 108..162)
@@ -3100,17 +3144,17 @@ void TestExportVisuals() {
         EXPECT_EQ(dv.height, 180u);
         EXPECT_GE(dv.frames.size(), size_t(60));
         if (dv.frames.size() < 31) continue;
-        // B-Roll grey code: output frame f shows B-Roll frame f (speed 1, sourceIn 0)
-        EXPECT_NEAR(dv.frames[15].probeMeanY, GreyCodeY(15 + 20), 3.0);
-        EXPECT_NEAR(dv.frames[30].probeMeanY, GreyCodeY(30 + 20), 3.0);
+        // B-Roll grey code: output frame f shows the B-Roll source frame selected by the floor rule
+        EXPECT_NEAR(dv.frames[15].probeMeanY, GreyCodeY(brollIdx15 + 20), 3.0);
+        EXPECT_NEAR(dv.frames[30].probeMeanY, GreyCodeY(brollIdx30 + 20), 3.0);
         EXPECT_NEAR(dv.frames[15].probeMeanCb, 128.0, 6.0);
         // Screen area outside the overlay / sticker still carries the screen code
         LumaProbeRect scprobe{};
         scprobe.x0 = 24; scprobe.y0 = 60; scprobe.x1 = 160; scprobe.y1 = 100;   // screen only
         DecodedVideo dsc;
         if (DecodeMp4Frames(*path, dsc, 0, &scprobe) && dsc.frames.size() > 45) {
-            EXPECT_NEAR(dsc.frames[15].probeMeanY, GreyCodeY(15), 1.5);
-            EXPECT_NEAR(dsc.frames[45].probeMeanY, GreyCodeY(45), 1.5);
+            EXPECT_NEAR(dsc.frames[15].probeMeanY, GreyCodeY(screenIdx15), 1.5);
+            EXPECT_NEAR(dsc.frames[45].probeMeanY, GreyCodeY(screenIdx45), 1.5);
         } else {
             EXPECT_TRUE(false);
         }
@@ -3347,7 +3391,7 @@ void TestCliVisual() {
     {
         Result<EditTimeline> tl = LoadEditTimeline(pkg);
         EXPECT_TRUE(tl.Ok());
-        EXPECT_EQ(tl.value.schemaVersion, 5);
+        EXPECT_EQ(tl.value.schemaVersion, 6);
         EXPECT_EQ(tl.value.visual.blurRegions.size(), size_t(1));
         EXPECT_NEAR(tl.value.visual.blurRegions[0].blurStrength, 0.8, 1e-12);
         EXPECT_NEAR(tl.value.visual.blurRegions[0].rect.width, 0.3, 1e-12);
