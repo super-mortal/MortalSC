@@ -10550,7 +10550,8 @@ namespace winrt::MortalSC::implementation
                 st->zoomCount = ed->MotionClipCount(MotionClipKind::Zoom);
                 st->d3Count = ed->MotionClipCount(MotionClipKind::ThreeD);
                 const auto tl = ed->Timeline();
-                const bool fileSchema2 = fileText.Ok() && parsed.Ok() && fileText.value.find("\"schemaVersion\": 2") != std::string::npos &&
+                const std::string expectedSchemaToken = "\"schemaVersion\": " + std::to_string(mortalsc::kCurrentEditTimelineSchemaVersion);
+                const bool fileSchema2 = fileText.Ok() && parsed.Ok() && fileText.value.find(expectedSchemaToken) != std::string::npos &&
                     fileText.value.find("\"motion\"") != std::string::npos && parsed.value.schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion &&
                     parsed.value.motion.zooms.size() == 3 && parsed.value.motion.clips3d.size() == 2 && parsed.value.motion.opening.duration100ns == sec(1.0);
                 st->serializedBeforeClose = parsed.Ok() ? mortalsc::SerializeEditTimelineJson(parsed.value) : std::string();

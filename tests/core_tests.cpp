@@ -29,9 +29,15 @@
 #include "mortalsc/state_machine.h"
 #include "mortalsc/timeline.h"
 #include "mortalsc/types.h"
+#include "mortalsc/camera_post.h"
+#include "mortalsc/canvas_background.h"
+#include "mortalsc/canvas_layout.h"
 #include "mortalsc/edit_history.h"
 #include "mortalsc/edit_timeline.h"
 #include "mortalsc/media_cache.h"
+#include "mortalsc/mockup_frame.h"
+#include "mortalsc/scene_preset.h"
+#include "mortalsc/scene_timeline.h"
 #include "mortalsc/timeline_export.h"
 #include "mortalsc/timeline_preview.h"
 
@@ -8453,7 +8459,7 @@ void TestV08TimelineModel() {
         EXPECT_FALSE(ParseImportMediaMode("link", mode));
         EXPECT_EQ(std::string(ToString(ImportMediaMode::Reference)), std::string("reference"));
         EXPECT_TRUE(std::string(kEditTimelineFileName) == "edit_timeline.json");
-        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 2);
+        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 3);
         EXPECT_EQ(kEditTimeUnitsPerSecond, 10'000'000LL);
     }
 
@@ -9233,7 +9239,7 @@ void TestV08Persistence() {
         auto noSchema = ParseEditTimelineJson(R"({"sources":[],"clips":[],"markers":[]})");
         EXPECT_FALSE(noSchema.Ok());
         EXPECT_TRUE(noSchema.error.code == ErrorCode::InvalidArgument);
-        auto newer = ParseEditTimelineJson(R"({"schemaVersion": 3, "sources":[], "clips":[], "markers":[]})");
+        auto newer = ParseEditTimelineJson(R"({"schemaVersion": 4, "sources":[], "clips":[], "markers":[]})");
         EXPECT_FALSE(newer.Ok());
         EXPECT_TRUE(newer.error.code == ErrorCode::SchemaUnsupported);
         EXPECT_FALSE(ParseEditTimelineJson(R"({"schemaVersion": 0, "sources":[], "clips":[],"markers":[]})").Ok());
@@ -17264,7 +17270,7 @@ void TestV09Schema() {
     }
     EXPECT_TRUE(ValidateEditTimeline(rich).empty());
     EXPECT_EQ(rich.schemaVersion, kCurrentEditTimelineSchemaVersion);
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 2);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 3);
     {
         const std::string json = SerializeEditTimelineJson(rich, 2);
         Result<EditTimeline> parsed = ParseEditTimelineJson(json);
@@ -17274,7 +17280,7 @@ void TestV09Schema() {
             return;
         }
         const EditTimeline& p = parsed.value;
-        EXPECT_EQ(p.schemaVersion, 2);
+        EXPECT_EQ(p.schemaVersion, kCurrentEditTimelineSchemaVersion);
         EXPECT_EQ(p.motion.zooms.size(), 2u);
         EXPECT_EQ(p.motion.clips3d.size(), 1u);
         EXPECT_TRUE(p.motion.parallax.enabled);
@@ -17388,13 +17394,13 @@ void TestV09Schema() {
         Result<EditTimeline> p = ParseEditTimelineJson(v1);
         EXPECT_TRUE(p.Ok());
         if (p.Ok()) {
-            EXPECT_EQ(p.value.schemaVersion, 2);
+            EXPECT_EQ(p.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
             EXPECT_TRUE(IsMotionIdentity(p.value.motion));
             EXPECT_EQ(p.value.motion.edgeSafeInset, 0.02);
             EXPECT_EQ(p.value.Duration100ns(), 5 * kSec);
             EXPECT_EQ(p.value.clips.size(), 1u);
             EXPECT_TRUE(p.value.clips[0].timelineStart100ns == 0);
-            EXPECT_TRUE(SerializeEditTimelineJson(p.value).find("\"schemaVersion\": 2") != npos);
+            EXPECT_TRUE(SerializeEditTimelineJson(p.value).find("\"schemaVersion\": 3") != npos);
             EXPECT_TRUE(SerializeEditTimelineJson(p.value).find("\"motion\"") == npos);
         }
         const std::string base = R"({"schemaVersion": 2, "sources": [{"id":"src-screen","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":50000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-screen","sourceIn100ns":0,"sourceOut100ns":50000000,"speed":1}], "markers": [])";
@@ -17479,9 +17485,9 @@ void TestV09Schema() {
         EXPECT_FALSE(oor.Ok());
         EXPECT_TRUE(HasProblem({oor.error}, "缩放片段 \"z\" 超出时间线范围。"));
         // Schema guard.
-        Result<EditTimeline> s3 = ParseEditTimelineJson("{\"schemaVersion\": 3, \"sources\": [], \"clips\": [], \"markers\": []}");
-        EXPECT_FALSE(s3.Ok());
-        EXPECT_EQ(s3.error.code, ErrorCode::SchemaUnsupported);
+        Result<EditTimeline> sFuture = ParseEditTimelineJson("{\"schemaVersion\": 4, \"sources\": [], \"clips\": [], \"markers\": []}");
+        EXPECT_FALSE(sFuture.Ok());
+        EXPECT_EQ(sFuture.error.code, ErrorCode::SchemaUnsupported);
         Result<EditTimeline> s0 = ParseEditTimelineJson("{\"schemaVersion\": 0, \"sources\": [], \"clips\": [], \"markers\": []}");
         EXPECT_FALSE(s0.Ok());
         EXPECT_EQ(s0.error.code, ErrorCode::InvalidArgument);
@@ -17642,10 +17648,10 @@ void TestV09Schema() {
         ErrorInfo e = SaveEditTimeline(dir, s1, true);
         EXPECT_FALSE(e.Ok());
         EXPECT_EQ(e.code, ErrorCode::InvalidArgument);
-        EXPECT_TRUE(e.message.find("schemaVersion 必须为 2") != npos);
-        EditTimeline s3 = rich;
-        s3.schemaVersion = 3;
-        e = SaveEditTimeline(dir, s3, true);
+        EXPECT_TRUE(e.message.find("schemaVersion 必须为 3") != npos);
+        EditTimeline sFuture = rich;
+        sFuture.schemaVersion = kCurrentEditTimelineSchemaVersion + 1;
+        e = SaveEditTimeline(dir, sFuture, true);
         EXPECT_FALSE(e.Ok());
         EXPECT_EQ(e.code, ErrorCode::SchemaUnsupported);
         // Save refuses an invalid track.
@@ -18945,16 +18951,1018 @@ int RunV09Tests(const char* filter) {
 
 } // namespace v09
 
+// ===========================================================================
+// v0.10 Visual Scene Integration Tests (Schema 3, Canvas/Crop, Backgrounds,
+// Card Layout, Vector Mockups + 3D, Camera Post/Avoidance/Sync/Beauty/Motion,
+// Scene Presets & Cross-Cut Transitions, Preview/Export Parity, CLI)
+// ===========================================================================
+namespace v10 {
+
+using namespace v08;
+using v09::CliExePath;
+using v09::ExpectNearValue;
+using v09::RunCli;
+
+inline int64_t S(double sec) { return static_cast<int64_t>(std::llround(sec * 1e7)); }
+
+EditTimeline MakeV10PaperTimeline(double durationSec = 6.0) {
+    EditTimeline tl{};
+    tl.schemaVersion = kCurrentEditTimelineSchemaVersion;
+    EditMediaSource src{};
+    src.id = "src-screen";
+    src.kind = EditSourceKind::Screen;
+    src.path = "tracks/screen.mp4";
+    src.displayName = "屏幕";
+    src.width = 1920;
+    src.height = 1080;
+    src.fps = 30.0;
+    src.duration100ns = S(durationSec);
+    tl.sources.push_back(src);
+
+    EditClip clip{};
+    clip.id = "clip-1";
+    clip.kind = EditClipKind::Media;
+    clip.sourceId = src.id;
+    clip.sourceIn100ns = 0;
+    clip.sourceOut100ns = S(durationSec);
+    clip.speed = 1.0;
+    clip.timelineStart100ns = 0;
+    clip.duration100ns = S(durationSec);
+    tl.clips.push_back(clip);
+    return tl;
+}
+
+double MeanDiffBgra(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    if (a.size() != b.size() || a.empty()) return 255.0;
+    double sum = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        sum += std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i]));
+    }
+    return sum / static_cast<double>(a.size());
+}
+
+void MeanRegionRgb(
+    const std::vector<uint8_t>& bgra,
+    uint32_t w,
+    uint32_t h,
+    uint32_t x0,
+    uint32_t y0,
+    uint32_t x1,
+    uint32_t y1,
+    double& outR,
+    double& outG,
+    double& outB)
+{
+    double sr = 0.0, sg = 0.0, sb = 0.0;
+    uint64_t n = 0;
+    for (uint32_t y = y0; y < std::min(y1, h); ++y) {
+        for (uint32_t x = x0; x < std::min(x1, w); ++x) {
+            const uint8_t* p = bgra.data() + (static_cast<size_t>(y) * w + x) * 4u;
+            sb += p[0];
+            sg += p[1];
+            sr += p[2];
+            ++n;
+        }
+    }
+    const double inv = n > 0 ? (1.0 / static_cast<double>(n)) : 0.0;
+    outR = sr * inv;
+    outG = sg * inv;
+    outB = sb * inv;
+}
+
+void TestV10Schema() {
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 3);
+
+    // Schema 1 & 2 backward compatibility: load with identity scene, omit "scene" when identity.
+    const std::string v1 = R"({"schemaVersion": 1, "sources": [{"id":"src-1","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":30000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-1","sourceIn100ns":0,"sourceOut100ns":30000000,"speed":1}], "markers": []})";
+    const std::string v2 = R"({"schemaVersion": 2, "sources": [{"id":"src-1","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":30000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-1","sourceIn100ns":0,"sourceOut100ns":30000000,"speed":1}], "markers": []})";
+    auto p1 = ParseEditTimelineJson(v1);
+    auto p2 = ParseEditTimelineJson(v2);
+    EXPECT_TRUE(p1.Ok());
+    EXPECT_TRUE(p2.Ok());
+    if (p1.Ok()) {
+        EXPECT_EQ(p1.value.schemaVersion, 3);
+        EXPECT_TRUE(IsSceneIdentity(p1.value.scene));
+        EXPECT_TRUE(SerializeEditTimelineJson(p1.value).find("\"scene\"") == std::string::npos);
+    }
+    if (p2.Ok()) {
+        EXPECT_EQ(p2.value.schemaVersion, 3);
+        EXPECT_TRUE(IsSceneIdentity(p2.value.scene));
+    }
+
+    // Future schema 4 rejected with SchemaUnsupported
+    auto p4 = ParseEditTimelineJson(R"({"schemaVersion": 4, "sources": [], "clips": [], "markers": []})");
+    EXPECT_FALSE(p4.Ok());
+    EXPECT_EQ(p4.error.code, ErrorCode::SchemaUnsupported);
+
+    // Rich Schema 3 JSON round-trip (deterministic)
+    EditTimeline tl = MakeV10PaperTimeline(6.0);
+    auto splitRes = SplitClip(tl, "clip-1", S(3.0));
+    EXPECT_TRUE(splitRes.Ok());
+    tl = std::move(splitRes.value);
+
+    CanvasLayoutConfig cv{};
+    cv.aspectPreset = CanvasAspectPreset::Ratio9x16;
+    cv.paddingRatio = 0.08;
+    cv.crop.rect = NormalizedRect2D{0.10, 0.05, 0.80, 0.90};
+    auto r = SetTimelineCanvasLayout(tl, cv);
+    EXPECT_TRUE(r.Ok());
+    tl = std::move(r.value);
+
+    r = SetTimelineClipCrop(tl, tl.clips[1].id, NormalizedRect2D{0.20, 0.10, 0.60, 0.80});
+    EXPECT_TRUE(r.Ok());
+    tl = std::move(r.value);
+
+    CanvasBackgroundConfig bg{};
+    bg.kind = BackgroundKind::DynamicShader;
+    bg.dynamic.type = DynamicBackgroundType::FlowingGrid;
+    bg.dynamic.speed = 1.5f;
+    r = SetTimelineBackground(tl, bg, true);
+    EXPECT_TRUE(r.Ok());
+    tl = std::move(r.value);
+
+    CardLayoutSettings card{};
+    card.paddingRatio = 0.10;
+    card.cornerRadiusPx = 20.0;
+    card.borderWidthPx = 2.0;
+    card.shadowIntensity = 0.6;
+    card.backgroundBlurRadiusPx = 12.0;
+    r = SetTimelineCardLayout(tl, card);
+    EXPECT_TRUE(r.Ok());
+    tl = std::move(r.value);
+
+    MockupSettings mk{};
+    mk.preset = MockupPreset::BrowserDark;
+    mk.windowTitle = "Workspace";
+    mk.addressBarText = "https://demo.local/v10";
+    r = SetTimelineMockup(tl, mk, true);
+    EXPECT_TRUE(r.Ok());
+    tl = std::move(r.value);
+
+    CameraPostLayout cam{};
+    cam.shape = CameraShapePreset::RoundedSquare;
+    cam.cornerRadiusRatio = 0.25;
+    cam.centerX = 0.82;
+    cam.centerY = 0.78;
+    cam.sizeRatio = 0.26;
+    cam.framing = CameraMaskFraming{1.5, 0.2, -0.1};
+    EXPECT_TRUE(UpsertCameraSyncAnchor(cam.syncCurve, CameraSyncAnchor{0.0, -0.25}).Ok());
+    EXPECT_TRUE(UpsertCameraSyncAnchor(cam.syncCurve, CameraSyncAnchor{4.0, 0.35}).Ok());
+    r = SetTimelineCameraPost(tl, cam, true);
+    EXPECT_TRUE(r.Ok());
+    tl = std::move(r.value);
+
+    CameraBeautySettings bt{};
+    bt.enabled = true;
+    bt.smoothStrength = 0.45f;
+    bt.brightenStrength = 0.25f;
+    r = SetTimelineCameraBeauty(tl, bt);
+    EXPECT_TRUE(r.Ok());
+    tl = std::move(r.value);
+
+    CameraMotionClip cm{};
+    cm.id = "cammotion-1";
+    cm.start100ns = S(0.5);
+    cm.duration100ns = S(2.0);
+    cm.targetLayout.shape = CameraShapePreset::FullScreen;
+    r = AddCameraMotionClip(tl, cm);
+    EXPECT_TRUE(r.Ok());
+    tl = std::move(r.value);
+
+    ScenePreset clipStyle = BuildScenePresetFromTimeline(tl, "alt_light", "Alt Light");
+    clipStyle.mockup.preset = MockupPreset::DesktopWindowLight;
+    clipStyle.card.cornerRadiusPx = 6.0;
+    r = ApplyScenePresetToClip(tl, tl.clips[1].id, clipStyle);
+    EXPECT_TRUE(r.Ok());
+    tl = std::move(r.value);
+
+    const std::string json1 = SerializeEditTimelineJson(tl, 2);
+    EXPECT_TRUE(json1.find("\"schemaVersion\": 3") != std::string::npos);
+    EXPECT_TRUE(json1.find("\"scene\"") != std::string::npos);
+    auto parsed = ParseEditTimelineJson(json1);
+    EXPECT_TRUE(parsed.Ok());
+    if (parsed.Ok()) {
+        EXPECT_EQ(SerializeEditTimelineJson(parsed.value, 2), json1);
+        EXPECT_EQ(parsed.value.scene.canvas.aspectPreset, CanvasAspectPreset::Ratio9x16);
+        EXPECT_EQ(parsed.value.scene.mockup.preset, MockupPreset::BrowserDark);
+        EXPECT_EQ(parsed.value.scene.cameraMotions.size(), 1u);
+        EXPECT_EQ(parsed.value.scene.clipCropOverrides.size(), 1u);
+        EXPECT_EQ(parsed.value.scene.clipPresets.size(), 1u);
+        EXPECT_EQ(parsed.value.scene.cameraPost.syncCurve.anchors.size(), 2u);
+        EXPECT_TRUE(parsed.value.scene.beauty.enabled);
+    }
+
+    // Strict rejection of invalid v0.10 scene JSON fields
+    const std::string base = R"({"schemaVersion": 3, "sources": [{"id":"src-1","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":30000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-1","sourceIn100ns":0,"sourceOut100ns":30000000,"speed":1}], "markers": [], "scene": )";
+    EXPECT_FALSE(ParseEditTimelineJson(base + "[]}").Ok());
+    EXPECT_FALSE(ParseEditTimelineJson(base + R"({"canvas":{"aspectPreset":"invalid_ratio"}}})").Ok());
+    EXPECT_FALSE(ParseEditTimelineJson(base + R"({"card":{"paddingRatio":0.95}}})").Ok());
+    EXPECT_FALSE(ParseEditTimelineJson(base + R"({"clipCropOverrides":{"missing-clip":{"left":0,"top":0,"width":0.5,"height":0.5}}})").Ok());
+    EXPECT_FALSE(ParseEditTimelineJson(base + R"({"cameraMotions":[{"id":"clip-1","start100ns":0,"duration100ns":1000000,"targetLayout":{}}]})").Ok());
+    EXPECT_FALSE(ParseEditTimelineJson(base + R"({"cameraMotions":[{"id":"cm1","start100ns":0,"duration100ns":20000000,"targetLayout":{}},{"id":"cm2","start100ns":10000000,"duration100ns":10000000,"targetLayout":{}}]})").Ok());
+    EXPECT_FALSE(ParseEditTimelineJson(base + R"({"camera":{"syncAnchors":[{"timelineSec":1,"offsetSec":12.0}]}}})").Ok());
+}
+
+void TestV10CanvasAndCodecPolicy() {
+    EditTimeline tl = MakeV10PaperTimeline(4.0);
+    tl.sources[0].width = 3840;
+    tl.sources[0].height = 2160;
+
+    // 4K + 8% card padding -> natural canvas 4572x2572
+    CardLayoutSettings card = MakeIdentityCardLayoutSettings();
+    card.paddingRatio = 0.08;
+    auto r = SetTimelineCardLayout(tl, card);
+    EXPECT_TRUE(r.Ok());
+    tl = std::move(r.value);
+
+    // Fast path must be disabled when v0.10 scene is active
+    TimelineExportOptions h264Opts{};
+    h264Opts.resolution = TimelineExportResolution::Original;
+    h264Opts.codec = VideoCodec::H264;
+    h264Opts.fps = 30;
+    EXPECT_FALSE(IsTimelineExportFastPathEligible(tl, h264Opts, 30, 1));
+
+    auto estH264 = EstimateTimelineExport(tl, h264Opts, 3840, 2160);
+    EXPECT_TRUE(estH264.Ok());
+    if (estH264.Ok()) {
+        EXPECT_TRUE(estH264.value.clampedForCodec);
+        EXPECT_EQ(estH264.value.width, 4096u);
+        EXPECT_EQ(estH264.value.height, 2304u);
+        EXPECT_TRUE(estH264.value.rawCanvasWidth > 4096u);
+        EXPECT_EQ(estH264.value.width % 2u, 0u);
+        EXPECT_EQ(estH264.value.height % 2u, 0u);
+    }
+
+    TimelineExportOptions hevcOpts = h264Opts;
+    hevcOpts.codec = VideoCodec::Hevc;
+    auto estHevc = EstimateTimelineExport(tl, hevcOpts, 3840, 2160);
+    EXPECT_TRUE(estHevc.Ok());
+    if (estHevc.Ok()) {
+        EXPECT_FALSE(estHevc.value.clampedForCodec);
+        EXPECT_TRUE(estHevc.value.width > 4096u);
+        EXPECT_EQ(estHevc.value.width % 2u, 0u);
+        EXPECT_EQ(estHevc.value.height % 2u, 0u);
+    }
+
+    // 9:16 vertical aspect on 1080p tier produces even portrait dimensions
+    CanvasLayoutConfig portrait{};
+    portrait.aspectPreset = CanvasAspectPreset::Ratio9x16;
+    auto rp = SetTimelineCanvasLayout(tl, portrait);
+    EXPECT_TRUE(rp.Ok());
+    TimelineExportOptions p1080{};
+    p1080.resolution = TimelineExportResolution::P1080;
+    p1080.codec = VideoCodec::H264;
+    auto estPort = EstimateTimelineExport(rp.value, p1080, 1920, 1080);
+    EXPECT_TRUE(estPort.Ok());
+    if (estPort.Ok()) {
+        EXPECT_EQ(estPort.value.width % 2u, 0u);
+        EXPECT_EQ(estPort.value.height % 2u, 0u);
+        EXPECT_TRUE(estPort.value.height > estPort.value.width);
+    }
+
+    // Actual MP4 export with 9:16 portrait canvas produces even portrait output
+    Fixture fx(L"mortalsc_v10_portrait_export");
+    EXPECT_TRUE(fx.MakeScreen(30, 30, 320, 180));
+    if (fx.ready) {
+        EditTimeline portTl = LoadEditTimeline(PathToUtf8(fx.pkg)).value;
+        CanvasLayoutConfig pc{};
+        pc.aspectPreset = CanvasAspectPreset::Ratio9x16;
+        portTl = SetTimelineCanvasLayout(portTl, pc).value;
+        TimelineExportOptions eo{};
+        eo.quality = TimelineExportQuality::Compact;
+        eo.fps = 30;
+        eo.includeAudio = false;
+        const fs::path outMp4 = fx.root / L"portrait_9x16.mp4";
+        auto expRes = ExportTimeline(fx, portTl, outMp4, eo);
+        EXPECT_TRUE(expRes.success);
+        EXPECT_TRUE(expRes.sceneApplied);
+        EXPECT_EQ(expRes.estimate.width % 2u, 0u);
+        EXPECT_EQ(expRes.estimate.height % 2u, 0u);
+        EXPECT_TRUE(expRes.estimate.height > expRes.estimate.width);
+        auto vRes = VerifyMp4File(PathToUtf8(outMp4));
+        EXPECT_TRUE(vRes.valid);
+        auto mp4Info = ProbeMp4MediaInfo(PathToUtf8(outMp4));
+        EXPECT_TRUE(mp4Info.valid);
+        EXPECT_EQ(mp4Info.videoWidth % 2u, 0u);
+        EXPECT_EQ(mp4Info.videoHeight % 2u, 0u);
+        EXPECT_TRUE(mp4Info.videoHeight > mp4Info.videoWidth);
+    }
+}
+
+void TestV10CropAndCursorMapping() {
+    // Split clip propagates per-clip crop override; ripple delete prunes removed clip id.
+    EditTimeline tl = MakeV10PaperTimeline(6.0);
+    auto cRes = SetTimelineClipCrop(tl, "clip-1", NormalizedRect2D{0.25, 0.25, 0.50, 0.50});
+    EXPECT_TRUE(cRes.Ok());
+    auto sRes = SplitClip(cRes.value, "clip-1", S(3.0));
+    EXPECT_TRUE(sRes.Ok());
+    EXPECT_EQ(sRes.value.clips.size(), 2u);
+    EXPECT_EQ(sRes.value.scene.clipCropOverrides.size(), 2u);
+    const std::string rightId = sRes.value.clips[1].id;
+    EXPECT_NEAR(sRes.value.scene.EffectiveCropForClip(rightId).left, 0.25, 1e-9);
+    auto dRes = RippleDeleteClip(sRes.value, rightId);
+    EXPECT_TRUE(dRes.Ok());
+    EXPECT_EQ(dRes.value.scene.clipCropOverrides.size(), 1u);
+
+    // End-to-end CompositeSceneFrame test: left half red, right half blue;
+    // cropping to right half [0.5, 0, 0.5, 1] fills canvas with blue & maps cursor inside cropped region.
+    constexpr uint32_t W = 160;
+    constexpr uint32_t H = 90;
+    std::vector<uint8_t> bgraSrc(W * H * 4u, 255u);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            uint8_t* p = bgraSrc.data() + (y * W + x) * 4u;
+            if (x < W / 2) { p[0] = 20; p[1] = 20; p[2] = 230; } // Red
+            else           { p[0] = 230; p[1] = 30; p[2] = 20; } // Blue
+        }
+    }
+    // Convert BGRA -> NV12 using simple BT.709 helper via SharedFrameCompositor round-trip
+    std::vector<uint8_t> nv12(W * H * 3u / 2u);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const uint8_t* p = bgraSrc.data() + (y * W + x) * 4u;
+            const int Y = ((47 * p[2] + 157 * p[1] + 16 * p[0] + 128) >> 8) + 16;
+            nv12[y * W + x] = static_cast<uint8_t>(std::clamp(Y, 16, 235));
+        }
+    }
+    for (uint32_t y = 0; y < H; y += 2) {
+        for (uint32_t x = 0; x < W; x += 2) {
+            const uint8_t* p = bgraSrc.data() + (y * W + x) * 4u;
+            const int U = ((-26 * p[2] - 87 * p[1] + 112 * p[0] + 128) >> 8) + 128;
+            const int V = ((112 * p[2] - 102 * p[1] - 10 * p[0] + 128) >> 8) + 128;
+            nv12[W * H + (y / 2) * W + x] = static_cast<uint8_t>(std::clamp(U, 16, 240));
+            nv12[W * H + (y / 2) * W + x + 1] = static_cast<uint8_t>(std::clamp(V, 16, 240));
+        }
+    }
+
+    SharedFrameCompositor comp;
+    EXPECT_TRUE(comp.Initialize(W, H).Ok());
+
+    EvaluatedSceneFrameState st{};
+    st.active = true;
+    st.cropRect = NormalizedRect2D{0.5, 0.0, 0.5, 1.0}; // right (blue) half only
+    st.card = MakeIdentityCardLayoutSettings();
+    st.backgroundEnabled = false;
+
+    SceneCompositeRequest req{};
+    req.sourceNv12 = nv12.data();
+    req.sourceNv12Bytes = nv12.size();
+    req.sourceWidth = W;
+    req.sourceHeight = H;
+    req.canvasWidth = W;
+    req.canvasHeight = H;
+    req.scene = st;
+    req.cursorInSourcePixels = true;
+    req.frame.cursor.visible = true;
+    req.frame.cursor.shape = ResolvedCursorShape::Arrow;
+    req.frame.cursor.opacity = 1.0f;
+    req.frame.cursor.scale = 1.5f;
+    req.frame.cursor.x = static_cast<float>(W) * 0.75f; // center of cropped right half
+    req.frame.cursor.y = static_cast<float>(H) * 0.50f;
+    std::vector<uint8_t> outWithCursor, outNoCursor;
+    req.outBgra = &outWithCursor;
+    EXPECT_TRUE(comp.CompositeSceneFrame(req).Ok());
+
+    // Center of canvas should now be blue (from right half), NOT red!
+    double rM = 0, gM = 0, bM = 0;
+    MeanRegionRgb(outWithCursor, W, H, 50, 10, 70, 30, rM, gM, bM);
+    EXPECT_TRUE(bM > rM + 100.0);
+
+    // Cursor mapped to center of canvas actually draws distinct pixels near canvas center
+    req.frame.cursor.visible = false;
+    req.outBgra = &outNoCursor;
+    EXPECT_TRUE(comp.CompositeSceneFrame(req).Ok());
+    EXPECT_TRUE(MeanDiffBgra(outWithCursor, outNoCursor) > 0.2);
+
+    // Click ripple at source center of cropped right half maps into canvas center and renders visibly
+    ActiveClickEffect clk{};
+    clk.x = static_cast<float>(W) * 0.75f;
+    clk.y = static_cast<float>(H) * 0.50f;
+    clk.progress = 0.35f;
+    clk.radiusPx = 24.0f;
+    clk.opacity = 0.9f;
+    clk.colorRgba = 0xFFCC00FFu;
+    clk.style = ClickEffectStyle::Ripple;
+    req.frame.cursor.activeClicks.push_back(clk);
+    std::vector<uint8_t> outWithClick;
+    req.outBgra = &outWithClick;
+    EXPECT_TRUE(comp.CompositeSceneFrame(req).Ok());
+    EXPECT_TRUE(MeanDiffBgra(outWithClick, outNoCursor) > 0.15);
+}
+
+void TestV10BackgroundsCardMockupAnd3D() {
+    Fixture fx(L"mortalsc_v10_bg_mockup");
+    EXPECT_TRUE(fx.MakeScreen(30, 45, 320, 180));
+    if (!fx.ready) return;
+    EXPECT_TRUE(fx.SaveManifest(30, 320, 180, 1.5));
+
+    // Synthesize a local PNG wallpaper and a looping MP4 wallpaper
+    const fs::path pngPath = fx.root / L"wp.png";
+    std::vector<uint8_t> wpPixels(64 * 64 * 4u, 255u);
+    for (uint32_t y = 0; y < 64; ++y) {
+        for (uint32_t x = 0; x < 64; ++x) {
+            uint8_t* p = wpPixels.data() + (y * 64 + x) * 4u;
+            p[0] = static_cast<uint8_t>(x * 3);
+            p[1] = static_cast<uint8_t>(220 - y * 2);
+            p[2] = 40;
+        }
+    }
+    EXPECT_TRUE(SaveBgraBufferToPng(wpPixels.data(), 64, 64, PathToUtf8(pngPath)).Ok());
+
+    const fs::path loopMp4 = fx.root / L"loop_bg.mp4";
+    SynthMp4Spec loopSpec{};
+    loopSpec.width = 160;
+    loopSpec.height = 90;
+    loopSpec.fps = 30;
+    loopSpec.frameCount = 15; // 0.5 s video looped across 1.5 s timeline
+    loopSpec.lumaCoded = true;
+    EXPECT_TRUE(CreateSynthMp4(loopMp4, loopSpec));
+
+    const std::string pkg = PathToUtf8(fx.pkg);
+    auto baseTlRes = LoadEditTimeline(pkg);
+    EXPECT_TRUE(baseTlRes.Ok());
+    if (!baseTlRes.Ok()) return;
+
+    TimelinePreviewOpenOptions po{};
+    po.width = 320;
+    po.height = 180;
+    po.includeCamera = false;
+    po.motionEnabled = true;
+
+    CardLayoutSettings card{};
+    card.paddingRatio = 0.14;
+    card.cornerRadiusPx = 14.0;
+    card.borderWidthPx = 2.0;
+    card.shadowIntensity = 0.65;
+    card.shadowBlurRadiusPx = 24.0;
+
+    // 1. Dynamic shader background determinism & time animation via TimelinePreviewSession
+    {
+        EditTimeline tl = SetTimelineCardLayout(baseTlRes.value, card).value;
+        CanvasBackgroundConfig bg{};
+        bg.kind = BackgroundKind::DynamicShader;
+        bg.dynamic.type = DynamicBackgroundType::FluidGradient;
+        bg.dynamic.speed = 2.0f;
+        tl = SetTimelineBackground(tl, bg, true).value;
+
+        TimelinePreviewSession sess;
+        EXPECT_TRUE(sess.Open(pkg, tl, po).Ok());
+        EXPECT_TRUE(sess.HasScene());
+        auto f0a = sess.RenderFrame(S(0.0));
+        auto f0b = sess.RenderFrame(S(0.0));
+        auto f1 = sess.RenderFrame(S(1.0));
+        EXPECT_TRUE(f0a.success && f0b.success && f1.success);
+        EXPECT_TRUE(f0a.sceneApplied);
+        EXPECT_EQ(f0a.bgraPixels, f0b.bgraPixels);
+        EXPECT_TRUE(MeanDiffBgra(f0a.bgraPixels, f1.bgraPixels) > 0.5);
+    }
+
+    // 2. Local image wallpaper + read-only Windows wallpaper + background blur
+    {
+        EditTimeline tlImg = SetTimelineCardLayout(baseTlRes.value, card).value;
+        CanvasBackgroundConfig bgImg{};
+        bgImg.kind = BackgroundKind::ImageFile;
+        bgImg.media.filePathUtf8 = PathToUtf8(pngPath);
+        bgImg.media.fitMode = WallpaperFitMode::Cover;
+        tlImg = SetTimelineBackground(tlImg, bgImg, true).value;
+
+        EditTimeline tlWin = SetTimelineCardLayout(baseTlRes.value, card).value;
+        CanvasBackgroundConfig bgWin{};
+        bgWin.kind = BackgroundKind::WindowsWallpaper;
+        bgWin.windowsWallpaperPathUtf8 = PathToUtf8(pngPath);
+        tlWin = SetTimelineBackground(tlWin, bgWin, true).value;
+
+        TimelinePreviewSession s1, s2;
+        EXPECT_TRUE(s1.Open(pkg, tlImg, po).Ok());
+        EXPECT_TRUE(s2.Open(pkg, tlWin, po).Ok());
+        auto rImg = s1.RenderFrame(S(0.2));
+        auto rWin = s2.RenderFrame(S(0.2));
+        EXPECT_TRUE(rImg.success && rWin.success);
+        EXPECT_EQ(rImg.bgraPixels, rWin.bgraPixels);
+        // Corner pixel reflects green-tinted wallpaper, NOT black!
+        double cr = 0, cg = 0, cb = 0;
+        MeanRegionRgb(rImg.bgraPixels, 320, 180, 2, 2, 16, 16, cr, cg, cb);
+        EXPECT_TRUE(cg > 120.0);
+
+        // Background blur alters wallpaper corner pixels smoothly
+        CardLayoutSettings blurCard = card;
+        blurCard.backgroundBlurRadiusPx = 20.0;
+        EditTimeline tlBlur = SetTimelineCardLayout(tlImg, blurCard).value;
+        EXPECT_TRUE(s1.SetTimeline(tlBlur).Ok());
+        auto rBlur = s1.RenderFrame(S(0.2));
+        EXPECT_TRUE(rBlur.success);
+        EXPECT_TRUE(MeanDiffBgra(rImg.bgraPixels, rBlur.bgraPixels) > 0.1);
+    }
+
+    // 3. Looping video wallpaper decodes past its 0.5 s duration cleanly
+    {
+        EditTimeline tlVid = SetTimelineCardLayout(baseTlRes.value, card).value;
+        CanvasBackgroundConfig bgVid{};
+        bgVid.kind = BackgroundKind::LoopVideo;
+        bgVid.media.filePathUtf8 = PathToUtf8(loopMp4);
+        bgVid.media.loopEnabled = true;
+        tlVid = SetTimelineBackground(tlVid, bgVid, true).value;
+
+        TimelinePreviewSession sv;
+        EXPECT_TRUE(sv.Open(pkg, tlVid, po).Ok());
+        auto rvEarly = sv.RenderFrame(S(0.10));
+        auto rvLooped = sv.RenderFrame(S(1.10)); // wrapped mod 0.5s -> ~0.10s
+        EXPECT_TRUE(rvEarly.success && rvLooped.success);
+        double er = 0, eg = 0, eb = 0, lr = 0, lg = 0, lb = 0;
+        MeanRegionRgb(rvEarly.bgraPixels, 320, 180, 2, 2, 16, 16, er, eg, eb);
+        MeanRegionRgb(rvLooped.bgraPixels, 320, 180, 2, 2, 16, 16, lr, lg, lb);
+        EXPECT_TRUE(er > 10.0 && lr > 10.0); // non-black looped video border
+    }
+
+    // 4. Vector mockup + v0.9 3D perspective joint rendering (no black border on background!)
+    {
+        EditTimeline tlFlat = SetTimelineCardLayout(baseTlRes.value, card).value;
+        CanvasBackgroundConfig bgPat{};
+        bgPat.kind = BackgroundKind::Pattern;
+        bgPat.pattern.type = BackgroundPatternType::LightGrid;
+        bgPat.pattern.opacity = 0.7f;
+        tlFlat = SetTimelineBackground(tlFlat, bgPat, true).value;
+
+        MockupSettings mk{};
+        mk.preset = MockupPreset::BrowserLight;
+        mk.windowTitle = "Studio";
+        mk.addressBarText = "https://studio.local";
+        tlFlat = SetTimelineMockup(tlFlat, mk, true).value;
+
+        EditTimeline tl3d = tlFlat;
+        Motion3dClip c3{};
+        c3.id = "m3d-1";
+        c3.start100ns = 0;
+        c3.duration100ns = S(1.5);
+        Motion3dKeyframe kf0{};
+        kf0.time100ns = 0;
+        kf0.values.pitchDeg = 12.0;
+        kf0.values.yawDeg = -18.0;
+        kf0.values.perspective = 0.75;
+        c3.keyframes.push_back(kf0);
+        tl3d.motion.clips3d.push_back(c3);
+
+        TimelinePreviewSession sf, s3;
+        EXPECT_TRUE(sf.Open(pkg, tlFlat, po).Ok());
+        EXPECT_TRUE(s3.Open(pkg, tl3d, po).Ok());
+        auto rf = sf.RenderFrame(S(0.5));
+        auto r3 = s3.RenderFrame(S(0.5));
+        EXPECT_TRUE(rf.success && r3.success);
+        EXPECT_TRUE(r3.sceneApplied && r3.motionApplied);
+        EXPECT_TRUE(MeanDiffBgra(rf.bgraPixels, r3.bgraPixels) > 1.0);
+        // LightGrid background corners stay bright (no black border introduced by 3D tilt!)
+        double cr = 0, cg = 0, cb = 0;
+        MeanRegionRgb(r3.bgraPixels, 320, 180, 2, 2, 16, 16, cr, cg, cb);
+        EXPECT_TRUE(cr > 180.0 && cg > 180.0 && cb > 180.0);
+    }
+}
+
+void TestV10CameraPostAvoidanceSyncBeautyAndMotion() {
+    // 1. CameraMotionClip ripple remapping & FullScreen <-> Circle continuous interpolation
+    {
+        EditTimeline tl = MakeV10PaperTimeline(8.0);
+        CameraPostLayout baseCam{};
+        baseCam.shape = CameraShapePreset::Circle;
+        baseCam.centerX = 0.86;
+        baseCam.centerY = 0.82;
+        baseCam.sizeRatio = 0.24;
+        tl = SetTimelineCameraPost(tl, baseCam, true).value;
+
+        CameraMotionClip cm{};
+        cm.id = "cammotion-intro";
+        cm.start100ns = S(2.0);
+        cm.duration100ns = S(3.0);
+        cm.transitionIn100ns = S(0.6);
+        cm.transitionOut100ns = S(0.6);
+        cm.targetLayout.shape = CameraShapePreset::FullScreen;
+        tl = AddCameraMotionClip(tl, cm).value;
+
+        auto gBefore = EvaluateSceneFrame(tl, S(1.0), 1920, 1080, 1920, 1080);
+        auto gMidIn = EvaluateSceneFrame(tl, S(2.3), 1920, 1080, 1920, 1080);
+        auto gFull = EvaluateSceneFrame(tl, S(3.5), 1920, 1080, 1920, 1080);
+        EXPECT_NEAR(gBefore.cameraGeometry.effectiveCornerRadiusRatio, 0.5, 1e-6);
+        EXPECT_TRUE(gMidIn.cameraGeometry.effectiveCornerRadiusRatio > 0.05 &&
+                    gMidIn.cameraGeometry.effectiveCornerRadiusRatio < 0.45);
+        EXPECT_NEAR(gFull.cameraGeometry.rectNorm.width, 1.0, 1e-6);
+        EXPECT_NEAR(gFull.cameraGeometry.effectiveCornerRadiusRatio, 0.0, 1e-6);
+
+        // Ripple delete [0, 1s) shifts CameraMotionClip left by 1s without errors
+        auto delRes = RippleDeleteRange(tl, 0, S(1.0));
+        EXPECT_TRUE(delRes.Ok());
+        EXPECT_EQ(delRes.value.scene.cameraMotions.size(), 1u);
+        EXPECT_EQ(delRes.value.scene.cameraMotions[0].start100ns, S(1.0));
+        EXPECT_EQ(delRes.value.scene.cameraMotions[0].duration100ns, S(3.0));
+
+        // InsertBlack 1s at t=0 shifts right by 1s
+        auto insRes = InsertBlack(delRes.value, 0, S(1.0));
+        EXPECT_TRUE(insRes.Ok());
+        EXPECT_EQ(insRes.value.scene.cameraMotions[0].start100ns, S(2.0));
+
+        // Speed 2x on whole clip rescales CameraMotionClip cleanly
+        EditTimeline tlSpeed = MakeV10PaperTimeline(8.0);
+        tlSpeed = SetTimelineCameraPost(tlSpeed, baseCam, true).value;
+        tlSpeed = AddCameraMotionClip(tlSpeed, cm).value;
+        auto spRes = SetClipSpeed(tlSpeed, "clip-1", 2.0);
+        EXPECT_TRUE(spRes.Ok());
+        EXPECT_EQ(spRes.value.scene.cameraMotions[0].start100ns, S(1.0));
+        EXPECT_EQ(spRes.value.scene.cameraMotions[0].duration100ns, S(1.5));
+    }
+
+    // 2. Auto-Zoom focus triggers Camera auto-shrink avoidance
+    {
+        EditTimeline tl = MakeV10PaperTimeline(4.0);
+        CameraPostLayout cam{};
+        cam.shape = CameraShapePreset::Circle;
+        cam.centerX = 0.85;
+        cam.centerY = 0.80;
+        cam.sizeRatio = 0.28;
+        cam.avoidance.enabled = true;
+        cam.avoidance.zoomThreshold = 1.15;
+        cam.avoidance.minShrinkScale = 0.60;
+        tl = SetTimelineCameraPost(tl, cam, true).value;
+
+        ScreenFocusRegion focus{2.5, 0.85, 0.80, 0.25};
+        auto evNoZoom = EvaluateSceneFrame(tl, S(1.0), 1920, 1080, 1920, 1080, nullptr);
+        auto evZoom = EvaluateSceneFrame(tl, S(1.0), 1920, 1080, 1920, 1080, &focus);
+        EXPECT_FALSE(evNoZoom.cameraAvoidanceApplied);
+        EXPECT_TRUE(evZoom.cameraAvoidanceApplied);
+        EXPECT_TRUE(evZoom.cameraShrinkFactor < 0.65);
+        EXPECT_TRUE(evZoom.cameraGeometry.rectNorm.width < evNoZoom.cameraGeometry.rectNorm.width);
+    }
+
+    // 3. ±10s multi-anchor camera sync & HLSL beauty preview/export parity
+    {
+        Fixture fx(L"mortalsc_v10_cam_beauty");
+        EXPECT_TRUE(fx.MakeScreen(30, 45, 320, 180));
+        if (!fx.ready) return;
+        // Synthesize camera track with warm skin-like luma-coded frames
+        const fs::path camPath = fx.pkg / L"tracks" / L"camera.mp4";
+        SynthMp4Spec camSpec{};
+        camSpec.width = 160;
+        camSpec.height = 120;
+        camSpec.fps = 30;
+        camSpec.frameCount = 45;
+        camSpec.lumaCoded = true;
+        EXPECT_TRUE(CreateSynthMp4(camPath, camSpec));
+        EXPECT_TRUE(fx.SaveManifest(30, 320, 180, 1.5));
+        {
+            auto pmRes = ReadProjectManifest(PathToUtf8(fx.pkg));
+            EXPECT_TRUE(pmRes.Ok());
+            if (pmRes.Ok()) {
+                ProjectTrack ct{};
+                ct.id = "camera";
+                ct.type = ProjectTrackType::Camera;
+                ct.path = "tracks/camera.mp4";
+                ct.codec = "h264";
+                ct.width = 160;
+                ct.height = 120;
+                ct.fps = 30;
+                pmRes.value.tracks.push_back(ct);
+                EXPECT_TRUE(SaveProjectManifest(PathToUtf8(fx.pkg), pmRes.value, true).Ok());
+            }
+        }
+
+        const std::string pkg = PathToUtf8(fx.pkg);
+        EditTimeline tl = LoadEditTimeline(pkg).value;
+        CameraPostLayout cam{};
+        cam.shape = CameraShapePreset::RoundedSquare;
+        cam.cornerRadiusRatio = 0.15;
+        cam.centerX = 0.5;
+        cam.centerY = 0.5;
+        cam.sizeRatio = 0.70;
+        EXPECT_TRUE(UpsertCameraSyncAnchor(cam.syncCurve, CameraSyncAnchor{0.0, 0.40}).Ok());
+        tl = SetTimelineCameraPost(tl, cam, true).value;
+
+        CameraBeautySettings btOff{};
+        btOff.enabled = false;
+        CameraBeautySettings btOn{};
+        btOn.enabled = true;
+        btOn.smoothStrength = 0.85f;
+        btOn.brightenStrength = 0.80f;
+
+        EditTimeline tlOff = SetTimelineCameraBeauty(tl, btOff).value;
+        EditTimeline tlOn = SetTimelineCameraBeauty(tl, btOn).value;
+
+        TimelinePreviewOpenOptions po{};
+        po.width = 320;
+        po.height = 180;
+        po.includeCamera = true;
+        TimelinePreviewSession sOff, sOn;
+        EXPECT_TRUE(sOff.Open(pkg, tlOff, po).Ok());
+        EXPECT_TRUE(sOn.Open(pkg, tlOn, po).Ok());
+        auto rOff = sOff.RenderFrame(S(0.5));
+        auto rOn = sOn.RenderFrame(S(0.5));
+        EXPECT_TRUE(rOff.success && rOn.success);
+        EXPECT_TRUE(rOn.cameraPipApplied && rOn.sceneApplied);
+        EXPECT_TRUE(MeanDiffBgra(rOff.bgraPixels, rOn.bgraPixels) > 0.3);
+
+        // Export MP4 with beauty + sync enabled and verify valid output + preview/export parity
+        TimelineExportOptions eo{};
+        eo.quality = TimelineExportQuality::Compact;
+        eo.fps = 30;
+        eo.includeAudio = false;
+        const fs::path outOffMp4 = fx.root / L"beauty_cam_off.mp4";
+        const fs::path outOnMp4 = fx.root / L"beauty_cam_on.mp4";
+        auto expOff = ExportTimeline(fx, tlOff, outOffMp4, eo);
+        auto expOn = ExportTimeline(fx, tlOn, outOnMp4, eo);
+        EXPECT_TRUE(expOff.success && expOn.success);
+        EXPECT_TRUE(expOn.sceneApplied);
+        EXPECT_TRUE(VerifyMp4File(PathToUtf8(outOffMp4)).valid);
+        EXPECT_TRUE(VerifyMp4File(PathToUtf8(outOnMp4)).valid);
+
+        // Decoded center camera PiP in beauty-ON export is brighter than beauty-OFF export,
+        // matching the preview pipeline's brightening direction and magnitude.
+        LumaProbeRect centerProbe{110, 45, 210, 135};
+        DecodedVideo decOff{}, decOn{};
+        EXPECT_TRUE(DecodeMp4Frames(outOffMp4, decOff, 0, &centerProbe));
+        EXPECT_TRUE(DecodeMp4Frames(outOnMp4, decOn, 0, &centerProbe));
+        EXPECT_TRUE(decOff.frames.size() > 15u && decOn.frames.size() > 15u);
+        if (decOff.frames.size() > 15u && decOn.frames.size() > 15u) {
+            double prOffR = 0, prOffG = 0, prOffB = 0, prOnR = 0, prOnG = 0, prOnB = 0;
+            MeanRegionRgb(rOff.bgraPixels, 320, 180, 110, 45, 210, 135, prOffR, prOffG, prOffB);
+            MeanRegionRgb(rOn.bgraPixels, 320, 180, 110, 45, 210, 135, prOnR, prOnG, prOnB);
+            const double prevDelta = (prOnR + prOnG + prOnB) / 3.0 - (prOffR + prOffG + prOffB) / 3.0;
+            const double expDelta = (decOn.frames[15].probeMeanR + decOn.frames[15].probeMeanG + decOn.frames[15].probeMeanB) / 3.0 -
+                                    (decOff.frames[15].probeMeanR + decOff.frames[15].probeMeanG + decOff.frames[15].probeMeanB) / 3.0;
+            EXPECT_TRUE(prevDelta > 2.0);
+            EXPECT_TRUE(expDelta > 2.0);
+            EXPECT_NEAR(expDelta, prevDelta, 12.0);
+        }
+    }
+}
+
+void TestV10PresetsCrossCutAndExport() {
+    Fixture fx(L"mortalsc_v10_presets_cut");
+    EXPECT_TRUE(fx.MakeScreen(30, 60, 320, 180)); // 2.0 s
+    if (!fx.ready) return;
+    EXPECT_TRUE(fx.SaveManifest(30, 320, 180, 2.0));
+
+    const std::string pkg = PathToUtf8(fx.pkg);
+    const std::string isolatedPresetsDir = GetScenePresetsDirUtf8(PathToUtf8(fx.root / L"profile"));
+
+    EditTimeline tl = LoadEditTimeline(pkg).value;
+    tl = SplitClip(tl, tl.clips[0].id, S(1.0)).value;
+    EXPECT_EQ(tl.clips.size(), 2u);
+
+    // Preset A (dark solid bg, small padding) vs Preset B (bright solid bg, large padding)
+    ScenePreset pA{};
+    pA.id = "preset_dark";
+    pA.name = "Dark";
+    pA.isDefaultForNewRecordings = true;
+    pA.background.kind = BackgroundKind::SolidColor;
+    pA.background.solidColorRgba = 0x101830FFu;
+    pA.card.paddingRatio = 0.08;
+    pA.card.cornerRadiusPx = 6.0;
+
+    ScenePreset pB{};
+    pB.id = "preset_bright";
+    pB.name = "Bright";
+    pB.background.kind = BackgroundKind::SolidColor;
+    pB.background.solidColorRgba = 0xF0E6DCFFu;
+    pB.card.paddingRatio = 0.22;
+    pB.card.cornerRadiusPx = 24.0;
+
+    EXPECT_TRUE(SaveScenePresetToDirectory(pA, isolatedPresetsDir).Ok());
+    EXPECT_TRUE(SaveScenePresetToDirectory(pB, isolatedPresetsDir).Ok());
+    auto listed = ListScenePresetsInDirectory(isolatedPresetsDir);
+    EXPECT_TRUE(listed.Ok());
+    EXPECT_EQ(listed.value.size(), 2u);
+    std::string defaultId;
+    for (const auto& item : listed.value) {
+        if (item.isDefaultForNewRecordings) defaultId = item.id;
+    }
+    EXPECT_EQ(defaultId, "preset_dark");
+
+    tl = ApplyScenePresetToTimeline(tl, pA).value;
+    tl = ApplyScenePresetToClip(tl, tl.clips[1].id, pB).value;
+    tl = SetTimelineCutTransition(tl, PresetTransitionConfig{0.40, PresetTransitionEasing::CubicInOut}).value;
+
+    auto evPre = EvaluateSceneFrame(tl, S(0.5), 320, 180, 160, 120);
+    auto evMid = EvaluateSceneFrame(tl, S(1.0), 320, 180, 160, 120);
+    auto evPost = EvaluateSceneFrame(tl, S(1.5), 320, 180, 160, 120);
+    EXPECT_FALSE(evPre.inCutTransition);
+    EXPECT_TRUE(evMid.inCutTransition);
+    EXPECT_NEAR(evMid.cutTransitionWeight, 0.5, 1e-6);
+    EXPECT_NEAR(evMid.card.paddingRatio, 0.15, 1e-4);
+    EXPECT_FALSE(evPost.inCutTransition);
+
+    TimelinePreviewOpenOptions po{};
+    po.width = 320;
+    po.height = 180;
+    po.includeCamera = false;
+    TimelinePreviewSession sess;
+    EXPECT_TRUE(sess.Open(pkg, tl, po).Ok());
+    auto rPre = sess.RenderFrame(S(0.5));
+    auto rMid = sess.RenderFrame(S(1.0));
+    auto rPost = sess.RenderFrame(S(1.5));
+    EXPECT_TRUE(rPre.success && rMid.success && rPost.success);
+
+    double r0 = 0, g0 = 0, b0 = 0, r1 = 0, g1 = 0, b1 = 0, r2 = 0, g2 = 0, b2 = 0;
+    MeanRegionRgb(rPre.bgraPixels, 320, 180, 2, 2, 12, 12, r0, g0, b0);
+    MeanRegionRgb(rMid.bgraPixels, 320, 180, 2, 2, 12, 12, r1, g1, b1);
+    MeanRegionRgb(rPost.bgraPixels, 320, 180, 2, 2, 12, 12, r2, g2, b2);
+    // Border brightness smoothly increases from dark preset A -> midpoint -> bright preset B!
+    EXPECT_TRUE(r0 < 40.0);
+    EXPECT_TRUE(r1 > r0 + 50.0 && r1 < r2 - 50.0);
+    EXPECT_TRUE(r2 > 200.0);
+
+    // Full MP4 export with cross-cut preset transition
+    TimelineExportOptions eo{};
+    eo.quality = TimelineExportQuality::Compact;
+    eo.fps = 30;
+    eo.includeAudio = false;
+    const fs::path outMp4 = fx.root / L"crosscut.mp4";
+    auto expRes = ExportTimeline(fx, tl, outMp4, eo);
+    EXPECT_TRUE(expRes.success);
+    EXPECT_TRUE(expRes.sceneApplied);
+    auto vRes = VerifyMp4File(PathToUtf8(outMp4));
+    EXPECT_TRUE(vRes.valid);
+}
+
+void TestV10Cli() {
+    const std::wstring exe = CliExePath();
+    if (exe.empty()) {
+        std::cout << "[v0.10] mortalsc-cli.exe not found; CLI checks skipped" << std::endl;
+        return;
+    }
+    Fixture fx(L"mortalsc_v10_cli");
+    EXPECT_TRUE(fx.MakeScreen(30, 60, 320, 180)); // 2.0 s
+    if (!fx.ready) return;
+    EXPECT_TRUE(fx.SaveManifest(30, 320, 180, 2.0));
+
+    const std::string pkg = PathToUtf8(fx.pkg);
+    const std::string presetDir = PathToUtf8(fx.root / L"isolated_presets");
+    const fs::path tlPath = fx.pkg / L"edit_timeline.json";
+    std::string out;
+
+    auto runOk = [&](std::vector<std::string> args) {
+        const int rc = RunCli(out, args);
+        if (rc != 0) std::cerr << "[v0.10] cli exit " << rc << " for " << args[0] << ":\n" << out << "\n";
+        EXPECT_EQ(rc, 0);
+        return rc == 0;
+    };
+    auto runFail = [&](std::vector<std::string> args) {
+        const int rc = RunCli(out, args);
+        if (rc != 1) std::cerr << "[v0.10] cli expected exit 1, got " << rc << " for " << args[0] << ":\n" << out << "\n";
+        EXPECT_EQ(rc, 1);
+        return rc == 1;
+    };
+
+    // --help advertises v0.10 CLI flags
+    EXPECT_TRUE(runOk({"--help"}));
+    EXPECT_TRUE(out.find("--timeline-canvas") != std::string::npos);
+    EXPECT_TRUE(out.find("--mockup-preset") != std::string::npos);
+    EXPECT_TRUE(out.find("--camera-beauty") != std::string::npos);
+    EXPECT_TRUE(out.find("--scene-preset-save") != std::string::npos);
+
+    // Dry-run applies in memory without creating edit_timeline.json
+    EXPECT_TRUE(runOk({"--timeline-canvas", pkg, "--canvas-aspect", "9:16", "--bg-pattern", "dark_grid", "--dry-run"}));
+    EXPECT_TRUE(out.find("TIMELINE_CANVAS ok=1 saved=0") != std::string::npos);
+    EXPECT_FALSE(fs::exists(tlPath));
+
+    // Real save: canvas + crop + dynamic bg + card + mockup + camera post + sync + beauty + cut transition
+    EXPECT_TRUE(runOk({
+        "--timeline-canvas", pkg,
+        "--canvas-aspect", "16:9",
+        "--crop-rect", "0.05,0.05,0.90,0.90",
+        "--bg-dynamic", "flowing_dots",
+        "--bg-dynamic-speed", "1.2",
+        "--card-padding", "0.10",
+        "--card-radius", "16",
+        "--card-shadow", "0.5",
+        "--mockup-preset", "browser_dark",
+        "--mockup-title", "DemoApp",
+        "--mockup-url", "https://demo.local",
+        "--camera-post-shape", "rounded_square",
+        "--camera-post-radius", "0.25",
+        "--camera-post-sync", "0.5:0.2",
+        "--camera-beauty", "1",
+        "--camera-beauty-smooth", "0.4",
+        "--cut-transition", "0.35"
+    }));
+    EXPECT_TRUE(out.find("TIMELINE_CANVAS ok=1 saved=1") != std::string::npos);
+    EXPECT_TRUE(out.find("schema=3") != std::string::npos);
+
+    // Add camera motion clip
+    EXPECT_TRUE(runOk({
+        "--timeline-canvas", pkg,
+        "--camera-motion-add", "--at-sec", "0.2", "--duration", "0.8",
+        "--camera-post-shape", "fullscreen"
+    }));
+    EXPECT_TRUE(out.find("cameraMotions=1") != std::string::npos);
+
+    // Scene preset save -> list -> apply -> delete (strictly isolated dir)
+    EXPECT_TRUE(runOk({
+        "--scene-preset-save", pkg,
+        "--scene-preset-id", "cli_preset_1",
+        "--scene-preset-name", "CLI Preset",
+        "--scene-preset-default", "1",
+        "--scene-preset-dir", presetDir
+    }));
+    EXPECT_TRUE(out.find("SCENE_PRESET_SAVE ok=1 id=cli_preset_1 default=1") != std::string::npos);
+    EXPECT_TRUE(runOk({"--scene-preset-list", "--scene-preset-dir", presetDir}));
+    EXPECT_TRUE(out.find("SCENE_PRESET_LIST count=1") != std::string::npos);
+    EXPECT_TRUE(runOk({
+        "--scene-preset-apply", pkg,
+        "--scene-preset-id", "cli_preset_1",
+        "--scene-preset-dir", presetDir,
+        "--dry-run"
+    }));
+    EXPECT_TRUE(out.find("SCENE_PRESET_APPLY ok=1 saved=0") != std::string::npos);
+    EXPECT_TRUE(runOk({"--scene-preset-delete", "cli_preset_1", "--scene-preset-dir", presetDir}));
+    EXPECT_TRUE(out.find("SCENE_PRESET_DELETE ok=1") != std::string::npos);
+
+    // Estimate & export with v0.10 scene active
+    EXPECT_TRUE(runOk({"--timeline-export", pkg, "--estimate-only"}));
+    EXPECT_TRUE(out.find("scene=1") != std::string::npos);
+    const fs::path outMp4 = fx.root / L"cli_v10.mp4";
+    EXPECT_TRUE(runOk({"--timeline-export", pkg, PathToUtf8(outMp4), "--export-quality", "compact", "--export-audio", "0"}));
+    EXPECT_TRUE(out.find("TIMELINE_EXPORT success=1") != std::string::npos);
+    EXPECT_TRUE(out.find("scene=1") != std::string::npos);
+    EXPECT_TRUE(VerifyMp4File(PathToUtf8(outMp4)).valid);
+
+    // Negative boundary matrix: every invalid/unknown/orphan flag MUST exit 1 and never trigger recording!
+    std::vector<uint8_t> before;
+    EXPECT_TRUE(ReadFileBytes(tlPath, before));
+
+    runFail({"--timeline-canvas", pkg}); // bare no-op refused
+    runFail({"--timeline-canvas", pkg, "--dry-run"});
+    runFail({"--canvas-bogus"});
+    runFail({"--crop-bogus"});
+    runFail({"--bg-bogus"});
+    runFail({"--card-bogus"});
+    runFail({"--mockup-bogus"});
+    runFail({"--camera-post-bogus"});
+    runFail({"--camera-beauty-bogus"});
+    runFail({"--camera-motion-bogus"});
+    runFail({"--cut-bogus"});
+    runFail({"--scene-preset-bogus"});
+    runFail({"--timeline-canvas", pkg, "--canvas-bogus"});
+    runFail({"--canvas-aspect", "16:9"}); // orphan without --timeline-canvas
+    runFail({"--mockup-preset", "phone_auto"}); // orphan
+    runFail({"--scene-preset-id", "orphan"}); // orphan
+    runFail({"--timeline-canvas", pkg, "--card-padding", "0.90"}); // out of range
+    runFail({"--timeline-canvas", pkg, "--camera-post-sync", "1:15"}); // > 10s
+    runFail({"--timeline-canvas", pkg, "--camera-beauty-smooth", "2.0"});
+    runFail({"--timeline-canvas", pkg, "--crop-rect", "0.8,0.8,0.5,0.5"});
+    runFail({"--timeline-canvas", pkg, "--cut-transition", "9"});
+    runFail({"--timeline-canvas", pkg, "--canvas-aspect", "16:9", "--source-id", "src-1"}); // incompatible edit opt
+
+    std::vector<uint8_t> after;
+    EXPECT_TRUE(ReadFileBytes(tlPath, after));
+    EXPECT_TRUE(before == after);
+}
+
+struct V10TestEntry {
+    const char* name;
+    void (*fn)();
+};
+
+const V10TestEntry kV10Tests[] = {
+    {"schema", TestV10Schema},
+    {"canvas_codec", TestV10CanvasAndCodecPolicy},
+    {"crop_cursor", TestV10CropAndCursorMapping},
+    {"bg_card_mockup_3d", TestV10BackgroundsCardMockupAnd3D},
+    {"camera_post_beauty_motion", TestV10CameraPostAvoidanceSyncBeautyAndMotion},
+    {"presets_cut_export", TestV10PresetsCrossCutAndExport},
+    {"cli", TestV10Cli},
+};
+
+int RunV10Tests(const char* filter) {
+    const int failed0 = g_failed;
+    const std::string f = filter ? LowerAscii(std::string(filter)) : std::string();
+    for (const auto& t : kV10Tests) {
+        if (!f.empty() && LowerAscii(std::string(t.name)).find(f) == std::string::npos) continue;
+        std::cout << "[v0.10] " << t.name << " ..." << std::endl;
+        const int p0 = g_passed;
+        const int f0 = g_failed;
+        t.fn();
+        std::cout << "[v0.10] " << t.name << " done: +" << (g_passed - p0) << " passed, +"
+                  << (g_failed - f0) << " failed" << std::endl;
+    }
+    return g_failed - failed0;
+}
+
+} // namespace v10
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::cout << "=== Running MortalSC Core Unit Tests ===" << std::endl;
-    // `--v08-only [filter]` / `--v09-only [filter]` run just one NLE test group
-    // (developer shortcut); by default both groups run before the v0.1-v0.7 tests.
+    // `--v08-only [filter]` / `--v09-only [filter]` / `--v10-only [filter]` run one NLE test group.
     const bool v08Only = (argc > 1 && std::string(argv[1]) == "--v08-only");
     const bool v09Only = (argc > 1 && std::string(argv[1]) == "--v09-only");
+    const bool v10Only = (argc > 1 && std::string(argv[1]) == "--v10-only");
     const char* v08Filter = (v08Only && argc > 2) ? argv[2] : nullptr;
     const char* v09Filter = (v09Only && argc > 2) ? argv[2] : nullptr;
+    const char* v10Filter = (v10Only && argc > 2) ? argv[2] : nullptr;
+    if (v10Only) {
+        std::cout << "[v0.10] Running v0.10 visual scene core tests..." << std::endl;
+        v10::RunV10Tests(v10Filter);
+        std::cout << "[v0.10] Visual scene core tests done." << std::endl;
+        std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
+        return (g_failed == 0) ? 0 : 1;
+    }
     if (!v09Only) {
         std::cout << "[v0.8] Running v0.8 NLE core tests..." << std::endl;
         v08::RunV08Tests(v08Filter);
@@ -18973,6 +19981,9 @@ int main(int argc, char** argv) {
         std::cout << "Passed: " << g_passed << " | Failed: " << g_failed << "\n";
         return (g_failed == 0) ? 0 : 1;
     }
+    std::cout << "[v0.10] Running v0.10 visual scene core tests..." << std::endl;
+    v10::RunV10Tests(nullptr);
+    std::cout << "[v0.10] Visual scene core tests done." << std::endl;
     TestUtf8RoundtripAndPaths();
     TestConfigValidation();
     TestDimensionsAndAspectFit();
