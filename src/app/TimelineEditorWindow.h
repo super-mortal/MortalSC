@@ -53,6 +53,7 @@
 #include "mortalsc/assistant_round.h"
 #include "mortalsc/cli_args.h"
 #include "mortalsc/mcp_bridge.h"
+#include "mortalsc/mcp_bridge_queue.h"
 #include "mortalsc/mcp_snapshot.h"
 #include "mortalsc/mcp_tools.h"
 #include <winhttp.h>
@@ -1459,22 +1460,10 @@ namespace mortalsc::ui
         };
         // Bridge requests wait here for the dedicated bridge worker thread,
         // so the pipe thread keeps reading (and can deliver
-        // notifications/cancelled) while a tool call is in flight.
-        struct AssistantBridgeQueue
-        {
-            struct Item
-            {
-                JsonValue message;
-                std::shared_ptr<std::atomic<bool>> cancel;
-                McpBridgeServer::Reply reply;
-            };
-            std::mutex mutex;
-            std::condition_variable cv;
-            std::deque<Item> items;
-            bool stop = false;                                   // no new work; pending items are discarded
-            std::atomic<bool> done{ false };                     // set by the worker when it has exited
-            std::shared_ptr<std::atomic<bool>> current;          // cancel flag of the item being executed (mutex)
-        };
+        // notifications/cancelled) while a tool call is in flight. The queue,
+        // the pipe handler and the worker loop live in the core header so the
+        // unit tests run the very same code (no UI dependency).
+        using AssistantBridgeQueue = mortalsc::McpBridgeQueue;
         struct AssistantPaneUi
         {
             te::ctl::ScrollViewer scroll{ nullptr };
@@ -1537,10 +1526,6 @@ namespace mortalsc::ui
         void StartAssistantBridge();
         void StopAssistantBridge();
         void ShutdownAssistant();
-        // Bridge worker thread body: executes the queued requests (shared_ptr
-        // state only, never `this`).
-        static void AssistantBridgeWorkerLoop(const std::shared_ptr<AssistantBridgeQueue>& queue,
-            const std::shared_ptr<McpServerHandler>& handler);
         // UI thread: validates the optimistic lock (generation + snapshot identity)
         // and commits the staged write as ONE history entry of the round.
         Result<EditTimeline> CommitAssistantWriteOnUi(const std::shared_ptr<const EditTimeline>& snapshot, uint64_t revision,

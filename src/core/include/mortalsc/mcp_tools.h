@@ -17,9 +17,10 @@ namespace mortalsc {
 // ---------------------------------------------------------------------------
 // v0.15 AI editing assistant tools over the existing edit data model
 // (v0.8 main track, v0.9 motion, v0.11 sound synth, v0.12 visual, v0.13
-// subtitles & pauses). No new project schema fields: every tool composes the
-// pure immutable operations of edit_timeline.h / motion_track.h /
-// visual_timeline.h / subtitle_track.h and hands the resulting snapshot to the
+// subtitles & pauses, v0.14 HTML motion). No new project schema fields: every
+// tool composes the pure immutable operations of edit_timeline.h /
+// motion_track.h / visual_timeline.h / subtitle_track.h /
+// html_motion_timeline.h and hands the resulting snapshot to the
 // host through one transactional boundary.
 //
 // Transaction model
@@ -34,10 +35,10 @@ namespace mortalsc {
 //     persisting anything.
 //
 // Extension point
-//   McpToolRegistry::Add() registers further tools at runtime. The name
-//   `edit_html_motion` is RESERVED for the HTML motion track of a later
-//   version and intentionally not implemented here; the registry reports it
-//   as UNSUPPORTED so clients can probe for it without side effects.
+//   McpToolRegistry::Add() registers further tools at runtime. The HTML
+//   motion track (v0.14) is exposed through `html_motion_read` (catalogue +
+//   clips) and `edit_html_motion` (add_overlay / add_transition / update /
+//   remove), both following the same transaction model as every other tool.
 // ---------------------------------------------------------------------------
 
 namespace mcp {
@@ -55,7 +56,8 @@ constexpr const char* kToolEditMotion = "edit_motion";
 constexpr const char* kToolEditPrivacy = "edit_privacy";
 constexpr const char* kToolSynthSfx = "synth_sfx";
 constexpr const char* kToolCanvasSnapshot = "canvas_snapshot";
-constexpr const char* kToolEditHtmlMotion = "edit_html_motion"; // reserved, not implemented
+constexpr const char* kToolHtmlMotionRead = "html_motion_read";
+constexpr const char* kToolEditHtmlMotion = "edit_html_motion";
 
 // Stable machine-readable error codes (structuredContent.error.code).
 constexpr const char* kErrInvalidParams = "INVALID_PARAMS";

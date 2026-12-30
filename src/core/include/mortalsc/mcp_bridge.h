@@ -39,6 +39,14 @@ namespace mortalsc {
 constexpr uint32_t kMcpBridgeProtocol = 1;
 constexpr uint32_t kMcpBridgeHandshakeTimeoutMs = 5'000;
 constexpr uint32_t kMcpBridgeDefaultCallTimeoutMs = 120'000;
+// Upper bound for ONE pipe write on the server (a reply, a protocol error,
+// the handshake answer). The MCP server reads replies as they arrive, so a
+// write that does not complete within this bound means the client stopped
+// reading: the connection is dropped instead of pinning a thread.
+constexpr uint32_t kMcpBridgeWriteTimeoutMs = 10'000;
+// Stop() joins the server thread for at most this long; a thread that is
+// still running afterwards (a stuck peer) is detached so the caller returns.
+constexpr uint32_t kMcpBridgeStopJoinTimeoutMs = 5'000;
 
 // Stable bridge error codes (prefix of ErrorInfo::message).
 constexpr const char* kMcpBridgeErrAuth = "MCP_AUTH_FAILED";
@@ -101,7 +109,9 @@ public:
     // Spawns the server thread, creates the pipe and writes the endpoint file.
     ErrorInfo Start(Handler handler, const std::string& projectName = {});
     // Stops the thread, closes the pipe and removes the endpoint file. Safe
-    // to call from any thread; never blocks on an in-flight tool call.
+    // to call from any thread; never blocks on an in-flight tool call or on
+    // a client that stopped reading (its I/O is cancelled before the join,
+    // and the join itself is bounded by kMcpBridgeStopJoinTimeoutMs).
     void Stop();
     bool Running() const noexcept;
     const McpBridgeEndpoint& Endpoint() const noexcept;

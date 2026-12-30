@@ -13133,7 +13133,7 @@ namespace winrt::MortalSC::implementation
                 const SmokeV15BridgeProbe& p = *st->probe;
                 const bool applied = clipCount() == st->clipsAfterBridge + 1 && cueCount() == st->cuesAfterBridge &&
                     ed->RevisionForTest() == st->revisionAfterBridge + 1 && ed->AssistantStepCountForTest() > 0;
-                st->bridgeOk = p.connected && p.rejected && p.initialized && p.toolCount == 13 && p.summaryOk && p.conflictOk &&
+                st->bridgeOk = p.connected && p.rejected && p.initialized && p.toolCount == 14 && p.summaryOk && p.conflictOk &&
                     p.invalidParamsOk && p.unknownToolOk && p.writeOk && p.annotated && applied && p.error.empty();
                 logLine(std::string("SMOKE_V15_BRIDGE ok=") + tf(st->bridgeOk) +
                     " running=" + tf(ed->AssistantBridgeRunningForTest()) + " connected=" + tf(p.connected) +

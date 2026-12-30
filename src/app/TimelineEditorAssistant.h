@@ -14,8 +14,8 @@
 //                 DispatcherQueue, waiting on a promise (bounded, cancellable).
 //   pipe thread   McpBridgeServer's connection thread (CLI provider) only
 //                 reads frames and hands each request to the bridge worker
-//                 (AssistantBridgeWorkerLoop), which runs the very same
-//                 CallAssistantToolOnWorker path.
+//                 (RunBridgeQueueWorker in mcp_bridge_queue.h), which runs
+//                 the very same CallAssistantToolOnWorker path.
 //
 // Transaction
 //   Every write tool call is validated against the published revision
@@ -156,7 +156,7 @@ namespace mortalsc::ui
                 if (start < 0.0) start = 0.0;
                 if (end <= start) end = static_cast<double>(duration100ns) / 1.0e7;
             }
-            else if (name == mcp::kToolEditMotion || name == mcp::kToolEditPrivacy)
+            else if (name == mcp::kToolEditMotion || name == mcp::kToolEditPrivacy || name == mcp::kToolEditHtmlMotion)
             {
                 double dur = -1.0;
                 ArgSec(args, "durationSec", dur);
@@ -1401,34 +1401,11 @@ namespace mortalsc::ui
         // pipe thread: the pipe keeps reading while a tool call runs, so
         // notifications/cancelled reaches the in-flight call immediately and
         // Stop() never waits on a handler that itself waits for the UI thread.
+        // The queue, the pipe handler and the loop are the shared, tested
+        // implementations from mcp_bridge_queue.h.
         auto queue = std::make_shared<AssistantBridgeQueue>();
         m_aiBridgeQueue = queue;
-        auto bridgeHandler = [queue](const JsonValue& message, const std::shared_ptr<std::atomic<bool>>& cancel,
-            const McpBridgeServer::Reply& reply)
-        {
-            bool stopped = false;
-            {
-                std::lock_guard<std::mutex> lk(queue->mutex);
-                if (queue->stop)
-                {
-                    stopped = true;
-                }
-                else
-                {
-                    queue->items.push_back(AssistantBridgeQueue::Item{ message, cancel, reply });
-                }
-            }
-            if (stopped)
-            {
-                // Always call reply("") OUTSIDE queue->mutex: reply("") calls
-                // McpBridgeServer::Impl::DispatchNext(), which can synchronously
-                // re-enter bridgeHandler when additional requests are queued.
-                reply("");
-                return;
-            }
-            queue->cv.notify_one();
-        };
-        ErrorInfo err = m_aiBridge.Start(bridgeHandler, m_projectName);
+        ErrorInfo err = m_aiBridge.Start(MakeBridgeQueueHandler(queue), m_projectName);
         if (!err.Ok())
         {
             LogError("[assistant] MCP bridge failed to start: " + err.message);
@@ -1437,7 +1414,15 @@ namespace mortalsc::ui
         }
         m_aiBridgeThread = std::thread([queue, handler]()
         {
-            AssistantBridgeWorkerLoop(queue, handler);
+            RunBridgeQueueWorker(
+                queue,
+                [handler](const JsonValue& message, const std::shared_ptr<std::atomic<bool>>& cancel) -> std::string
+                {
+                    const McpServerHandler::Outcome out = handler->HandleMessage(message, cancel);
+                    // "" when the message produced no response.
+                    return out.kind == McpServerHandler::Outcome::Kind::Response ? McpSerializeRpcMessage(out.response) : std::string();
+                },
+                [](const std::string& what) { LogError("[assistant] " + what); });
         });
         LogInfo("[assistant] MCP bridge listening on " + m_aiBridge.Endpoint().pipeName + " (current user only, project " +
                 m_projectName + ")");
@@ -1446,95 +1431,23 @@ namespace mortalsc::ui
         UpdateAssistantPane();
     }
 
-    // Static (touches no member of the window): executes the queued bridge
-    // requests one at a time and ALWAYS answers each one, so the server's
-    // bookkeeping (one in-flight request per connection) can never jam on a
-    // message that produced no response (e.g. a notification carrying an id).
-    inline void TimelineEditorWindow::AssistantBridgeWorkerLoop(const std::shared_ptr<AssistantBridgeQueue>& queue,
-        const std::shared_ptr<McpServerHandler>& handler)
-    {
-        struct DoneGuard
-        {
-            std::shared_ptr<AssistantBridgeQueue> queue;
-            ~DoneGuard() { queue->done.store(true); }
-        } doneGuard{ queue };
-        for (;;)
-        {
-            AssistantBridgeQueue::Item item;
-            bool stopping = false;
-            {
-                std::unique_lock<std::mutex> lk(queue->mutex);
-                queue->cv.wait(lk, [&] { return queue->stop || !queue->items.empty(); });
-                stopping = queue->stop;
-                if (!stopping)
-                {
-                    item = std::move(queue->items.front());
-                    queue->items.pop_front();
-                    queue->current = item.cancel;
-                }
-            }
-            if (stopping)
-            {
-                // Every request still waiting gets its (empty) reply so the
-                // server releases its in-flight slot and the connection
-                // retires cleanly; nothing new is executed.
-                std::deque<AssistantBridgeQueue::Item> dropped;
-                {
-                    std::lock_guard<std::mutex> lk(queue->mutex);
-                    dropped.swap(queue->items);
-                    queue->current.reset();
-                }
-                for (auto& d : dropped) d.reply("");
-                return;
-            }
-            McpServerHandler::Outcome out;
-            try
-            {
-                out = handler->HandleMessage(item.message, item.cancel);
-            }
-            catch (const std::exception& e)
-            {
-                LogError(std::string("[assistant] MCP bridge handler exception: ") + e.what());
-            }
-            catch (...)
-            {
-                LogError("[assistant] MCP bridge handler exception: unknown");
-            }
-            {
-                std::lock_guard<std::mutex> lk(queue->mutex);
-                queue->current.reset();
-            }
-            // Always answered: "" when the message produced no response.
-            item.reply(out.kind == McpServerHandler::Outcome::Kind::Response ? McpSerializeRpcMessage(out.response) : std::string());
-        }
-    }
-
     inline void TimelineEditorWindow::StopAssistantBridge()
     {
         if (m_aiBridgeQueue)
         {
             // 1. Cancel the request the bridge worker is executing right now
-            //    (tool calls poll their flag every 50 ms) so the join is short.
+            //    (tool calls poll their flag every 50 ms) and discard the
+            //    queued ones (each gets its empty reply).
+            StopBridgeQueue(m_aiBridgeQueue);
+            // 2. Bounded join on `done` (condition variable). The loop holds
+            //    only shared_ptr state (handler, queue, the server's Impl via
+            //    the reply closure), so a detach after the bound is safe: it
+            //    answers into a retired connection and exits without
+            //    touching the window.
+            if (m_aiBridgeThread.joinable() && m_aiBridgeThread.get_id() != std::this_thread::get_id() &&
+                !JoinBridgeQueueWorker(m_aiBridgeThread, m_aiBridgeQueue, std::chrono::milliseconds(3000)))
             {
-                std::lock_guard<std::mutex> lk(m_aiBridgeQueue->mutex);
-                m_aiBridgeQueue->stop = true;
-                if (m_aiBridgeQueue->current) m_aiBridgeQueue->current->store(true);
-            }
-            m_aiBridgeQueue->cv.notify_all();
-            // 2. Bounded join. The loop holds only shared_ptr state (handler,
-            //    queue, the server's Impl via the reply closure), so a detach
-            //    after the bound is safe: it answers into a retired connection
-            //    and exits without touching the window.
-            if (m_aiBridgeThread.joinable() && m_aiBridgeThread.get_id() != std::this_thread::get_id())
-            {
-                for (int i = 0; i < 150 && !m_aiBridgeQueue->done.load(); ++i)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                if (m_aiBridgeQueue->done.load()) m_aiBridgeThread.join();
-                else
-                {
-                    m_aiBridgeThread.detach();
-                    LogWarn("[assistant] MCP bridge worker did not stop in time; detached");
-                }
+                LogWarn("[assistant] MCP bridge worker did not stop in time; detached");
             }
             m_aiBridgeQueue.reset();
         }

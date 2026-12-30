@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,7 +31,7 @@ constexpr int64_t kSec = 10'000'000LL;
 // and the public mcp::IsMcpReadTool).
 bool IsMcpReadToolName(const std::string& name) noexcept {
     return name == mcp::kToolGetProjectSummary || name == mcp::kToolGetMainTrack || name == mcp::kToolSubtitleRead ||
-           name == mcp::kToolAnalyzeSpeech || name == mcp::kToolCanvasSnapshot || name == mcp::kToolEditHtmlMotion;
+           name == mcp::kToolAnalyzeSpeech || name == mcp::kToolCanvasSnapshot || name == mcp::kToolHtmlMotionRead;
 }
 
 // True when `path` ends with `ext` (ASCII, case-insensitive).
@@ -306,8 +308,8 @@ std::vector<McpToolDefinition> MakeDefinitions() {
         s.Add("includeMarkers", Prop("boolean", "List markers (default true)."));
         out.push_back(Def(mcp::kToolGetProjectSummary,
             "Read-only overview of the open project: revision token (echo it in every write tool), duration, "
-            "sources, main-track clips, markers and the counts of motion / visual / audio / subtitle objects, "
-            "plus which assistant services are available.", s.Build()));
+            "sources, main-track clips, markers and the counts of motion / visual / audio / subtitle / HTML "
+            "motion objects, plus which assistant services are available.", s.Build()));
     }
     {
         SchemaBuilder s;
@@ -478,15 +480,42 @@ std::vector<McpToolDefinition> MakeDefinitions() {
             "Renders the composed frame at atSec (picture, camera, motion, scene, visual, subtitles — exactly "
             "like the export) and writes it as a PNG so the assistant can inspect the picture.", s.Build()));
     }
-    // Reserved extension point: advertised so clients can probe for it, but it
-    // only ever reports UNSUPPORTED in this version.
     {
-        McpToolDefinition html;
-        html.name = mcp::kToolEditHtmlMotion;
-        html.description = "RESERVED for a later version (HTML motion track). Reports UNSUPPORTED so clients can probe for it.";
-        html.inputSchema = SchemaBuilder{}.Add("revision", RevisionProp()).Build();
-        html.readOnly = true;
-        out.push_back(std::move(html));
+        SchemaBuilder s;
+        s.Add("includeTemplates", Prop("boolean", "Include the template catalogue with its declared parameters and elements (default true)."));
+        s.Add("clipId", Prop("string", "Only this clip (overlay card or main-track transition)."));
+        out.push_back(Def(mcp::kToolHtmlMotionRead,
+            "Read-only listing of the HTML motion track (v0.14): the template catalogue (chapter-opener, "
+            "bullet-list, code-explainer, ending-follow with their declared parameters / elements) and every "
+            "overlay card and main-track transition with its timing, lane, parameter overrides, element edits, "
+            "camera slot and audio settings.", s.Build()));
+    }
+    {
+        SchemaBuilder s;
+        s.Add("revision", RevisionProp(), true);
+        s.Add("op", PropEnum("HTML motion operation.", {"add_overlay", "add_transition", "update", "remove"}), true);
+        s.Add("clipId", Prop("string", "Target clip id: overlay card or main-track transition (update / remove)."));
+        s.Add("template", PropEnum("Template of a new clip (add_overlay / add_transition).",
+                                   {"chapter-opener", "bullet-list", "code-explainer", "ending-follow"}));
+        s.Add("atSec", PropNumber("Output start (add ops: required; update: new start of an overlay card).", 0.0, 43200.0));
+        s.Add("durationSec", PropNumber("Length (add_transition: required; add_overlay: template default; update: re-time an overlay).", 0.001, 43200.0));
+        s.Add("track", PropInt("Overlay lane 0..1 (add_overlay: default = lowest free lane; update: move the card).", 0, kHtmlMotionMaxOverlayTracks - 1));
+        s.Add("params", Prop("object", "Template parameter overrides name -> string (Lines / Code: '\\n' between rows). \"\" or the default value removes an override."));
+        s.Add("elements", Prop("array", "Element edits [{elementId (required), hidden, offsetX, offsetY, scale, rotation, color, fontWeight, imagePath}]; only the supplied fields change (color \"\" / fontWeight 0 restore the template)."));
+        s.Add("showCameraSlot", Prop("boolean", "Show / hide the embedded camera picture-in-picture slot."));
+        s.Add("slotRect", Prop("object", "Camera slot rect {left, top, width, height}, canvas-normalized inside [0, 1]."));
+        s.Add("slotCornerRadius", PropNumber("Camera slot corner radius 0..1 (0.5 = ellipse).", 0.0, 1.0));
+        s.Add("audioMuted", Prop("boolean", "Mute / unmute the procedural beat / SFX of the clip."));
+        s.Add("audioGain", PropNumber("Procedural audio gain 0..2.", 0.0, kHtmlMotionMaxAudioGain));
+        s.Add("opacity", PropNumber("Overlay opacity 0..1 (overlay cards only).", 0.0, 1.0));
+        s.Add("fadeInSec", PropNumber("Overlay fade-in length 0..5 s (overlay cards only; add_overlay default 0.3 s).", 0.0, 5.0));
+        s.Add("fadeOutSec", PropNumber("Overlay fade-out length 0..5 s (overlay cards only; add_overlay default 0.3 s).", 0.0, 5.0));
+        s.Add("label", Prop("string", "Clip label."));
+        out.push_back(Def(mcp::kToolEditHtmlMotion,
+            "Edits the HTML motion track (v0.14): add an overlay card on a lane, insert a full-screen chapter "
+            "transition on the main track (later clips shift), update the timing / lane / parameters / element "
+            "edits / camera slot / audio of a clip, or remove it. An imagePath is copied into the package "
+            "(<package>/html-motion). Writes through the transaction (revision required).", s.Build()));
     }
     return out;
 }
@@ -599,6 +628,125 @@ AudioExtractTrackScope ParseScope(const std::string& s) {
 std::string BasenameUtf8(const std::string& pathUtf8) {
     const std::filesystem::path p = PathFromUtf8(pathUtf8);
     return p.empty() ? std::string() : PathToUtf8(p.filename());
+}
+
+// ---------------------------------------------------------------------------
+// HTML motion (v0.14) <-> JSON: template catalogue, clip data and clips as
+// reported by html_motion_read / get_project_summary. Field names match the
+// edit_html_motion arguments (elementId / rotation / imagePath ...) so a read
+// result can be fed back into a write.
+// ---------------------------------------------------------------------------
+
+JsonValue HtmlMotionTemplatesJson() {
+    JsonValue arr = JsonValue::MakeArray();
+    for (const HtmlMotionTemplateInfo& t : HtmlMotionTemplates()) {
+        JsonValue j = JsonValue::MakeObject();
+        j["id"] = JStr(ToString(t.id));
+        j["name"] = JStr(t.name);
+        j["description"] = JStr(t.description);
+        j["defaultDurationSec"] = JNum(t.defaultDurationSec);
+        j["maxDurationSec"] = JNum(t.maxDurationSec);
+        j["opaqueBackground"] = JBool(t.opaqueBackground);
+        j["hasAudio"] = JBool(t.hasAudio);
+        j["hasImageSlot"] = JBool(t.hasImageSlot);
+        j["hasCameraSlot"] = JBool(t.hasCameraSlot);
+        j["maxLines"] = JInt(static_cast<int64_t>(t.maxLines));
+        JsonValue params = JsonValue::MakeArray();
+        for (const MotionParamDecl& p : t.params) {
+            JsonValue pj = JsonValue::MakeObject();
+            pj["name"] = JStr(p.name);
+            pj["type"] = JStr(ToString(p.type));
+            pj["default"] = JStr(p.defaultValue);
+            pj["label"] = JStr(p.label);
+            if (p.maxLines > 0) pj["maxLines"] = JInt(static_cast<int64_t>(p.maxLines));
+            params.Push(std::move(pj));
+        }
+        j["params"] = std::move(params);
+        JsonValue elements = JsonValue::MakeArray();
+        for (const MotionElementDecl& e : t.elements) {
+            JsonValue ej = JsonValue::MakeObject();
+            ej["id"] = JStr(e.id);
+            ej["type"] = JStr(ToString(e.type));
+            ej["label"] = JStr(e.label);
+            elements.Push(std::move(ej));
+        }
+        j["elements"] = std::move(elements);
+        arr.Push(std::move(j));
+    }
+    return arr;
+}
+
+void FillHtmlMotionDataJson(JsonValue& j, const HtmlMotionClipData& d) {
+    j["template"] = JStr(d.templateId);
+    j["templateName"] = JStr(HtmlMotionTemplateDisplayName(d.templateId));
+    JsonValue params = JsonValue::MakeObject();
+    for (const auto& [k, v] : d.params) params[k] = JStr(v);
+    j["params"] = std::move(params);
+    JsonValue edits = JsonValue::MakeArray();
+    for (const MotionElementEdit& e : d.edits) {
+        JsonValue ej = JsonValue::MakeObject();
+        ej["elementId"] = JStr(e.elementId);
+        ej["hidden"] = JBool(e.hidden);
+        ej["offsetX"] = JNum(e.offsetX);
+        ej["offsetY"] = JNum(e.offsetY);
+        ej["scale"] = JNum(e.scale);
+        ej["rotation"] = JNum(e.rotationDeg);
+        ej["color"] = JStr(e.color);
+        ej["fontWeight"] = JInt(e.fontWeight);
+        ej["imagePath"] = JStr(e.imagePath);
+        edits.Push(std::move(ej));
+    }
+    j["edits"] = std::move(edits);
+    JsonValue slot = JsonValue::MakeObject();
+    slot["show"] = JBool(d.showCameraSlot);
+    JsonValue rect = JsonValue::MakeObject();
+    rect["left"] = JNum(d.cameraSlotRect.left);
+    rect["top"] = JNum(d.cameraSlotRect.top);
+    rect["width"] = JNum(d.cameraSlotRect.width);
+    rect["height"] = JNum(d.cameraSlotRect.height);
+    slot["rect"] = std::move(rect);
+    slot["cornerRadius"] = JNum(d.slotCornerRadius);
+    j["cameraSlot"] = std::move(slot);
+    JsonValue audio = JsonValue::MakeObject();
+    audio["muted"] = JBool(d.audioMuted);
+    audio["gain"] = JNum(d.audioGain);
+    j["audio"] = std::move(audio);
+}
+
+JsonValue HtmlMotionOverlayJson(const HtmlMotionClip& c) {
+    JsonValue j = JsonValue::MakeObject();
+    j["id"] = JStr(c.id);
+    j["kind"] = JStr("overlay");
+    j["startSec"] = JNum(SecOf(c.start100ns));
+    j["endSec"] = JNum(SecOf(c.End100ns()));
+    j["durationSec"] = JNum(SecOf(c.duration100ns));
+    j["track"] = JInt(c.track);
+    j["opacity"] = JNum(c.opacity);
+    j["fadeInSec"] = JNum(SecOf(c.fadeIn100ns));
+    j["fadeOutSec"] = JNum(SecOf(c.fadeOut100ns));
+    j["label"] = JStr(c.label);
+    FillHtmlMotionDataJson(j, c.data);
+    return j;
+}
+
+JsonValue HtmlMotionTransitionJson(const EditClip& c) {
+    JsonValue j = JsonValue::MakeObject();
+    j["id"] = JStr(c.id);
+    j["kind"] = JStr("transition");
+    j["startSec"] = JNum(SecOf(c.timelineStart100ns));
+    j["endSec"] = JNum(SecOf(c.TimelineEnd100ns()));
+    j["durationSec"] = JNum(SecOf(c.duration100ns));
+    j["label"] = JStr(c.label);
+    FillHtmlMotionDataJson(j, c.htmlMotion);
+    return j;
+}
+
+JsonValue HtmlMotionCountsJson(const EditTimeline& tl) {
+    JsonValue j = JsonValue::MakeObject();
+    j["overlays"] = JInt(static_cast<int64_t>(tl.htmlMotion.overlays.size()));
+    j["transitions"] = JInt(static_cast<int64_t>(HtmlMotionTransitionCount(tl)));
+    j["templates"] = JInt(static_cast<int64_t>(HtmlMotionTemplateCount()));
+    return j;
 }
 
 } // namespace
@@ -740,7 +888,7 @@ McpToolResult ToolGetProjectSummary(const JsonValue& args, McpToolContext& ctx) 
     services["canvasSnapshot"] = JBool(static_cast<bool>(ctx.renderSnapshot));
     services["packageAvailable"] = JBool(!ctx.packageDirUtf8.empty());
     s["services"] = std::move(services);
-    s["htmlMotion"] = JStr("reserved (not implemented in this version)");
+    s["htmlMotion"] = HtmlMotionCountsJson(tl);
     std::string text = "Project: " + std::to_string(tl.clips.size()) + " clips, " + std::to_string(tl.sources.size()) +
                        " sources, duration " + FormatSecondsMcp(tl.Duration100ns()) + " s, revision " +
                        std::to_string(ctx.revision) + (ctx.speechConfigured ? ", speech configured" : ", speech not configured");
@@ -1768,13 +1916,472 @@ McpToolResult ToolCanvasSnapshot(const JsonValue& args, McpToolContext& ctx) {
     return McpToolResult::Ok("snapshot of " + FormatSecondsMcp(r.value.rendered100ns) + " s written to " + r.value.pathUtf8, std::move(s));
 }
 
-McpToolResult ToolHtmlMotionReserved(const JsonValue& args, McpToolContext& ctx) {
-    (void)args; (void)ctx;
-    JsonValue data = JsonValue::MakeObject();
-    data["reservedName"] = JStr(mcp::kToolEditHtmlMotion);
-    return McpToolResult::Fail(mcp::kErrUnsupported,
-        "edit_html_motion is reserved for a later version and not implemented here; register it through McpToolRegistry::Add() once that track exists.",
-        std::move(data));
+// True when `key` is present and not null (partial-update arguments).
+bool HasArg(const JsonValue& args, const char* key) {
+    const JsonValue* v = args.Find(key);
+    return v && !v->IsNull();
+}
+
+// One `elements[]` entry of edit_html_motion: elementId plus the fields the
+// caller supplied (unset optionals keep the clip's current value).
+struct HtmlElementEditArgs {
+    std::string elementId;
+    std::optional<bool> hidden;
+    std::optional<double> offsetX, offsetY, scale, rotation;
+    std::optional<std::string> color;
+    std::optional<int64_t> fontWeight;
+    std::optional<std::string> imagePath;
+};
+
+std::optional<double> OptDouble(McpArgs& a, const char* key, double lo, double hi) {
+    if (!HasArg(a.a, key)) return std::nullopt;
+    double v = 0.0;
+    if (!a.GetDouble(key, v, true, lo, hi)) return std::nullopt;
+    return v;
+}
+
+std::optional<bool> OptBool(McpArgs& a, const char* key) {
+    if (!HasArg(a.a, key)) return std::nullopt;
+    bool v = false;
+    if (!a.GetBool(key, v, true)) return std::nullopt;
+    return v;
+}
+
+std::optional<std::string> OptString(McpArgs& a, const char* key) {
+    if (!HasArg(a.a, key)) return std::nullopt;
+    std::string v;
+    if (!a.GetString(key, v, true)) return std::nullopt;
+    return v;
+}
+
+McpToolResult ToolHtmlMotionRead(const JsonValue& args, McpToolContext& ctx) {
+    McpArgs a{args};
+    bool includeTemplates = true;
+    std::string only;
+    if (!a.GetBool("includeTemplates", includeTemplates, false)) return ArgError(a);
+    a.GetString("clipId", only, false);
+    if (a.Failed()) return ArgError(a);
+    const EditTimeline& tl = ctx.timeline;
+    JsonValue s = JsonValue::MakeObject();
+    s["revision"] = JInt(static_cast<int64_t>(ctx.revision));
+    s["schemaVersion"] = JInt(tl.schemaVersion);
+    s["maxOverlayTracks"] = JInt(kHtmlMotionMaxOverlayTracks);
+    if (includeTemplates) s["templates"] = HtmlMotionTemplatesJson();
+    JsonValue overlays = JsonValue::MakeArray();
+    for (const HtmlMotionClip& c : tl.htmlMotion.overlays) {
+        if (!only.empty() && c.id != only) continue;
+        overlays.Push(HtmlMotionOverlayJson(c));
+    }
+    JsonValue transitions = JsonValue::MakeArray();
+    for (const EditClip& c : tl.clips) {
+        if (!IsHtmlMotionTransitionClip(c)) continue;
+        if (!only.empty() && c.id != only) continue;
+        transitions.Push(HtmlMotionTransitionJson(c));
+    }
+    // An explicit clipId that matches nothing is an error, never an empty
+    // "success" the agent could mistake for a clip without content.
+    if (!only.empty() && overlays.arrayVal.empty() && transitions.arrayVal.empty()) {
+        return McpToolResult::Fail(mcp::kErrNotFound, "html motion clip not found: " + only);
+    }
+    s["overlays"] = std::move(overlays);
+    s["transitions"] = std::move(transitions);
+    s["overlayCount"] = JInt(static_cast<int64_t>(tl.htmlMotion.overlays.size()));
+    s["transitionCount"] = JInt(static_cast<int64_t>(HtmlMotionTransitionCount(tl)));
+    std::string text = "html motion: " + std::to_string(tl.htmlMotion.overlays.size()) + " overlay(s), " +
+                       std::to_string(HtmlMotionTransitionCount(tl)) + " transition(s)" +
+                       (includeTemplates ? ", " + std::to_string(HtmlMotionTemplateCount()) + " templates" : std::string());
+    return McpToolResult::Ok(std::move(text), std::move(s));
+}
+
+McpToolResult ToolEditHtmlMotion(const JsonValue& args, McpToolContext& ctx) {
+    McpToolResult rev = CheckWriteRevision(args, ctx);
+    if (!rev.ok) return rev;
+    McpArgs a{args};
+    std::string op, clipId, templateId, label;
+    if (!a.GetString("op", op, true)) return ArgError(a);
+    a.GetString("clipId", clipId, false);
+    a.GetString("template", templateId, false);
+    a.GetString("label", label, false);
+    if (a.Failed()) return ArgError(a);
+    const bool isAddOverlay = op == "add_overlay";
+    const bool isAddTransition = op == "add_transition";
+    const bool isUpdate = op == "update";
+    const bool isRemove = op == "remove";
+    const bool isAdd = isAddOverlay || isAddTransition;
+    if (!isAdd && !isUpdate && !isRemove) {
+        return McpToolResult::Fail(mcp::kErrInvalidParams, "unknown edit_html_motion op '" + op + "'");
+    }
+    const EditTimeline& tl = ctx.timeline;
+
+    // ---- timing / lane / overlay-only properties (presence tracked) ----
+    int64_t at = 0, dur = -1;
+    if (!a.GetTimelinePos("atSec", tl, at, isAdd)) return ArgError(a);
+    const bool hasAt = HasArg(args, "atSec");
+    double dsec = 0.0;
+    if (!a.GetDouble("durationSec", dsec, isAddTransition, 0.001, 43200.0)) return ArgError(a);
+    const bool hasDur = HasArg(args, "durationSec");
+    if (hasDur) {
+        if (!SecTo100nsChecked(dsec, dur) || dur < kHtmlMotionClipMinDuration100ns || dur > kHtmlMotionClipMaxDuration100ns) {
+            return McpToolResult::Fail(mcp::kErrOutOfRange, "durationSec is out of range (1 ms .. 12 h)");
+        }
+    }
+    int64_t track = 0;
+    const bool hasTrack = HasArg(args, "track");
+    if (hasTrack && !a.GetInt("track", track, true, 0, kHtmlMotionMaxOverlayTracks - 1)) return ArgError(a);
+    // Unspecified fades keep the editor's card defaults (300 ms), not "no fade".
+    double opacity = 1.0;
+    double fadeInSec = SecOf(kHtmlMotionDefaultFade100ns), fadeOutSec = SecOf(kHtmlMotionDefaultFade100ns);
+    const std::optional<double> opacityOpt = OptDouble(a, "opacity", 0.0, 1.0);
+    const std::optional<double> fadeInOpt = OptDouble(a, "fadeInSec", 0.0, 5.0);
+    const std::optional<double> fadeOutOpt = OptDouble(a, "fadeOutSec", 0.0, 5.0);
+    if (a.Failed()) return ArgError(a);
+    if (opacityOpt) opacity = *opacityOpt;
+    if (fadeInOpt) fadeInSec = *fadeInOpt;
+    if (fadeOutOpt) fadeOutSec = *fadeOutOpt;
+    const bool hasOpacity = opacityOpt.has_value();
+    const bool hasFadeIn = fadeInOpt.has_value();
+    const bool hasFadeOut = fadeOutOpt.has_value();
+
+    // ---- clip data properties ----
+    std::vector<std::pair<std::string, std::string>> params;
+    const bool hasParams = HasArg(args, "params");
+    if (hasParams) {
+        const JsonValue* pj = a.Find("params");
+        if (!pj->IsObject()) return McpToolResult::Fail(mcp::kErrInvalidParams, "`params` must be an object of parameter name -> string");
+        for (const auto& [k, v] : pj->objectVal) {
+            if (k.empty()) return McpToolResult::Fail(mcp::kErrInvalidParams, "`params` keys must be parameter names");
+            if (!v.IsString()) return McpToolResult::Fail(mcp::kErrInvalidParams, "`params." + k + "` must be a string");
+            params.emplace_back(k, v.stringVal);
+        }
+    }
+    std::vector<HtmlElementEditArgs> elements;
+    const bool hasElements = HasArg(args, "elements");
+    if (hasElements) {
+        const JsonValue* ea = a.Find("elements");
+        if (!ea->IsArray()) return McpToolResult::Fail(mcp::kErrInvalidParams, "`elements` must be an array of element edits");
+        if (ea->arrayVal.size() > 64) return McpToolResult::Fail(mcp::kErrInvalidParams, "`elements` accepts at most 64 entries per call");
+        for (const JsonValue& e : ea->arrayVal) {
+            if (!e.IsObject()) return McpToolResult::Fail(mcp::kErrInvalidParams, "`elements` entries must be objects");
+            McpArgs ea2{e};
+            HtmlElementEditArgs x;
+            if (!ea2.GetString("elementId", x.elementId, true)) return ArgError(ea2);
+            x.hidden = OptBool(ea2, "hidden");
+            x.offsetX = OptDouble(ea2, "offsetX", -kHtmlMotionEditMaxOffset, kHtmlMotionEditMaxOffset);
+            x.offsetY = OptDouble(ea2, "offsetY", -kHtmlMotionEditMaxOffset, kHtmlMotionEditMaxOffset);
+            x.scale = OptDouble(ea2, "scale", kHtmlMotionEditMinScale, kHtmlMotionEditMaxScale);
+            x.rotation = OptDouble(ea2, "rotation", -kHtmlMotionEditMaxRotation, kHtmlMotionEditMaxRotation);
+            x.color = OptString(ea2, "color");
+            if (HasArg(e, "fontWeight")) {
+                int64_t fw = 0;
+                if (!ea2.GetInt("fontWeight", fw, true, 0, kHtmlMotionEditMaxFontWeight)) return ArgError(ea2);
+                x.fontWeight = fw;
+            }
+            x.imagePath = OptString(ea2, "imagePath");
+            if (ea2.Failed()) return ArgError(ea2);
+            elements.push_back(std::move(x));
+        }
+    }
+    bool showCameraSlot = false, audioMuted = false;
+    double slotRadius = 0.08, audioGain = 1.0;
+    const std::optional<bool> showSlotOpt = OptBool(a, "showCameraSlot");
+    const std::optional<double> slotRadiusOpt = OptDouble(a, "slotCornerRadius", 0.0, 1.0);
+    const std::optional<bool> audioMutedOpt = OptBool(a, "audioMuted");
+    const std::optional<double> audioGainOpt = OptDouble(a, "audioGain", 0.0, kHtmlMotionMaxAudioGain);
+    if (a.Failed()) return ArgError(a);
+    if (showSlotOpt) showCameraSlot = *showSlotOpt;
+    if (slotRadiusOpt) slotRadius = *slotRadiusOpt;
+    if (audioMutedOpt) audioMuted = *audioMutedOpt;
+    if (audioGainOpt) audioGain = *audioGainOpt;
+    NormalizedRect2D slotRect{};
+    bool hasSlotRect = false;
+    if (HasArg(args, "slotRect")) {
+        const JsonValue* rj = a.Find("slotRect");
+        if (!rj->IsObject()) return McpToolResult::Fail(mcp::kErrInvalidParams, "`slotRect` must be an object {left, top, width, height}");
+        McpArgs ra{*rj};
+        double l = 0.0, t = 0.0, w = 0.0, h = 0.0;
+        if (!ra.GetDouble("left", l, true, 0.0, 1.0) || !ra.GetDouble("top", t, true, 0.0, 1.0) ||
+            !ra.GetDouble("width", w, true, 0.0, 1.0) || !ra.GetDouble("height", h, true, 0.0, 1.0)) {
+            return ArgError(ra);
+        }
+        if (w <= 0.0 || h <= 0.0 || l + w > 1.0 + 1e-9 || t + h > 1.0 + 1e-9) {
+            return McpToolResult::Fail(mcp::kErrOutOfRange, "slotRect must stay inside [0, 1] with width / height > 0");
+        }
+        slotRect = NormalizedRect2D{l, t, w, h};
+        hasSlotRect = true;
+    }
+    const bool hasLabel = HasArg(args, "label");
+    const bool hasDataProps = hasParams || hasElements || showSlotOpt || hasSlotRect || slotRadiusOpt || audioMutedOpt || audioGainOpt;
+    const bool hasOverlayProps = hasOpacity || hasFadeIn || hasFadeOut;
+
+    // ---- operation-specific argument rules (checked before anything is touched) ----
+    if (isRemove) {
+        if (clipId.empty()) return McpToolResult::Fail(mcp::kErrInvalidParams, "remove requires `clipId`");
+        if (!templateId.empty() || hasAt || hasDur || hasTrack || hasDataProps || hasOverlayProps || hasLabel) {
+            return McpToolResult::Fail(mcp::kErrInvalidParams,
+                "remove takes no other arguments (property arguments present); use update instead");
+        }
+    }
+    if (isAdd) {
+        if (templateId.empty()) return McpToolResult::Fail(mcp::kErrInvalidParams, op + " requires `template`");
+        if (!clipId.empty()) return McpToolResult::Fail(mcp::kErrInvalidParams, op + " does not take `clipId` (the new clip id is returned)");
+    }
+    if (isUpdate) {
+        if (clipId.empty()) return McpToolResult::Fail(mcp::kErrInvalidParams, "update requires `clipId`");
+        if (!templateId.empty()) {
+            return McpToolResult::Fail(mcp::kErrInvalidParams, "update does not take `template` (remove the clip and add it again to change the template)");
+        }
+        if (!(hasAt || hasDur || hasTrack || hasOverlayProps || hasDataProps || hasLabel)) {
+            return McpToolResult::Fail(mcp::kErrInvalidParams,
+                "update requires at least one property (atSec / durationSec / track / opacity / fadeInSec / fadeOutSec / label / "
+                "params / elements / showCameraSlot / slotRect / slotCornerRadius / audioMuted / audioGain)");
+        }
+    }
+    bool targetIsTransition = false;
+    const HtmlMotionClipData* targetData = nullptr;
+    const HtmlMotionClip* targetOverlay = nullptr;
+    if (!isAdd) {
+        targetData = FindHtmlMotionClipData(tl, clipId, &targetIsTransition);
+        if (!targetData) return McpToolResult::Fail(mcp::kErrNotFound, "html motion clip not found: " + clipId);
+        if (!targetIsTransition) targetOverlay = tl.htmlMotion.Find(clipId);
+    }
+    if ((isAddTransition || (isUpdate && targetIsTransition)) && (hasTrack || hasOverlayProps)) {
+        return McpToolResult::Fail(mcp::kErrInvalidParams,
+            "track / opacity / fadeInSec / fadeOutSec apply to overlay cards only (a transition is a main-track clip)");
+    }
+    if (isUpdate && targetIsTransition && (hasAt || hasDur)) {
+        return McpToolResult::Fail(mcp::kErrInvalidParams, "update of a transition does not take atSec / durationSec (remove it and insert it again)");
+    }
+
+    // ---- everything below is validated against the clip's template BEFORE any package write ----
+    const std::string declaredBy = isAdd ? templateId : targetData->templateId;
+    const HtmlMotionTemplateInfo* tpl = FindHtmlMotionTemplate(declaredBy);
+    if (!tpl) return McpToolResult::Fail(mcp::kErrInvalidParams, "unknown HTML motion template: " + declaredBy + " (see html_motion_read)");
+    const int64_t templateMax100ns = static_cast<int64_t>(std::llround(tpl->maxDurationSec * 1e7));
+    const int64_t templateDefault100ns = static_cast<int64_t>(std::llround(tpl->defaultDurationSec * 1e7));
+    if (hasDur && dur > templateMax100ns) {
+        return McpToolResult::Fail(mcp::kErrOutOfRange, "durationSec exceeds the " + FormatSecondsMcp(templateMax100ns) +
+            " s limit of template '" + declaredBy + "'");
+    }
+    for (const auto& [name, value] : params) {
+        const MotionParamDecl* decl = FindMotionParamDecl(*tpl, name);
+        if (!decl) return McpToolResult::Fail(mcp::kErrInvalidParams, "template '" + declaredBy + "' declares no parameter '" + name + "' (see html_motion_read)");
+        if (value.empty()) continue; // "" removes the override (validated per type below only when set)
+        std::string why;
+        if (!IsValidMotionParamValue(*decl, value, &why)) {
+            return McpToolResult::Fail(mcp::kErrInvalidParams, "invalid value for parameter '" + name + "': " + why);
+        }
+    }
+    std::set<std::string> seenElements;
+    for (const HtmlElementEditArgs& x : elements) {
+        const MotionElementDecl* decl = FindMotionElementDecl(*tpl, x.elementId);
+        if (!decl) return McpToolResult::Fail(mcp::kErrInvalidParams, "template '" + declaredBy + "' declares no element '" + x.elementId + "' (see html_motion_read)");
+        if (!seenElements.insert(x.elementId).second) return McpToolResult::Fail(mcp::kErrInvalidParams, "duplicate element edit for '" + x.elementId + "'");
+        const std::string kind = ToString(decl->type);
+        if ((x.color || x.fontWeight) && decl->type != MotionElementType::Text) {
+            return McpToolResult::Fail(mcp::kErrInvalidParams, "color / fontWeight apply to text elements only ('" + x.elementId + "' is " + kind + ")");
+        }
+        if (x.color && !x.color->empty() && !IsValidHtmlMotionColor(*x.color)) {
+            return McpToolResult::Fail(mcp::kErrInvalidParams, "color must be #RRGGBB (or \"\" to restore the template colour)");
+        }
+        if (x.fontWeight && *x.fontWeight != 0 && *x.fontWeight < kHtmlMotionEditMinFontWeight) {
+            return McpToolResult::Fail(mcp::kErrInvalidParams, "fontWeight must be 100..900 (or 0 to restore the template weight)");
+        }
+        if (x.imagePath && !x.imagePath->empty() && !(decl->type == MotionElementType::Image && tpl->hasImageSlot)) {
+            return McpToolResult::Fail(mcp::kErrInvalidParams, "imagePath requires an image slot element ('" + x.elementId + "' is " + kind + ")");
+        }
+    }
+    if ((showSlotOpt && *showSlotOpt) && !tpl->hasCameraSlot) {
+        return McpToolResult::Fail(mcp::kErrInvalidParams, "template '" + declaredBy + "' has no camera slot");
+    }
+    // Overlay cards live inside the timeline (add / re-time).
+    if (isAddOverlay || (isUpdate && !targetIsTransition)) {
+        const int64_t start = hasAt ? at : (targetOverlay ? targetOverlay->start100ns : 0);
+        const int64_t length = hasDur ? dur : (targetOverlay ? targetOverlay->duration100ns : templateDefault100ns);
+        if (start + length > tl.Duration100ns()) {
+            return McpToolResult::Fail(mcp::kErrOutOfRange, "the overlay would leave the timeline (ends at " + FormatSecondsMcp(start + length) +
+                " s, timeline " + FormatSecondsMcp(tl.Duration100ns()) + " s)");
+        }
+    }
+
+    // ---- image slot replacement: copied into <package>/html-motion before the write; the copy
+    // belongs to the transaction (ExecuteMcpToolCall removes it when nothing is persisted) ----
+    std::string copiedImageRel;
+    bool imageCopied = false;
+    for (HtmlElementEditArgs& x : elements) {
+        if (!x.imagePath || x.imagePath->empty()) continue;
+        if (ctx.Cancelled()) return McpToolResult::Fail(mcp::kErrCancelled, "cancelled before copying the image");
+        if (ctx.packageDirUtf8.empty()) {
+            return McpToolResult::Fail(mcp::kErrUnsupported, "no package is open; image replacements are stored inside the package");
+        }
+        bool createdNew = false;
+        Result<std::string> copied = CopyHtmlMotionImageIntoPackage(ctx.packageDirUtf8, *x.imagePath, &createdNew);
+        if (!copied.Ok()) return FailOf(copied.error);
+        if (createdNew) {
+            const std::filesystem::path abs = (PathFromUtf8(ctx.packageDirUtf8) / PathFromUtf8(copied.value)).lexically_normal();
+            ctx.ownedPackageFilesUtf8.push_back(PathToUtf8(abs));
+            imageCopied = true;
+        }
+        *x.imagePath = copied.value; // package-relative from here on
+        copiedImageRel = copied.value;
+    }
+
+    // ---- chain the pure operations on a copy ----
+    EditTimeline work = tl;
+    ErrorInfo opError;
+    auto applyDataProps = [&](const std::string& id) -> bool {
+        for (const auto& [name, value] : params) {
+            if (value.empty()) {
+                // "" removes the override for every parameter type. The core's
+                // SetHtmlMotionParam validates first (and rejects empty Lines /
+                // Code values), so the key is dropped through the clip data.
+                const HtmlMotionClipData* d = FindHtmlMotionClipData(work, id);
+                if (!d) { opError = ErrorInfo::Make(ErrorCode::InvalidState, "clip data missing during the edit"); return false; }
+                HtmlMotionClipData data = *d;
+                data.params.erase(name);
+                Result<EditTimeline> r = SetHtmlMotionClipData(work, id, std::move(data));
+                if (!r.Ok()) { opError = r.error; return false; }
+                work = std::move(r.value);
+                continue;
+            }
+            Result<EditTimeline> r = SetHtmlMotionParam(work, id, name, value);
+            if (!r.Ok()) { opError = r.error; return false; }
+            work = std::move(r.value);
+        }
+        for (const HtmlElementEditArgs& x : elements) {
+            MotionElementEdit edit;
+            edit.elementId = x.elementId;
+            if (const HtmlMotionClipData* d = FindHtmlMotionClipData(work, id)) {
+                if (const MotionElementEdit* existing = d->FindEdit(x.elementId)) edit = *existing;
+            }
+            if (x.hidden) edit.hidden = *x.hidden;
+            if (x.offsetX) edit.offsetX = *x.offsetX;
+            if (x.offsetY) edit.offsetY = *x.offsetY;
+            if (x.scale) edit.scale = *x.scale;
+            if (x.rotation) edit.rotationDeg = *x.rotation;
+            if (x.color) edit.color = *x.color;
+            if (x.fontWeight) edit.fontWeight = static_cast<int>(*x.fontWeight);
+            if (x.imagePath) edit.imagePath = *x.imagePath;
+            Result<EditTimeline> r = SetHtmlMotionElementEdit(work, id, edit);
+            if (!r.Ok()) { opError = r.error; return false; }
+            work = std::move(r.value);
+        }
+        if (showSlotOpt || hasSlotRect || slotRadiusOpt || audioMutedOpt || audioGainOpt) {
+            const HtmlMotionClipData* d = FindHtmlMotionClipData(work, id);
+            if (!d) { opError = ErrorInfo::Make(ErrorCode::InvalidState, "clip data missing during the edit"); return false; }
+            HtmlMotionClipData data = *d;
+            if (showSlotOpt) data.showCameraSlot = *showSlotOpt;
+            if (hasSlotRect) data.cameraSlotRect = slotRect;
+            if (slotRadiusOpt) data.slotCornerRadius = *slotRadiusOpt;
+            if (audioMutedOpt) data.audioMuted = *audioMutedOpt;
+            if (audioGainOpt) data.audioGain = *audioGainOpt;
+            const std::vector<ErrorInfo> problems = ValidateHtmlMotionClipData(data, "html motion clip");
+            if (!problems.empty()) { opError = problems.front(); return false; }
+            Result<EditTimeline> r = SetHtmlMotionClipData(work, id, std::move(data));
+            if (!r.Ok()) { opError = r.error; return false; }
+            work = std::move(r.value);
+        }
+        return true;
+    };
+    auto setLabel = [&](const std::string& id) -> bool {
+        if (!hasLabel) return true;
+        Result<EditTimeline> r = SetClipLabel(work, id, label);
+        if (!r.Ok()) { opError = r.error; return false; }
+        work = std::move(r.value);
+        return true;
+    };
+
+    std::string clipIdOut = clipId;
+    std::string kind;
+    if (isAddOverlay) {
+        HtmlMotionClip c{};
+        c.id = MakeUniqueHtmlMotionClipId(work);
+        c.start100ns = at;
+        c.duration100ns = hasDur ? dur : templateDefault100ns;
+        c.track = hasTrack ? static_cast<int>(track) : -1; // -1 = lowest free lane (resolved by the core)
+        c.data = MakeHtmlMotionClipData(tpl->id);
+        c.opacity = opacity;
+        c.fadeIn100ns = static_cast<int64_t>(std::llround(fadeInSec * 1e7));
+        c.fadeOut100ns = static_cast<int64_t>(std::llround(fadeOutSec * 1e7));
+        c.label = label;
+        clipIdOut = c.id;
+        Result<EditTimeline> r = AddHtmlMotionOverlay(work, std::move(c));
+        if (!r.Ok()) return FailOf(r.error);
+        work = std::move(r.value);
+        kind = "overlay";
+        if (!applyDataProps(clipIdOut)) return FailOf(opError);
+    } else if (isAddTransition) {
+        HtmlMotionTemplateId tplId{};
+        ParseHtmlMotionTemplateId(templateId, tplId);
+        Result<EditTimeline> r = InsertHtmlMotionTransition(work, tplId, at, dur, MakeHtmlMotionClipData(tplId));
+        if (!r.Ok()) return FailOf(r.error);
+        work = std::move(r.value);
+        const EditClip* inserted = work.ClipAt(at);
+        if (!inserted || !IsHtmlMotionTransitionClip(*inserted)) {
+            return McpToolResult::Fail(mcp::kErrInternal, "the inserted transition was not found at " + FormatSecondsMcp(at) + " s");
+        }
+        clipIdOut = inserted->id;
+        kind = "transition";
+        if (!applyDataProps(clipIdOut)) return FailOf(opError);
+        if (!setLabel(clipIdOut)) return FailOf(opError);
+    } else if (isUpdate) {
+        kind = targetIsTransition ? "transition" : "overlay";
+        if (!targetIsTransition) {
+            HtmlMotionClip c = *targetOverlay;
+            if (hasAt) c.start100ns = at;
+            if (hasDur) c.duration100ns = dur;
+            if (hasTrack) c.track = static_cast<int>(track);
+            if (hasOpacity) c.opacity = opacity;
+            if (hasFadeIn) c.fadeIn100ns = static_cast<int64_t>(std::llround(fadeInSec * 1e7));
+            if (hasFadeOut) c.fadeOut100ns = static_cast<int64_t>(std::llround(fadeOutSec * 1e7));
+            if (hasLabel) c.label = label;
+            Result<EditTimeline> r = UpdateHtmlMotionOverlay(work, c);
+            if (!r.Ok()) return FailOf(r.error);
+            work = std::move(r.value);
+        }
+        if (!applyDataProps(clipId)) return FailOf(opError);
+        if (targetIsTransition && !setLabel(clipId)) return FailOf(opError);
+    } else {
+        kind = targetIsTransition ? "transition" : "overlay";
+        Result<EditTimeline> r = targetIsTransition ? RippleDeleteClip(work, clipId) : RemoveHtmlMotionOverlay(work, clipId);
+        if (!r.Ok()) return FailOf(r.error);
+        work = std::move(r.value);
+    }
+
+    ErrorInfo staged = StageWrite(ctx, std::move(work), mcp::kToolEditHtmlMotion);
+    if (!staged.Ok()) return McpToolResult::Fail(mcp::kErrInternal, staged.message);
+    JsonValue s = JsonValue::MakeObject();
+    s["op"] = JStr(op);
+    s["clipId"] = JStr(clipIdOut);
+    s["kind"] = JStr(kind);
+    s["overlayCount"] = JInt(static_cast<int64_t>(ctx.staged.htmlMotion.overlays.size()));
+    s["transitionCount"] = JInt(static_cast<int64_t>(HtmlMotionTransitionCount(ctx.staged)));
+    s["durationSec"] = JNum(SecOf(ctx.staged.Duration100ns()));
+    s["clipCount"] = JInt(static_cast<int64_t>(ctx.staged.clips.size()));
+    if (!isRemove) {
+        if (const HtmlMotionClipData* d = FindHtmlMotionClipData(ctx.staged, clipIdOut)) {
+            s["template"] = JStr(d->templateId);
+            s["paramCount"] = JInt(static_cast<int64_t>(d->params.size()));
+            s["editCount"] = JInt(static_cast<int64_t>(d->edits.size()));
+            s["cameraSlot"] = JBool(d->showCameraSlot);
+            s["audioMuted"] = JBool(d->audioMuted);
+        }
+        if (const HtmlMotionClip* o = ctx.staged.htmlMotion.Find(clipIdOut)) {
+            s["track"] = JInt(o->track);
+            s["startSec"] = JNum(SecOf(o->start100ns));
+            s["endSec"] = JNum(SecOf(o->End100ns()));
+        } else if (const EditClip* c = ctx.staged.FindClip(clipIdOut)) {
+            s["startSec"] = JNum(SecOf(c->timelineStart100ns));
+            s["endSec"] = JNum(SecOf(c->TimelineEnd100ns()));
+        }
+    }
+    if (imageCopied) {
+        s["imagePath"] = JStr(copiedImageRel);
+        s["imageCopied"] = JBool(true);
+    }
+    std::string text = "html motion " + op + " ok: " + kind + " " + clipIdOut + (isRemove ? std::string() : " (" + declaredBy + ")") +
+                       ", " + std::to_string(ctx.staged.htmlMotion.overlays.size()) + " overlay(s), " +
+                       std::to_string(HtmlMotionTransitionCount(ctx.staged)) + " transition(s)";
+    return McpToolResult::Ok(std::move(text), std::move(s));
 }
 
 using ToolFn = McpToolResult (*)(const JsonValue&, McpToolContext&);
@@ -1794,7 +2401,8 @@ const ToolEntry kTools[] = {
     {mcp::kToolEditPrivacy, &ToolEditPrivacy},
     {mcp::kToolSynthSfx, &ToolSynthSfx},
     {mcp::kToolCanvasSnapshot, &ToolCanvasSnapshot},
-    {mcp::kToolEditHtmlMotion, &ToolHtmlMotionReserved},
+    {mcp::kToolHtmlMotionRead, &ToolHtmlMotionRead},
+    {mcp::kToolEditHtmlMotion, &ToolEditHtmlMotion},
 };
 
 } // namespace
@@ -1851,6 +2459,8 @@ McpToolResult ExecuteMcpToolCall(
     bool persisted = false;
     if (r.ok && ctx.hasStaged) {
         if (!apply) {
+            ctx.hasStaged = false;
+            ctx.staged = EditTimeline{};
             r = McpToolResult::Fail(mcp::kErrUnsupported, "this server cannot persist writes (read-only mode)");
         }
         else {

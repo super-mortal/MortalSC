@@ -12,6 +12,7 @@
 #include "mortalsc/edit_timeline.h"
 #include "mortalsc/json_lite.h"
 #include "mortalsc/mcp_bridge.h"
+#include "mortalsc/mcp_bridge_queue.h"
 #include "mortalsc/mcp_document.h"
 #include "mortalsc/mcp_protocol.h"
 #include "mortalsc/mcp_snapshot.h"
@@ -235,7 +236,7 @@ std::vector<std::string> SplitLines(const std::string& text) {
 void TestJsonRpcSchemaAndErrors() {
     ++g_cases;
     McpToolRegistry registry = McpToolRegistry::Builtin();
-    EXPECT_EQ(registry.Definitions().size(), 13u);
+    EXPECT_EQ(registry.Definitions().size(), 14u);
 
     // Every definition: object schema, additionalProperties false, write tools require revision.
     for (const McpToolDefinition& d : registry.Definitions()) {
@@ -292,11 +293,18 @@ void TestJsonRpcSchemaAndErrors() {
     auto list = server.HandleLine(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
     const JsonValue* tools = list.response.Find("result")->Find("tools");
     EXPECT_TRUE(tools && tools->IsArray());
-    EXPECT_EQ(tools->arrayVal.size(), 13u);
+    EXPECT_EQ(tools->arrayVal.size(), 14u);
     std::set<std::string> names;
     for (const JsonValue& t : tools->arrayVal) names.insert(t.GetString("name"));
     EXPECT_EQ(names.count(mcp::kToolEditHtmlMotion), 1u);
+    EXPECT_EQ(names.count(mcp::kToolHtmlMotionRead), 1u);
     EXPECT_EQ(names.count(mcp::kToolCanvasSnapshot), 1u);
+    // The HTML motion pair: read tool annotated readOnly, write tool not.
+    for (const JsonValue& t : tools->arrayVal) {
+        const JsonValue* ann = t.Find("annotations");
+        if (t.GetString("name") == mcp::kToolHtmlMotionRead) EXPECT_TRUE(ann && ann->GetBool("readOnlyHint", false));
+        if (t.GetString("name") == mcp::kToolEditHtmlMotion) EXPECT_TRUE(ann && !ann->GetBool("readOnlyHint", true));
+    }
 
     // Unknown method -> -32601; unknown tool -> -32602; missing name -> -32602.
     auto unknownMethod = server.HandleLine(R"({"jsonrpc":"2.0","id":3,"method":"nope"})");
@@ -838,7 +846,7 @@ void TestBridgeSecurityAndRoundTrip() {
     const JsonValue* listResult = listMsg.Find("result");
     const JsonValue* listTools = listResult ? listResult->Find("tools") : nullptr;
     EXPECT_TRUE(listTools != nullptr);
-    if (listTools) EXPECT_EQ(listTools->arrayVal.size(), 13u);
+    if (listTools) EXPECT_EQ(listTools->arrayVal.size(), 14u);
     Result<std::string> callRes = client.Call(R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_cut","arguments":{"revision":11,"op":"add_marker","atSec":1.0,"label":"x"}}})", 5000);
     EXPECT_TRUE(callRes.Ok());
     if (!callRes.Ok()) std::cerr << "  tools/call: " << callRes.error.message << "\n";
@@ -1002,8 +1010,50 @@ void TestToolValidationAndRange() {
         {mcp::kToolCanvasSnapshot, R"({"atSec":1.0,"maxWidth":32})", mcp::kErrInvalidParams},
         {mcp::kToolCanvasSnapshot, R"({"atSec":1.0})", mcp::kErrUnsupported},
         {mcp::kToolCanvasSnapshot, R"({"atSec":1.0,"maxWidth":"wide"})", mcp::kErrInvalidParams},
-        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add"})", mcp::kErrUnsupported},
-        {mcp::kToolEditHtmlMotion, R"({})", mcp::kErrUnsupported},
+        // edit_html_motion: every argument rule is checked before anything is touched (no package open here).
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add"})", mcp::kErrInvalidParams},                                       // unknown op
+        {mcp::kToolEditHtmlMotion, R"({})", mcp::kErrInvalidParams},                                                            // revision required
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list"})", mcp::kErrInvalidParams},      // atSec required
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","atSec":1.0})", mcp::kErrInvalidParams},                  // template required
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"marquee","atSec":1.0})", mcp::kErrInvalidParams}, // unknown template
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"clipId":"hclip-1"})", mcp::kErrInvalidParams}, // add takes no clipId
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_transition","template":"chapter-opener","atSec":1.0})", mcp::kErrInvalidParams}, // durationSec required
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":61.0})", mcp::kErrInvalidParams}, // beyond the 6 s paper timeline
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"track":2})", mcp::kErrInvalidParams}, // lanes are 0..1
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"durationSec":0.0})", mcp::kErrInvalidParams},
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"opacity":1.5})", mcp::kErrInvalidParams},
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"fadeInSec":6.0})", mcp::kErrInvalidParams},
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"audioGain":3.0})", mcp::kErrInvalidParams},
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"params":"title"})", mcp::kErrInvalidParams},       // object required
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"params":{"bogus":"x"}})", mcp::kErrInvalidParams}, // undeclared parameter
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"params":{"title":7}})", mcp::kErrInvalidParams},  // string required
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"params":{"items":"a\nb\nc\nd\ne"}})", mcp::kErrInvalidParams}, // 4 lines max
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"params":{"accent":"red"}})", mcp::kErrInvalidParams}, // #RRGGBB only
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"elements":"title"})", mcp::kErrInvalidParams},       // array required
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"elements":[{"hidden":true}]})", mcp::kErrInvalidParams}, // elementId required
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"elements":[{"elementId":"nope","hidden":true}]})", mcp::kErrInvalidParams}, // undeclared element
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"elements":[{"elementId":"title","color":"#FF0000"},{"elementId":"title","hidden":true}]})", mcp::kErrInvalidParams}, // duplicate
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"elements":[{"elementId":"card","color":"#FF0000"}]})", mcp::kErrInvalidParams}, // colour: text only
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"elements":[{"elementId":"title","color":"red"}]})", mcp::kErrInvalidParams},   // #RRGGBB only
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"elements":[{"elementId":"title","fontWeight":50}]})", mcp::kErrInvalidParams}, // 100..900 or 0
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"elements":[{"elementId":"title","scale":9.0}]})", mcp::kErrInvalidParams},
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"elements":[{"elementId":"title","imagePath":"Z:\\no\\img.png"}]})", mcp::kErrInvalidParams}, // no image slot in this template
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"ending-follow","atSec":1.0,"elements":[{"elementId":"avatar","imagePath":"Z:\\no\\img.png"}]})", mcp::kErrUnsupported}, // no package open
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"chapter-opener","atSec":1.0,"durationSec":31.0})", mcp::kErrOutOfRange},   // template cap 30 s
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_transition","template":"chapter-opener","atSec":1.0,"durationSec":31.0})", mcp::kErrOutOfRange},
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":5.0})", mcp::kErrOutOfRange},                          // 5 s + 6 s default > 6 s
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"slotRect":{"left":0.9,"top":0.0,"width":0.2,"height":0.2}})", mcp::kErrOutOfRange}, // leaves [0, 1]
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"slotRect":{"left":0.0,"top":0.0,"width":0.0,"height":0.2}})", mcp::kErrOutOfRange}, // empty rect
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_overlay","template":"bullet-list","atSec":1.0,"slotRect":[0,0,1,1]})", mcp::kErrInvalidParams},
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_transition","template":"chapter-opener","atSec":1.0,"durationSec":1.0,"track":1})", mcp::kErrInvalidParams},   // transitions have no lane
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"add_transition","template":"chapter-opener","atSec":1.0,"durationSec":1.0,"opacity":0.5})", mcp::kErrInvalidParams}, // overlay-only
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"update"})", mcp::kErrInvalidParams},                                                   // clipId required
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"update","clipId":"hclip-1"})", mcp::kErrInvalidParams},                                // at least one property
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"update","clipId":"hclip-1","template":"bullet-list","opacity":0.5})", mcp::kErrInvalidParams}, // update takes no template
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"update","clipId":"hclip-1","opacity":0.5})", mcp::kErrNotFound},
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"remove"})", mcp::kErrInvalidParams},                                                   // clipId required
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"remove","clipId":"hclip-1","opacity":0.5})", mcp::kErrInvalidParams},                 // remove takes no property
+        {mcp::kToolEditHtmlMotion, R"({"revision":7,"op":"remove","clipId":"hclip-1"})", mcp::kErrNotFound},
     };
     for (const Case& c : cases) {
         McpToolResult r = run(c.tool, J(c.args));
@@ -1027,6 +1077,18 @@ void TestToolValidationAndRange() {
             J(R"({"revision":7,"op":"add_sticker","atSec":1.0,"durationSec":1.0,"x":0.0,"y":0.0,"w":0.2,"h":0.2,"imagePath":"Z:\\no\\sticker.png"})"), ctx, countingApply);
         EXPECT_FALSE(r.ok);
         EXPECT_EQ(r.errorCode, std::string(mcp::kErrNotFound));
+        EXPECT_EQ(applies, 0);
+    }
+    // Same for an HTML motion image-slot replacement whose file is missing.
+    {
+        McpToolContext ctx = PaperContext(paper, 7);
+        ctx.packageDirUtf8 = PathToUtf8(std::filesystem::temp_directory_path());
+        McpToolResult r = ExecuteMcpToolCall(registry, mcp::kToolEditHtmlMotion,
+            J(R"({"revision":7,"op":"add_overlay","template":"ending-follow","atSec":1.0,"elements":[{"elementId":"avatar","imagePath":"Z:\\no\\avatar.png"}]})"), ctx, countingApply);
+        EXPECT_FALSE(r.ok);
+        if (r.errorCode != std::string(mcp::kErrNotFound)) std::cerr << "  missing image: " << r.errorCode << " " << r.errorMessage << "\n";
+        EXPECT_EQ(r.errorCode, std::string(mcp::kErrNotFound));
+        EXPECT_FALSE(ctx.hasStaged);
         EXPECT_EQ(applies, 0);
     }
 
@@ -1303,7 +1365,7 @@ void TestMcpExecutableStdio() {
         EXPECT_TRUE(false);
         return;
     }
-    // --list-tools: valid JSON with 13 tools and readOnly flags.
+    // --list-tools: valid JSON with 14 tools and readOnly flags.
     ProcessOutput listOut = RunProcess(exe, L" --list-tools", "");
     EXPECT_EQ(listOut.exitCode, 0u);
     JsonValue list;
@@ -1311,13 +1373,18 @@ void TestMcpExecutableStdio() {
     EXPECT_TRUE(ParseJson(listOut.out, list, &err));
     EXPECT_EQ(list.GetString("server"), std::string(kMcpServerName));
     EXPECT_EQ(list.GetString("version"), std::string(kMcpServerVersion));
-    EXPECT_EQ(list.Find("tools")->arrayVal.size(), 13u);
-    bool sawReserved = false, sawReadOnlyFlag = false;
+    EXPECT_EQ(list.Find("tools")->arrayVal.size(), 14u);
+    bool sawHtmlWrite = false, sawHtmlRead = false, sawReadOnlyFlag = false;
     for (const JsonValue& t : list.Find("tools")->arrayVal) {
-        if (t.GetString("name") == mcp::kToolEditHtmlMotion) sawReserved = true;
+        if (t.GetString("name") == mcp::kToolEditHtmlMotion) {
+            sawHtmlWrite = true;
+            EXPECT_FALSE(t.GetBool("readOnly", true)); // a real write tool now, no longer the reserved probe
+        }
+        if (t.GetString("name") == mcp::kToolHtmlMotionRead && t.GetBool("readOnly")) sawHtmlRead = true;
         if (t.GetString("name") == mcp::kToolGetProjectSummary && t.GetBool("readOnly")) sawReadOnlyFlag = true;
     }
-    EXPECT_TRUE(sawReserved);
+    EXPECT_TRUE(sawHtmlWrite);
+    EXPECT_TRUE(sawHtmlRead);
     EXPECT_TRUE(sawReadOnlyFlag);
     ProcessOutput ver = RunProcess(exe, L" --version", "");
     EXPECT_EQ(ver.exitCode, 0u);
@@ -1378,12 +1445,88 @@ void TestMcpExecutableStdio() {
     EXPECT_EQ(msgs[3].Find("result")->Find("structuredContent")->Find("error")->GetString("code"), std::string(mcp::kErrInvalidParams));
     EXPECT_EQ(msgs[4].GetInt("id", 0), 5);
     EXPECT_EQ(msgs[4].Find("result")->Find("structuredContent")->Find("clips")->arrayVal.size(), 2u);
-    EXPECT_EQ(msgs[5].Find("result")->Find("structuredContent")->Find("error")->GetString("code"), std::string(mcp::kErrUnsupported));
+    // edit_html_motion without revision: a real write tool now -> INVALID_PARAMS (not the old UNSUPPORTED probe).
+    EXPECT_EQ(msgs[5].GetInt("id", 0), 6);
+    EXPECT_EQ(msgs[5].Find("result")->Find("structuredContent")->Find("error")->GetString("code"), std::string(mcp::kErrInvalidParams));
     EXPECT_EQ(msgs[6].Find("error")->GetInt("code", 0), static_cast<int64_t>(McpRpcErrorCode::ParseError));
     EXPECT_EQ(msgs[7].GetInt("id", 0), 7);
     EXPECT_TRUE(msgs[7].Find("result") != nullptr);
     Result<EditTimeline> persisted = LoadEditTimeline(PathToUtf8(pkg));
     EXPECT_EQ(persisted.value.clips.size(), 2u);
+    EXPECT_TRUE(persisted.value.htmlMotion.overlays.empty());
+
+    // Third pass: a real HTML motion write through the standalone server with
+    // the current revision (fingerprint of the saved timeline, exactly what
+    // McpDocument::Open computes), read back and persisted as schema 7.
+    {
+        const uint64_t rev2 = ComputeTimelineFingerprint(persisted.value);
+        EXPECT_TRUE(rev2 > 0);
+        std::string pass3 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n";
+        pass3 += "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"edit_html_motion\",\"arguments\":{\"revision\":" + std::to_string(rev2) +
+                  ",\"op\":\"add_overlay\",\"template\":\"bullet-list\",\"atSec\":1.0,\"durationSec\":2.0,\"params\":{\"title\":\"要点\"},\"elements\":[{\"elementId\":\"title\",\"offsetX\":0.1}]}}}\n";
+        pass3 += "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"edit_html_motion\",\"arguments\":{\"revision\":" + std::to_string(rev2) +
+                  ",\"op\":\"add_overlay\",\"template\":\"bullet-list\",\"atSec\":4.0,\"durationSec\":2.0}}}\n";
+        pass3 += "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"html_motion_read\",\"arguments\":{\"includeTemplates\":false}}}\n";
+        pass3 += "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"get_project_summary\",\"arguments\":{\"includeSources\":false,\"includeClips\":false,\"includeMarkers\":false}}}\n";
+        ProcessOutput p3w = RunProcess(exe, L" serve --package \"" + pkg.wstring() + L"\"", pass3);
+        EXPECT_EQ(p3w.exitCode, 0u);
+        std::vector<std::string> l3w = SplitLines(p3w.out);
+        EXPECT_EQ(l3w.size(), 5u);
+        JsonValue w, stale, rd, sum;
+        EXPECT_TRUE(ParseJson(l3w[1], w, &err));
+        EXPECT_TRUE(ParseJson(l3w[2], stale, &err));
+        EXPECT_TRUE(ParseJson(l3w[3], rd, &err));
+        EXPECT_TRUE(ParseJson(l3w[4], sum, &err));
+        EXPECT_EQ(w.GetInt("id", 0), 2);
+        EXPECT_TRUE(w.Find("result")->GetBool("isError", false) == false);
+        if (w.Find("result")->GetBool("isError", false)) std::cerr << "  pass3 write: " << l3w[1] << "\n";
+        {
+            const JsonValue* sc = w.Find("result")->Find("structuredContent");
+            EXPECT_TRUE(sc->GetBool("persisted", false));
+            EXPECT_EQ(sc->GetString("kind"), std::string("overlay"));
+            EXPECT_TRUE(sc->GetString("clipId").rfind("hclip-", 0) == 0);
+            EXPECT_EQ(sc->GetInt("overlayCount", 0), 1);
+            EXPECT_TRUE(sc->GetInt("revision", 0) > 0); // the host annotates the new optimistic-lock token
+        }
+        // The replay with the pre-write revision is rejected and changes nothing.
+        EXPECT_EQ(stale.Find("result")->Find("structuredContent")->Find("error")->GetString("code"), std::string(mcp::kErrRevisionConflict));
+        {
+            const JsonValue* sc = rd.Find("result")->Find("structuredContent");
+            EXPECT_TRUE(rd.Find("result")->GetBool("isError", false) == false);
+            EXPECT_TRUE(sc->Find("templates") == nullptr); // includeTemplates=false honoured
+            EXPECT_EQ(sc->Find("overlays")->arrayVal.size(), 1u);
+            const JsonValue& o = sc->Find("overlays")->arrayVal[0];
+            EXPECT_EQ(o.GetString("template"), std::string("bullet-list"));
+            EXPECT_EQ(o.GetInt("track", -1), 0);
+            EXPECT_NEAR(o.GetNumber("startSec"), 1.0, 1e-9);
+            EXPECT_NEAR(o.GetNumber("endSec"), 3.0, 1e-9);
+            EXPECT_EQ(o.Find("params")->GetString("title"), std::string("要点"));
+            EXPECT_EQ(o.Find("edits")->arrayVal.size(), 1u);
+            EXPECT_NEAR(o.Find("edits")->arrayVal[0].GetNumber("offsetX"), 0.1, 1e-12);
+            EXPECT_EQ(sc->GetInt("overlayCount", -1), 1);
+            EXPECT_EQ(sc->GetInt("transitionCount", -1), 0);
+        }
+        {
+            const JsonValue* hm = sum.Find("result")->Find("structuredContent")->Find("htmlMotion");
+            EXPECT_TRUE(hm && hm->IsObject());
+            EXPECT_EQ(hm->GetInt("overlays", -1), 1);
+            EXPECT_EQ(hm->GetInt("transitions", -1), 0);
+            EXPECT_EQ(hm->GetInt("templates", -1), 4);
+        }
+        Result<EditTimeline> after = LoadEditTimeline(PathToUtf8(pkg));
+        EXPECT_TRUE(after.Ok());
+        EXPECT_EQ(after.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
+        EXPECT_EQ(after.value.htmlMotion.overlays.size(), 1u);
+        if (!after.value.htmlMotion.overlays.empty()) {
+            const HtmlMotionClip& o = after.value.htmlMotion.overlays[0];
+            EXPECT_EQ(o.data.templateId, std::string("bullet-list"));
+            EXPECT_EQ(o.data.params.at("title"), std::string("要点"));
+            EXPECT_EQ(o.data.edits.size(), 1u);
+            EXPECT_NEAR(o.data.edits[0].offsetX, 0.1, 1e-12);
+            EXPECT_EQ(o.track, 0);
+        }
+        EXPECT_EQ(after.value.clips.size(), 2u);
+    }
 
     // Bridge mode without an editor: structured NOT_CONFIGURED error, no crash, no stray stdout.
     ProcessOutput p3 = RunProcess(exe, L" serve --bridge", pass1);
@@ -2511,42 +2654,37 @@ void TestBridgeHandshakeOversizedAndQueuedStop() {
         EXPECT_TRUE(stopElapsed < std::chrono::seconds(3));
     }
 
-    // (b) Queued requests during stop: mirrors TimelineEditorAssistant's
-    //     AssistantBridgeQueue + bridgeHandler (reply("") outside queue->mutex).
+    // (b) Queued requests during stop, through the PRODUCTION queue code
+    //     (MakeBridgeQueueHandler / RunBridgeQueueWorker / StopBridgeQueue /
+    //     JoinBridgeQueueWorker from mcp_bridge_queue.h — exactly what the
+    //     editor's assistant bridge runs). #1 is held by the worker until it is
+    //     cancelled, #2..#5 wait in McpBridgeServer's queue; after
+    //     StopBridgeQueue() every one of them is answered with "" through the
+    //     re-entering handler (outside queue->mutex) and the server's single
+    //     in-flight slot is free again: a 6th request is still dispatched.
+    //     Every wait below is a bounded condition-variable wait.
     {
-        struct TestBridgeQueue {
-            struct Item {
-                JsonValue message;
-                std::shared_ptr<std::atomic<bool>> cancel;
-                McpBridgeServer::Reply reply;
-            };
+        struct Stats {
             std::mutex mutex;
             std::condition_variable cv;
-            std::deque<Item> items;
-            bool stop = false;
-            std::atomic<bool> done{false};
-            std::atomic<int> firstStarted{0};
-            std::atomic<int> reentrantDropped{0};
-            std::shared_ptr<std::atomic<bool>> current;
+            int served = 0;      // requests the worker took (serve entered)
+            int dispatched = 0;  // requests the server handed to the handler
         };
-        auto queue = std::make_shared<TestBridgeQueue>();
-        auto bridgeHandler = [queue](const JsonValue& msg, const std::shared_ptr<std::atomic<bool>>& cancel,
-                                     const McpBridgeServer::Reply& reply) {
-            bool stopped = false;
-            {
-                std::lock_guard<std::mutex> lk(queue->mutex);
-                if (queue->stop) {
-                    stopped = true;
-                } else {
-                    queue->items.push_back(TestBridgeQueue::Item{msg, cancel, reply});
-                }
-            }
-            if (stopped) {
-                queue->reentrantDropped.fetch_add(1);
-                reply(""); // outside queue->mutex: re-enters bridgeHandler for subsequent queued items
-                return;
-            }
-            queue->cv.notify_one();
+        auto stats = std::make_shared<Stats>();
+        auto queue = std::make_shared<McpBridgeQueue>();
+        auto inner = MakeBridgeQueueHandler(queue);
+        auto bridgeHandler = [inner, stats](const JsonValue& msg, const std::shared_ptr<std::atomic<bool>>& cancel,
+                                            const McpBridgeServer::Reply& reply) {
+            inner(msg, cancel, reply);
+            std::lock_guard<std::mutex> lk(stats->mutex);
+            ++stats->dispatched;
+            stats->cv.notify_all();
+        };
+        auto waitFor = [&](int served, int dispatched, const char* what) {
+            std::unique_lock<std::mutex> lk(stats->mutex);
+            const bool ok = stats->cv.wait_for(lk, std::chrono::seconds(3), [&] { return stats->served >= served && stats->dispatched >= dispatched; });
+            Check(ok, what, __FILE__, __LINE__);
+            return ok;
         };
 
         McpBridgeServer server;
@@ -2554,81 +2692,67 @@ void TestBridgeHandshakeOversizedAndQueuedStop() {
         Result<McpBridgeEndpoint> ep = ReadMcpBridgeFile();
         EXPECT_TRUE(ep.Ok());
 
-        std::thread worker([queue]() {
-            struct Done { std::shared_ptr<TestBridgeQueue> q; ~Done() { q->done.store(true); } } guard{queue};
-            for (;;) {
-                TestBridgeQueue::Item item;
-                bool stopping = false;
-                {
-                    std::unique_lock<std::mutex> lk(queue->mutex);
-                    queue->cv.wait(lk, [&] { return queue->stop || !queue->items.empty(); });
-                    stopping = queue->stop;
-                    if (!stopping) {
-                        item = std::move(queue->items.front());
-                        queue->items.pop_front();
-                        queue->current = item.cancel;
-                    }
-                }
-                if (stopping) {
-                    std::deque<TestBridgeQueue::Item> dropped;
+        std::thread worker([queue, stats]() {
+            RunBridgeQueueWorker(
+                queue,
+                [stats](const JsonValue& msg, const std::shared_ptr<std::atomic<bool>>& cancel) -> std::string {
                     {
-                        std::lock_guard<std::mutex> lk(queue->mutex);
-                        dropped.swap(queue->items);
-                        queue->current.reset();
+                        std::lock_guard<std::mutex> lk(stats->mutex);
+                        ++stats->served;
                     }
-                    for (auto& d : dropped) d.reply("");
-                    return;
-                }
-                queue->firstStarted.fetch_add(1);
-                // Hold the first request until cancelled by stop.
-                for (int i = 0; i < 600 && !(item.cancel && item.cancel->load()); ++i) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                }
-                {
-                    std::lock_guard<std::mutex> lk(queue->mutex);
-                    queue->current.reset();
-                }
-                // Replying triggers McpBridgeServer::Impl::DispatchNext(), which
-                // synchronously re-enters bridgeHandler for every queued item.
-                item.reply("");
-            }
+                    stats->cv.notify_all();
+                    // Hold the request until stop cancels it (a real tool polls its flag).
+                    for (int i = 0; i < 600 && !cancel->load(); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                    return McpSerializeRpcMessage(BridgeTextReply(msg, "OK"));
+                },
+                [](const std::string&) {});
         });
 
         McpBridgeClient client;
         EXPECT_TRUE(client.Connect(ep.value, 3000).Ok());
-        // Pipeline 5 requests: #1 enters worker, #2..#5 wait in McpBridgeServer::Impl::queue.
+        // Pipeline 5 requests: #1 enters the worker, #2..#5 wait in McpBridgeServer's queue.
         for (int id = 1; id <= 5; ++id) {
             client.SendNotification(J(BridgeCallLine(id).c_str()));
         }
-        for (int i = 0; i < 200 && queue->firstStarted.load() == 0; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        // Give ServeConnection a brief window to enqueue #2..#5 on the server side.
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        EXPECT_EQ(queue->firstStarted.load(), 1);
+        waitFor(1, 1, "the bridge worker took request #1");
 
-        // Now stop the queue BEFORE stopping the server (exact StopAssistantBridge order).
+        // Stop the queue BEFORE stopping the server (exact StopAssistantBridge order).
         const auto t0 = std::chrono::steady_clock::now();
+        StopBridgeQueue(queue);
+        const bool joined = JoinBridgeQueueWorker(worker, queue, std::chrono::milliseconds(3000));
+        const auto drainElapsed = std::chrono::steady_clock::now() - t0;
+        EXPECT_TRUE(joined);
+        EXPECT_TRUE(drainElapsed < std::chrono::seconds(3));
+        // The worker's reply for #1 re-entered the handler for #2..#5: each was
+        // answered at once with "" (never executed), so the server's in-flight
+        // slot is free again and nothing is left behind.
+        waitFor(1, 5, "requests #2..#5 were answered through the re-entering handler");
+        EXPECT_EQ(stats->served, 1);
         {
             std::lock_guard<std::mutex> lk(queue->mutex);
-            queue->stop = true;
-            if (queue->current) queue->current->store(true);
+            EXPECT_TRUE(queue->done);
+            EXPECT_TRUE(queue->stop);
+            EXPECT_TRUE(queue->items.empty());
+            EXPECT_TRUE(queue->current == nullptr);
         }
-        queue->cv.notify_all();
-        for (int i = 0; i < 300 && !queue->done.load(); ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        // A 6th request is still dispatched (and dropped by the stopped queue)
+        // instead of jamming behind an unanswered one.
+        client.SendNotification(J(BridgeCallLine(6).c_str()));
+        waitFor(1, 6, "the server's in-flight slot was released for every stopped request");
+        {
+            std::lock_guard<std::mutex> lk(stats->mutex);
+            EXPECT_EQ(stats->dispatched, 6);
         }
-        const auto drainElapsed = std::chrono::steady_clock::now() - t0;
-        EXPECT_TRUE(queue->done.load());
-        EXPECT_TRUE(drainElapsed < std::chrono::seconds(3));
-        EXPECT_EQ(queue->reentrantDropped.load(), 4);
-        if (worker.joinable()) worker.join();
         client.Close();
         server.Stop();
         EXPECT_FALSE(server.Running());
     }
 
-    // (c) Concurrent SendCancel / Connected vs Close on McpBridgeClient.
+    // (c) Stress smoke (timing-dependent, not a correctness proof): concurrent
+    //     SendCancel / Connected vs Close on McpBridgeClient must not deadlock or
+    //     crash; the handle race itself is covered by the client code review.
     {
         McpBridgeServer server;
         EXPECT_TRUE(server.Start(echoHandler, "demo").Ok());
@@ -2654,6 +2778,863 @@ void TestBridgeHandshakeOversizedAndQueuedStop() {
         server.Stop();
         EXPECT_FALSE(server.Running());
     }
+}
+
+// ---------------------------------------------------------------------------
+// 15b. Review P2-1 / P2-2: a client that stops reading can never pin the
+//     server thread or Stop(). A rejected handshake (wrong token / empty line /
+//     invalid JSON) is answered but never flushed; every reply write is
+//     bounded and runs outside the connection mutex; Stop() cancels the pipe
+//     I/O before a time-bounded join. Every wait is bounded: a regression
+//     fails instead of hanging.
+// ---------------------------------------------------------------------------
+void TestBridgeUnreadableClientStop() {
+    ++g_cases;
+    auto echoHandler = [](const JsonValue& msg, const std::shared_ptr<std::atomic<bool>>&, const McpBridgeServer::Reply& reply) {
+        const JsonValue* id = msg.Find("id");
+        reply(McpSerializeRpcMessage(BridgeTextReply(msg, "OK-" + std::to_string(id && id->IsNumber() ? static_cast<int>(id->numberVal) : 0))));
+    };
+    struct RawPipe {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        RawPipe() = default;
+        explicit RawPipe(HANDLE x) : h(x) {}
+        RawPipe(const RawPipe&) = delete;
+        RawPipe& operator=(const RawPipe&) = delete;
+        RawPipe(RawPipe&& o) noexcept : h(o.h) { o.h = INVALID_HANDLE_VALUE; }
+        ~RawPipe() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    };
+    auto openRaw = [&](const McpBridgeEndpoint& ep, DWORD flags) {
+        return RawPipe(CreateFileW(Utf8ToWide(ep.pipeName).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, flags, nullptr));
+    };
+    auto writeSync = [&](HANDLE h, const std::string& data) {
+        DWORD written = 0;
+        return WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) && written == data.size();
+    };
+    // Overlapped write with a bound (a flooded pipe blocks the writer).
+    auto writeBounded = [&](HANDLE h, const std::string& data, DWORD timeoutMs) {
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) return false;
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
+        DWORD written = 0;
+        bool done = false;
+        if (WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, &ov)) {
+            done = GetOverlappedResult(h, &ov, &written, FALSE) && written == data.size();
+        } else if (GetLastError() == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(ev, timeoutMs) == WAIT_OBJECT_0) {
+                done = GetOverlappedResult(h, &ov, &written, FALSE) && written == data.size();
+            } else {
+                CancelIoEx(h, &ov);
+                DWORD ignored = 0;
+                GetOverlappedResult(h, &ov, &ignored, TRUE);
+            }
+        }
+        CloseHandle(ev);
+        return done;
+    };
+    auto readBounded = [&](HANDLE h, std::string& out, DWORD timeoutMs) {
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) return false;
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
+        char buf[1024];
+        DWORD got = 0;
+        bool done = false;
+        if (ReadFile(h, buf, sizeof(buf), &got, &ov)) {
+            done = true;
+        } else if (GetLastError() == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(ev, timeoutMs) == WAIT_OBJECT_0) {
+                done = GetOverlappedResult(h, &ov, &got, FALSE);
+            } else {
+                CancelIoEx(h, &ov);
+                DWORD ignored = 0;
+                GetOverlappedResult(h, &ov, &ignored, TRUE);
+            }
+        }
+        if (done && got > 0) out.assign(buf, got);
+        CloseHandle(ev);
+        return done;
+    };
+    // Bounded poll for a server counter (the server exposes no CV for it).
+    auto waitRejected = [&](McpBridgeServer& server) {
+        for (int i = 0; i < 300 && server.RejectedConnections() < 1; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return server.RejectedConnections() >= 1;
+    };
+
+    // (a) Rejected handshakes from a raw client that never reads and keeps its
+    //     end open: the AUTH_FAILED answer is written (bounded), the server
+    //     thread does NOT wait in FlushFileBuffers, a legitimate client still
+    //     completes a round trip, and Stop() returns promptly.
+    struct Scenario { const char* name; std::string line; };
+    const Scenario scenarios[] = {
+        {"wrong token", "{\"type\":\"hello\",\"token\":\"" + std::string(64, '0') + "\",\"protocol\":1}\n"},
+        {"empty line", "\n"},
+        {"invalid JSON", "{not json}\n"},
+    };
+    for (const Scenario& sc : scenarios) {
+        McpBridgeServer server;
+        EXPECT_TRUE(server.Start(echoHandler, "demo").Ok());
+        Result<McpBridgeEndpoint> ep = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep.Ok());
+        RawPipe raw = openRaw(ep.value, 0);
+        EXPECT_TRUE(raw.h != INVALID_HANDLE_VALUE);
+        EXPECT_TRUE(writeSync(raw.h, sc.line));
+        EXPECT_TRUE(waitRejected(server));
+        EXPECT_EQ(server.ConnectionsServed(), 0u);
+        // The server thread is free: a legitimate client gets a full round trip
+        // while the rejected client still holds its end open without reading.
+        McpBridgeClient good;
+        Result<bool> conn = good.Connect(ep.value, 3000);
+        EXPECT_TRUE(conn.Ok());
+        if (conn.Ok()) {
+            Result<std::string> r = good.Call(BridgeCallLine(1), 3000);
+            EXPECT_TRUE(r.Ok() && r.value.find("OK-1") != std::string::npos);
+            good.Close();
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        server.Stop();
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        EXPECT_FALSE(server.Running());
+        EXPECT_TRUE(elapsed < std::chrono::seconds(3));
+        // The same object starts again and serves normally.
+        EXPECT_TRUE(server.Start(echoHandler, "demo").Ok());
+        Result<McpBridgeEndpoint> ep2 = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep2.Ok() && ep2.value.pipeName != ep.value.pipeName);
+        McpBridgeClient again;
+        EXPECT_TRUE(again.Connect(ep2.value, 3000).Ok());
+        Result<std::string> r2 = again.Call(BridgeCallLine(2), 3000);
+        EXPECT_TRUE(r2.Ok() && r2.value.find("OK-2") != std::string::npos);
+        again.Close();
+        server.Stop();
+        EXPECT_FALSE(server.Running());
+    }
+
+    // (b) An AUTHENTICATED client that floods requests without reading: the
+    //     replies fill the pipe and the server's reply write blocks — outside
+    //     the connection mutex, bounded, and cancelled by Stop(), which
+    //     returns promptly.
+    {
+        McpBridgeServer server;
+        EXPECT_TRUE(server.Start(echoHandler, "demo").Ok());
+        Result<McpBridgeEndpoint> ep = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep.Ok());
+        RawPipe raw = openRaw(ep.value, FILE_FLAG_OVERLAPPED);
+        EXPECT_TRUE(raw.h != INVALID_HANDLE_VALUE);
+        const std::string hello = "{\"type\":\"hello\",\"token\":\"" + ep.value.token + "\",\"protocol\":1}\n";
+        EXPECT_TRUE(writeBounded(raw.h, hello, 3000));
+        std::string answer;
+        EXPECT_TRUE(readBounded(raw.h, answer, 3000));
+        EXPECT_TRUE(answer.find("\"ok\"") != std::string::npos);
+        for (int i = 0; i < 100 && server.ConnectionsServed() < 1; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_EQ(server.ConnectionsServed(), 1u);
+
+        // Flood from a thread: once the server's reply write blocks it stops
+        // reading, so our writes block too (bounded, cancelled after 1 s).
+        std::atomic<bool> stopFlood{false};
+        std::atomic<int> sent{0};
+        std::thread flooder([&]() {
+            const std::string line = BridgeCallLine(1) + "\n";
+            while (!stopFlood.load()) {
+                if (!writeBounded(raw.h, line, 1000)) break;
+                sent.fetch_add(1);
+            }
+        });
+        // Server -> client direction nearly full: the server wrote replies we
+        // never read, so its next reply write is pending on a full buffer.
+        DWORD avail = 0;
+        for (int i = 0; i < 300; ++i) {
+            if (PeekNamedPipe(raw.h, nullptr, 0, nullptr, &avail, nullptr) && avail > 60u * 1024u) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(avail > 60u * 1024u);
+        stopFlood.store(true);
+        const auto t0 = std::chrono::steady_clock::now();
+        server.Stop();
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        EXPECT_FALSE(server.Running());
+        EXPECT_TRUE(elapsed < std::chrono::seconds(3));
+        if (flooder.joinable()) flooder.join(); // the pipe is gone: its blocked write failed
+        EXPECT_TRUE(sent.load() > 100);
+        // Fresh start on the same object still serves.
+        EXPECT_TRUE(server.Start(echoHandler, "demo").Ok());
+        Result<McpBridgeEndpoint> ep2 = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep2.Ok());
+        McpBridgeClient again;
+        EXPECT_TRUE(again.Connect(ep2.value, 3000).Ok());
+        Result<std::string> r2 = again.Call(BridgeCallLine(3), 3000);
+        EXPECT_TRUE(r2.Ok() && r2.value.find("OK-3") != std::string::npos);
+        again.Close();
+        server.Stop();
+        EXPECT_FALSE(server.Running());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. HTML motion tools (the v0.14 track through the v0.15 MCP surface):
+//     html_motion_read, edit_html_motion add / update / remove, revision
+//     lock, undo round, schema 7 round trip and the image copy transaction
+// ---------------------------------------------------------------------------
+void TestHtmlMotionTools() {
+    ++g_cases;
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "mortalsc_v015_html_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path pkg = MakePackageDir(root, 6.0);
+    const std::filesystem::path imageDir = pkg / "html-motion";
+    const std::string pkgUtf8 = PathToUtf8(pkg);
+    McpToolRegistry registry = McpToolRegistry::Builtin();
+    int applies = 0;
+    McpApplyFn accept = [&](EditTimeline next, const std::string&) {
+        ++applies;
+        return Result<EditTimeline>::Success(std::move(next));
+    };
+    McpApplyFn reject = [](EditTimeline, const std::string&) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidState, "REVISION_CONFLICT: test");
+    };
+    const EditTimeline paper = MakePaperTimeline(6.0);
+
+    // Read on an empty track: counts 0, catalogue present, nothing staged, readOnly.
+    {
+        McpToolContext ctx = PaperContext(paper, 7);
+        McpToolResult r = ExecuteMcpToolCall(registry, mcp::kToolHtmlMotionRead, J(R"({})"), ctx, accept);
+        EXPECT_TRUE(r.ok);
+        EXPECT_EQ(r.structured.GetInt("revision", 0), 7);
+        EXPECT_EQ(r.structured.GetInt("schemaVersion", 0), kCurrentEditTimelineSchemaVersion);
+        EXPECT_EQ(r.structured.GetInt("maxOverlayTracks", 0), kHtmlMotionMaxOverlayTracks);
+        EXPECT_EQ(r.structured.GetInt("overlayCount", -1), 0);
+        EXPECT_EQ(r.structured.GetInt("transitionCount", -1), 0);
+        EXPECT_EQ(r.structured.Find("overlays")->arrayVal.size(), 0u);
+        EXPECT_EQ(r.structured.Find("transitions")->arrayVal.size(), 0u);
+        EXPECT_FALSE(r.structured.GetBool("persisted", true));
+        EXPECT_FALSE(ctx.hasStaged);
+        EXPECT_EQ(applies, 0);
+        EXPECT_TRUE(r.text.find("0 overlay(s)") != std::string::npos);
+        EXPECT_TRUE(r.text.find("4 templates") != std::string::npos);
+        // Catalogue: every template with its declared parameters / elements and caps.
+        const JsonValue* tpls = r.structured.Find("templates");
+        EXPECT_TRUE(tpls && tpls->IsArray());
+        EXPECT_EQ(tpls->arrayVal.size(), HtmlMotionTemplateCount());
+        std::set<std::string> ids;
+        for (const JsonValue& t : tpls->arrayVal) {
+            ids.insert(t.GetString("id"));
+            EXPECT_FALSE(t.GetString("name").empty());
+            EXPECT_TRUE(t.Find("params") && t.Find("params")->IsArray());
+            EXPECT_TRUE(t.Find("elements") && t.Find("elements")->IsArray());
+            EXPECT_TRUE(t.GetNumber("maxDurationSec") >= t.GetNumber("defaultDurationSec"));
+            EXPECT_TRUE(t.GetBool("hasCameraSlot", false));
+            // The image slot flag matches the declared element types (drives write validation).
+            bool sawImage = false;
+            for (const JsonValue& e : t.Find("elements")->arrayVal) if (e.GetString("type") == "image") sawImage = true;
+            EXPECT_EQ(sawImage, t.GetBool("hasImageSlot", false));
+            for (const JsonValue& p : t.Find("params")->arrayVal) {
+                EXPECT_TRUE(p.GetString("type") == "text" || p.GetString("type") == "color" || p.GetString("type") == "lines" || p.GetString("type") == "code");
+                EXPECT_FALSE(p.GetString("name").empty());
+            }
+        }
+        EXPECT_EQ(ids, std::set<std::string>({"chapter-opener", "bullet-list", "code-explainer", "ending-follow"}));
+        // includeTemplates=false omits the catalogue.
+        McpToolContext ctx2 = PaperContext(paper, 7);
+        McpToolResult r2 = registry.Call(mcp::kToolHtmlMotionRead, J(R"({"includeTemplates":false})"), ctx2);
+        EXPECT_TRUE(r2.ok);
+        EXPECT_TRUE(r2.structured.Find("templates") == nullptr);
+        EXPECT_EQ(r2.structured.GetInt("overlayCount", -1), 0);
+        // A clipId that matches nothing is NOT_FOUND, never an empty success.
+        McpToolContext ctx3 = PaperContext(paper, 7);
+        McpToolResult r3 = registry.Call(mcp::kToolHtmlMotionRead, J(R"({"clipId":"hclip-1"})"), ctx3);
+        EXPECT_FALSE(r3.ok);
+        EXPECT_EQ(r3.errorCode, std::string(mcp::kErrNotFound));
+        // Registry annotations: read tool readOnly, write tool not.
+        for (const McpToolDefinition& d : registry.Definitions()) {
+            if (d.name == mcp::kToolHtmlMotionRead) EXPECT_TRUE(d.readOnly);
+            if (d.name == mcp::kToolEditHtmlMotion) EXPECT_FALSE(d.readOnly);
+        }
+        EXPECT_TRUE(registry.Has(mcp::kToolHtmlMotionRead));
+        EXPECT_TRUE(registry.Has(mcp::kToolEditHtmlMotion));
+    }
+
+    // A host that adopts every committed state (like the editor / standalone server).
+    EditTimeline cur = paper;
+    auto wargs = [&](const char* json, const std::string& clipId = {}) {
+        JsonValue a = J(json);
+        a["revision"] = JsonValue::MakeNumber(7.0);
+        if (!clipId.empty()) a["clipId"] = JsonValue::MakeString(clipId);
+        return a;
+    };
+    auto call = [&](const JsonValue& args, const McpApplyFn& fn) {
+        McpToolContext ctx = PaperContext(cur, 7);
+        ctx.packageDirUtf8 = pkgUtf8;
+        McpToolResult r = ExecuteMcpToolCall(registry, mcp::kToolEditHtmlMotion, args, ctx, fn);
+        if (r.ok) cur = ctx.timeline;
+        return r;
+    };
+
+    // add_overlay on lane 1 with parameter overrides, two element edits, fades and a label.
+    McpToolResult add = call(wargs(R"({"op":"add_overlay","template":"bullet-list","atSec":1.0,"durationSec":2.0,"track":1,"opacity":0.8,"fadeInSec":0.5,"fadeOutSec":0.25,"label":"要点","params":{"title":"要点"},"elements":[{"elementId":"title","offsetX":0.1,"fontWeight":700},{"elementId":"badge-2","hidden":true}]})"), accept);
+    EXPECT_TRUE(add.ok);
+    if (!add.ok) std::cerr << "  add_overlay: " << add.errorMessage << "\n";
+    EXPECT_TRUE(add.structured.GetBool("persisted", false));
+    EXPECT_EQ(add.structured.GetString("op"), std::string("add_overlay"));
+    EXPECT_EQ(add.structured.GetString("kind"), std::string("overlay"));
+    EXPECT_EQ(add.structured.GetString("template"), std::string("bullet-list"));
+    EXPECT_EQ(add.structured.GetInt("overlayCount", 0), 1);
+    EXPECT_EQ(add.structured.GetInt("transitionCount", -1), 0);
+    EXPECT_EQ(add.structured.GetInt("clipCount", 0), 1); // main track untouched
+    EXPECT_EQ(add.structured.GetInt("track", -1), 1);
+    EXPECT_EQ(add.structured.GetInt("paramCount", 0), 1);
+    EXPECT_EQ(add.structured.GetInt("editCount", 0), 2);
+    EXPECT_FALSE(add.structured.GetBool("cameraSlot", true));
+    EXPECT_NEAR(add.structured.GetNumber("startSec"), 1.0, 1e-9);
+    EXPECT_NEAR(add.structured.GetNumber("endSec"), 3.0, 1e-9);
+    EXPECT_TRUE(add.text.find("html motion add_overlay ok") != std::string::npos);
+    EXPECT_TRUE(add.text.find("bullet-list") != std::string::npos);
+    EXPECT_TRUE(add.text.find(" -> revision") == std::string::npos); // only the host annotates the revision
+    const std::string overlayId = add.structured.GetString("clipId");
+    EXPECT_TRUE(overlayId.rfind("hclip-", 0) == 0);
+    EXPECT_EQ(applies, 1);
+    EXPECT_EQ(cur.htmlMotion.overlays.size(), 1u);
+    EXPECT_EQ(paper.htmlMotion.overlays.size(), 0u); // purity: the caller's timeline is untouched
+    if (const HtmlMotionClip* o = cur.htmlMotion.Find(overlayId)) {
+        EXPECT_EQ(o->track, 1);
+        EXPECT_EQ(o->start100ns, 1 * kSec);
+        EXPECT_EQ(o->duration100ns, 2 * kSec);
+        EXPECT_NEAR(o->opacity, 0.8, 1e-9);
+        EXPECT_EQ(o->fadeIn100ns, 500 * kMs);
+        EXPECT_EQ(o->fadeOut100ns, 250 * kMs);
+        EXPECT_EQ(o->label, std::string("要点"));
+        EXPECT_EQ(o->data.templateId, std::string("bullet-list"));
+        EXPECT_EQ(o->data.params.size(), 1u);
+        EXPECT_EQ(o->data.params.at("title"), std::string("要点"));
+        EXPECT_FALSE(o->data.showCameraSlot);
+        EXPECT_EQ(o->data.edits.size(), 2u);
+        const MotionElementEdit* title = o->data.FindEdit("title");
+        EXPECT_TRUE(title != nullptr);
+        if (title) {
+            EXPECT_NEAR(title->offsetX, 0.1, 1e-12);
+            EXPECT_EQ(title->fontWeight, 700);
+            EXPECT_FALSE(title->hidden);
+        }
+        const MotionElementEdit* badge = o->data.FindEdit("badge-2");
+        EXPECT_TRUE(badge != nullptr && badge->hidden);
+    }
+
+    // add_overlay without `track`: the lowest free lane at that time (0), the
+    // template default duration and the editor's fade defaults; camera slot +
+    // audio properties go through the clip data validation.
+    McpToolResult add2 = call(wargs(R"({"op":"add_overlay","template":"chapter-opener","atSec":1.5,"params":{"number":"02","title":"第二章"},"showCameraSlot":true,"slotRect":{"left":0.1,"top":0.1,"width":0.3,"height":0.3},"slotCornerRadius":0.5,"audioMuted":true,"audioGain":0.5})"), accept);
+    EXPECT_TRUE(add2.ok);
+    if (!add2.ok) std::cerr << "  add_overlay 2: " << add2.errorMessage << "\n";
+    EXPECT_EQ(add2.structured.GetInt("track", -1), 0);
+    EXPECT_EQ(add2.structured.GetInt("overlayCount", 0), 2);
+    EXPECT_EQ(add2.structured.GetInt("paramCount", 0), 2);
+    EXPECT_EQ(add2.structured.GetInt("editCount", -1), 0);
+    EXPECT_TRUE(add2.structured.GetBool("cameraSlot", false));
+    EXPECT_TRUE(add2.structured.GetBool("audioMuted", false));
+    EXPECT_NEAR(add2.structured.GetNumber("endSec"), 5.5, 1e-9); // 1.5 s + 4 s template default
+    const std::string openerId = add2.structured.GetString("clipId");
+    EXPECT_TRUE(openerId != overlayId);
+    if (const HtmlMotionClip* o = cur.htmlMotion.Find(openerId)) {
+        EXPECT_EQ(o->track, 0);
+        EXPECT_EQ(o->duration100ns, 4 * kSec);
+        EXPECT_EQ(o->fadeIn100ns, kHtmlMotionDefaultFade100ns);
+        EXPECT_EQ(o->fadeOut100ns, kHtmlMotionDefaultFade100ns);
+        EXPECT_TRUE(o->data.showCameraSlot);
+        EXPECT_NEAR(o->data.cameraSlotRect.left, 0.1, 1e-12);
+        EXPECT_NEAR(o->data.cameraSlotRect.top, 0.1, 1e-12);
+        EXPECT_NEAR(o->data.cameraSlotRect.width, 0.3, 1e-12);
+        EXPECT_NEAR(o->data.cameraSlotRect.height, 0.3, 1e-12);
+        EXPECT_NEAR(o->data.slotCornerRadius, 0.5, 1e-12);
+        EXPECT_TRUE(o->data.audioMuted);
+        EXPECT_NEAR(o->data.audioGain, 0.5, 1e-12);
+        EXPECT_EQ(o->data.params.at("number"), std::string("02"));
+        EXPECT_EQ(o->data.params.at("title"), std::string("第二章"));
+        EXPECT_TRUE(o->label.empty());
+    }
+    EXPECT_EQ(applies, 2);
+
+    // html_motion_read lists both cards with the stored state; clipId filters the listing.
+    {
+        McpToolContext ctx = PaperContext(cur, 7);
+        McpToolResult r = registry.Call(mcp::kToolHtmlMotionRead, J(R"({"includeTemplates":false})"), ctx);
+        EXPECT_TRUE(r.ok);
+        EXPECT_EQ(r.structured.GetInt("overlayCount", -1), 2);
+        EXPECT_EQ(r.structured.GetInt("transitionCount", -1), 0);
+        EXPECT_EQ(r.structured.Find("overlays")->arrayVal.size(), 2u);
+        EXPECT_EQ(r.structured.Find("transitions")->arrayVal.size(), 0u);
+        EXPECT_TRUE(r.structured.Find("templates") == nullptr);
+        EXPECT_EQ(r.structured.Find("overlays")->arrayVal[0].GetString("id"), openerId); // sorted by (track, start)
+        const JsonValue& o1 = r.structured.Find("overlays")->arrayVal[1];
+        EXPECT_EQ(o1.GetString("id"), overlayId);
+        EXPECT_EQ(o1.GetString("kind"), std::string("overlay"));
+        EXPECT_EQ(o1.GetString("template"), std::string("bullet-list"));
+        EXPECT_EQ(o1.GetString("templateName"), std::string("要点列表卡"));
+        EXPECT_EQ(o1.GetInt("track", -1), 1);
+        EXPECT_NEAR(o1.GetNumber("startSec"), 1.0, 1e-9);
+        EXPECT_NEAR(o1.GetNumber("endSec"), 3.0, 1e-9);
+        EXPECT_NEAR(o1.GetNumber("durationSec"), 2.0, 1e-9);
+        EXPECT_NEAR(o1.GetNumber("opacity"), 0.8, 1e-9);
+        EXPECT_NEAR(o1.GetNumber("fadeInSec"), 0.5, 1e-9);
+        EXPECT_NEAR(o1.GetNumber("fadeOutSec"), 0.25, 1e-9);
+        EXPECT_EQ(o1.GetString("label"), std::string("要点"));
+        EXPECT_EQ(o1.Find("params")->GetString("title"), std::string("要点"));
+        EXPECT_TRUE(o1.Find("params")->Find("items") == nullptr); // defaults are not reported as overrides
+        EXPECT_EQ(o1.Find("edits")->arrayVal.size(), 2u);
+        EXPECT_EQ(o1.Find("edits")->arrayVal[0].GetString("elementId"), std::string("badge-2"));
+        EXPECT_TRUE(o1.Find("edits")->arrayVal[0].GetBool("hidden", false));
+        EXPECT_EQ(o1.Find("edits")->arrayVal[1].GetString("elementId"), std::string("title"));
+        EXPECT_NEAR(o1.Find("edits")->arrayVal[1].GetNumber("offsetX"), 0.1, 1e-12);
+        EXPECT_EQ(o1.Find("edits")->arrayVal[1].GetInt("fontWeight", 0), 700);
+        EXPECT_FALSE(o1.Find("cameraSlot")->GetBool("show", true));
+        EXPECT_FALSE(o1.Find("audio")->GetBool("muted", true));
+        JsonValue filter = J(R"({"includeTemplates":false})");
+        filter["clipId"] = JsonValue::MakeString(openerId);
+        McpToolContext ctx2 = PaperContext(cur, 7);
+        McpToolResult only = registry.Call(mcp::kToolHtmlMotionRead, filter, ctx2);
+        EXPECT_TRUE(only.ok);
+        EXPECT_EQ(only.structured.Find("overlays")->arrayVal.size(), 1u);
+        EXPECT_EQ(only.structured.Find("overlays")->arrayVal[0].GetString("id"), openerId);
+        EXPECT_TRUE(only.structured.Find("overlays")->arrayVal[0].Find("cameraSlot")->GetBool("show", false));
+        EXPECT_EQ(only.structured.GetInt("overlayCount", -1), 2); // totals stay global
+    }
+
+    // update: partial — only the supplied properties change (duration, lane, fades kept).
+    McpToolResult up = call(wargs(R"({"op":"update","atSec":2.0,"opacity":0.5,"params":{"title":"新标题"},"elements":[{"elementId":"title","color":"#FF0000"}],"audioMuted":true,"audioGain":1.5,"label":"要点（改）"})", overlayId), accept);
+    EXPECT_TRUE(up.ok);
+    if (!up.ok) std::cerr << "  update: " << up.errorMessage << "\n";
+    EXPECT_EQ(up.structured.GetString("op"), std::string("update"));
+    EXPECT_EQ(up.structured.GetString("kind"), std::string("overlay"));
+    EXPECT_EQ(up.structured.GetString("clipId"), overlayId);
+    EXPECT_EQ(up.structured.GetInt("overlayCount", 0), 2);
+    EXPECT_NEAR(up.structured.GetNumber("startSec"), 2.0, 1e-9);
+    EXPECT_NEAR(up.structured.GetNumber("endSec"), 4.0, 1e-9);
+    EXPECT_EQ(up.structured.GetInt("track", -1), 1);
+    EXPECT_TRUE(up.structured.GetBool("audioMuted", false));
+    EXPECT_EQ(applies, 3);
+    if (const HtmlMotionClip* o = cur.htmlMotion.Find(overlayId)) {
+        EXPECT_EQ(o->start100ns, 2 * kSec);
+        EXPECT_EQ(o->duration100ns, 2 * kSec);
+        EXPECT_EQ(o->track, 1);
+        EXPECT_NEAR(o->opacity, 0.5, 1e-9);
+        EXPECT_EQ(o->fadeIn100ns, 500 * kMs);
+        EXPECT_EQ(o->fadeOut100ns, 250 * kMs);
+        EXPECT_EQ(o->label, std::string("要点（改）"));
+        EXPECT_EQ(o->data.params.at("title"), std::string("新标题"));
+        EXPECT_TRUE(o->data.audioMuted);
+        EXPECT_NEAR(o->data.audioGain, 1.5, 1e-12);
+        EXPECT_EQ(o->data.edits.size(), 2u);
+        const MotionElementEdit* title = o->data.FindEdit("title");
+        EXPECT_TRUE(title != nullptr);
+        if (title) {
+            EXPECT_EQ(title->color, std::string("#FF0000"));
+            EXPECT_NEAR(title->offsetX, 0.1, 1e-12); // kept
+            EXPECT_EQ(title->fontWeight, 700);       // kept
+        }
+        EXPECT_TRUE(o->data.FindEdit("badge-2") != nullptr);
+    }
+    // Move the card to the other lane and re-time it.
+    McpToolResult move = call(wargs(R"({"op":"update","track":0,"durationSec":1.0})", overlayId), accept);
+    EXPECT_TRUE(move.ok);
+    EXPECT_EQ(move.structured.GetInt("track", -1), 0);
+    EXPECT_NEAR(move.structured.GetNumber("endSec"), 3.0, 1e-9);
+    EXPECT_EQ(applies, 4);
+    if (const HtmlMotionClip* o = cur.htmlMotion.Find(overlayId)) {
+        EXPECT_EQ(o->track, 0);
+        EXPECT_EQ(o->duration100ns, 1 * kSec);
+        EXPECT_NEAR(o->opacity, 0.5, 1e-9);
+    }
+    // Restoring template values removes the overrides ("" / 0 / identity edit).
+    McpToolResult reset = call(wargs(R"({"op":"update","params":{"title":""},"elements":[{"elementId":"title","color":"","fontWeight":0,"offsetX":0.0}]})", overlayId), accept);
+    EXPECT_TRUE(reset.ok);
+    EXPECT_EQ(reset.structured.GetInt("paramCount", -1), 0);
+    EXPECT_EQ(reset.structured.GetInt("editCount", -1), 1); // badge-2 hidden stays
+    EXPECT_EQ(applies, 5);
+    if (const HtmlMotionClip* o = cur.htmlMotion.Find(overlayId)) {
+        EXPECT_TRUE(o->data.params.empty());
+        EXPECT_EQ(o->data.edits.size(), 1u);
+        EXPECT_TRUE(o->data.FindEdit("title") == nullptr);
+    }
+    // An update cannot make the card leave the timeline or exceed the template cap.
+    McpToolResult leavesTl = call(wargs(R"({"op":"update","atSec":5.5,"durationSec":2.0})", overlayId), accept);
+    EXPECT_FALSE(leavesTl.ok);
+    EXPECT_EQ(leavesTl.errorCode, std::string(mcp::kErrOutOfRange));
+    McpToolResult capOver = call(wargs(R"({"op":"update","durationSec":61.0})", overlayId), accept);
+    EXPECT_FALSE(capOver.ok);
+    EXPECT_EQ(capOver.errorCode, std::string(mcp::kErrOutOfRange)); // bullet-list cap is 60 s
+    EXPECT_EQ(applies, 5);
+    EXPECT_EQ(cur.htmlMotion.Find(overlayId)->duration100ns, 1 * kSec); // untouched by the refusals
+
+    // add_transition: a Motion clip on the main track; the covered clip splits and the timeline grows.
+    McpToolResult tr = call(wargs(R"({"op":"add_transition","template":"chapter-opener","atSec":4.5,"durationSec":1.0,"params":{"number":"03","title":"第三章"},"label":"开场"})"), accept);
+    EXPECT_TRUE(tr.ok);
+    if (!tr.ok) std::cerr << "  add_transition: " << tr.errorMessage << "\n";
+    EXPECT_EQ(tr.structured.GetString("kind"), std::string("transition"));
+    EXPECT_EQ(tr.structured.GetString("template"), std::string("chapter-opener"));
+    EXPECT_EQ(tr.structured.GetInt("transitionCount", 0), 1);
+    EXPECT_EQ(tr.structured.GetInt("overlayCount", 0), 2);
+    EXPECT_EQ(tr.structured.GetInt("clipCount", 0), 3);
+    EXPECT_NEAR(tr.structured.GetNumber("startSec"), 4.5, 1e-9);
+    EXPECT_NEAR(tr.structured.GetNumber("endSec"), 5.5, 1e-9);
+    EXPECT_NEAR(tr.structured.GetNumber("durationSec"), 7.0, 1e-9);
+    EXPECT_TRUE(tr.structured.Find("track") == nullptr); // a transition has no lane
+    EXPECT_EQ(tr.structured.GetInt("paramCount", 0), 2);
+    EXPECT_EQ(tr.structured.GetInt("editCount", -1), 0);
+    const std::string transId = tr.structured.GetString("clipId");
+    EXPECT_TRUE(transId.rfind("clip-", 0) == 0);
+    EXPECT_EQ(applies, 6);
+    if (const EditClip* c = cur.FindClip(transId)) {
+        EXPECT_TRUE(IsHtmlMotionTransitionClip(*c));
+        EXPECT_EQ(c->kind, EditClipKind::Motion);
+        EXPECT_EQ(c->label, std::string("开场"));
+        EXPECT_EQ(c->timelineStart100ns, 4500 * kMs);
+    }
+    bool isTrans = false;
+    EXPECT_TRUE(FindHtmlMotionClipData(cur, transId, &isTrans) != nullptr && isTrans);
+    EXPECT_TRUE(FindHtmlMotionClipData(cur, overlayId, &isTrans) != nullptr && !isTrans);
+    EXPECT_EQ(cur.clips.size(), 3u);
+    EXPECT_EQ(cur.Duration100ns(), 7 * kSec);
+
+    // update of a transition: data / label only — timing and lane arguments are refused.
+    McpToolResult trUp = call(wargs(R"({"op":"update","params":{"title":"第三章（改）"},"showCameraSlot":true,"slotCornerRadius":0.2,"audioGain":0.8,"label":"开场卡"})", transId), accept);
+    EXPECT_TRUE(trUp.ok);
+    if (!trUp.ok) std::cerr << "  update transition: " << trUp.errorMessage << "\n";
+    EXPECT_EQ(trUp.structured.GetString("kind"), std::string("transition"));
+    EXPECT_EQ(trUp.structured.GetInt("clipCount", 0), 3);
+    EXPECT_TRUE(trUp.structured.GetBool("cameraSlot", false));
+    EXPECT_EQ(applies, 7);
+    if (const HtmlMotionClipData* d = FindHtmlMotionClipData(cur, transId)) {
+        EXPECT_EQ(d->params.at("title"), std::string("第三章（改）"));
+        EXPECT_EQ(d->params.at("number"), std::string("03")); // kept
+        EXPECT_TRUE(d->showCameraSlot);
+        EXPECT_NEAR(d->slotCornerRadius, 0.2, 1e-12);
+        EXPECT_NEAR(d->audioGain, 0.8, 1e-12);
+    }
+    if (const EditClip* c = cur.FindClip(transId)) EXPECT_EQ(c->label, std::string("开场卡"));
+    EXPECT_EQ(call(wargs(R"({"op":"update","atSec":5.0})", transId), accept).errorCode, std::string(mcp::kErrInvalidParams));
+    EXPECT_EQ(call(wargs(R"({"op":"update","durationSec":2.0})", transId), accept).errorCode, std::string(mcp::kErrInvalidParams));
+    EXPECT_EQ(call(wargs(R"({"op":"update","track":0})", transId), accept).errorCode, std::string(mcp::kErrInvalidParams));
+    EXPECT_EQ(call(wargs(R"({"op":"update","opacity":0.5})", transId), accept).errorCode, std::string(mcp::kErrInvalidParams));
+    EXPECT_EQ(call(wargs(R"({"op":"update","fadeInSec":1.0})", transId), accept).errorCode, std::string(mcp::kErrInvalidParams));
+    // Undeclared parameter / element of the clip's own template is refused on update too.
+    EXPECT_EQ(call(wargs(R"({"op":"update","params":{"items":"x"}})", transId), accept).errorCode, std::string(mcp::kErrInvalidParams)); // chapter-opener has no `items`
+    EXPECT_EQ(call(wargs(R"({"op":"update","elements":[{"elementId":"card","hidden":true}]})", transId), accept).errorCode, std::string(mcp::kErrInvalidParams));
+    EXPECT_EQ(applies, 7);
+    EXPECT_EQ(cur.clips.size(), 3u);
+    {
+        McpToolContext ctx = PaperContext(cur, 7);
+        McpToolResult r = registry.Call(mcp::kToolHtmlMotionRead, J(R"({"includeTemplates":false})"), ctx);
+        EXPECT_TRUE(r.ok);
+        EXPECT_EQ(r.structured.GetInt("transitionCount", -1), 1);
+        const JsonValue& t = r.structured.Find("transitions")->arrayVal[0];
+        EXPECT_EQ(t.GetString("id"), transId);
+        EXPECT_EQ(t.GetString("kind"), std::string("transition"));
+        EXPECT_EQ(t.GetString("template"), std::string("chapter-opener"));
+        EXPECT_EQ(t.GetString("label"), std::string("开场卡"));
+        EXPECT_NEAR(t.GetNumber("startSec"), 4.5, 1e-9);
+        EXPECT_NEAR(t.GetNumber("durationSec"), 1.0, 1e-9);
+        EXPECT_TRUE(t.Find("track") == nullptr);
+        EXPECT_EQ(t.Find("params")->GetString("number"), std::string("03"));
+        EXPECT_TRUE(t.Find("cameraSlot")->GetBool("show", false));
+        EXPECT_NEAR(t.Find("cameraSlot")->GetNumber("cornerRadius"), 0.2, 1e-12);
+        EXPECT_NEAR(t.Find("audio")->GetNumber("gain"), 0.8, 1e-12);
+    }
+
+    // Revision lock: stale / missing revision dominates even with a valid target; nothing applied.
+    const int appliesBeforeLock = applies;
+    {
+        McpToolContext ctx = PaperContext(cur, 7);
+        ctx.packageDirUtf8 = pkgUtf8;
+        JsonValue staleArgs = J(R"({"revision":6,"op":"remove"})");
+        staleArgs["clipId"] = JsonValue::MakeString(overlayId);
+        McpToolResult stale = ExecuteMcpToolCall(registry, mcp::kToolEditHtmlMotion, staleArgs, ctx, accept);
+        EXPECT_FALSE(stale.ok);
+        EXPECT_EQ(stale.errorCode, std::string(mcp::kErrRevisionConflict));
+        EXPECT_EQ(stale.structured.Find("error")->Find("data")->GetInt("expectedRevision", 0), 7);
+        EXPECT_EQ(stale.structured.Find("error")->Find("data")->GetInt("gotRevision", 0), 6);
+        JsonValue noRev = J(R"({"op":"remove"})");
+        noRev["clipId"] = JsonValue::MakeString(overlayId);
+        McpToolResult missing = ExecuteMcpToolCall(registry, mcp::kToolEditHtmlMotion, noRev, ctx, accept);
+        EXPECT_EQ(missing.errorCode, std::string(mcp::kErrInvalidParams));
+        EXPECT_FALSE(ctx.hasStaged);
+        EXPECT_EQ(ctx.timeline.htmlMotion.overlays.size(), 2u);
+        // A host-side rejection leaves the context untouched and reports the failed persistence.
+        McpToolResult rejected = ExecuteMcpToolCall(registry, mcp::kToolEditHtmlMotion, wargs(R"({"op":"update","opacity":0.1})", overlayId), ctx, reject);
+        EXPECT_FALSE(rejected.ok);
+        EXPECT_EQ(rejected.errorCode, std::string(mcp::kErrRevisionConflict));
+        EXPECT_TRUE(rejected.errorMessage.rfind("the write was not persisted", 0) == 0);
+        EXPECT_FALSE(rejected.structured.GetBool("persisted", true));
+        EXPECT_FALSE(ctx.hasStaged);
+        EXPECT_EQ(ctx.timeline.htmlMotion.overlays.size(), 2u);
+        if (const HtmlMotionClip* o = ctx.timeline.htmlMotion.Find(overlayId)) EXPECT_NEAR(o->opacity, 0.5, 1e-9);
+        // No executor at all (read-only server): UNSUPPORTED, nothing staged.
+        McpToolResult ro = ExecuteMcpToolCall(registry, mcp::kToolEditHtmlMotion, wargs(R"({"op":"update","opacity":0.1})", overlayId), ctx, nullptr);
+        EXPECT_EQ(ro.errorCode, std::string(mcp::kErrUnsupported));
+        EXPECT_FALSE(ctx.hasStaged);
+        EXPECT_EQ(applies, appliesBeforeLock);
+    }
+
+    // remove: an overlay leaves the main track alone.
+    McpToolResult rmO = call(wargs(R"({"op":"remove"})", openerId), accept);
+    EXPECT_TRUE(rmO.ok);
+    EXPECT_EQ(rmO.structured.GetString("kind"), std::string("overlay"));
+    EXPECT_EQ(rmO.structured.GetString("clipId"), openerId);
+    EXPECT_EQ(rmO.structured.GetInt("overlayCount", 0), 1);
+    EXPECT_EQ(rmO.structured.GetInt("transitionCount", 0), 1);
+    EXPECT_EQ(rmO.structured.GetInt("clipCount", 0), 3);
+    EXPECT_TRUE(rmO.structured.Find("template") == nullptr);
+    EXPECT_TRUE(cur.htmlMotion.Find(openerId) == nullptr);
+    EXPECT_EQ(cur.htmlMotion.overlays.size(), 1u);
+    // remove of a transition ripple-deletes the Motion clip (later clips shift back).
+    McpToolResult rmT = call(wargs(R"({"op":"remove"})", transId), accept);
+    EXPECT_TRUE(rmT.ok);
+    EXPECT_EQ(rmT.structured.GetString("kind"), std::string("transition"));
+    EXPECT_EQ(rmT.structured.GetInt("transitionCount", -1), 0);
+    EXPECT_EQ(rmT.structured.GetInt("overlayCount", 0), 1);
+    EXPECT_EQ(rmT.structured.GetInt("clipCount", 0), 2); // the split pieces remain
+    EXPECT_NEAR(rmT.structured.GetNumber("durationSec"), 6.0, 1e-9);
+    EXPECT_TRUE(cur.FindClip(transId) == nullptr);
+    EXPECT_EQ(HtmlMotionTransitionCount(cur), 0u);
+    EXPECT_EQ(cur.Duration100ns(), 6 * kSec);
+    EXPECT_EQ(applies, appliesBeforeLock + 2);
+    // Gone ids: NOT_FOUND, nothing applied.
+    McpToolResult rmAgain = call(wargs(R"({"op":"remove"})", transId), accept);
+    EXPECT_EQ(rmAgain.errorCode, std::string(mcp::kErrNotFound));
+    McpToolResult upGone = call(wargs(R"({"op":"update","opacity":0.3})", openerId), accept);
+    EXPECT_EQ(upGone.errorCode, std::string(mcp::kErrNotFound));
+    EXPECT_EQ(applies, appliesBeforeLock + 2);
+
+    // Undo round: three accepted HTML motion writes in one assistant round = ONE
+    // undo step; the pre-round snapshot (empty HTML motion track) comes back
+    // with a single Undo. A rejected write never reaches OnAssistantCommit.
+    {
+        auto s0 = std::make_shared<const EditTimeline>(paper);
+        EditHistory history(s0);
+        AssistantRoundTracker round;
+        round.Begin();
+        const int appliesBefore = applies;
+        auto commit = [&](const JsonValue& args) {
+            McpToolContext ctx;
+            ctx.timeline = *history.Current();
+            ctx.revision = 7;
+            ctx.packageDirUtf8 = pkgUtf8;
+            McpToolResult r = ExecuteMcpToolCall(registry, mcp::kToolEditHtmlMotion, args, ctx, accept);
+            if (r.ok) round.OnAssistantCommit(history, std::make_shared<const EditTimeline>(ctx.timeline));
+            return r;
+        };
+        McpToolResult a = commit(wargs(R"({"op":"add_overlay","template":"bullet-list","atSec":1.0,"durationSec":2.0})"));
+        McpToolResult b = commit(wargs(R"({"op":"add_overlay","template":"ending-follow","atSec":3.0,"durationSec":2.0})"));
+        McpToolResult c = commit(wargs(R"({"op":"add_transition","template":"chapter-opener","atSec":5.0,"durationSec":1.0})"));
+        EXPECT_TRUE(a.ok && b.ok && c.ok);
+        EXPECT_EQ(applies, appliesBefore + 3);
+        EXPECT_EQ(round.WriteCount(), 3u);
+        EXPECT_EQ(history.UndoDepth(), 1u);
+        EXPECT_TRUE(round.CanUndoRound(history));
+        EXPECT_EQ(history.Current()->htmlMotion.overlays.size(), 2u);
+        EXPECT_EQ(HtmlMotionTransitionCount(*history.Current()), 1u);
+        EXPECT_EQ(history.Current()->clips.size(), 3u);
+        McpToolResult bad = commit(wargs(R"({"op":"add_overlay","template":"marquee","atSec":1.0})"));
+        EXPECT_FALSE(bad.ok);
+        McpToolResult bad2 = commit(wargs(R"({"op":"update","opacity":0.5})", "hclip-99"));
+        EXPECT_EQ(bad2.errorCode, std::string(mcp::kErrNotFound));
+        EXPECT_EQ(applies, appliesBefore + 3);
+        EXPECT_EQ(round.WriteCount(), 3u);
+        EXPECT_EQ(history.UndoDepth(), 1u);
+        auto restored = round.UndoRound(history);
+        EXPECT_EQ(restored, s0);
+        EXPECT_EQ(history.Current(), s0);
+        EXPECT_TRUE(history.Current()->htmlMotion.overlays.empty());
+        EXPECT_EQ(history.Current()->clips.size(), 1u);
+        EXPECT_EQ(history.UndoDepth(), 0u);
+        EXPECT_FALSE(round.CanUndoRound(history));
+        EXPECT_EQ(history.RedoDepth(), 1u);
+        EXPECT_TRUE(history.Redo());
+        EXPECT_EQ(history.Current()->htmlMotion.overlays.size(), 2u);
+        EXPECT_EQ(HtmlMotionTransitionCount(*history.Current()), 1u);
+        round.End();
+        EXPECT_FALSE(round.Active());
+    }
+
+    // Save / load round trip: the HTML motion track persists as schema 7 and
+    // reloads with the same fingerprint; the standalone server's revision is
+    // exactly that fingerprint, so a write on the reloaded document is accepted.
+    {
+        McpToolContext ctx = PaperContext(paper, 7);
+        ctx.packageDirUtf8 = pkgUtf8;
+        McpToolResult a = ExecuteMcpToolCall(registry, mcp::kToolEditHtmlMotion, wargs(R"({"op":"add_overlay","template":"code-explainer","atSec":1.0,"durationSec":3.0,"track":1,"params":{"code":"Ctrl+K\nCtrl+S","title":"快捷键"},"elements":[{"elementId":"title","scale":1.2,"rotation":5.0,"offsetY":-0.05},{"elementId":"camera-slot","hidden":true}],"label":"代码卡","opacity":0.9,"fadeInSec":0.0,"fadeOutSec":1.0})"), ctx, accept);
+        EXPECT_TRUE(a.ok);
+        if (!a.ok) std::cerr << "  round-trip add_overlay: " << a.errorMessage << "\n";
+        // The transition goes in after the card ([1 s, 4 s]): inserting one inside
+        // an overlay's span stretches that overlay (core insert semantics), which
+        // is not what this round trip is about.
+        McpToolResult b = ExecuteMcpToolCall(registry, mcp::kToolEditHtmlMotion, wargs(R"({"op":"add_transition","template":"ending-follow","atSec":4.5,"durationSec":1.5,"params":{"title":"thanks"},"elements":[{"elementId":"avatar","hidden":true}],"audioMuted":true})"), ctx, accept);
+        EXPECT_TRUE(b.ok);
+        if (!b.ok) std::cerr << "  round-trip add_transition: " << b.errorMessage << "\n";
+        const EditTimeline& saved = ctx.timeline;
+        EXPECT_EQ(saved.schemaVersion, kCurrentEditTimelineSchemaVersion);
+        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 7);
+        EXPECT_EQ(saved.Duration100ns(), 7500 * kMs); // 6 s paper + 1.5 s transition
+        EXPECT_TRUE(SaveEditTimeline(pkgUtf8, saved, true).Ok());
+        Result<EditTimeline> reloaded = LoadEditTimeline(pkgUtf8);
+        EXPECT_TRUE(reloaded.Ok());
+        EXPECT_EQ(reloaded.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
+        EXPECT_EQ(ComputeTimelineFingerprint(reloaded.value), ComputeTimelineFingerprint(saved));
+        EXPECT_EQ(reloaded.value.htmlMotion.overlays.size(), 1u);
+        EXPECT_EQ(HtmlMotionTransitionCount(reloaded.value), 1u);
+        EXPECT_EQ(reloaded.value.clips.size(), 3u);
+        if (!reloaded.value.htmlMotion.overlays.empty()) {
+            const HtmlMotionClip& o = reloaded.value.htmlMotion.overlays[0];
+            EXPECT_EQ(o.data.templateId, std::string("code-explainer"));
+            EXPECT_EQ(o.data.params.at("code"), std::string("Ctrl+K\nCtrl+S"));
+            EXPECT_EQ(o.label, std::string("代码卡"));
+            EXPECT_EQ(o.track, 1);
+            EXPECT_NEAR(o.opacity, 0.9, 1e-9);
+            EXPECT_EQ(o.fadeIn100ns, 0);
+            EXPECT_EQ(o.fadeOut100ns, 1 * kSec);
+            EXPECT_EQ(o.data.edits.size(), 2u);
+            const MotionElementEdit* t = o.data.FindEdit("title");
+            EXPECT_TRUE(t != nullptr);
+            if (t) {
+                EXPECT_NEAR(t->scale, 1.2, 1e-12);
+                EXPECT_NEAR(t->rotationDeg, 5.0, 1e-12);
+                EXPECT_NEAR(t->offsetY, -0.05, 1e-12);
+            }
+            EXPECT_TRUE(o.data.FindEdit("camera-slot") != nullptr && o.data.FindEdit("camera-slot")->hidden);
+        }
+        Result<McpDocument> doc = McpDocument::Open(pkgUtf8);
+        EXPECT_TRUE(doc.Ok());
+        EXPECT_EQ(doc.value.Revision(), ComputeTimelineFingerprint(reloaded.value));
+        McpToolContext rctx = PaperContext(reloaded.value, 7);
+        McpToolResult read = registry.Call(mcp::kToolHtmlMotionRead, J(R"({"includeTemplates":false})"), rctx);
+        EXPECT_TRUE(read.ok);
+        EXPECT_EQ(read.structured.GetInt("overlayCount", -1), 1);
+        EXPECT_EQ(read.structured.GetInt("transitionCount", -1), 1);
+        const JsonValue& t = read.structured.Find("transitions")->arrayVal[0];
+        EXPECT_EQ(t.GetString("template"), std::string("ending-follow"));
+        EXPECT_EQ(t.Find("params")->GetString("title"), std::string("thanks"));
+        EXPECT_TRUE(t.Find("audio")->GetBool("muted", false));
+        EXPECT_TRUE(t.Find("edits")->arrayVal[0].GetBool("hidden", false));
+        McpToolContext wctx = doc.value.MakeContext();
+        EXPECT_EQ(wctx.revision, doc.value.Revision());
+        McpToolResult w = ExecuteMcpToolCall(registry, mcp::kToolEditHtmlMotion,
+            WriteArgs(R"({"op":"add_overlay","template":"chapter-opener","atSec":0.0,"durationSec":1.0})", wctx.revision), wctx,
+            [&](EditTimeline next, const std::string& tool) { return doc.value.Apply(std::move(next), tool); });
+        EXPECT_TRUE(w.ok);
+        if (!w.ok) std::cerr << "  document write: " << w.errorMessage << "\n";
+        EXPECT_TRUE(w.structured.GetBool("persisted", false));
+        EXPECT_EQ(doc.value.Timeline().htmlMotion.overlays.size(), 2u);
+        Result<EditTimeline> onDisk = LoadEditTimeline(pkgUtf8);
+        EXPECT_TRUE(onDisk.Ok());
+        EXPECT_EQ(onDisk.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
+        EXPECT_EQ(onDisk.value.htmlMotion.overlays.size(), 2u);
+        EXPECT_EQ(CountFiles(imageDir), 0u); // nothing was copied so far
+    }
+
+    // Image slot replacement: the copy in <pkg>/html-motion follows the transaction.
+    {
+        const std::filesystem::path img = root / "shot.png";
+        {
+            std::ofstream ofs(img, std::ios::binary);
+            const unsigned char pngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+            ofs.write(reinterpret_cast<const char*>(pngSig), 8);
+            ofs << "shot"; // copied byte-for-byte, never decoded by the tool
+        }
+        auto imageArgs = [&](const std::string& clipId, const std::filesystem::path& path) {
+            JsonValue e = JsonValue::MakeObject();
+            e["elementId"] = JsonValue::MakeString("image");
+            e["imagePath"] = JsonValue::MakeString(PathToUtf8(path));
+            JsonValue arr = JsonValue::MakeArray();
+            arr.Push(std::move(e));
+            JsonValue a = J(R"({"op":"update"})");
+            a["revision"] = JsonValue::MakeNumber(7.0);
+            a["clipId"] = JsonValue::MakeString(clipId);
+            a["elements"] = std::move(arr);
+            return a;
+        };
+        McpToolResult add = call(wargs(R"({"op":"add_overlay","template":"code-explainer","atSec":1.0,"durationSec":2.0})"), accept);
+        EXPECT_TRUE(add.ok);
+        const std::string codeId = add.structured.GetString("clipId");
+        EXPECT_EQ(CountFiles(imageDir), 0u);
+        // Rejected apply: the freshly copied file is removed again, the slot stays empty.
+        McpToolResult conflict = call(imageArgs(codeId, img), reject);
+        EXPECT_EQ(conflict.errorCode, std::string(mcp::kErrRevisionConflict));
+        EXPECT_EQ(CountFiles(imageDir), 0u);
+        EXPECT_TRUE(cur.htmlMotion.Find(codeId)->data.FindEdit("image") == nullptr);
+        // Read-only server: UNSUPPORTED, nothing kept.
+        {
+            McpToolContext ctx = PaperContext(cur, 7);
+            ctx.packageDirUtf8 = pkgUtf8;
+            McpToolResult r = ExecuteMcpToolCall(registry, mcp::kToolEditHtmlMotion, imageArgs(codeId, img), ctx, nullptr);
+            EXPECT_EQ(r.errorCode, std::string(mcp::kErrUnsupported));
+            EXPECT_EQ(CountFiles(imageDir), 0u);
+            EXPECT_FALSE(ctx.hasStaged);
+        }
+        // Cancelled before the copy: CANCELLED, nothing copied.
+        {
+            McpToolContext ctx = PaperContext(cur, 7);
+            ctx.packageDirUtf8 = pkgUtf8;
+            std::atomic<bool> flag{true};
+            ctx.cancelFlag = &flag;
+            McpToolResult r = ExecuteMcpToolCall(registry, mcp::kToolEditHtmlMotion, imageArgs(codeId, img), ctx, accept);
+            EXPECT_EQ(r.errorCode, std::string(mcp::kErrCancelled));
+            EXPECT_EQ(CountFiles(imageDir), 0u);
+        }
+        // Accepted: copied once under a collision-free name, stored package-relative, reported in the result.
+        const int appliesBefore = applies;
+        McpToolResult okImg = call(imageArgs(codeId, img), accept);
+        EXPECT_TRUE(okImg.ok);
+        if (!okImg.ok) std::cerr << "  image copy: " << okImg.errorMessage << "\n";
+        EXPECT_TRUE(okImg.structured.GetBool("imageCopied", false));
+        EXPECT_TRUE(okImg.structured.GetBool("persisted", false));
+        EXPECT_EQ(okImg.structured.GetInt("editCount", 0), 1);
+        const std::string stored = okImg.structured.GetString("imagePath");
+        EXPECT_EQ(stored, std::string("html-motion/shot.png"));
+        EXPECT_EQ(CountFiles(imageDir), 1u);
+        EXPECT_TRUE(std::filesystem::exists(pkg / PathFromUtf8(stored)));
+        EXPECT_EQ(std::filesystem::file_size(pkg / PathFromUtf8(stored)), std::filesystem::file_size(img));
+        EXPECT_EQ(applies, appliesBefore + 1);
+        if (const MotionElementEdit* e = cur.htmlMotion.Find(codeId)->data.FindEdit("image")) EXPECT_EQ(e->imagePath, stored);
+        // Referencing the stored file again (by its absolute path inside the package) is an
+        // in-place reference: no second copy, and a rejected variant never deletes the original.
+        const std::filesystem::path abs = (pkg / PathFromUtf8(stored)).lexically_normal();
+        McpToolResult again = call(imageArgs(codeId, abs), accept);
+        EXPECT_TRUE(again.ok);
+        EXPECT_TRUE(again.structured.Find("imageCopied") == nullptr);
+        EXPECT_EQ(CountFiles(imageDir), 1u);
+        EXPECT_EQ(again.structured.GetString("imagePath"), std::string());
+        McpToolResult againRejected = call(imageArgs(codeId, abs), reject);
+        EXPECT_EQ(againRejected.errorCode, std::string(mcp::kErrRevisionConflict));
+        EXPECT_EQ(CountFiles(imageDir), 1u);
+        EXPECT_TRUE(std::filesystem::exists(pkg / PathFromUtf8(stored)));
+        if (const MotionElementEdit* e = cur.htmlMotion.Find(codeId)->data.FindEdit("image")) EXPECT_EQ(e->imagePath, stored);
+        // "" clears the slot (the stored file stays: package cleanup is the editor's job, never a tool's).
+        JsonValue clear = J(R"({"op":"update","elements":[{"elementId":"image","imagePath":""}]})");
+        clear["revision"] = JsonValue::MakeNumber(7.0);
+        clear["clipId"] = JsonValue::MakeString(codeId);
+        McpToolResult cleared = call(clear, accept);
+        EXPECT_TRUE(cleared.ok);
+        EXPECT_EQ(cleared.structured.GetInt("editCount", -1), 0);
+        EXPECT_TRUE(cur.htmlMotion.Find(codeId)->data.FindEdit("image") == nullptr);
+        EXPECT_EQ(CountFiles(imageDir), 1u);
+        // A missing file with a package open is NOT_FOUND and copies nothing.
+        McpToolResult gone = call(imageArgs(codeId, root / "missing.png"), accept);
+        EXPECT_EQ(gone.errorCode, std::string(mcp::kErrNotFound));
+        EXPECT_EQ(CountFiles(imageDir), 1u);
+    }
+
+    // Exactly the one accepted copy remains below <pkg>/html-motion; the package
+    // gained no other directory and the tool left no temporary file behind.
+    {
+        std::set<std::string> dirs;
+        for (std::filesystem::directory_iterator it(pkg, ec), end; it != end; it.increment(ec)) {
+            if (it->is_directory(ec)) dirs.insert(PathToUtf8(it->path().filename()));
+        }
+        EXPECT_EQ(dirs, std::set<std::string>({"tracks", "html-motion"}));
+        EXPECT_EQ(CountFiles(imageDir), 1u);
+    }
+    std::filesystem::remove_all(root, ec);
+    EXPECT_FALSE(std::filesystem::exists(root));
 }
 
 } // namespace
@@ -2683,6 +3664,8 @@ int main() {
     TestBridgeHardening();
     TestCliArgsAndUnicodePackagePath();
     TestBridgeHandshakeOversizedAndQueuedStop();
+    TestBridgeUnreadableClientStop();
+    TestHtmlMotionTools();
 
     std::filesystem::remove_all(root, ec);
     SetEnvironmentVariableW(L"MORTALSC_MCP_BRIDGE_FILE", nullptr);
