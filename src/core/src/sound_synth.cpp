@@ -554,6 +554,10 @@ const char* SynthVariantName(SynthSoundKind kind, int index) noexcept {
     return ToString(static_cast<SynthWhooshSound>(index == static_cast<int>(SynthWhooshSound::Cinematic) ? 1 : 0));
 }
 
+double SynthSoundDurationMs(SynthSoundKind kind, int variant) noexcept {
+    return DurationMsOf(kind, std::clamp(variant, 0, SynthVariantCount(kind) - 1));
+}
+
 int64_t SynthSound::Duration100ns() const noexcept {
     return static_cast<int64_t>(static_cast<double>(frames) * 1e7 / 48000.0);
 }

@@ -21,6 +21,7 @@ struct EditorLayoutConfig {
     bool inspectorVisible = true;   // right pane (属性区)
     bool lowResPreview = true;      // 低分辨率流畅模式 (false = 原画模式)
     bool snapEnabled = true;        // playhead / marker snapping
+    bool prerenderCacheEnabled = true; // v0.14: idle pre-render + reuse of cached chunks on export
     int32_t windowX = -1;           // -1 = system default position
     int32_t windowY = -1;
     int32_t windowWidth = 0;        // 0 = default size (DIPs), else clamped [640, 16384]
@@ -39,6 +40,11 @@ struct EditorLayoutConfig {
 
 EditorLayoutConfig MakeDefaultEditorLayout() noexcept;
 EditorLayoutConfig SanitizeEditorLayout(const EditorLayoutConfig& in) noexcept;
+
+// Bounds of AppConfig::assistantTimeoutMs (one assistant round, v0.15).
+constexpr uint32_t kAssistantTimeoutMinMs = 5'000;
+constexpr uint32_t kAssistantTimeoutMaxMs = 1'800'000;
+constexpr uint32_t kAssistantTimeoutDefaultMs = 120'000;
 
 struct AppConfig {
     std::string recordingDir;
@@ -130,6 +136,21 @@ struct AppConfig {
     std::string speechApiKey;
     std::string speechApiModel = "whisper-1";
 
+    // v0.15 editing assistant (智能助手). Disabled by default: while it is off
+    // the editor starts no agent process, no bridge pipe and no network request.
+    // provider "local" = built-in demo script, "cli" = a user-configured local
+    // CLI agent command (it reaches the timeline through mortalsc-mcp.exe and
+    // the authenticated bridge), "api" = a user-configured compatible
+    // Tool-Calling endpoint (baseUrl/model/key). The key is stored only as
+    // DPAPI ciphertext ("assistantApiKeyProtected"), never in plaintext.
+    bool assistantEnabled = false;
+    std::string assistantProvider = "local";
+    std::string assistantCliCommand;
+    std::string assistantApiBaseUrl;
+    std::string assistantApiModel;
+    std::string assistantApiKey;
+    uint32_t assistantTimeoutMs = kAssistantTimeoutDefaultMs;
+
     // v0.16 resident / localization / update settings. Every key is optional;
     // older config files load with these defaults and unknown values fall back.
     std::string language = "system";          // "system" | "zh" | "en" (see localization.h)
@@ -140,6 +161,14 @@ struct AppConfig {
     std::string updateManifestUrl;            // empty = DefaultUpdateManifestUrl(channel); https only
     std::string updateLastCheckedUtc;         // ISO-8601 timestamp of the last check (informational)
 };
+
+// Validates the assistant's compatible Tool-Calling endpoint with the same
+// security rules as the v0.13 speech API (ValidateSpeechApiConfig): https://
+// only (plain http:// solely for the exact loopback hosts localhost /
+// 127.0.0.1 / ::1 / [::1]), no userinfo, no whitespace or control characters
+// in the URL or the key, a non-empty model name. Returns InvalidArgument
+// with an actionable (Chinese) message on the first violation.
+ErrorInfo ValidateAssistantApiConfig(const std::string& baseUrl, const std::string& model, const std::string& apiKey);
 
 // Encrypts / decrypts a local secret using current-user Windows DPAPI (CryptProtectData).
 // Encoded format: "dpapi:<base64>". Returns empty string on empty input or failure.

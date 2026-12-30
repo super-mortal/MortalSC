@@ -135,7 +135,7 @@ jobs:
             throw "mortal_core_tests failed with exit code $LASTEXITCODE"
           }
 
-      # v0.10 / v0.12 / v0.13 unit steps run even when an earlier unit step failed
+      # v0.10 / v0.12 / v0.13 / v0.14 / v0.15 / v0.16 unit steps run even when an earlier unit step failed
       # (always() && !cancelled()), so one CI run reports every failing suite.
       - name: Run v0.10 foundation unit tests
         if: always() && !cancelled()
@@ -202,6 +202,90 @@ jobs:
           }
           Write-Host "v0.13 subtitle unit assertions PASSED: $v13Passed (CI lower bound 566)"
 
+      # windows-2022 ships with the WebView2 runtime, so the suite runs the full assertion set
+      # when the WebView2 SDK is present in the local NuGet cache; on a cold cache or a build
+      # without the SDK/runtime it takes the RuntimeMissing degradation path, whose measured
+      # assertion count sets the CI lower bound.
+      - name: Run v0.14 HTML motion & prerender cache unit tests
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
+          $v14Exe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortal_v014_html_motion_tests.exe"
+          if (-not (Test-Path $v14Exe)) { throw "v0.14 HTML motion test binary not found: $v14Exe" }
+          $v14Out = (& $v14Exe 2>&1)
+          $v14Exit = $LASTEXITCODE
+          $v14Out | ForEach-Object { Write-Host $_ }
+          if ($v14Exit -ne 0) { throw "mortal_v014_html_motion_tests failed with exit code $v14Exit" }
+          $v14Text = ($v14Out | Out-String)
+          if ($v14Text -notmatch 'Cases:\s+(\d+),\s*Passed:\s+(\d+)\s*\|\s*Failed:\s*0') {
+            throw "Could not parse v0.14 HTML motion unit test totals or failures detected."
+          }
+          $v14Cases = [int]$Matches[1]
+          $v14Passed = [int]$Matches[2]
+          if ($v14Cases -lt 14) {
+            throw "v0.14 HTML motion unit test case count regressed: $v14Cases < 14."
+          }
+          if ($v14Passed -lt 2204) {
+            throw "v0.14 HTML motion unit assertion count regressed: $v14Passed < 2204."
+          }
+          Write-Host "v0.14 HTML motion unit assertions PASSED: $v14Passed across $v14Cases cases (CI lower bound 2204 / 14 cases)"
+
+      - name: Run v0.15 MCP & assistant unit tests
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
+          $v15Exe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortal_v015_mcp_tests.exe"
+          if (-not (Test-Path $v15Exe)) { throw "v0.15 MCP test binary not found: $v15Exe" }
+          # The binary writes bridge diagnostics (pipe DACL, endpoint file) to stderr; keep stderr
+          # lines from being treated as terminating errors while they are captured.
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          try {
+            $v15Raw = (& $v15Exe 2>&1)
+            $v15Exit = $LASTEXITCODE
+          } finally { $ErrorActionPreference = $prevEap }
+          $v15Out = @($v15Raw | ForEach-Object { "$_" })
+          $v15Out | ForEach-Object { Write-Host $_ }
+          if ($v15Exit -ne 0) { throw "mortal_v015_mcp_tests failed with exit code $v15Exit" }
+          $v15Text = ($v15Out -join "`n")
+          if ($v15Text -notmatch 'Cases:\s+(\d+)\s*\|\s*Passed:\s+(\d+)\s*\|\s*Failed:\s*0') {
+            throw "Could not parse v0.15 MCP unit test totals or failures detected."
+          }
+          $v15Cases = [int]$Matches[1]
+          $v15Passed = [int]$Matches[2]
+          if ($v15Cases -lt 17) {
+            throw "v0.15 MCP unit test case count regressed: $v15Cases < 17."
+          }
+          if ($v15Passed -lt 2031) {
+            throw "v0.15 MCP unit assertion count regressed: $v15Passed < 2031."
+          }
+          Write-Host "v0.15 MCP unit assertions PASSED: $v15Passed across $v15Cases cases (CI lower bound 2031 / 17 cases)"
+
+      - name: Local MCP server self-check (mortalsc-mcp.exe)
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $mcpExe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortalsc-mcp.exe"
+          if (-not (Test-Path $mcpExe)) { throw "mortalsc-mcp.exe not found: $mcpExe" }
+          $mcpVersion = (& $mcpExe --version | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $mcpVersion -notmatch 'mortalsc-mcp 0\.16\.0 \(MCP 2025-06-18\)') {
+            throw "mortalsc-mcp --version failed or unexpected: $mcpVersion"
+          }
+          $mcpToolList = (& $mcpExe --list-tools | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "mortalsc-mcp --list-tools failed with exit code $LASTEXITCODE" }
+          $mcpToolCount = ([regex]::Matches($mcpToolList, '"name":\s*"[a-z_]+"')).Count
+          if ($mcpToolCount -ne 14) { throw "mortalsc-mcp --list-tools expected 14 tools, got $mcpToolCount" }
+          Write-Host "mortalsc-mcp verified: $($mcpVersion.Trim()); --list-tools tools=$mcpToolCount"
+
       - name: Run v0.16 resident, i18n & update-check unit tests
         if: always() && !cancelled()
         shell: pwsh
@@ -242,3 +326,212 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "mortalsc-cli --help failed with exit code $LASTEXITCODE"
           }
+
+      # v0.14 editor smoke: the self-contained WinUI 3 app records a 2.5 s region, inserts a
+      # chapter transition plus two overlay cards, edits params / elements, previews, removes /
+      # undoes / redoes, saves, reopens, exports a real MP4 and closes cleanly. Without the
+      # WebView2 runtime the app takes its RuntimeMissing path (HTML compositing skipped, every
+      # other step asserted). The profile root is isolated under RUNNER_TEMP and the expected
+      # schema is read from the header constant (never pinned here). GitHub-hosted runners have
+      # no hardware D3D11 device, so the recorder cannot start there (DXGI_ERROR_UNSUPPORTED at
+      # step 0, before any editor work); only that exact outcome is tolerated and reported as
+      # SKIPPED -- every other failure still fails the step, and the complete smoke (real
+      # recording -> HTML -> export) runs in the local gate (scripts/test.ps1).
+      - name: WinUI 3 app v0.14 HTML motion editor smoke test (--smoke-v14)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $appDir = Join-Path $env:GITHUB_WORKSPACE "build\app\Release"
+          $appExe = Join-Path $appDir "MortalSC.exe"
+          if (-not (Test-Path $appExe)) { throw "MortalSC.exe not found: $appExe" }
+          $headerText = Get-Content -Path (Join-Path $env:GITHUB_WORKSPACE "src\core\include\mortalsc\edit_timeline.h") -Raw
+          if ($headerText -notmatch 'kCurrentEditTimelineSchemaVersion\s*=\s*(\d+)') {
+            throw "kCurrentEditTimelineSchemaVersion not found in edit_timeline.h"
+          }
+          $schema = $Matches[1]
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-smoke-v14-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
+          $log = Join-Path $appDir "mortalsc_smoke_v14.log"
+          if (Test-Path $log) { Remove-Item -Force $log }
+          $workDir = Join-Path $profileRoot ".mortalsc\smoke_v14_work"
+          $proc = Start-Process -FilePath $appExe -ArgumentList "--smoke-v14" -PassThru
+          if (-not $proc.WaitForExit(300000)) {
+            try { $proc.Kill() } catch {}
+            if (Test-Path $log) { Get-Content -Path $log -Encoding UTF8 | ForEach-Object { Write-Host $_ } }
+            throw "MortalSC.exe --smoke-v14 timed out after 300s"
+          }
+          $proc.WaitForExit()
+          $text = ""
+          if (Test-Path $log) {
+            $text = Get-Content -Path $log -Encoding UTF8 -Raw
+            $text -split "\r?\n" | Where-Object { $_ } | ForEach-Object { Write-Host $_ }
+          }
+          $smokeSkipped = $false
+          if ($text -match 'SMOKE_V14_FAILED\s+reason=([^\r\n]+)') {
+            $reason = $Matches[1].Trim()
+            # Narrow runner-capability gate: the recorder's hardware D3D11 device creation is
+            # unsupported on this runner (0x887A0004) at step 0, before any editor work.
+            $runnerCannotRecord = '^recorder_start_failed:D3D11CreateDevice failed: 0x887A0004 \(.*\) step=0 status=no_editor '
+            if ($reason -match $runnerCannotRecord) {
+              $smokeSkipped = $true
+              Write-Host "Smoke v0.14 SKIPPED on this runner: no hardware D3D11 device, the recorder cannot start (reason=$reason); the complete smoke runs in the local gate."
+            } else {
+              throw "MortalSC.exe --smoke-v14 failed (exit=$($proc.ExitCode)): reason=$reason"
+            }
+          }
+          if (-not $smokeSkipped -and $proc.ExitCode -ne 0) { throw "MortalSC.exe --smoke-v14 exited with code $($proc.ExitCode)" }
+          if (-not (Test-Path $log)) { throw "Smoke v0.14 log file was not created: $log" }
+          if (-not $smokeSkipped -and (($text -notmatch "SMOKE_V14_START") -or
+              ($text -notmatch "SMOKE_V14_OPEN ok=true schema=$schema ") -or
+              ($text -notmatch "SMOKE_V14_ADD ok=true transition=true shifted=true placed=true selected_last=true counts=true unknown_template_rejected=true ") -or
+              ($text -notmatch "SMOKE_V14_EDIT ok=true select=true params=true rejected=true element=true element_rejected=true gain=true gain_value=1\.000000 lanes=true template_untouched=true overrides=true edits=true sibling=true ") -or
+              ($text -notmatch "SMOKE_V14_PREVIEW ok=true ") -or
+              ($text -notmatch "SMOKE_V14_REMOVE_UNDO ok=true removed=true undo=true redo=true undo2=true") -or
+              ($text -notmatch "SMOKE_V14_SAVE ok=true saved=true schema=$schema overlays=2 transitions=1 ") -or
+              ($text -notmatch "SMOKE_V14_SAVE_REOPEN ok=true schema=$schema ovl=2 trans=1 json_equal=true ") -or
+              ($text -notmatch "SMOKE_V14_EXPORT ok=true state=2 percent=100 valid=true size=[1-9]\d* inside_work_dir=true") -or
+              ($text -notmatch "SMOKE_V14_FINAL_CLOSE ok=true host_released=true export_thread_running=false") -or
+              ($text -notmatch "SMOKE_V14_SUMMARY open=true add=true edit=true preview=true remove_undo=true save_reopen=true export=true close=true .* all=true") -or
+              ($text -notmatch "SMOKE_V14_DONE"))) {
+            throw "Smoke v0.14 log missing expected markers."
+          }
+          if (Test-Path $workDir) { throw "Smoke v0.14 left its temporary work directory behind: $workDir" }
+          $leftover = Get-Process -Name "MortalSC" -ErrorAction SilentlyContinue
+          if ($leftover) { throw "Leftover MortalSC.exe process detected after the v0.14 smoke" }
+          if (-not $smokeSkipped) { Write-Host "Smoke v0.14 PASSED (schema $schema)" }
+
+      # v0.15 assistant & MCP bridge smoke: the self-contained WinUI 3 app records a 2.5 s region
+      # project, opens the editor, verifies the zero-cost unconfigured state, runs the built-in demo
+      # round (one round = one history snapshot, inspection pointer, untouched playhead), rejects a
+      # stale / missing revision without persisting, undoes the round + redoes, runs a real
+      # worker-thread round, starts the current-user-only named-pipe bridge and completes a full
+      # McpBridgeClient round trip from another thread (wrong token rejected, initialize,
+      # tools/list, conflict, missing revision, -32602, annotated write), stops the bridge, saves,
+      # reopens and closes cleanly. Same narrow runner-capability gate as the v0.14 step:
+      # GitHub-hosted runners have no hardware D3D11 device, so only that exact step-0 outcome is
+      # tolerated and reported as SKIPPED -- every other failure still fails the step, and the
+      # complete smoke runs in the local gate (scripts/test.ps1 --smoke-v15).
+      - name: WinUI 3 app v0.15 assistant & MCP bridge smoke test (--smoke-v15)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $appDir = Join-Path $env:GITHUB_WORKSPACE "build\app\Release"
+          $appExe = Join-Path $appDir "MortalSC.exe"
+          if (-not (Test-Path $appExe)) { throw "MortalSC.exe not found: $appExe" }
+          $headerText = Get-Content -Path (Join-Path $env:GITHUB_WORKSPACE "src\core\include\mortalsc\edit_timeline.h") -Raw
+          if ($headerText -notmatch 'kCurrentEditTimelineSchemaVersion\s*=\s*(\d+)') {
+            throw "kCurrentEditTimelineSchemaVersion not found in edit_timeline.h"
+          }
+          $schema = $Matches[1]
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-smoke-v15-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
+          $log = Join-Path $appDir "mortalsc_smoke_v15.log"
+          if (Test-Path $log) { Remove-Item -Force $log }
+          $workDir = Join-Path $profileRoot ".mortalsc\smoke_v15_work"
+          $bridgeFile = Join-Path $profileRoot ".mortalsc\mcp-bridge.json"
+          # Same WGC start-up race pause as the local gate (the recorder starts right after the previous smoke).
+          Start-Sleep -Seconds 3
+          $proc = Start-Process -FilePath $appExe -ArgumentList "--smoke-v15" -PassThru
+          if (-not $proc.WaitForExit(300000)) {
+            try { $proc.Kill() } catch {}
+            if (Test-Path $log) { Get-Content -Path $log -Encoding UTF8 | ForEach-Object { Write-Host $_ } }
+            throw "MortalSC.exe --smoke-v15 timed out after 300s"
+          }
+          $proc.WaitForExit()
+          $text = ""
+          if (Test-Path $log) {
+            $text = Get-Content -Path $log -Encoding UTF8 -Raw
+            $text -split "\r?\n" | Where-Object { $_ } | ForEach-Object { Write-Host $_ }
+          }
+          $smokeSkipped = $false
+          if ($text -match 'SMOKE_V15_FAILED\s+reason=([^\r\n]+)') {
+            $reason = $Matches[1].Trim()
+            # Narrow runner-capability gate (identical to the v0.14 step): the recorder's hardware
+            # D3D11 device creation is unsupported on this runner (0x887A0004) at step 0, before
+            # any editor work.
+            $runnerCannotRecord = '^recorder_start_failed:D3D11CreateDevice failed: 0x887A0004 \(.*\) step=0$'
+            if ($reason -match $runnerCannotRecord) {
+              $smokeSkipped = $true
+              Write-Host "Smoke v0.15 SKIPPED on this runner: no hardware D3D11 device, the recorder cannot start (reason=$reason); the complete smoke runs in the local gate."
+            } else {
+              throw "MortalSC.exe --smoke-v15 failed (exit=$($proc.ExitCode)): reason=$reason"
+            }
+          }
+          if (-not $smokeSkipped -and $proc.ExitCode -ne 0) { throw "MortalSC.exe --smoke-v15 exited with code $($proc.ExitCode)" }
+          if (-not (Test-Path $log)) { throw "Smoke v0.15 log file was not created: $log" }
+          if (-not $smokeSkipped -and (($text -notmatch "SMOKE_V15_START") -or
+              ($text -notmatch "SMOKE_V15_OPEN ok=true schema=$schema clips=1\b") -or
+              ($text -notmatch "SMOKE_V15_UNCONFIGURED ok=true tab=2 .* bridge=false") -or
+              ($text -notmatch "SMOKE_V15_PROVIDER_UI ok=true local=1 cli_vis=1 cli_empty_rej=1 cli_ok=1 api_vis=1 api_bad_rej=1 api_ok=1") -or
+              ($text -notmatch "SMOKE_V15_ROUND ok=true round_ok=true steps=4 writes=2 clips=2 cues=1 revision=\d+->\d+ playhead_untouched=true inspection=true undo_round_available=true") -or
+              ($text -notmatch "SMOKE_V15_CONFLICT ok=true code=REVISION_CONFLICT missing=INVALID_PARAMS unknown=INVALID_PARAMS persisted=false revision_unchanged=true clips=2 cues=1") -or
+              ($text -notmatch "SMOKE_V15_UNDO_ROUND ok=true clips=1 cues=0 revision=\d+->\d+ redo=true undo_round_available=false") -or
+              ($text -notmatch "SMOKE_V15_THREAD_ROUND ok=true ok=true steps=3 writes=2 clips=2 cues=1 ") -or
+              ($text -notmatch "SMOKE_V15_BRIDGE ok=true running=true connected=true rejected=true initialized=true tools=14 summary=true conflict=true invalid_params=true unknown_tool=true write=true annotated=true applied=true ") -or
+              ($text -notmatch "SMOKE_V15_BRIDGE_STOP ok=true endpoint_file=false") -or
+              ($text -notmatch "SMOKE_V15_SAVE_REOPEN ok=true schema=$schema clips=2 cues=0 ") -or
+              ($text -notmatch "SMOKE_V15_FINAL_CLOSE ok=true") -or
+              ($text -notmatch "SMOKE_V15_SUMMARY open=true unconfigured=true round=true conflict=true undo_round=true thread_round=true bridge=true save_reopen=true close=true all=true") -or
+              ($text -notmatch "SMOKE_V15_DONE"))) {
+            throw "Smoke v0.15 log missing expected markers."
+          }
+          if (Test-Path $workDir) { throw "Smoke v0.15 left its temporary work directory behind: $workDir" }
+          if (Test-Path $bridgeFile) { throw "Smoke v0.15 left a bridge endpoint file behind after the bridge stopped: $bridgeFile" }
+          $leftover = Get-Process -Name "MortalSC" -ErrorAction SilentlyContinue
+          if ($leftover) { throw "Leftover MortalSC.exe process detected after the v0.15 smoke" }
+          if (-not $smokeSkipped) { Write-Host "Smoke v0.15 PASSED (schema $schema)" }
+
+      # v0.16 resident settings, hot i18n switch, onboarding & update helpers smoke: the app
+      # switches the whole window to English and back (XAML text, code-built text, ComboBox
+      # items), walks the 7-category settings center (default page, about version, environment
+      # rows, shortcut cheatsheet, assistant page), checks the pure close-policy decisions and
+      # an autostart round trip against an isolated HKCU test subkey (never the real Run key),
+      # steps through the 4-step Direct2D halo onboarding incl. skip, and verifies the update
+      # helpers without network (version resource, HTTPS manifest defaults, semver gate). The
+      # profile root is isolated under RUNNER_TEMP; no recording or hardware GPU is needed, so
+      # there is no runner-capability skip gate here.
+      - name: WinUI 3 app v0.16 resident, localization & onboarding smoke test (--smoke-v16)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $appDir = Join-Path $env:GITHUB_WORKSPACE "build\app\Release"
+          $appExe = Join-Path $appDir "MortalSC.exe"
+          if (-not (Test-Path $appExe)) { throw "MortalSC.exe not found: $appExe" }
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-smoke-v16-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
+          $log = Join-Path $appDir "mortalsc_smoke_v16.log"
+          if (Test-Path $log) { Remove-Item -Force $log }
+          Start-Sleep -Seconds 3
+          $proc = Start-Process -FilePath $appExe -ArgumentList "--smoke-v16" -PassThru
+          if (-not $proc.WaitForExit(300000)) {
+            try { $proc.Kill() } catch {}
+            if (Test-Path $log) { Get-Content -Path $log -Encoding UTF8 | ForEach-Object { Write-Host $_ } }
+            throw "MortalSC.exe --smoke-v16 timed out after 300s"
+          }
+          $proc.WaitForExit()
+          $text = ""
+          if (Test-Path $log) {
+            $text = Get-Content -Path $log -Encoding UTF8 -Raw
+            $text -split "\r?\n" | Where-Object { $_ } | ForEach-Object { Write-Host $_ }
+          }
+          if ($text -match 'SMOKE_V16_FAILED\s+reason=([^\r\n]+)') {
+            throw "MortalSC.exe --smoke-v16 failed (exit=$($proc.ExitCode)): reason=$($Matches[1].Trim())"
+          }
+          if ($proc.ExitCode -ne 0) { throw "MortalSC.exe --smoke-v16 exited with code $($proc.ExitCode)" }
+          if (-not (Test-Path $log)) { throw "Smoke v0.16 log file was not created: $log" }
+          if (($text -notmatch "SMOKE_V16_START") -or
+              ($text -notmatch "SMOKE_V16_LANG ok=true label_en=true start_btn_en=true categories_en=true combo_en=true toggle_en=true status_en=true back_zh=true") -or
+              ($text -notmatch "SMOKE_V16_SETTINGS ok=true default_general=true about=true version=0\.16\.0 ") -or
+              ($text -notmatch "SMOKE_V16_CLOSE_POLICY ok=true autostart=true initial_off=true enable=true command=true disable=true") -or
+              ($text -notmatch "SMOKE_V16_ONBOARDING ok=true halo_d2d=true step0=true step1=true step2_env=true step3=true back=true completed=true replay=true skip=true ") -or
+              ($text -notmatch "SMOKE_V16_UPDATE ok=true version=0\.16\.0 semver_newer=true https_defaults=true channels_isolated=true ") -or
+              ($text -notmatch "SMOKE_V16_SUMMARY lang=true settings=true close_policy=true autostart=true onboarding=true update=true all=true") -or
+              ($text -notmatch "SMOKE_V16_DONE")) {
+            throw "Smoke v0.16 log missing expected markers."
+          }
+          $leftover = Get-Process -Name "MortalSC" -ErrorAction SilentlyContinue
+          if ($leftover) { throw "Leftover MortalSC.exe process detected after the v0.16 smoke" }
+          Write-Host "Smoke v0.16 PASSED"

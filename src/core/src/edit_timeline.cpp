@@ -27,6 +27,7 @@ const char* KindName(EditClipKind kind) noexcept {
         case EditClipKind::Media: return "media";
         case EditClipKind::Freeze: return "freeze";
         case EditClipKind::Black: return "black";
+        case EditClipKind::Motion: return "motion";
     }
     return "media";
 }
@@ -312,6 +313,53 @@ void RemapVisualRescaled(VisualTrack& visual, int64_t a, int64_t oldDur, int64_t
         });
 }
 
+// v0.14 HTML motion overlays follow the same interval semantics as the
+// visual clips: clamped to the surviving boundary, shifted by inserts and
+// rescaled (fades included) with the content of a re-timed clip.
+void RemapHtmlMotionRemoved(HtmlMotionTrack& html, int64_t a, int64_t b) {
+    const int64_t d = b - a;
+    RemapHtmlMotionTrackIntervals(
+        html,
+        [a, b, d](int64_t p) -> std::optional<int64_t> {
+            if (p < a) return p;
+            if (p < b) return a;
+            return p - d;
+        },
+        [a, b, d](int64_t p) -> std::optional<int64_t> {
+            if (p <= a) return p;
+            if (p <= b) return a;
+            return p - d;
+        });
+}
+
+void RemapHtmlMotionInserted(HtmlMotionTrack& html, int64_t pos, int64_t dur) {
+    RemapHtmlMotionTrackIntervals(
+        html,
+        [pos, dur](int64_t p) -> std::optional<int64_t> {
+            return p < pos ? p : p + dur;
+        },
+        [pos, dur](int64_t p) -> std::optional<int64_t> {
+            return p <= pos ? p : p + dur;
+        });
+}
+
+void RemapHtmlMotionRescaled(HtmlMotionTrack& html, int64_t a, int64_t oldDur, int64_t newDur) {
+    const double ratio = oldDur > 0 ? static_cast<double>(newDur) / static_cast<double>(oldDur) : 1.0;
+    const int64_t delta = newDur - oldDur;
+    RemapHtmlMotionTrackIntervals(
+        html,
+        [a, oldDur, ratio, delta](int64_t p) -> std::optional<int64_t> {
+            if (p < a) return p;
+            if (p < a + oldDur) return a + RoundTo100ns(static_cast<double>(p - a) * ratio);
+            return p + delta;
+        },
+        [a, oldDur, ratio, delta](int64_t p) -> std::optional<int64_t> {
+            if (p <= a) return p;
+            if (p <= a + oldDur) return a + RoundTo100ns(static_cast<double>(p - a) * ratio);
+            return p + delta;
+        });
+}
+
 void PruneSceneOverridesForTimeline(EditTimeline& t) {
     std::vector<std::string> ids;
     ids.reserve(t.clips.size());
@@ -350,6 +398,9 @@ std::string MakeUniqueId(const EditTimeline& t, const char* prefix, const std::v
     for (const auto& ov : t.visual.overlays) note(ov.id);
     for (const auto& st : t.visual.stickers) note(st.id);
     for (const auto& sub : t.subtitles.cues) note(sub.id);
+    // v0.14 overlay ids use their own "hclip-" prefix; noting them keeps the
+    // generator reserved-id set complete for any future shared prefix.
+    for (const auto& h : t.htmlMotion.overlays) note(h.id);
     if (extra) {
         for (const auto& id : *extra) note(id);
     }
@@ -508,6 +559,7 @@ bool ParseEditClipKind(const std::string& text, EditClipKind& out) noexcept {
     if (text == "media") { out = EditClipKind::Media; return true; }
     if (text == "freeze") { out = EditClipKind::Freeze; return true; }
     if (text == "black") { out = EditClipKind::Black; return true; }
+    if (text == "motion") { out = EditClipKind::Motion; return true; }
     return false;
 }
 
@@ -653,6 +705,10 @@ std::vector<ErrorInfo> ValidateEditTimeline(const EditTimeline& timeline) {
             }
             case EditClipKind::Black:
                 break;
+            case EditClipKind::Motion:
+                if (!c.sourceId.empty()) add(tag + " HTML 动效片段不应引用媒体来源。");
+                for (const ErrorInfo& e : ValidateHtmlMotionClipData(c.htmlMotion, tag)) add(e.message);
+                break;
         }
         if (i > 0) {
             const EditClip& prev = timeline.clips[i - 1];
@@ -724,12 +780,18 @@ std::vector<ErrorInfo> ValidateEditTimeline(const EditTimeline& timeline) {
         for (const ErrorInfo& e : ValidateVisualTrack(timeline.visual, total, sourceIds, reserved)) {
             add(e.message);
         }
-        // v0.13 subtitle track (cue ids must not collide with audio or visual ids).
+        // v0.13 subtitle track (cue ids must not collide with audio or visual ids);
+        // v0.14 HTML motion overlays (ids must not collide with any other
+        // element; visual and subtitle ids are reserved for them as well).
         for (const auto& b : timeline.visual.blurRegions) reserved.push_back(b.id);
         for (const auto& sp : timeline.visual.spotlights) reserved.push_back(sp.id);
         for (const auto& ov : timeline.visual.overlays) reserved.push_back(ov.id);
         for (const auto& st : timeline.visual.stickers) reserved.push_back(st.id);
         for (const ErrorInfo& e : ValidateSubtitleTrack(timeline.subtitles, total, reserved)) {
+            add(e.message);
+        }
+        for (const auto& sub : timeline.subtitles.cues) reserved.push_back(sub.id);
+        for (const ErrorInfo& e : ValidateHtmlMotionTrack(timeline.htmlMotion, total, reserved)) {
             add(e.message);
         }
     }
@@ -742,7 +804,7 @@ Result<EditTimeline> NormalizeEditTimeline(EditTimeline timeline) {
         if (c.kind == EditClipKind::Media) {
             c.duration100ns = MediaDuration100ns(c.sourceIn100ns, c.sourceOut100ns, c.speed);
         } else {
-            // Freeze / Black clips are always 1x with an explicit duration.
+            // Freeze / Black / Motion clips are always 1x with an explicit duration.
             c.speed = 1.0;
         }
     }
@@ -756,6 +818,7 @@ Result<EditTimeline> NormalizeEditTimeline(EditTimeline timeline) {
     ClampAudioTrackToDuration(timeline.audio, timeline.Duration100ns());
     timeline.visual.Sort();
     timeline.subtitles.Sort();
+    timeline.htmlMotion.Sort();
 
     const std::vector<ErrorInfo> problems = ValidateEditTimeline(timeline);
     if (!problems.empty()) {
@@ -852,6 +915,32 @@ std::vector<ErrorInfo> ValidateEditSourceFiles(
             problems.push_back(ErrorInfo::Make(ErrorCode::IoError, "贴纸图片不存在：" + resolved.value + "（贴纸 " + st.id + "）。"));
         }
     }
+    // v0.14 HTML motion image slots (avatar / screenshot) are package-relative
+    // image files like the stickers: on the main-track transitions and on the
+    // overlay lanes.
+    auto checkHtmlMotionImages = [&](const std::string& id, const HtmlMotionClipData& data) {
+        for (const auto& e : data.edits) {
+            if (e.imagePath.empty()) continue;
+            EditMediaSource imageSource{};
+            imageSource.id = id;
+            imageSource.path = e.imagePath;
+            const auto resolved = ResolveEditSourcePathUtf8(imageSource, packageDirUtf8);
+            if (!resolved.Ok()) {
+                problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, "HTML 动效片段 " + id + " 的图片位 " + e.elementId + " 路径无效。"));
+                continue;
+            }
+            std::error_code ec;
+            const std::filesystem::path p = PathFromUtf8(resolved.value);
+            if (!std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) {
+                problems.push_back(ErrorInfo::Make(
+                    ErrorCode::IoError, "HTML 动效图片不存在：" + resolved.value + "（片段 " + id + " 图片位 " + e.elementId + "）。"));
+            }
+        }
+    };
+    for (const auto& c : timeline.clips) {
+        if (c.kind == EditClipKind::Motion) checkHtmlMotionImages(c.id, c.htmlMotion);
+    }
+    for (const auto& h : timeline.htmlMotion.overlays) checkHtmlMotionImages(h.id, h.data);
     return problems;
 }
 
@@ -865,7 +954,8 @@ EditSourceTimeRef MapOutputTimeToSource(const EditTimeline& timeline, int64_t ti
     if (ref.clipIndex < 0) return ref;
     const EditClip& c = timeline.clips[static_cast<size_t>(ref.clipIndex)];
     ref.clip = &c;
-    if (c.kind == EditClipKind::Black) return ref;
+    // Black / Motion clips have no source media behind them.
+    if (c.kind == EditClipKind::Black || c.kind == EditClipKind::Motion) return ref;
     ref.source = timeline.FindSource(c.sourceId);
     if (c.kind == EditClipKind::Freeze) {
         ref.source100ns = c.sourceIn100ns;
@@ -1013,6 +1103,7 @@ Result<EditTimeline> RippleTrimClip(
         RemapAudioRemoved(next, a, timeline100ns);
         RemapVisualRemoved(next.visual, a, timeline100ns);
         RemapSubtitlesRemoved(next.subtitles, a, timeline100ns);
+        RemapHtmlMotionRemoved(next.htmlMotion, a, timeline100ns);
     } else {
         if (clip.kind == EditClipKind::Media) {
             const int64_t cut = MediaSourceTimeAt(clip, timeline100ns);
@@ -1030,6 +1121,7 @@ Result<EditTimeline> RippleTrimClip(
         RemapAudioRemoved(next, timeline100ns, b);
         RemapVisualRemoved(next.visual, timeline100ns, b);
         RemapSubtitlesRemoved(next.subtitles, timeline100ns, b);
+        RemapHtmlMotionRemoved(next.htmlMotion, timeline100ns, b);
     }
     if (clip.duration100ns < kEditMinClipDuration100ns) {
         return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "修剪后片段时长不足 1 ms。");
@@ -1052,6 +1144,7 @@ Result<EditTimeline> RippleDeleteClip(const EditTimeline& timeline, const std::s
     RemapAudioRemoved(next, a, b);
     RemapVisualRemoved(next.visual, a, b);
     RemapSubtitlesRemoved(next.subtitles, a, b);
+    RemapHtmlMotionRemoved(next.htmlMotion, a, b);
     PruneSceneOverridesForTimeline(next);
     Relayout(next.clips);
     return Finish(std::move(next));
@@ -1099,6 +1192,7 @@ Result<EditTimeline> RippleDeleteRange(
     RemapAudioRemoved(next, start100ns, end100ns);
     RemapVisualRemoved(next.visual, start100ns, end100ns);
     RemapSubtitlesRemoved(next.subtitles, start100ns, end100ns);
+    RemapHtmlMotionRemoved(next.htmlMotion, start100ns, end100ns);
     PruneSceneOverridesForTimeline(next);
     Relayout(next.clips);
     return Finish(std::move(next));
@@ -1224,6 +1318,7 @@ Result<EditTimeline> InsertClipAt(EditTimeline next, int64_t pos100ns, EditClip 
     RemapAudioTrackInserted(next.audio, pos100ns, dur);
     RemapVisualInserted(next.visual, pos100ns, dur);
     RemapSubtitlesInserted(next.subtitles, pos100ns, dur);
+    RemapHtmlMotionInserted(next.htmlMotion, pos100ns, dur);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -1239,6 +1334,9 @@ Result<EditTimeline> InsertFreezeFrame(
     const EditClip& c = timeline.clips[static_cast<size_t>(idx)];
     if (c.kind == EditClipKind::Black) {
         return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "黑场片段没有可冻结的画面。");
+    }
+    if (c.kind == EditClipKind::Motion) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "HTML 动效片段由模板实时生成，没有可冻结的画面。");
     }
     if (timeline100ns < c.timelineStart100ns || timeline100ns > c.TimelineEnd100ns()) {
         return Result<EditTimeline>::Failure(
@@ -1277,6 +1375,58 @@ Result<EditTimeline> InsertBlack(
     black.duration100ns = duration100ns;
     black.label = "黑场";
     return InsertClipAt(std::move(next), timeline100ns, black);
+}
+
+// v0.14: full-screen HTML motion chapter transition as a main-track Motion
+// clip (declared in html_motion_timeline.h; defined here because it shares
+// the private InsertClipAt / MakeUniqueId helpers with InsertBlack).
+Result<EditTimeline> InsertHtmlMotionTransition(
+    const EditTimeline& timeline,
+    HtmlMotionTemplateId tpl,
+    int64_t at100ns,
+    int64_t duration100ns,
+    const HtmlMotionClipData& data)
+{
+    if (duration100ns < kHtmlMotionClipMinDuration100ns || duration100ns > kEditMaxClipDuration100ns) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "HTML 动效转场时长无效（1 ms ~ 12 小时）。");
+    }
+    EditTimeline next = timeline;
+    HtmlMotionClipData clipData = data;
+    // The explicit `tpl` argument is authoritative; `data` carries the
+    // parameter overrides / element edits / camera slot settings.
+    clipData.templateId = ToString(tpl);
+    clipData.edits.erase(
+        std::remove_if(clipData.edits.begin(), clipData.edits.end(), [](const MotionElementEdit& e) { return e.IsIdentity(); }),
+        clipData.edits.end());
+    {
+        const HtmlMotionTemplateInfo* info = FindHtmlMotionTemplate(clipData.templateId);
+        if (info) {
+            const int64_t maxDur = static_cast<int64_t>(std::llround(info->maxDurationSec * 1e7));
+            if (duration100ns > maxDur) {
+                return Result<EditTimeline>::Failure(
+                    ErrorCode::InvalidArgument,
+                    "模板「" + info->name + "」的转场时长不能超过 " + std::to_string(static_cast<long long>(info->maxDurationSec)) + " s。");
+            }
+        }
+        const std::vector<ErrorInfo> problems = ValidateHtmlMotionClipData(clipData, "HTML 动效转场");
+        if (!problems.empty()) return Result<EditTimeline>::Failure(JoinProblems(problems));
+    }
+    EditClip clip{};
+    clip.id = MakeUniqueId(next, "clip");
+    clip.kind = EditClipKind::Motion;
+    clip.duration100ns = duration100ns;
+    clip.htmlMotion = std::move(clipData);
+    clip.label = "HTML 转场 · " + HtmlMotionTemplateDisplayName(clip.htmlMotion.templateId);
+    const int64_t total = next.Duration100ns();
+    int64_t at = at100ns;
+    if (at100ns < 0) {
+        // -1 appends at the end; every other negative position is a caller bug.
+        if (at100ns != -1) {
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "HTML 动效转场位置无效（-1 表示追加到末尾）。");
+        }
+        at = total;
+    }
+    return InsertClipAt(std::move(next), at, clip);
 }
 
 Result<EditTimeline> InsertClipFromSource(
@@ -1371,6 +1521,7 @@ Result<EditTimeline> SetClipSpeed(
     RemapAudioTrackRescaled(next.audio, a, oldDur, newDur);
     RemapVisualRescaled(next.visual, a, oldDur, newDur);
     RemapSubtitlesRescaled(next.subtitles, a, oldDur, newDur);
+    RemapHtmlMotionRescaled(next.htmlMotion, a, oldDur, newDur);
     Relayout(next.clips);
     return Finish(std::move(next));
 }
@@ -1660,6 +1811,7 @@ Result<ImportMediaOutcome> ImportMedia(
     // Package-relative ("media/<name>") for copies, absolute for references.
     outcome.storedPathUtf8 = src.path;
     outcome.copied = !src.external;
+    outcome.createdNew = createdNewCopy;
     outcome.sourceId = src.id;
     outcome.clipId = clip.id;
     return Result<ImportMediaOutcome>::Success(std::move(outcome));
@@ -1829,6 +1981,18 @@ Result<EditTimeline> ParseEditTimelineJson(const std::string& jsonText) {
             }
             c.timelineStart100ns = cursor;
             cursor += c.duration100ns;
+            // v0.14 (schema 7): Motion clips carry their template data inline.
+            if (c.kind == EditClipKind::Motion) {
+                const JsonValue* data = cv.Find("htmlMotion");
+                if (!data) {
+                    return fail("edit_timeline.json 的片段 " + c.id + "（motion）缺少 htmlMotion 数据。");
+                }
+                Result<HtmlMotionClipData> parsedData = ParseHtmlMotionClipDataJson(*data, "片段");
+                if (!parsedData.Ok()) {
+                    return fail("edit_timeline.json 内容无效：" + parsedData.error.message);
+                }
+                c.htmlMotion = std::move(parsedData.value);
+            }
             t.clips.push_back(std::move(c));
         }
     }
@@ -1891,6 +2055,15 @@ Result<EditTimeline> ParseEditTimelineJson(const std::string& jsonText) {
         t.subtitles = std::move(parsed.value);
     }
 
+    // v0.14 (schema 7): optional HTML motion overlay track; absent = empty track.
+    if (const JsonValue* htmlMotion = root.Find("htmlMotion")) {
+        Result<HtmlMotionTrack> parsed = ParseHtmlMotionTrackJson(*htmlMotion);
+        if (!parsed.Ok()) {
+            return fail("edit_timeline.json 内容无效：" + parsed.error.message);
+        }
+        t.htmlMotion = std::move(parsed.value);
+    }
+
     auto normalized = NormalizeEditTimeline(std::move(t));
     if (!normalized.Ok()) {
         return Result<EditTimeline>::Failure(
@@ -1928,7 +2101,9 @@ std::string SerializeEditTimelineJson(const EditTimeline& timeline, int indent) 
         JsonValue cv = JsonValue::MakeObject();
         cv["id"] = JsonValue::MakeString(c.id);
         cv["kind"] = JsonValue::MakeString(ToString(c.kind));
-        if (c.kind != EditClipKind::Black) cv["source"] = JsonValue::MakeString(c.sourceId);
+        if (c.kind == EditClipKind::Media || c.kind == EditClipKind::Freeze) {
+            cv["source"] = JsonValue::MakeString(c.sourceId);
+        }
         if (c.kind == EditClipKind::Media) {
             cv["sourceIn100ns"] = JsonValue::MakeNumber(static_cast<double>(c.sourceIn100ns));
             cv["sourceOut100ns"] = JsonValue::MakeNumber(static_cast<double>(c.sourceOut100ns));
@@ -1939,6 +2114,9 @@ std::string SerializeEditTimelineJson(const EditTimeline& timeline, int indent) 
             cv["duration100ns"] = JsonValue::MakeNumber(static_cast<double>(c.duration100ns));
         } else {
             cv["duration100ns"] = JsonValue::MakeNumber(static_cast<double>(c.duration100ns));
+        }
+        if (c.kind == EditClipKind::Motion) {
+            cv["htmlMotion"] = HtmlMotionClipDataToJson(c.htmlMotion);
         }
         if (!c.label.empty()) cv["label"] = JsonValue::MakeString(c.label);
         clips.Push(std::move(cv));
@@ -1973,6 +2151,12 @@ std::string SerializeEditTimelineJson(const EditTimeline& timeline, int indent) 
     // v0.13: omitted while the subtitle track is empty/default.
     if (!IsSubtitleTrackIdentity(timeline.subtitles)) {
         root["subtitles"] = SubtitleTrackToJson(timeline.subtitles);
+    }
+
+    // v0.14: omitted while there are no HTML motion overlays (main-track
+    // transitions live inside their clips).
+    if (!IsHtmlMotionTrackEmpty(timeline.htmlMotion)) {
+        root["htmlMotion"] = HtmlMotionTrackToJson(timeline.htmlMotion);
     }
     return SerializeJson(root, indent);
 }
@@ -2160,6 +2344,10 @@ std::string FormatEditTimelineSummary(const EditTimeline& timeline) {
     if (!IsSubtitleTrackIdentity(timeline.subtitles)) {
         oss << "，" << FormatSubtitleSummary(timeline.subtitles);
     }
+
+    if (!IsHtmlMotionIdentity(timeline)) {
+        oss << "，" << FormatHtmlMotionSummary(timeline);
+    }
     return oss.str();
 }
 
@@ -2170,7 +2358,14 @@ std::string FormatEditClipLine(const EditTimeline& timeline, const EditClip& cli
     oss << " " << FormatDuration(static_cast<double>(clip.timelineStart100ns) / 1e7)
         << " ~ " << FormatDuration(static_cast<double>(clip.TimelineEnd100ns()) / 1e7)
         << " (" << FormatDuration(static_cast<double>(clip.duration100ns) / 1e7) << ")";
-    if (clip.kind != EditClipKind::Black) {
+    if (clip.kind == EditClipKind::Motion) {
+        oss << " 模板 " << HtmlMotionTemplateDisplayName(clip.htmlMotion.templateId)
+            << "（" << clip.htmlMotion.templateId << "）"
+            << " 参数覆盖 " << clip.htmlMotion.params.size()
+            << " 元素编辑 " << clip.htmlMotion.edits.size()
+            << (clip.htmlMotion.showCameraSlot ? " 摄像头画面位 开" : "")
+            << (clip.htmlMotion.audioMuted ? " 静音" : "");
+    } else if (clip.kind != EditClipKind::Black) {
         oss << " 来源 " << clip.sourceId;
         const EditMediaSource* src = timeline.FindSource(clip.sourceId);
         if (src) oss << " (" << (src->displayName.empty() ? src->path : src->displayName) << ")";

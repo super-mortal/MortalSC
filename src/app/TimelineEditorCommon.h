@@ -331,6 +331,8 @@ namespace mortalsc::ui::te
         wui::Color clipFreezeFill;
         wui::Color clipFreezeBorder;
         wui::Color clipBlackBorder;
+        wui::Color clipMotionFill;      // v0.14 HTML motion transition (main-track Motion clip)
+        wui::Color clipMotionBorder;
         wui::Color playhead;
         wui::Color playheadHover;
         wui::Color rulerLine;
@@ -407,6 +409,8 @@ namespace mortalsc::ui::te
             t.clipFreezeFill = TeArgb(255, 62, 48, 24);
             t.clipFreezeBorder = TeArgb(255, 245, 158, 11);
             t.clipBlackBorder = TeArgb(255, 107, 114, 128);
+            t.clipMotionFill = TeArgb(255, 20, 70, 80);        // teal HTML motion transition
+            t.clipMotionBorder = TeArgb(255, 45, 212, 191);
             t.playhead = TeArgb(255, 249, 115, 22);
             t.playheadHover = TeArgb(200, 243, 245, 248);
             t.rulerLine = TeArgb(255, 42, 48, 62);
@@ -444,6 +448,8 @@ namespace mortalsc::ui::te
             t.clipFreezeFill = TeArgb(255, 254, 243, 199);
             t.clipFreezeBorder = TeArgb(255, 217, 119, 6);
             t.clipBlackBorder = TeArgb(255, 75, 85, 99);
+            t.clipMotionFill = TeArgb(255, 204, 251, 241);
+            t.clipMotionBorder = TeArgb(255, 20, 184, 166);
             t.playhead = TeArgb(255, 249, 115, 22);
             t.playheadHover = TeArgb(180, 17, 24, 39);
             t.rulerLine = TeArgb(255, 203, 213, 225);

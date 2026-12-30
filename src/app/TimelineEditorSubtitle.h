@@ -121,6 +121,7 @@ namespace mortalsc::ui
         te::ctl::Grid root{ nullptr };
         te::ctl::Button tabMediaBtn{ nullptr };
         te::ctl::Button tabSubBtn{ nullptr };
+        te::ctl::Button tabAiBtn{ nullptr };        // v0.15 third tab (智能助手)
         te::ctl::ScrollViewer mediaScroll{ nullptr };
         te::ctl::ScrollViewer subScroll{ nullptr };
 

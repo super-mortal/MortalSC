@@ -11,8 +11,12 @@
 #include "mortalsc/device_enumerator.h"
 #include "mortalsc/edit_timeline.h"
 #include "mortalsc/frame_compositor.h"
+#include "mortalsc/html_motion_engine.h"
+#include "mortalsc/html_motion_templates.h"
+#include "mortalsc/html_motion_timeline.h"
 #include "mortalsc/media_cache.h"
 #include "mortalsc/mp4_verifier.h"
+#include "mortalsc/prerender_cache.h"
 #include "mortalsc/project.h"
 #include "mortalsc/recorder.h"
 #include "mortalsc/recovery.h"
@@ -365,6 +369,56 @@ void PrintUsage() {
         << "  mortalsc-cli --speech-check-packs\n"
         << "  mortalsc-cli --timeline-transcribe <project.mortalsc> [--speech-channel windows|api] [--speech-lang <tag>] [--speech-filter-fillers 0|1] [--dry-run]\n\n"
 
+        << "v0.14 HTML Motion: offline deterministic HTML/CSS/JS templates rendered by the system WebView2\n"
+        << "      (edits edit_timeline.json; --dry-run applies; output line: TIMELINE_HTML_MOTION ok=1 saved=<0|1> ...):\n"
+        << "  mortalsc-cli --timeline-html-motion <project.mortalsc> (--html-add --template <id> |\n"
+        << "      --html-transition <id> --at-sec <sec> --duration <sec> | --html-update <id> | --html-remove <id>)\n"
+        << "      [--html-param <name> <value>]... [--html-element <el> <element options>] [--html-camera-slot <0|1>]\n"
+        << "      [--html-audio <0|1> --html-gain <0-2>] [--html-opacity <0-1> --html-fade-in <sec> --html-fade-out <sec>]\n"
+        << "      [--html-track <0-1>] [--html-label <text>] [--at-sec <sec>] [--duration <sec>] [--dry-run]\n"
+        << "      exit 0 = applied / saved; 1 = invalid arguments or failure.\n"
+        << "  --html-add                      Add an overlay-lane clip of --template at --at-sec (default 0) / --duration\n"
+        << "  --html-transition <id>          Insert a full-screen chapter transition (main track) of template <id>;\n"
+        << "                                  later clips shift by --duration (ripple); needs --at-sec and --duration\n"
+        << "  --html-update <id>              Apply the given options to an existing clip (overlay or transition)\n"
+        << "  --html-remove <id>              Remove the clip (a transition removal closes the gap)\n"
+        << "  --template <id>                 chapter-opener | bullet-list | code-explainer | ending-follow\n"
+        << "  --html-param <name> <value>     Set a declared template parameter (repeatable); \"\" resets to the default.\n"
+        << "                                  Text params: <= 400 chars; Lines/Code params: one entry per line\n"
+        << "                                  (\"\\n\" inside the value is a line break, \"\\\\\" a literal backslash).\n"
+        << "  --html-element <el>             Select a declared element for the options below (one element per invocation)\n"
+        << "  --html-hidden <0|1>             Hide / show the element (0 restores the template state)\n"
+        << "  --html-offset <x,y>             Element offset in canvas fractions, -2..2\n"
+        << "  --html-scale <0.1-8>            Element scale multiplier (1 = template)\n"
+        << "  --html-rotation <-360..360>     Element rotation in degrees (clockwise)\n"
+        << "  --html-color <#RRGGBB>          Text element color (\"\" restores the template color)\n"
+        << "  --html-weight <100-900>         Text element font weight (0 restores the template weight)\n"
+        << "  --html-image <path>             Image slot replacement; copied into <package>/html-motion\n"
+        << "  --html-camera-slot <0|1>        Show / hide the embedded camera picture-in-picture slot of the clip\n"
+        << "  --html-slot-rect <l,t,w,h>      Camera slot rect (canvas-normalized, inside [0, 1])\n"
+        << "  --html-slot-radius <0-1>        Camera slot corner radius (0.5 = ellipse)\n"
+        << "  --html-audio <0|1>              1 = unmute / 0 = mute the procedural beat / SFX of the clip\n"
+        << "  --html-gain <0-2>               Procedural audio gain of the clip (default 1)\n"
+        << "  --html-opacity <0-1>            Overlay opacity (overlays only)\n"
+        << "  --html-fade-in <sec>            Overlay fade-in length, 0-5 s\n"
+        << "  --html-fade-out <sec>           Overlay fade-out length, 0-5 s\n"
+        << "  --html-track <0-1>              Overlay lane of --html-add (default: the lowest free lane)\n"
+        << "  --html-label <text>             Clip label\n"
+        << "  mortalsc-cli --html-template-list\n"
+        << "      Template catalogue (declared parameters + elements). Output lines: HTML_TEMPLATE id=... name=...\n"
+        << "  mortalsc-cli --html-render <template> --out <png> [--at-sec <sec>] [--html-size <WxH>] [--html-param <name> <value>]...\n"
+        << "      Renders one frame through the WebView2 engine (the preview / export path); exit 3 = WebView2\n"
+        << "      Runtime missing (official guidance printed, nothing is downloaded). Output: HTML_RENDER success=1 ...\n"
+        << "  --html-size <WxH>               Canvas size of --html-render (default 1920x1080)\n\n"
+        << "v0.14 Idle Pre-render Cache (<profile>\\.mortalsc\\cache\\prerender; chunks >= 10 s clips, <= 30 s each):\n"
+        << "  mortalsc-cli --prerender-cache-stats\n"
+        << "      Output: PRERENDER_CACHE entries=<n> totalBytes=<n> total=<x.x MB> tempBytes=<n> stale=<n> quotaBytes=<n>\n"
+        << "  mortalsc-cli --prerender-cache-clear\n"
+        << "      Removes every entry / residue. Output: PRERENDER_CACHE_CLEAR ok=1 removedBytes=<n>\n"
+        << "  mortalsc-cli --prerender-cache-run <project.mortalsc> [--export-* options]\n"
+        << "      Renders every missing chunk of the package now (video only; AC power + idle are not required).\n"
+        << "      Output: PRERENDER_RUN ok=1 planned=<n> rendered=<n> cached=<n> failed=<n> bytes=<n>\n\n"
+
         << "v0.8 Timeline Export (--timeline-export <project.mortalsc> <output.mp4> [options]; compositor options apply):\n"
         << "  --export-resolution <preset>    original | 1080p | 1440p | 4k (default: original)\n"
         << "  --export-fps <30|60>            Output frame rate (default: 30)\n"
@@ -375,6 +429,10 @@ void PrintUsage() {
         << "  --export-audio <0|1>            Include audio (default: 1)\n"
         << "  --export-camera <0|1>           Include camera picture-in-picture (default: 1)\n"
         << "  --export-motion <0|1>           Render the v0.9 camera motion track; 0 exports the flat v0.8 look (default: 1)\n"
+        << "  --use-prerender-cache           v0.14: decode matching chunks of the idle pre-render cache instead of\n"
+        << "                                  composing them again (default: off; resolution / codec / quality / visual\n"
+        << "                                  inputs are part of the cache key, audio-only changes keep entries valid;\n"
+        << "                                  the lossless single-clip fast path still takes precedence)\n"
         << "  --estimate-only                 Print the size estimate only; no media is opened or written\n\n"
 
         << "v0.8 Media Analysis (waveform / thumbnails, cached under <profile>\\.mortalsc\\cache):\n"
@@ -389,7 +447,8 @@ void PrintUsage() {
         << "  --thumbnails-width <px>         Thumbnail width (default: 160)\n"
         << "  --thumbnails-count <n>          Number of evenly spaced thumbnails (default: 20)\n\n"
 
-        << "Exit codes: 0 success | 1 invalid arguments or failure | 2 clip export failure | 3 recording failure | 4 cancelled\n\n"
+        << "Exit codes: 0 success | 1 invalid arguments or failure | 2 clip export failure | 3 recording failure\n"
+        << "          | 3 WebView2 Runtime missing (--html-render) | 4 cancelled\n\n"
 
         << "Recording Options:\n"
         << "  --project                       Record a v0.6 .mortalsc multi-track project package\n"
@@ -930,7 +989,11 @@ std::string TimelineInfoLine(const EditTimeline& tl, const std::vector<ErrorInfo
        // v0.13 bilingual subtitle track (appended; earlier fields keep their positions)
        << " subtitleCues=" << tl.subtitles.cues.size()
        << " subtitleEnabled=" << (tl.subtitles.enabled ? 1 : 0)
-       << " subtitleActive=" << ((tl.subtitles.enabled && !tl.subtitles.cues.empty()) ? 1 : 0);
+       << " subtitleActive=" << ((tl.subtitles.enabled && !tl.subtitles.cues.empty()) ? 1 : 0)
+       // v0.14 HTML motion (appended; earlier fields keep their positions)
+       << " htmlOverlays=" << tl.htmlMotion.overlays.size()
+       << " motionClips=" << HtmlMotionTransitionCount(tl)
+       << " htmlActive=" << (IsHtmlMotionIdentity(tl) ? 0 : 1);
     return os.str();
 }
 
@@ -970,7 +1033,10 @@ bool PrintTimelineInfo(const std::string& packageDirUtf8, const EditTimeline& tl
                   << " " << FormatSec3(static_cast<double>(c.timelineStart100ns) / 1e7) << " - "
                   << FormatSec3(static_cast<double>(c.TimelineEnd100ns()) / 1e7)
                   << " (" << FormatSec3(static_cast<double>(c.duration100ns) / 1e7) << " s)";
-        if (c.kind != EditClipKind::Black) {
+        if (c.kind == EditClipKind::Motion) {
+            // v0.14 chapter transition: no source; show the template instead.
+            std::cout << " | html " << HtmlMotionTemplateDisplayName(c.htmlMotion.templateId);
+        } else if (c.kind != EditClipKind::Black) {
             std::cout << " | " << c.sourceId << " in " << FormatSec3(static_cast<double>(c.sourceIn100ns) / 1e7);
             if (c.kind == EditClipKind::Media) {
                 std::cout << " out " << FormatSec3(static_cast<double>(c.sourceOut100ns) / 1e7)
@@ -1161,6 +1227,44 @@ bool PrintTimelineInfo(const std::string& packageDirUtf8, const EditTimeline& tl
                   << " | mode=" << ToString(tl.subtitles.style.bilingualMode)
                   << " | anim=" << ToString(tl.subtitles.style.animation)
                   << (tl.subtitles.style.holdToNext ? " | holdToNext" : "") << "\n";
+    }
+    // v0.14 HTML motion (overlay lanes + main-track chapter transitions)
+    {
+        const size_t transitions = HtmlMotionTransitionCount(tl);
+        std::cout << "HTML Motion:    transitions=" << transitions
+                  << " overlays=" << tl.htmlMotion.overlays.size()
+                  << (IsHtmlMotionIdentity(tl) ? " (none)" : "") << "\n";
+        auto printClipData = [&](const HtmlMotionClipData& data) {
+            std::cout << " | " << HtmlMotionTemplateDisplayName(data.templateId) << " (" << data.templateId << ")"
+                      << " | params=" << data.params.size() << " edits=" << data.edits.size()
+                      << " | cameraSlot=" << (data.showCameraSlot ? "on" : "off")
+                      << " | audio=" << (data.audioMuted ? "muted" : "on") << " gain " << std::setprecision(2) << data.audioGain
+                      << std::setprecision(3);
+        };
+        if (transitions > 0) {
+            std::cout << "Motion Transitions:\n";
+            for (const EditClip& c : tl.clips) {
+                if (c.kind != EditClipKind::Motion) continue;
+                std::cout << "  " << c.id << " " << FormatSec3(static_cast<double>(c.timelineStart100ns) / 1e7) << " - "
+                          << FormatSec3(static_cast<double>(c.TimelineEnd100ns()) / 1e7)
+                          << " (" << FormatSec3(static_cast<double>(c.duration100ns) / 1e7) << " s)";
+                printClipData(c.htmlMotion);
+                std::cout << (c.label.empty() ? "" : " | '" + c.label + "'") << "\n";
+            }
+        }
+        if (!tl.htmlMotion.overlays.empty()) {
+            std::cout << "HTML Overlays:\n";
+            for (const HtmlMotionClip& o : tl.htmlMotion.overlays) {
+                std::cout << "  " << o.id << " L" << o.track << " " << FormatSec3(static_cast<double>(o.start100ns) / 1e7) << " - "
+                          << FormatSec3(static_cast<double>(o.End100ns()) / 1e7)
+                          << " (" << FormatSec3(static_cast<double>(o.duration100ns) / 1e7) << " s)"
+                          << std::setprecision(2) << " | opacity " << o.opacity << std::setprecision(3)
+                          << " | fade " << FormatSec3(static_cast<double>(o.fadeIn100ns) / 1e7)
+                          << "/" << FormatSec3(static_cast<double>(o.fadeOut100ns) / 1e7) << " s";
+                printClipData(o.data);
+                std::cout << (o.label.empty() ? "" : " | '" + o.label + "'") << "\n";
+            }
+        }
     }
     if (!fileProblems.empty()) {
         std::cout << "Source Files:\n";
@@ -2881,6 +2985,271 @@ ArgParse ParseVisualArgs(
     return ArgParse::Ok;
 }
 
+// v0.14 HTML motion command (--timeline-html-motion) arguments.
+struct HtmlMotionCliArgs {
+    std::string packagePath;
+    std::string op;                 // add | transition | update | remove
+    std::string targetId;           // --html-transition / --html-update / --html-remove value
+    bool hasTemplate = false;
+    std::string templateId;         // --template
+    std::vector<std::pair<std::string, std::string>> params;   // --html-param name value (ordered)
+    std::string elementId;          // --html-element
+    std::optional<bool> hidden;     // --html-hidden
+    bool hasOffset = false;
+    double offsetX = 0.0;
+    double offsetY = 0.0;
+    std::optional<double> scale;
+    std::optional<double> rotation;
+    std::optional<std::string> color;   // "" restores the template color
+    std::optional<int> weight;          // 0 restores the template weight
+    std::string imagePath;              // --html-image
+    std::optional<bool> cameraSlot;     // --html-camera-slot
+    bool hasSlotRect = false;
+    NormalizedRect2D slotRect{};
+    std::optional<double> slotRadius;
+    std::optional<bool> audioUnmuted;   // --html-audio (1 = sound on)
+    std::optional<double> gain;
+    std::optional<double> opacity;      // overlays only
+    std::optional<int64_t> fadeIn100ns;
+    std::optional<int64_t> fadeOut100ns;
+    int track = -1;                     // --html-track (overlays only)
+    std::optional<std::string> label;
+    bool dryRun = false;
+    std::vector<std::string> overlayOnlyProps;   // property names valid for overlays only
+};
+
+ArgParse ParseHtmlMotionArgs(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    size_t& i,
+    HtmlMotionCliArgs& ha,
+    std::vector<std::string>& htmlOnlyOptions)
+{
+    std::string val;
+    auto needVal = [&](std::string& out) -> bool {
+        if (i + 1 >= args.size()) {
+            std::cerr << "Missing value for option: " << a << "\n";
+            return false;
+        }
+        out = args[++i];
+        return true;
+    };
+    auto needValTmp = [&]() -> bool { return needVal(val); };
+    auto boolFlag = [&](bool& out) -> bool {
+        if (!needValTmp() || !ParseBoolFlag(val, out)) {
+            std::cerr << "Invalid " << a << " flag (expected 0|1): " << val << "\n";
+            return false;
+        }
+        return true;
+    };
+    auto setOp = [&](const char* op) -> bool {
+        // One operation per invocation: a second --html-* op (even the same one
+        // twice) is a user error rather than a silently ignored flag.
+        if (!ha.op.empty()) {
+            std::cerr << "Error: only one --html-* operation per invocation (already have --html-"
+                      << ha.op << "; got --html-" << op << ").\n";
+            return false;
+        }
+        ha.op = op;
+        return true;
+    };
+    auto ranged = [&](double lo, double hi, double& out) -> bool {
+        if (!needValTmp() || !ParseDoubleStrict(val, out) || !(out >= lo && out <= hi)) {
+            std::cerr << "Invalid " << a << " (expected " << FormatNum(lo) << "-" << FormatNum(hi) << "): " << val << "\n";
+            return false;
+        }
+        return true;
+    };
+    auto fadeOpt = [&](std::optional<int64_t>& out) -> bool {
+        double sec = 0.0;
+        if (!needValTmp() || !ParseTimestampSec(val, sec) || !(sec >= 0.0) ||
+            SecTo100ns(sec) > kHtmlMotionMaxFade100ns) {
+            std::cerr << "Invalid " << a << " (expected 0-" << FormatSec3(static_cast<double>(kHtmlMotionMaxFade100ns) / 1e7)
+                      << " s): " << val << "\n";
+            return false;
+        }
+        out = SecTo100ns(sec);
+        return true;
+    };
+    auto overlayProp = [&](const char* name) { ha.overlayOnlyProps.push_back(name); };
+
+    if (a == "--timeline-html-motion") {
+        if (!ha.packagePath.empty()) {
+            std::cerr << "Error: --timeline-html-motion specified more than once.\n";
+            return ArgParse::Error;
+        }
+        return needVal(ha.packagePath) ? ArgParse::Ok : ArgParse::Error;
+    }
+    if (a == "--template") {
+        if (!needValTmp() || !IsValidHtmlMotionTemplateId(val)) {
+            std::cerr << "Invalid --template (expected chapter-opener|bullet-list|code-explainer|ending-follow): " << val << "\n";
+            return ArgParse::Error;
+        }
+        if (ha.hasTemplate) {
+            std::cerr << "Error: --template specified more than once.\n";
+            return ArgParse::Error;
+        }
+        ha.hasTemplate = true;
+        ha.templateId = val;
+        htmlOnlyOptions.push_back(a);
+        return ArgParse::Ok;
+    }
+    if (a.rfind("--html-", 0) != 0) return ArgParse::NotHandled;
+
+    const std::string sub = a.substr(std::string("--html-").size());
+    htmlOnlyOptions.push_back(a);
+
+    // Operations (exactly one per invocation)
+    if (sub == "add") return setOp("add") ? ArgParse::Ok : ArgParse::Error;
+    if (sub == "transition") return (setOp("transition") && needVal(ha.targetId)) ? ArgParse::Ok : ArgParse::Error;
+    if (sub == "update") return (setOp("update") && needVal(ha.targetId)) ? ArgParse::Ok : ArgParse::Error;
+    if (sub == "remove") return (setOp("remove") && needVal(ha.targetId)) ? ArgParse::Ok : ArgParse::Error;
+
+    // Properties (apply to the added / updated clip)
+    if (sub == "param") {
+        std::string name;
+        if (!needVal(name)) return ArgParse::Error;
+        std::string value;
+        if (i + 1 >= args.size()) {
+            // "--html-param name" at the end: nothing to reset to; refuse.
+            std::cerr << "Missing value for option: " << a << " " << name << "\n";
+            return ArgParse::Error;
+        }
+        value = args[++i];
+        if (name.empty()) {
+            std::cerr << "Invalid --html-param (expected a parameter name).\n";
+            return ArgParse::Error;
+        }
+        // "\n" (backslash + n) is a line break so multi-line Lines / Code
+        // parameters can be passed from any shell or script; "\\" is a literal
+        // backslash. Other backslashes stay as written.
+        {
+            std::string unescaped;
+            unescaped.reserve(value.size());
+            for (size_t k = 0; k < value.size(); ++k) {
+                if (value[k] == '\\' && k + 1 < value.size() && (value[k + 1] == 'n' || value[k + 1] == '\\')) {
+                    unescaped.push_back(value[k + 1] == 'n' ? '\n' : '\\');
+                    ++k;
+                } else {
+                    unescaped.push_back(value[k]);
+                }
+            }
+            value = std::move(unescaped);
+        }
+        for (const auto& p : ha.params) {
+            if (p.first != name) continue;
+            std::cerr << "Error: --html-param " << name << " specified more than once.\n";
+            return ArgParse::Error;
+        }
+        ha.params.emplace_back(name, value);
+    } else if (sub == "element") {
+        if (!needVal(ha.elementId) || ha.elementId.empty()) {
+            std::cerr << "Invalid --html-element (expected a declared element id).\n";
+            return ArgParse::Error;
+        }
+    } else if (sub == "hidden") {
+        bool flag = true;
+        if (!boolFlag(flag)) return ArgParse::Error;
+        ha.hidden = flag;
+    } else if (sub == "offset") {
+        double x = 0.0, y = 0.0;
+        if (!needValTmp() || !ParseDoublePair(val, x, y) || !std::isfinite(x) || !std::isfinite(y) ||
+            std::fabs(x) > kHtmlMotionEditMaxOffset || std::fabs(y) > kHtmlMotionEditMaxOffset) {
+            std::cerr << "Invalid --html-offset (expected x,y in -" << FormatNum(kHtmlMotionEditMaxOffset) << ".."
+                      << FormatNum(kHtmlMotionEditMaxOffset) << "): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ha.hasOffset = true;
+        ha.offsetX = x;
+        ha.offsetY = y;
+    } else if (sub == "scale") {
+        double v = 0.0;
+        if (!ranged(kHtmlMotionEditMinScale, kHtmlMotionEditMaxScale, v)) return ArgParse::Error;
+        ha.scale = v;
+    } else if (sub == "rotation") {
+        double v = 0.0;
+        if (!ranged(-kHtmlMotionEditMaxRotation, kHtmlMotionEditMaxRotation, v)) return ArgParse::Error;
+        ha.rotation = v;
+    } else if (sub == "color") {
+        if (!needValTmp()) return ArgParse::Error;
+        if (!val.empty() && !IsValidHtmlMotionColor(val)) {
+            std::cerr << "Invalid --html-color (expected #RRGGBB or an empty value to reset): " << val << "\n";
+            return ArgParse::Error;
+        }
+        std::string lower = val;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        ha.color = lower;
+    } else if (sub == "weight") {
+        uint32_t n = 0;
+        if (!needValTmp() || !ParseUInt32Strict(val, n) ||
+            !(n == 0 || (n >= static_cast<uint32_t>(kHtmlMotionEditMinFontWeight) && n <= static_cast<uint32_t>(kHtmlMotionEditMaxFontWeight)))) {
+            std::cerr << "Invalid --html-weight (expected " << kHtmlMotionEditMinFontWeight << "-" << kHtmlMotionEditMaxFontWeight
+                      << " or 0 to reset): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ha.weight = static_cast<int>(n);
+    } else if (sub == "image") {
+        if (!needVal(ha.imagePath) || ha.imagePath.empty()) {
+            std::cerr << "Invalid --html-image (expected an image path).\n";
+            return ArgParse::Error;
+        }
+    } else if (sub == "camera-slot") {
+        bool flag = true;
+        if (!boolFlag(flag)) return ArgParse::Error;
+        ha.cameraSlot = flag;
+    } else if (sub == "slot-rect") {
+        double l = 0.0, t = 0.0, w = 0.0, h = 0.0;
+        if (!needValTmp() || !ParseFourDoubles(val, l, t, w, h) || !(w > 0.0) || !(h > 0.0) ||
+            !(l >= 0.0 && t >= 0.0 && l + w <= 1.0 + 1e-9 && t + h <= 1.0 + 1e-9)) {
+            std::cerr << "Invalid --html-slot-rect (expected l,t,w,h inside [0, 1] with w,h > 0): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ha.hasSlotRect = true;
+        ha.slotRect = NormalizedRect2D{l, t, w, h};
+    } else if (sub == "slot-radius") {
+        double v = 0.0;
+        if (!ranged(0.0, 1.0, v)) return ArgParse::Error;
+        ha.slotRadius = v;
+    } else if (sub == "audio") {
+        bool flag = true;
+        if (!boolFlag(flag)) return ArgParse::Error;
+        ha.audioUnmuted = flag;
+    } else if (sub == "gain") {
+        double v = 0.0;
+        if (!ranged(0.0, kHtmlMotionMaxAudioGain, v)) return ArgParse::Error;
+        ha.gain = v;
+    } else if (sub == "opacity") {
+        double v = 0.0;
+        if (!ranged(0.0, 1.0, v)) return ArgParse::Error;
+        ha.opacity = v;
+        overlayProp("opacity");
+    } else if (sub == "fade-in") {
+        std::optional<int64_t> out;
+        if (!fadeOpt(out)) return ArgParse::Error;
+        ha.fadeIn100ns = out;
+        overlayProp("fade-in");
+    } else if (sub == "fade-out") {
+        std::optional<int64_t> out;
+        if (!fadeOpt(out)) return ArgParse::Error;
+        ha.fadeOut100ns = out;
+        overlayProp("fade-out");
+    } else if (sub == "track") {
+        uint32_t n = 0;
+        if (!needValTmp() || !ParseUInt32Strict(val, n) || n >= static_cast<uint32_t>(kHtmlMotionMaxOverlayTracks)) {
+            std::cerr << "Invalid --html-track (expected 0-" << (kHtmlMotionMaxOverlayTracks - 1) << "): " << val << "\n";
+            return ArgParse::Error;
+        }
+        ha.track = static_cast<int>(n);
+    } else if (sub == "label") {
+        if (!needValTmp()) return ArgParse::Error;
+        ha.label = val;
+    } else {
+        htmlOnlyOptions.pop_back();
+        return ArgParse::NotHandled;
+    }
+    return ArgParse::Ok;
+}
+
 int RunTimelineCanvasCommand(
     const CanvasSceneArgs& ca,
     bool hasClipId,
@@ -3502,6 +3871,582 @@ int RunScenePresetCommand(
     return 1;
 }
 
+int RunTimelineHtmlMotionCommand(
+    const HtmlMotionCliArgs& ha,
+    bool hasAtSec,
+    double atSec,
+    bool hasDurationArg,
+    double durationSec)
+{
+    auto require = [](bool ok, const std::string& message) {
+        if (!ok) std::cerr << "Error: " << message << "\n";
+        return ok;
+    };
+    if (!require(!ha.op.empty(),
+                 "--timeline-html-motion requires one operation: --html-add --template <id> | "
+                 "--html-transition <id> --at-sec <sec> --duration <sec> | --html-update <id> | --html-remove <id>.")) {
+        return 1;
+    }
+    const bool isAdd = ha.op == "add" || ha.op == "transition";
+    const bool timed = isAdd || ha.op == "update";
+    const bool hasElementProps = ha.hidden || ha.hasOffset || ha.scale || ha.rotation || ha.color || ha.weight ||
+                                 !ha.imagePath.empty();
+    const bool hasProps = ha.hasTemplate || !ha.params.empty() || !ha.elementId.empty() || hasElementProps ||
+                          ha.cameraSlot || ha.hasSlotRect || ha.slotRadius || ha.audioUnmuted || ha.gain ||
+                          ha.opacity || ha.fadeIn100ns || ha.fadeOut100ns || ha.label || ha.track >= 0;
+
+    // Template of the clip: --template for --html-add, the value for --html-transition.
+    std::string templateId = ha.templateId;
+    if (ha.op == "transition") {
+        if (!require(!ha.hasTemplate, "--html-transition takes the template id as its value (drop --template).")) return 1;
+        templateId = ha.targetId;
+        if (!require(IsValidHtmlMotionTemplateId(templateId),
+                     "Invalid --html-transition template (expected chapter-opener|bullet-list|code-explainer|ending-follow): " +
+                         templateId)) {
+            return 1;
+        }
+    } else if (ha.op == "add") {
+        if (!require(ha.hasTemplate, "--html-add requires --template <id>.")) return 1;
+    } else if (!require(!ha.hasTemplate,
+                        "--template is only valid with --html-add (remove the clip and add it again to change a template).")) {
+        return 1;
+    }
+    if (ha.op == "transition" &&
+        !require(hasAtSec && hasDurationArg, "--html-transition requires --at-sec <sec> and --duration <sec>.")) {
+        return 1;
+    }
+    if (ha.op == "remove") {
+        if (!require(!hasProps, "--html-remove does not take --html-* property options.")) return 1;
+        if (!require(!(hasAtSec || hasDurationArg), "--html-remove does not take --at-sec / --duration.")) return 1;
+    }
+    if (ha.op == "update" &&
+        !require(hasProps || hasAtSec || hasDurationArg, "--html-update requires at least one --html-* property (or --at-sec / --duration).")) {
+        return 1;
+    }
+    const double at = hasAtSec ? atSec : 0.0;
+    if (timed && !require(std::isfinite(at) && at >= 0.0, "Invalid --at-sec (expected >= 0): " + FormatSec3(at))) return 1;
+    const int64_t at100ns = SecTo100ns(at);
+    int64_t duration100ns = -1;
+    if (hasDurationArg) {
+        duration100ns = SecTo100ns(durationSec);
+        if (!require(std::isfinite(durationSec) && duration100ns >= kHtmlMotionClipMinDuration100ns &&
+                         duration100ns <= kHtmlMotionClipMaxDuration100ns,
+                     "Invalid --duration (expected a positive length up to 12 h): " + FormatSec3(durationSec))) {
+            return 1;
+        }
+    }
+    if (!ha.elementId.empty()) {
+        if (!require(hasElementProps,
+                     "--html-element requires at least one element option (--html-hidden / --html-offset / --html-scale / "
+                     "--html-rotation / --html-color / --html-weight / --html-image).")) {
+            return 1;
+        }
+    } else if (!require(!hasElementProps,
+                        "element options (--html-hidden / --html-offset / ...) require --html-element <el>.")) {
+        return 1;
+    }
+
+    const std::string dir = ResolvePackageDirUtf8(ha.packagePath);
+    Result<EditTimeline> loaded = LoadEditTimeline(dir);
+    if (!loaded.Ok()) {
+        std::cerr << "Timeline load failed [" << ToString(loaded.error.code) << "]: " << loaded.error.message << "\n";
+        return 1;
+    }
+    EditTimeline result = loaded.value;
+
+    // Target of update / remove: an overlay or a main-track transition.
+    bool targetIsTransition = false;
+    if (ha.op == "update" || ha.op == "remove") {
+        if (!result.htmlMotion.Find(ha.targetId)) {
+            const EditClip* c = result.FindClip(ha.targetId);
+            if (!require(c != nullptr && c->kind == EditClipKind::Motion,
+                         "no HTML motion clip with id '" + ha.targetId + "' (see --timeline-info).")) {
+                return 1;
+            }
+            targetIsTransition = true;
+        }
+    }
+    if (ha.op == "update" && targetIsTransition) {
+        for (const std::string& p : ha.overlayOnlyProps) {
+            if (!require(false, "--html-" + p + " is only valid for overlay clips (--html-add).")) return 1;
+        }
+        if (!require(ha.track < 0, "--html-track is only valid for overlay clips (--html-add).")) return 1;
+        if (!require(!(hasAtSec || hasDurationArg),
+                     "--html-update of a transition does not take --at-sec / --duration (remove and insert it again).")) {
+            return 1;
+        }
+    }
+    if (ha.op == "transition") {
+        // A transition is a main-track clip: the overlay-only properties are
+        // rejected here, before anything is written to the package.
+        for (const std::string& p : ha.overlayOnlyProps) {
+            if (!require(false, "--html-" + p + " is only valid for overlay clips (--html-add).")) return 1;
+        }
+        if (!require(ha.track < 0, "--html-track is only valid for overlay clips (--html-add).")) return 1;
+    }
+
+    // Parameters / elements are declared by the template of the clip being edited.
+    std::string declaredBy = templateId;
+    if (!isAdd) {
+        if (const HtmlMotionClipData* d = FindHtmlMotionClipData(result, ha.targetId)) declaredBy = d->templateId;
+    }
+    const HtmlMotionTemplateInfo* tpl = FindHtmlMotionTemplate(declaredBy);
+    if (!require(tpl != nullptr, "unknown HTML motion template: " + declaredBy)) return 1;
+    if (hasDurationArg) {
+        // The template's ceiling holds for new clips and for a re-timed
+        // overlay alike; checked before the image copy so a rejected request
+        // leaves nothing behind in the package.
+        const int64_t max100ns = static_cast<int64_t>(std::llround(tpl->maxDurationSec * 1e7));
+        const char* what = ha.op == "transition" ? "the transition" : "an overlay card";
+        if (!require(duration100ns <= max100ns,
+                     "Invalid --duration for " + declaredBy + " (" + std::string(what) +
+                         " may last at most " + FormatNum(tpl->maxDurationSec) + " s).")) {
+            return 1;
+        }
+    }
+    for (const auto& [name, value] : ha.params) {
+        const MotionParamDecl* decl = FindMotionParamDecl(*tpl, name);
+        if (!require(decl != nullptr,
+                     "template '" + declaredBy + "' declares no parameter '" + name + "' (see --html-template-list).")) {
+            return 1;
+        }
+        std::string why;
+        // (evaluate first: the reason is filled in by the validator)
+        const bool valueOk = IsValidMotionParamValue(*decl, value, &why);
+        if (!require(valueOk, "Invalid --html-param " + name + " value: " + why)) return 1;
+    }
+    if (!ha.elementId.empty()) {
+        const MotionElementDecl* decl = FindMotionElementDecl(*tpl, ha.elementId);
+        if (!require(decl != nullptr,
+                     "template '" + declaredBy + "' declares no element '" + ha.elementId + "' (see --html-template-list).")) {
+            return 1;
+        }
+        if ((ha.color || ha.weight) &&
+            !require(decl->type == MotionElementType::Text, "--html-color / --html-weight apply to text elements only.")) {
+            return 1;
+        }
+        if (!ha.imagePath.empty() &&
+            !require(decl->type == MotionElementType::Image && tpl->hasImageSlot, "--html-image requires an image slot element.")) {
+            return 1;
+        }
+    }
+
+    std::string detail;
+    auto fail = [&](const Result<EditTimeline>& r) {
+        std::cerr << "HTML motion edit (--html-" << ha.op << ") failed [" << ToString(r.error.code) << "]: " << r.error.message << "\n";
+        return 1;
+    };
+
+    // Image slot replacement: copied into <package>/html-motion (a dry run never writes to the package).
+    std::string imageRel;
+    bool imageCopied = false;
+    auto cleanupImage = [&]() {
+        if (!imageCopied || imageRel.empty()) return;
+        std::error_code ec;
+        std::filesystem::remove(PathFromUtf8(dir) / PathFromUtf8(imageRel), ec);
+    };
+    if (!ha.imagePath.empty()) {
+        if (ha.dryRun) {
+            Result<std::string> rel = ResolveHtmlMotionPackageImagePath(dir, ha.imagePath);
+            if (!rel.Ok()) {
+                std::cerr << "Image not found [" << ToString(rel.error.code) << "]: " << rel.error.message << "\n";
+                return 1;
+            }
+            imageRel = rel.value;
+        } else {
+            Result<std::string> copied = CopyHtmlMotionImageIntoPackage(dir, ha.imagePath, &imageCopied);
+            if (!copied.Ok()) {
+                std::cerr << "Image copy failed [" << ToString(copied.error.code) << "]: " << copied.error.message << "\n";
+                return 1;
+            }
+            imageRel = copied.value;
+        }
+        detail += " image=" + imageRel + " copied=" + std::to_string(imageCopied ? 1 : 0);
+    }
+
+    // Applies the data properties (params / element edit / camera slot / audio) to a clip by id.
+    auto applyDataProps = [&](const std::string& id) -> bool {
+        for (const auto& [name, value] : ha.params) {
+            Result<EditTimeline> r = SetHtmlMotionParam(result, id, name, value);
+            if (!r.Ok()) return false;
+            result = r.value;
+        }
+        if (!ha.elementId.empty()) {
+            MotionElementEdit edit;
+            edit.elementId = ha.elementId;
+            if (const HtmlMotionClipData* d = FindHtmlMotionClipData(result, id)) {
+                if (const MotionElementEdit* existing = d->FindEdit(ha.elementId)) edit = *existing;
+            }
+            if (ha.hidden) edit.hidden = *ha.hidden;
+            if (ha.hasOffset) {
+                edit.offsetX = ha.offsetX;
+                edit.offsetY = ha.offsetY;
+            }
+            if (ha.scale) edit.scale = *ha.scale;
+            if (ha.rotation) edit.rotationDeg = *ha.rotation;
+            if (ha.color) edit.color = *ha.color;
+            if (ha.weight) edit.fontWeight = *ha.weight;
+            if (!imageRel.empty()) edit.imagePath = imageRel;
+            Result<EditTimeline> r = SetHtmlMotionElementEdit(result, id, edit);
+            if (!r.Ok()) return false;
+            result = r.value;
+        }
+        if (ha.cameraSlot || ha.hasSlotRect) {
+            const HtmlMotionClipData* d = FindHtmlMotionClipData(result, id);
+            const bool show = ha.cameraSlot ? *ha.cameraSlot : (d && d->showCameraSlot);
+            const NormalizedRect2D rect = ha.hasSlotRect ? ha.slotRect : (d ? d->cameraSlotRect : NormalizedRect2D{});
+            Result<EditTimeline> r = SetHtmlMotionCameraSlot(result, id, show, rect);
+            if (!r.Ok()) return false;
+            result = r.value;
+        }
+        if (ha.slotRadius || ha.audioUnmuted || ha.gain) {
+            // Slot radius and audio are plain data fields: applied together on
+            // a copy, validated as a whole by SetHtmlMotionClipData.
+            HtmlMotionClipData data = *FindHtmlMotionClipData(result, id);
+            if (ha.slotRadius) data.slotCornerRadius = *ha.slotRadius;
+            if (ha.audioUnmuted) data.audioMuted = !*ha.audioUnmuted;
+            if (ha.gain) data.audioGain = *ha.gain;
+            Result<EditTimeline> r = SetHtmlMotionClipData(result, id, std::move(data));
+            if (!r.Ok()) return false;
+            result = r.value;
+        }
+        return true;
+    };
+
+    std::string clipId;
+    if (ha.op == "add") {
+        HtmlMotionClip c{};
+        c.id = MakeUniqueHtmlMotionClipId(result);
+        c.start100ns = at100ns;
+        c.duration100ns = duration100ns > 0 ? duration100ns : SecTo100ns(tpl->defaultDurationSec);
+        c.track = ha.track;
+        c.data = MakeHtmlMotionClipData(tpl->id);
+        c.opacity = ha.opacity.value_or(1.0);
+        c.fadeIn100ns = ha.fadeIn100ns.value_or(kHtmlMotionDefaultFade100ns);
+        c.fadeOut100ns = ha.fadeOut100ns.value_or(kHtmlMotionDefaultFade100ns);
+        c.label = ha.label.value_or("");
+        clipId = c.id;
+        Result<EditTimeline> r = AddHtmlMotionOverlay(result, std::move(c));
+        if (!r.Ok()) { cleanupImage(); return fail(r); }
+        result = r.value;
+        if (!applyDataProps(clipId)) { cleanupImage(); return fail(Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "clip data rejected")); }
+    } else if (ha.op == "transition") {
+        HtmlMotionTemplateId tplId{};
+        ParseHtmlMotionTemplateId(templateId, tplId);
+        Result<EditTimeline> r = InsertHtmlMotionTransition(
+            result, tplId, at100ns, duration100ns, MakeHtmlMotionClipData(tplId));
+        if (!r.Ok()) { cleanupImage(); return fail(r); }
+        result = r.value;
+        const EditClip* inserted = result.ClipAt(at100ns);
+        if (!require(inserted != nullptr && inserted->kind == EditClipKind::Motion, "the transition was not found after insertion.")) {
+            cleanupImage();
+            return 1;
+        }
+        clipId = inserted->id;
+        if (!applyDataProps(clipId)) { cleanupImage(); return fail(Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "clip data rejected")); }
+        if (ha.label) {
+            Result<EditTimeline> lr = SetClipLabel(result, clipId, *ha.label);
+            if (!lr.Ok()) { cleanupImage(); return fail(lr); }
+            result = lr.value;
+        }
+    } else if (ha.op == "update") {
+        clipId = ha.targetId;
+        if (targetIsTransition) {
+            if (!applyDataProps(clipId)) { cleanupImage(); return fail(Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "clip data rejected")); }
+            if (ha.label) {
+                Result<EditTimeline> lr = SetClipLabel(result, clipId, *ha.label);
+                if (!lr.Ok()) { cleanupImage(); return fail(lr); }
+                result = lr.value;
+            }
+        } else {
+            HtmlMotionClip c = *result.htmlMotion.Find(ha.targetId);
+            if (hasAtSec) c.start100ns = at100ns;
+            if (hasDurationArg) c.duration100ns = duration100ns;
+            if (ha.track >= 0) c.track = ha.track;
+            if (ha.opacity) c.opacity = *ha.opacity;
+            if (ha.fadeIn100ns) c.fadeIn100ns = *ha.fadeIn100ns;
+            if (ha.fadeOut100ns) c.fadeOut100ns = *ha.fadeOut100ns;
+            if (ha.label) c.label = *ha.label;
+            Result<EditTimeline> r = UpdateHtmlMotionOverlay(result, c);
+            if (!r.Ok()) { cleanupImage(); return fail(r); }
+            result = r.value;
+            if (!applyDataProps(clipId)) { cleanupImage(); return fail(Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "clip data rejected")); }
+        }
+    } else { // remove
+        clipId = ha.targetId;
+        Result<EditTimeline> r = targetIsTransition ? RippleDeleteClip(result, ha.targetId)
+                                                    : RemoveHtmlMotionOverlay(result, ha.targetId);
+        if (!r.Ok()) { cleanupImage(); return fail(r); }
+        result = r.value;
+    }
+
+    // The listing reflects the state after the edit; when the edit is saved the
+    // timeline is no longer the derived single-clip view of a legacy project.
+    if (!ha.dryRun) result.derivedFromLegacyProject = false;
+    if (ReportEditedTimeline(dir, result) != 0) {
+        cleanupImage();
+        return 1;
+    }
+    std::ostringstream line;
+    line << "TIMELINE_HTML_MOTION ok=1 saved=" << (ha.dryRun ? 0 : 1)
+         << " schema=" << result.schemaVersion
+         << " op=" << ha.op
+         << " overlays=" << result.htmlMotion.overlays.size()
+         << " transitions=" << HtmlMotionTransitionCount(result)
+         << " id=" << clipId;
+    if (ha.op != "remove") {
+        if (const HtmlMotionClipData* d = FindHtmlMotionClipData(result, clipId)) {
+            line << " template=" << d->templateId
+                 << " params=" << d->params.size()
+                 << " edits=" << d->edits.size()
+                 << " cameraSlot=" << (d->showCameraSlot ? 1 : 0)
+                 << " audioMuted=" << (d->audioMuted ? 1 : 0);
+        }
+    }
+    line << detail;
+    if (ha.dryRun) {
+        std::cout << line.str() << " (dry run)\n";
+        return 0;
+    }
+    ErrorInfo saveErr = SaveEditTimeline(dir, result);
+    if (!saveErr.Ok()) {
+        cleanupImage();
+        std::cerr << "Save edit_timeline.json failed [" << ToString(saveErr.code) << "]: " << saveErr.message << "\n";
+        return 1;
+    }
+    std::cout << line.str() << " file=" << (PathToUtf8(PathFromUtf8(dir) / PathFromUtf8(kEditTimelineFileName))) << "\n";
+    return 0;
+}
+
+int RunHtmlTemplateList() {
+    std::cout << std::fixed << std::setprecision(1);
+    std::cout << "=== MortalSC HTML Motion Templates ===\n";
+    for (const HtmlMotionTemplateInfo& t : HtmlMotionTemplates()) {
+        std::cout << "HTML_TEMPLATE id=" << ToString(t.id)
+                  << " name=" << t.name
+                  << " defaultDurationSec=" << t.defaultDurationSec
+                  << " maxDurationSec=" << t.maxDurationSec
+                  << " opaqueBackground=" << (t.opaqueBackground ? 1 : 0)
+                  << " audio=" << (t.hasAudio ? 1 : 0)
+                  << " imageSlot=" << (t.hasImageSlot ? 1 : 0)
+                  << " cameraSlot=" << (t.hasCameraSlot ? 1 : 0)
+                  << " params=" << t.params.size()
+                  << " elements=" << t.elements.size()
+                  << " manifestOk=" << (HtmlMotionTemplateManifestJson(ToString(t.id)).empty() ? 0 : 1)
+                  << "\n";
+        std::cout << "  " << t.description << "\n";
+        std::cout << "  params: ";
+        for (size_t i = 0; i < t.params.size(); ++i) {
+            const MotionParamDecl& p = t.params[i];
+            std::cout << (i ? "; " : "") << p.name << ":" << ToString(p.type) << "='" << p.label << "'";
+        }
+        std::cout << "\n  elements: ";
+        for (size_t i = 0; i < t.elements.size(); ++i) {
+            std::cout << (i ? ", " : "") << t.elements[i].id << ":" << ToString(t.elements[i].type);
+        }
+        std::cout << "\n";
+    }
+    std::cout << "HTML_TEMPLATE_COUNT count=" << HtmlMotionTemplateCount()
+              << " runtime=" << [&] {
+                     const HtmlMotionEngine::Availability a = HtmlMotionEngine::Shared().Probe();
+                     return a == HtmlMotionEngine::Availability::Available ? "available"
+                            : a == HtmlMotionEngine::Availability::RuntimeMissing ? "missing" : "unavailable";
+                 }()
+              << " runtimeVersion=" << HtmlMotionEngine::Shared().runtimeVersion() << "\n";
+    return 0;
+}
+
+int RunHtmlRenderCommand(
+    const std::string& templateId,
+    const std::string& outPng,
+    bool hasAtSec,
+    double atSec,
+    const std::string& sizeArg,
+    const std::vector<std::pair<std::string, std::string>>& params,
+    bool showCameraSlot)
+{
+    auto require = [](bool ok, const std::string& message) {
+        if (!ok) std::cerr << "Error: " << message << "\n";
+        return ok;
+    };
+    if (!require(IsValidHtmlMotionTemplateId(templateId),
+                 "Invalid --html-render template (expected chapter-opener|bullet-list|code-explainer|ending-follow): " + templateId)) {
+        return 1;
+    }
+    if (!require(!outPng.empty(), "--html-render requires --out <png>.")) return 1;
+    uint32_t width = 1920;
+    uint32_t height = 1080;
+    if (!sizeArg.empty()) {
+        const size_t x = sizeArg.find_first_of("xX");
+        uint32_t w = 0, h = 0;
+        if (!require(x != std::string::npos && ParseUInt32Strict(sizeArg.substr(0, x), w) && ParseUInt32Strict(sizeArg.substr(x + 1), h) &&
+                         w >= 16 && h >= 16 && w <= 7680 && h <= 4320,
+                     "Invalid --html-size (expected WxH, 16..7680 x 16..4320): " + sizeArg)) {
+            return 1;
+        }
+        width = w;
+        height = h;
+    }
+    const double at = hasAtSec ? atSec : 1.0;
+    if (!require(std::isfinite(at) && at >= 0.0 && at <= 3600.0, "Invalid --at-sec (expected 0-3600): " + FormatSec3(at))) return 1;
+    const HtmlMotionTemplateInfo* tpl = FindHtmlMotionTemplate(templateId);
+    if (!require(tpl != nullptr, "unknown template: " + templateId)) return 1;
+
+    HtmlMotionClipData data = MakeHtmlMotionClipData(tpl->id);
+    for (const auto& [name, value] : params) {
+        const MotionParamDecl* decl = FindMotionParamDecl(*tpl, name);
+        if (!require(decl != nullptr, "template '" + templateId + "' declares no parameter '" + name + "' (see --html-template-list).")) return 1;
+        std::string why;
+        const bool valueOk = IsValidMotionParamValue(*decl, value, &why);   // fills `why`
+        if (!require(valueOk, "Invalid --html-param " + name + " value: " + why)) return 1;
+        if (!value.empty() && value != decl->defaultValue) data.params[name] = value;
+    }
+    data.showCameraSlot = showCameraSlot;
+
+    HtmlMotionEngine& engine = HtmlMotionEngine::Shared();
+    const HtmlMotionEngine::Availability avail = engine.Probe();
+    if (avail != HtmlMotionEngine::Availability::Available) {
+        // Exit 3: nothing is rendered, nothing is downloaded; the official guidance is the remedy.
+        std::cerr << "HTML render unavailable: " << HtmlMotionEngine::MissingRuntimeGuidance() << "\n";
+        std::cout << "HTML_RENDER success=0 reason=" << (avail == HtmlMotionEngine::Availability::RuntimeMissing ? "runtime-missing" : "engine-unavailable")
+                  << " template=" << templateId << "\n";
+        return 3;
+    }
+    const HtmlMotionRenderRequest req = MakeHtmlMotionRenderRequest(data, at, width, height, showCameraSlot, true, "");
+    HtmlMotionBitmap bitmap;
+    std::vector<HtmlMotionElementBox> boxes;
+    ErrorInfo err = engine.RenderFrame(req, bitmap, &boxes);
+    if (!err.Ok()) {
+        std::cerr << "HTML render failed [" << ToString(err.code) << "]: " << err.message << "\n";
+        std::cout << "HTML_RENDER success=0 template=" << templateId << "\n";
+        return (err.message.rfind("WebView2", 0) == 0 || err.code == ErrorCode::RuntimeError) ? 3 : 1;
+    }
+    ErrorInfo pngErr = HtmlMotionEngine::WritePngFile(bitmap, outPng);
+    if (!pngErr.Ok()) {
+        std::cerr << "Save PNG failed [" << ToString(pngErr.code) << "]: " << pngErr.message << "\n";
+        return 1;
+    }
+    // Alpha coverage: pixels touched by the template (transparent background excluded).
+    uint64_t opaquePixels = 0;
+    for (size_t p = 0; p < bitmap.bgra.size(); p += 4) {
+        if (bitmap.bgra[p + 3] != 0) ++opaquePixels;
+    }
+    std::cout << "HTML_RENDER success=1 template=" << templateId
+              << " path=" << outPng
+              << " width=" << bitmap.width
+              << " height=" << bitmap.height
+              << " atSec=" << std::fixed << std::setprecision(3) << at
+              << " opaquePixels=" << opaquePixels
+              << " elements=" << boxes.size()
+              << " runtimeVersion=" << engine.runtimeVersion() << "\n";
+    return 0;
+}
+
+int RunPrerenderCacheCommand(
+    const std::string& op,
+    const std::string& packagePath,
+    const TimelineExportOptions& exportOpts,
+    const CliCompositorOverrides& comp)
+{
+    if (op == "stats") {
+        const PrerenderCacheStats st = QueryPrerenderCacheStats();
+        std::cout << "=== MortalSC Pre-render Cache ===\n"
+                  << "Location:   " << GetPrerenderCacheDirUtf8() << "\n"
+                  << "Entries:    " << st.entryCount << " (stale " << st.staleEntryCount << ")\n"
+                  << "Size:       " << st.totalBytes << " bytes (" << st.FormattedTotal() << ")\n"
+                  << "Residue:    " << st.tempBytes << " bytes\n"
+                  << "Quota:      " << st.quotaBytes << " bytes\n";
+        const PrerenderScheduleState schedule = QueryPrerenderScheduleState(false);
+        std::cout << "Schedule:   onAc=" << (schedule.onAc ? 1 : 0) << " idleMs=" << schedule.idleMs
+                  << " canStart=" << (schedule.CanStart() ? 1 : 0) << "\n";
+        std::cout << "PRERENDER_CACHE entries=" << st.entryCount
+                  << " totalBytes=" << st.totalBytes
+                  << " total=" << st.FormattedTotal()
+                  << " tempBytes=" << st.tempBytes
+                  << " stale=" << st.staleEntryCount
+                  << " quotaBytes=" << st.quotaBytes
+                  << " onAc=" << (schedule.onAc ? 1 : 0)
+                  << " idleMs=" << schedule.idleMs << "\n";
+        return 0;
+    }
+    if (op == "clear") {
+        uint64_t removed = 0;
+        ErrorInfo err = ClearPrerenderCache(&removed);
+        if (!err.Ok()) {
+            std::cerr << "Cache clear failed [" << ToString(err.code) << "]: " << err.message << "\n";
+            return 1;
+        }
+        std::cout << "PRERENDER_CACHE_CLEAR ok=1 removedBytes=" << removed << "\n";
+        return 0;
+    }
+    // run: render every missing chunk of the package now.
+    const std::string dir = ResolvePackageDirUtf8(packagePath);
+    Result<EditTimeline> tl = LoadEditTimeline(dir);
+    if (!tl.Ok()) {
+        std::cerr << "Timeline load failed [" << ToString(tl.error.code) << "]: " << tl.error.message << "\n";
+        return 1;
+    }
+    TimelineExportOptions opts = exportOpts;
+    if (comp.anySet) {
+        Result<ProjectManifest> m = ReadProjectManifest(dir);
+        CompositorSettings base = m.Ok() ? ResolveEffectiveProjectCompositor(m.value).settings : CompositorSettings{};
+        opts.useCompositorOverride = true;
+        opts.compositorOverride = comp.ApplyTo(base);
+    }
+    ErrorInfo optErr = ValidateTimelineExportOptions(opts, tl.value);
+    if (!optErr.Ok()) {
+        std::cerr << "Invalid export options [" << ToString(optErr.code) << "]: " << optErr.message << "\n";
+        return 1;
+    }
+    Result<TimelineExportEstimate> est = EstimateTimelineExport(tl.value, opts);
+    if (!est.Ok()) {
+        std::cerr << "Export estimate failed [" << ToString(est.error.code) << "]: " << est.error.message << "\n";
+        return 1;
+    }
+    PrerenderKeyInputs inputs{};
+    {
+        Result<ProjectManifest> m = ReadProjectManifest(dir);
+        if (!m.Ok()) {
+            std::cerr << "Project manifest failed [" << ToString(m.error.code) << "]: " << m.error.message << "\n";
+            return 1;
+        }
+        const ResolvedProjectCompositor resolved = ResolveEffectiveProjectCompositor(
+            m.value, opts.useCompositorOverride ? &opts.compositorOverride : nullptr);
+        // The resolved settings go into the key; the export's baked-cursor guard
+        // is implied by the screen cursor-mode token + the mouse events stamp.
+        inputs = BuildPrerenderKeyInputs(m.value, dir, opts, est.value, resolved.settings, resolved.legacyCaptureMetadataMissing);
+    }
+    std::vector<PrerenderSegment> plan = PlanPrerenderSegments(tl.value, est.value.fps);
+    size_t cached = 0;
+    size_t rendered = 0;
+    size_t failed = 0;
+    uint64_t bytes = 0;
+    RunPrerenderCacheMaintenance(nullptr);
+    for (PrerenderSegment& seg : plan) {
+        seg.key = ComputePrerenderSegmentKey(tl.value, inputs, seg.start100ns, seg.duration100ns);
+        if (LookupPrerenderSegment(seg)) {
+            ++cached;
+            continue;
+        }
+        PrerenderJobResult job = RenderPrerenderSegment(dir, tl.value, inputs, seg, &g_stopRequested);
+        if (job.cancelled) {
+            std::cout << "PRERENDER_RUN ok=0 cancelled=1 planned=" << plan.size() << " rendered=" << rendered
+                      << " cached=" << cached << " failed=" << failed << " bytes=" << bytes << "\n";
+            return 4;
+        }
+        if (job.success) {
+            ++rendered;
+            bytes += job.bytes;
+        } else {
+            ++failed;
+            std::cout << "PRERENDER_WARNING chunk " << seg.key << ": " << job.error.message << "\n";
+        }
+    }
+    std::cout << "PRERENDER_RUN ok=1 planned=" << plan.size() << " rendered=" << rendered
+              << " cached=" << cached << " failed=" << failed << " bytes=" << bytes << "\n";
+    return failed > 0 && rendered == 0 && cached == 0 ? 1 : 0;
+}
+
 int RunTimelineExportCommand(
     const std::string& packagePath,
     const std::string& outputPath,
@@ -3568,6 +4513,7 @@ int RunTimelineExportCommand(
                   << " motion=" << ((!opts.disableMotion && !IsMotionIdentity(tl.value.motion)) ? 1 : 0)
                   << " scene=" << (!IsSceneIdentity(tl.value.scene) ? 1 : 0)
                   << " visual=" << (!IsVisualIdentity(tl.value.visual) ? 1 : 0)
+                  << " html=" << (!IsHtmlMotionIdentity(tl.value) ? 1 : 0)
                   << " clampedForCodec=" << (e.clampedForCodec ? 1 : 0) << "\n";
         return 0;
     }
@@ -3637,7 +4583,12 @@ int RunTimelineExportCommand(
               << " audioLoudnessFromCache=" << (r.audioLoudnessFromCache ? 1 : 0)
               // v0.13 subtitles (appended)
               << " subtitles=" << (r.subtitlesApplied ? 1 : 0)
-              << " subtitleFrames=" << r.subtitleFrames << "\n";
+              << " subtitleFrames=" << r.subtitleFrames
+              // v0.14 HTML motion + pre-render cache (appended)
+              << " html=" << (r.htmlApplied ? 1 : 0)
+              << " htmlFrames=" << r.htmlFrames
+              << " prerenderSegments=" << r.prerenderSegmentsUsed
+              << " prerenderFrames=" << r.prerenderFrames << "\n";
     return 0;
 }
 
@@ -5179,6 +6130,16 @@ int wmain(int argc, wchar_t* argv[]) {
     std::vector<std::string> subtitleOnlyOptions;
     std::vector<std::string> srtOnlyOptions;
     std::vector<std::string> speechOnlyOptions;
+    // v0.14 HTML motion (--timeline-html-motion / --html-render) + pre-render cache arguments
+    HtmlMotionCliArgs htmlArgs;
+    std::vector<std::string> htmlOnlyOptions;        // --template / --html-* given without --timeline-html-motion
+    std::string htmlRenderTemplate;                  // --html-render <template>
+    std::string htmlRenderOut;                       // --out <png>
+    std::string htmlRenderSize;                      // --html-size WxH
+    std::vector<std::string> htmlRenderOnlyOptions;  // --out / --html-size given without --html-render
+    bool htmlTemplateList = false;
+    std::string prerenderCacheOp;                    // stats | clear | run
+    std::string prerenderCachePackage;               // --prerender-cache-run <package>
     bool dryRunSeen = false;
     std::string timelineExportPath;
     std::string timelineExportMp4;
@@ -5463,7 +6424,41 @@ int wmain(int argc, wchar_t* argv[]) {
             scenePresetArgs.dryRun = true;
             audioArgs.dryRun = true;
             visualArgs.dryRun = true;
+            htmlArgs.dryRun = true;
             dryRunSeen = true;
+        } else if (a == "--html-template-list") {
+            htmlTemplateList = true;
+        } else if (a == "--html-render") {
+            if (!needVal(htmlRenderTemplate)) return 1;
+        } else if (a == "--out") {
+            if (!needVal(htmlRenderOut)) return 1;
+            htmlRenderOnlyOptions.push_back(a);
+        } else if (a == "--html-size") {
+            if (!needVal(htmlRenderSize)) return 1;
+            htmlRenderOnlyOptions.push_back(a);
+        } else if (a == "--prerender-cache-stats" || a == "--prerender-cache-clear") {
+            if (!prerenderCacheOp.empty()) {
+                std::cerr << "Error: only one --prerender-cache-* command per invocation.\n";
+                return 1;
+            }
+            prerenderCacheOp = a == "--prerender-cache-stats" ? "stats" : "clear";
+        } else if (a == "--prerender-cache-run") {
+            if (!prerenderCacheOp.empty()) {
+                std::cerr << "Error: only one --prerender-cache-* command per invocation.\n";
+                return 1;
+            }
+            prerenderCacheOp = "run";
+            if (!needVal(prerenderCachePackage)) return 1;
+        } else if (a == "--timeline-html-motion" || a == "--template" || a.rfind("--html-", 0) == 0) {
+            // v0.14 HTML motion options live in their own parser (see ParseHtmlMotionArgs);
+            // --html-param / --html-camera-slot are shared with --html-render.
+            const ArgParse r = ParseHtmlMotionArgs(a, args, i, htmlArgs, htmlOnlyOptions);
+            if (r == ArgParse::Error) return 1;
+            if (r == ArgParse::NotHandled) {
+                std::cerr << "Unknown option: " << a << "\n";
+                PrintUsage();
+                return 1;
+            }
         } else if (a == "--timeline-visual" || a.rfind("--visual-", 0) == 0) {
             // v0.12 visual track options live in their own parser (see ParseVisualArgs).
             const ArgParse r = ParseVisualArgs(a, args, i, visualArgs, visualOnlyOptions);
@@ -5580,6 +6575,10 @@ int wmain(int argc, wchar_t* argv[]) {
             exportOnlyOptions.push_back(a);
         } else if (a == "--estimate-only") {
             estimateOnly = true;
+            exportOnlyOptions.push_back(a);
+        } else if (a == "--use-prerender-cache") {
+            exportOpts.usePrerenderCache = true;
+            exportOptsSet = true;
             exportOnlyOptions.push_back(a);
         } else if (a == "--waveform") {
             if (!needVal(waveformMedia)) return 1;
@@ -5914,22 +6913,49 @@ int wmain(int argc, wchar_t* argv[]) {
                                     !canvasArgs.packagePath.empty() || !scenePresetArgs.op.empty() ||
                                     !visualArgs.packagePath.empty();
     const bool otherTimelineEdit = nonV13TimelineEdit || v13Command;
-    if (v011AudioCommand && (otherTimelineEdit || !timelineExportPath.empty() || !audioArgs.m4aPackagePath.empty())) {
+    // (the v0.14 --timeline-html-motion package is counted separately: it is
+    // one of the v0.14 commands, not an "other" edit for their exclusivity check)
+    const bool anyTimelineEdit = otherTimelineEdit || !htmlArgs.packagePath.empty();
+    // v0.14 commands are exclusive with the other timeline edit / export commands.
+    const bool v014Command = htmlTemplateList || !htmlRenderTemplate.empty() || !prerenderCacheOp.empty() ||
+                             !htmlArgs.packagePath.empty();
+    if (v011AudioCommand && (anyTimelineEdit || !timelineExportPath.empty() || !audioArgs.m4aPackagePath.empty())) {
         std::cerr << "Error: --timeline-audio* commands cannot be combined with other --timeline-* / --scene-preset-* / export commands.\n";
         return 1;
     }
-    if (!audioArgs.m4aPackagePath.empty() && (otherTimelineEdit || !timelineExportPath.empty())) {
+    if (!audioArgs.m4aPackagePath.empty() && (anyTimelineEdit || !timelineExportPath.empty())) {
         std::cerr << "Error: --export-audio-m4a cannot be combined with other --timeline-* / --scene-preset-* / --timeline-export commands.\n";
         return 1;
     }
     if (!audioArgs.synthRenderOut.empty() &&
-        (otherTimelineEdit || v011AudioCommand || !timelineExportPath.empty() || !audioArgs.m4aPackagePath.empty())) {
+        (anyTimelineEdit || v011AudioCommand || !timelineExportPath.empty() || !audioArgs.m4aPackagePath.empty())) {
         std::cerr << "Error: --sound-synth-render cannot be combined with timeline commands.\n";
         return 1;
     }
-    if (v13Command && (nonV13TimelineEdit || !timelineExportPath.empty() || !timelineInfoPath.empty())) {
-        std::cerr << "Error: v0.13 subtitle/pause/speech commands cannot be combined with other --timeline-* / --scene-preset-* / export commands.\n";
+    if (v13Command && (nonV13TimelineEdit || !timelineExportPath.empty() || !timelineInfoPath.empty() || v014Command)) {
+        std::cerr << "Error: v0.13 subtitle/pause/speech commands cannot be combined with other --timeline-* / --scene-preset-* / export / v0.14 commands.\n";
         return 1;
+    }
+    if (v014Command) {
+        // otherTimelineEdit already includes the v0.13 commands (see above).
+        const bool other = otherTimelineEdit || v011AudioCommand ||
+                           !timelineExportPath.empty() || !audioArgs.m4aPackagePath.empty() ||
+                           !audioArgs.synthRenderOut.empty() || !timelineInfoPath.empty();
+        const size_t v014Count = (htmlTemplateList ? 1u : 0u) + (!htmlRenderTemplate.empty() ? 1u : 0u) +
+                                 (!prerenderCacheOp.empty() ? 1u : 0u) + (!htmlArgs.packagePath.empty() ? 1u : 0u);
+        if (other || v014Count > 1) {
+            std::cerr << "Error: --timeline-html-motion / --html-template-list / --html-render / --prerender-cache-* "
+                         "cannot be combined with other commands; run them as separate invocations.\n";
+            return 1;
+        }
+        for (const auto& opt : editOnlyOptions) {
+            std::cerr << "Error: " << opt << " is not valid with the v0.14 HTML motion / pre-render commands.\n";
+            return 1;
+        }
+        if (compOverrides.anySet && prerenderCacheOp != "run") {
+            std::cerr << "Error: compositor options are only valid with --timeline-export / --export-project / --preview-frame / --prerender-cache-run.\n";
+            return 1;
+        }
     }
     if (v011AudioCommand) {
         for (const auto& opt : editOnlyOptions) {
@@ -5944,7 +6970,7 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     if (editArgs.op.empty() && autoZoomArgs.packagePath.empty() && motionArgs.packagePath.empty() &&
         openingArgs.packagePath.empty() && canvasArgs.packagePath.empty() && scenePresetArgs.op.empty() &&
-        !v011AudioCommand && visualArgs.packagePath.empty() &&
+        !v011AudioCommand && visualArgs.packagePath.empty() && htmlArgs.packagePath.empty() &&
         reportOrphans(editOnlyOptions, "a --timeline-* edit command")) return 1;
     if (autoZoomArgs.packagePath.empty() && reportOrphans(autoZoomOnlyOptions, "--timeline-auto-zoom")) return 1;
     if (motionArgs.packagePath.empty() && reportOrphans(motionOnlyOptions, "--timeline-motion")) return 1;
@@ -5956,6 +6982,18 @@ int wmain(int argc, wchar_t* argv[]) {
     if (audioArgs.op != "clip" && reportOrphans(audioClipOnlyOptions, "--timeline-audio-clip")) return 1;
     if (audioArgs.synthRenderOut.empty() && reportOrphans(synthRenderOnlyOptions, "--sound-synth-render")) return 1;
     if (visualArgs.packagePath.empty() && reportOrphans(visualOnlyOptions, "--timeline-visual")) return 1;
+    // v0.14: --template / --html-* need --timeline-html-motion; --html-render accepts --html-param /
+    // --html-camera-slot (and --at-sec / --html-size / --out) only.
+    if (htmlArgs.packagePath.empty()) {
+        for (const auto& opt : htmlOnlyOptions) {
+            const bool forRender = !htmlRenderTemplate.empty() && (opt == "--html-param" || opt == "--html-camera-slot");
+            if (forRender) continue;
+            std::cerr << "Error: " << opt << " requires --timeline-html-motion"
+                      << (!htmlRenderTemplate.empty() ? " (not valid with --html-render)" : "") << ".\n";
+            return 1;
+        }
+    }
+    if (htmlRenderTemplate.empty() && reportOrphans(htmlRenderOnlyOptions, "--html-render")) return 1;
 
     const bool hasPauseOrSnapCmd = hasAnalyzePauses || hasTightenPauses || (hasSubEdit && !subtitleArgs.snapCueId.empty());
     const bool hasAudioScopeCmd = hasPauseOrSnapCmd || hasTranscribe;
@@ -5985,7 +7023,7 @@ int wmain(int argc, wchar_t* argv[]) {
     if (dryRunSeen && editArgs.op.empty() && autoZoomArgs.packagePath.empty() &&
         motionArgs.packagePath.empty() && openingArgs.packagePath.empty() &&
         canvasArgs.packagePath.empty() && scenePresetArgs.op != "apply" && !v011AudioEdit &&
-        visualArgs.packagePath.empty() &&
+        visualArgs.packagePath.empty() && htmlArgs.packagePath.empty() &&
         !hasTightenPauses && !hasSubEdit && !hasImportSrt && !hasTranscribe) {
         std::cerr << "Error: --dry-run requires a --timeline-* edit command.\n";
         return 1;
@@ -5997,6 +7035,15 @@ int wmain(int argc, wchar_t* argv[]) {
             for (const auto& opt : exportOnlyOptions) {
                 if (opt != "--export-range") {
                     std::cerr << "Error: " << opt << " is not valid with --export-audio-m4a (only --export-range applies).\n";
+                    return 1;
+                }
+            }
+        } else if (prerenderCacheOp == "run") {
+            // The pre-render run shares the export settings; the estimate-only
+            // switch and the cache reuse itself do not apply to it.
+            for (const auto& opt : exportOnlyOptions) {
+                if (opt == "--estimate-only" || opt == "--use-prerender-cache") {
+                    std::cerr << "Error: " << opt << " is not valid with --prerender-cache-run.\n";
                     return 1;
                 }
             }
@@ -6026,6 +7073,21 @@ int wmain(int argc, wchar_t* argv[]) {
         return 1;
     }
     if (!timelineInfoPath.empty()) return RunTimelineInfoCommand(timelineInfoPath);
+    // v0.14 HTML motion / pre-render cache commands (exclusive; checked above)
+    if (htmlTemplateList) return RunHtmlTemplateList();
+    if (!htmlRenderTemplate.empty()) {
+        return RunHtmlRenderCommand(
+            htmlRenderTemplate, htmlRenderOut, hasAtSec, atSec, htmlRenderSize, htmlArgs.params,
+            htmlArgs.cameraSlot.value_or(false));
+    }
+    if (!prerenderCacheOp.empty()) {
+        return RunPrerenderCacheCommand(prerenderCacheOp, prerenderCachePackage, exportOpts, compOverrides);
+    }
+    if (!htmlArgs.packagePath.empty()) {
+        // --timeline-html-motion edits one package on its own (see the v0.14
+        // exclusivity check above).
+        return RunTimelineHtmlMotionCommand(htmlArgs, hasAtSec, atSec, hasDurationArg, durationSec);
+    }
     if (!visualArgs.packagePath.empty()) {
         // --timeline-visual edits one package on its own: mixing it with another
         // --timeline-* package command would silently drop the second one.
@@ -6039,8 +7101,9 @@ int wmain(int argc, wchar_t* argv[]) {
             else if (!scenePresetArgs.op.empty()) other = "a --scene-preset-* command";
             // (The v0.11 --timeline-audio* / --export-audio-m4a / --sound-synth-render
             // exclusivity checks above already cover --timeline-visual through
-            // otherTimelineEdit and run first; --timeline-info / --timeline-export are
-            // refused by the check right before the --timeline-info dispatch.)
+            // anyTimelineEdit and run first; the v0.13 / v0.14 checks likewise;
+            // --timeline-info / --timeline-export are refused by the check right
+            // before the --timeline-info dispatch.)
             if (other) {
                 std::cerr << "Error: --timeline-visual cannot be combined with " << other << "; run them as separate invocations.\n";
                 return 1;

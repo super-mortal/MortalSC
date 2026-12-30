@@ -1,5 +1,7 @@
 #include "mortalsc/audio_mix_engine.h"
 
+#include "mortalsc/html_motion_audio.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -1426,18 +1428,32 @@ std::vector<SynthEvent> BuildTimelineSynthEvents(
     const EditTimeline& timeline,
     const std::vector<KeyEventRecord>& keyEvents,
     const std::vector<MouseEventRecord>& mouseEvents) {
-    if (!timeline.audio.synth.enabled) return {};
-    std::vector<KeyEventRecord> keys = RemapKeyEventsToOutputClock(timeline, keyEvents);
-    std::vector<MouseEventRecord> mouse = RemapMouseEventsToOutputClock(timeline, mouseEvents);
-    std::vector<std::pair<int64_t, int64_t>> zooms;
-    zooms.reserve(timeline.motion.zooms.size());
-    for (const ZoomClip& z : timeline.motion.zooms) zooms.emplace_back(z.start100ns, z.End100ns());
-    SynthEventInputs in;
-    in.keyEvents = &keys;
-    in.mouseEvents = &mouse;
-    in.zoomIntervals = &zooms;
-    in.timelineDuration100ns = timeline.Duration100ns();
-    return BuildSynthEvents(timeline.audio.synth, in);
+    std::vector<SynthEvent> events;
+    if (timeline.audio.synth.enabled) {
+        std::vector<KeyEventRecord> keys = RemapKeyEventsToOutputClock(timeline, keyEvents);
+        std::vector<MouseEventRecord> mouse = RemapMouseEventsToOutputClock(timeline, mouseEvents);
+        std::vector<std::pair<int64_t, int64_t>> zooms;
+        zooms.reserve(timeline.motion.zooms.size());
+        for (const ZoomClip& z : timeline.motion.zooms) zooms.emplace_back(z.start100ns, z.End100ns());
+        SynthEventInputs in;
+        in.keyEvents = &keys;
+        in.mouseEvents = &mouse;
+        in.zoomIntervals = &zooms;
+        in.timelineDuration100ns = timeline.Duration100ns();
+        events = BuildSynthEvents(timeline.audio.synth, in);
+    }
+    // v0.14 HTML motion clips carry their own procedural sound design, which
+    // is independent of the sound synth switch above.
+    std::vector<SynthEvent> html = BuildHtmlMotionSynthEvents(timeline);
+    if (!html.empty()) {
+        if (events.empty()) {
+            events = std::move(html);
+        } else {
+            events.insert(events.end(), html.begin(), html.end());
+            std::stable_sort(events.begin(), events.end(), [](const SynthEvent& a, const SynthEvent& b) { return a.time100ns < b.time100ns; });
+        }
+    }
+    return events;
 }
 
 } // namespace mortalsc

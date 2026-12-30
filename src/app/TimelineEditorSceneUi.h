@@ -520,6 +520,8 @@ namespace mortalsc::ui
         }
         // v0.12 visual clip overlay follows the same geometry sources.
         UpdateVisualOverlays();
+        // v0.14 HTML motion element overlay likewise.
+        UpdateHtmlOverlays();
     }
 
     // -----------------------------------------------------------------------
@@ -1444,6 +1446,14 @@ namespace mortalsc::ui
         }
         // v0.13: exclusive with the subtitle cue selection.
         if (!m_subSelId.empty()) ClearSubtitleSelection();
+        // v0.14: exclusive with the HTML motion clip selection.
+        if (!m_htmlSelId.empty() || !m_pendingHtmlSelId.empty())
+        {
+            m_htmlSelId.clear();
+            m_pendingHtmlSelId.clear();
+            m_htmlSelElementId.clear();
+            m_timelineCtl.SetHtmlSelection(std::string());
+        }
         UpdateInspector();
         UpdateToolbarState();
         UpdateSceneOverlays();

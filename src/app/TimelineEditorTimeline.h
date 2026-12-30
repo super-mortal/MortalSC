@@ -85,6 +85,13 @@ namespace mortalsc::ui
         std::function<void(const std::string&, bool)> onSubtitleClicked;                       // cueId, ctrl
         std::function<void(int64_t, int64_t)> onSubtitleLaneCreate;                            // start, duration (0 = default)
         std::function<void(const std::string&, int64_t, int64_t, bool)> onSubtitleDrag;        // cueId, start, duration, final
+        // v0.14 HTML motion lanes (one row per overlay track in use, under the
+        // visual rows). Click selects, drag moves / trims, a press on an empty
+        // row creates an overlay on that track; the window owns the selection,
+        // the edits and the history.
+        std::function<void(const std::string&, bool)> onHtmlClipClicked;                    // id, ctrl
+        std::function<void(int, int64_t, int64_t)> onHtmlLaneCreate;                        // track, start, duration (0 = default)
+        std::function<void(const std::string&, int64_t, int64_t, bool)> onHtmlClipDrag;     // id, start, duration, final
     };
 
     class TimelineEditorTimelineControl
@@ -116,6 +123,14 @@ namespace mortalsc::ui
         void SetSnapEnabled(bool enabled) noexcept { m_snapEnabled = enabled; }
         void SetTrackHeight(double px);
         void SetInsertGhost(int64_t time100ns, int64_t duration100ns);
+        // v0.15 assistant inspection pointer: an independent blue range marker
+        // (band + edge lines) that highlights what the assistant is looking at.
+        // It never moves the playhead and is not hit-testable.
+        void SetInspectionRange(int64_t start100ns, int64_t end100ns);
+        void ClearInspectionRange();
+        bool HasInspectionRange() const noexcept { return m_inspectStart100ns >= 0; }
+        int64_t InspectionStart100ns() const noexcept { return m_inspectStart100ns; }
+        int64_t InspectionEnd100ns() const noexcept { return m_inspectEnd100ns; }
         void SetDragPayload(const TimelineEditorDragPayload* payload) noexcept { m_dragPayload = payload; }
         void Fit();
         void ZoomBy(double factor);
@@ -148,6 +163,12 @@ namespace mortalsc::ui
         void SetSubtitleSelection(std::string id);
         const std::string& SubtitleSelectionId() const noexcept { return m_subSelId; }
         void SetDetectedPauses(std::vector<DetectedPause> pauses) { m_detectedPauses = std::move(pauses); Rebuild(); }
+        // v0.14 HTML motion lane selection (one overlay clip; exclusive with
+        // the other lane selections).
+        void SetHtmlSelection(std::string id);
+        bool HasHtmlSelection() const noexcept { return !m_htmlSelId.empty(); }
+        const std::string& HtmlSelectionId() const noexcept { return m_htmlSelId; }
+        int HtmlRows() const noexcept { return m_htmlRows; }
 
         double Zoom() const noexcept { return m_zoom; }
         double ScrollSec() const noexcept { return m_scrollSec; }
@@ -156,6 +177,12 @@ namespace mortalsc::ui
         const std::vector<std::string>& Selection() const noexcept { return m_selection; }
         const std::vector<TimelineEditorMergeBoundary>& MergeBoundaries() const noexcept { return m_merges; }
         int64_t Snap(int64_t time100ns) const;
+        // v0.14: any pointer interaction in progress (the idle pre-render
+        // scheduler must not compete with a drag on the UI thread).
+        bool DragActive() const noexcept
+        {
+            return m_drag != DragMode::None || m_captured || m_dragHtmlLane || m_dragVisualLane || m_dragCameraLane;
+        }
         double XToSec(double x) const noexcept { return m_scrollSec + x / m_zoom; }
 
         TimelineEditorTimelineCallbacks callbacks;
@@ -201,9 +228,20 @@ namespace mortalsc::ui
             double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
         };
 
+        // v0.14 HTML motion overlay clip (row = overlay track 0..1).
+        struct HtmlHitRect
+        {
+            int track = 0;
+            std::string id;
+            int64_t start100ns = 0;
+            int64_t duration100ns = 0;
+            double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+        };
+
         void Rebuild();
         void UpdatePlayheadVisual();
         void UpdateHoverVisual(int64_t time100ns);
+        void UpdateInspectionVisual();
         void UpdateGhostVisual();
         void UpdateMotionGhostVisual();
         void UpdateMergeBadge(double pointerX);
@@ -215,14 +253,17 @@ namespace mortalsc::ui
         int HitTestClip(double x, double y) const noexcept;
         int HitTestMotion(double x, double y) const noexcept;
         int HitTestVisual(double x, double y) const noexcept;
+        int HitTestHtml(double x, double y) const noexcept;
         int HitTestAudio(double x, double y) const noexcept;
         bool MotionLaneAt(double y, MotionClipKind& kind, bool& isCamera, bool& isSubtitle, double& laneTop) const noexcept;
         bool VisualLaneAt(double y, VisualLaneFamily& family, int& track, double& laneTop) const noexcept;
+        bool HtmlLaneAt(double y, int& track, double& laneTop) const noexcept;
         void UpdateVisualLaneRows() noexcept;
         bool IsSelected(const std::string& id) const;
         bool IsMotionSelected(MotionClipKind kind, const std::string& id) const noexcept;
         bool IsCameraMotionSelected(const std::string& id) const noexcept { return !m_camMotionSelId.empty() && m_camMotionSelId == id; }
         bool IsVisualSelected(const std::string& id) const noexcept { return !m_visualSelId.empty() && m_visualSelId == id; }
+        bool IsHtmlSelected(const std::string& id) const noexcept { return !m_htmlSelId.empty() && m_htmlSelId == id; }
         bool IsAudioSelected(const std::string& id) const noexcept { return !m_audioSelId.empty() && m_audioSelId == id; }
         bool IsSubtitleSelected(const std::string& id) const noexcept { return !m_subSelId.empty() && m_subSelId == id; }
         bool IsPointInTrack(double y) const noexcept;
@@ -241,7 +282,14 @@ namespace mortalsc::ui
             return family == VisualLaneFamily::Privacy ? PrivacyLaneTop() + track * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap)
                                                        : VisualLaneTop() + track * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap);
         }
-        double LanesBottom() const noexcept { return m_visualRows + m_visualPrivacyRows > 0 ? VisualLaneBottom() : MotionLaneBottom(); }
+        // v0.12 motion / visual block bottom (visual rows end with a gap).
+        double MotionLanesBottom() const noexcept { return m_visualRows + m_visualPrivacyRows > 0 ? VisualLaneBottom() : MotionLaneBottom(); }
+        // v0.14 HTML motion overlay rows close the block: one row per overlay
+        // track in use, trailing gap like the visual rows.
+        double HtmlLaneTop() const noexcept { return MotionLanesBottom() + (m_visualRows + m_visualPrivacyRows > 0 ? 0.0 : te::kTeMotionLaneGap); }
+        double HtmlLaneRowTop(int track) const noexcept { return HtmlLaneTop() + track * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap); }
+        double HtmlLaneBottom() const noexcept { return HtmlLaneTop() + m_htmlRows * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap); }
+        double LanesBottom() const noexcept { return m_htmlRows > 0 ? HtmlLaneBottom() : MotionLanesBottom(); }
         // v0.11 audio rows (music / sfx, then voice-over) close the lane block under
         // the visual rows; they are always present (hints when empty).
         double AudioMusicTop() const noexcept { return LanesBottom() + 1.0; }
@@ -259,8 +307,9 @@ namespace mortalsc::ui
         void BuildRuler(const EditTimeline& tl, double width);
         void BuildMotionLanes(const EditTimeline& tl, double width);
         void BuildVisualLanes(const EditTimeline& tl, double width);
+        void BuildHtmlLanes(const EditTimeline& tl, double width);
         void BuildAudioLanes(const EditTimeline& tl, double width);
-        void BeginMotionDrag(DragMode mode, int hitIndex, double x, bool visual = false);
+        void BeginMotionDrag(DragMode mode, int hitIndex, double x, bool visual = false, bool html = false);
         void UpdateMotionDrag(double x);
         void FinishMotionDrag(bool commit);
         bool IsMotionDrag() const noexcept
@@ -293,6 +342,7 @@ namespace mortalsc::ui
         std::vector<MotionHitRect> m_motionHitRects;
         std::vector<VisualHitRect> m_visualHitRects;
         std::vector<AudioHitRect> m_audioHitRects;
+        std::vector<HtmlHitRect> m_htmlHitRects;
         int m_mergeHoverIndex = -1;
 
         MotionClipKind m_motionSelKind = MotionClipKind::Zoom;
@@ -306,6 +356,11 @@ namespace mortalsc::ui
         std::string m_audioSelId;
         std::string m_subSelId;
         std::vector<DetectedPause> m_detectedPauses;
+        // v0.14 HTML motion lanes.
+        std::string m_htmlSelId;
+        int m_htmlRows = 0;            // overlay rows in use (pinned: at least one)
+        bool m_dragHtmlLane = false;
+        int m_dragHtmlTrack = 0;
         // Live motion drag (snapshot taken at pointer press).
         MotionClipKind m_dragMotionKind = MotionClipKind::Zoom;
         bool m_dragCameraLane = false;
@@ -337,6 +392,11 @@ namespace mortalsc::ui
         te::shp::Rectangle m_playhead{ nullptr };
         te::shp::Polygon m_playheadHead{ nullptr };
         te::shp::Rectangle m_hoverLine{ nullptr };
+        te::shp::Rectangle m_inspectBand{ nullptr };
+        te::shp::Rectangle m_inspectStartLine{ nullptr };
+        te::shp::Rectangle m_inspectEndLine{ nullptr };
+        int64_t m_inspectStart100ns = -1;
+        int64_t m_inspectEnd100ns = -1;
         te::ctl::Border m_hoverTag{ nullptr };
         te::ctl::TextBlock m_hoverTagText{ nullptr };
         te::shp::Line m_ghostLine{ nullptr };
@@ -382,6 +442,21 @@ namespace mortalsc::ui
         m_hoverLine.Width(1);
         m_hoverLine.Fill(te::TeBrush(te::TeWithAlpha(m_theme.playheadHover, 150)));
         m_hoverLine.IsHitTestVisible(false);
+        // v0.15 inspection pointer (blue, independent of the orange playhead).
+        m_inspectBand = s::Rectangle{};
+        m_inspectBand.Fill(te::TeBrush(te::TeArgb(38, 96, 165, 250)));
+        m_inspectBand.IsHitTestVisible(false);
+        m_inspectBand.Visibility(x::Visibility::Collapsed);
+        m_inspectStartLine = s::Rectangle{};
+        m_inspectStartLine.Width(2);
+        m_inspectStartLine.Fill(te::TeBrush(te::TeArgb(230, 96, 165, 250)));
+        m_inspectStartLine.IsHitTestVisible(false);
+        m_inspectStartLine.Visibility(x::Visibility::Collapsed);
+        m_inspectEndLine = s::Rectangle{};
+        m_inspectEndLine.Width(2);
+        m_inspectEndLine.Fill(te::TeBrush(te::TeArgb(230, 96, 165, 250)));
+        m_inspectEndLine.IsHitTestVisible(false);
+        m_inspectEndLine.Visibility(x::Visibility::Collapsed);
         m_hoverTag = c::Border{};
         m_hoverTag.Background(m_theme.card);
         m_hoverTag.BorderBrush(m_theme.border);
@@ -700,6 +775,48 @@ namespace mortalsc::ui
                 m_captured = m_canvas.CapturePointer(e.Pointer());
                 e.Handled(true);
             }
+            // v0.14 HTML motion lanes: select + move + trim an overlay clip, or
+            // click / drag on an empty row to create one on that track.
+            int htmlTrack = 0;
+            double htmlLaneTop = 0.0;
+            if (!m_captured && HtmlLaneAt(y, htmlTrack, htmlLaneTop))
+            {
+                const int hit = HitTestHtml(x, y);
+                const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (hit >= 0)
+                {
+                    // Copy first: SetHtmlSelection rebuilds the hit rects.
+                    const HtmlHitRect hr = m_htmlHitRects[static_cast<size_t>(hit)];
+                    SetHtmlSelection(hr.id);
+                    if (callbacks.onHtmlClipClicked) callbacks.onHtmlClipClicked(hr.id, ctrl);
+                    const double w = hr.x1 - hr.x0;
+                    const DragMode mode = (x <= hr.x0 + te::kTeMotionTrimPx && w > te::kTeMotionTrimPx * 2.0)
+                        ? DragMode::MotionTrimStart
+                        : (x >= hr.x1 - te::kTeMotionTrimPx && w > te::kTeMotionTrimPx * 2.0)
+                            ? DragMode::MotionTrimEnd
+                            : DragMode::MotionMove;
+                    BeginMotionDrag(mode, hit, x, false, true);
+                }
+                else
+                {
+                    m_dragHtmlLane = true;
+                    m_dragHtmlTrack = htmlTrack;
+                    m_dragVisualLane = false;
+                    m_dragCameraLane = false;
+                    m_dragMotionId.clear();
+                    m_dragOrigStart = Snap(SecTo100(te::TeClamp(XToSec(x), 0.0, dur)));
+                    m_motionGhostA = m_dragOrigStart;
+                    m_motionGhostB = m_dragOrigStart;
+                    m_dragStartX = x;
+                    m_dragMoved = false;
+                    m_drag = DragMode::MotionCreate;
+                    UpdateMotionGhostVisual();
+                }
+                m_hover100ns = -1;
+                UpdateHoverVisual(-1);
+                m_captured = m_canvas.CapturePointer(e.Pointer());
+                e.Handled(true);
+            }
         });
 
         m_canvas.PointerMoved([this, alive](wf::IInspectable const&, inp::PointerRoutedEventArgs const& e)
@@ -917,7 +1034,7 @@ namespace mortalsc::ui
 
     inline void TimelineEditorTimelineControl::SetMotionSelection(MotionClipKind kind, std::string id)
     {
-        if (m_motionSelId == id && (id.empty() || (m_motionSelKind == kind && m_camMotionSelId.empty() && m_subSelId.empty()))) return;
+        if (m_motionSelId == id && (id.empty() || (m_motionSelKind == kind && m_camMotionSelId.empty() && m_subSelId.empty() && m_htmlSelId.empty()))) return;
         m_motionSelKind = kind;
         m_motionSelId = std::move(id);
         if (!m_motionSelId.empty())
@@ -926,6 +1043,7 @@ namespace mortalsc::ui
             m_visualSelId.clear();
             m_audioSelId.clear();
             m_subSelId.clear();
+            m_htmlSelId.clear();
         }
         Rebuild();
     }
@@ -1108,7 +1226,7 @@ namespace mortalsc::ui
     {
         if (m_camMotionSelId == id && (id.empty() || m_motionSelId.empty())) return;
         m_camMotionSelId = std::move(id);
-        if (!m_camMotionSelId.empty()) { m_motionSelId.clear(); m_subSelId.clear(); }
+        if (!m_camMotionSelId.empty()) { m_motionSelId.clear(); m_subSelId.clear(); m_htmlSelId.clear(); }
         Rebuild();
     }
 
@@ -1124,6 +1242,7 @@ namespace mortalsc::ui
             m_camMotionSelId.clear();
             m_visualSelId.clear();
             m_subSelId.clear();
+            m_htmlSelId.clear();
             m_selection.clear();
         }
         Rebuild();
@@ -1139,6 +1258,7 @@ namespace mortalsc::ui
             m_camMotionSelId.clear();
             m_visualSelId.clear();
             m_audioSelId.clear();
+            m_htmlSelId.clear();
             m_selection.clear();
         }
         Rebuild();
@@ -1216,6 +1336,7 @@ namespace mortalsc::ui
             m_camMotionSelId.clear();
             m_audioSelId.clear();
             m_subSelId.clear();
+            m_htmlSelId.clear();
         }
         Rebuild();
     }
@@ -1235,16 +1356,25 @@ namespace mortalsc::ui
         double h = 0.0;
         if (m_visualPrivacyRows > 0) h += te::kTeMotionLaneGap + m_visualPrivacyRows * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap);
         if (m_visualRows > 0) h += m_visualRows * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap);
+        // v0.14: the HTML motion rows live in the same dynamic block, so the
+        // host's height re-fit (onVisualLanesChanged) covers them too.
+        if (m_htmlRows > 0)
+        {
+            if (m_visualPrivacyRows + m_visualRows == 0) h += te::kTeMotionLaneGap;
+            h += m_htmlRows * (te::kTeMotionLaneHeight + te::kTeMotionLaneGap);
+        }
         return h;
     }
 
     // Row count per family: one row per layer track in use (tracks are compacted
     // by OrganizeVisualLayers, but a gap left by hand still gets its own row),
-    // or exactly one row when the family is pinned but empty.
+    // or exactly one row when the family is pinned but empty. The v0.14 HTML
+    // motion rows follow the same rule (one row per overlay track in use).
     inline void TimelineEditorTimelineControl::UpdateVisualLaneRows() noexcept
     {
         int privacy = 0;
         int visual = 0;
+        int html = 0;
         if (m_timeline)
         {
             const auto& v = m_timeline->visual;
@@ -1254,14 +1384,17 @@ namespace mortalsc::ui
             const int stkTrack = v.MaxTrackInUse(VisualClipFamily::Sticker);
             privacy = std::max({ blurTrack, spotTrack, (blurTrack >= 0 || spotTrack >= 0) ? 0 : -1 }) + 1;
             visual = std::max({ ovlTrack, stkTrack, (ovlTrack >= 0 || stkTrack >= 0) ? 0 : -1 }) + 1;
+            html = m_timeline->htmlMotion.MaxTrackInUse() + 1;
         }
         if (m_visualLanesPinned)
         {
             privacy = std::max(privacy, 1);
             visual = std::max(visual, 1);
+            html = std::max(html, 1);
         }
         m_visualPrivacyRows = std::clamp(privacy, 0, kVisualMaxTracks);
         m_visualRows = std::clamp(visual, 0, kVisualMaxTracks);
+        m_htmlRows = std::clamp(html, 0, kHtmlMotionMaxOverlayTracks);
     }
 
     inline bool TimelineEditorTimelineControl::VisualLaneAt(double y, VisualLaneFamily& family, int& track, double& laneTop) const noexcept
@@ -1304,6 +1437,49 @@ namespace mortalsc::ui
         for (size_t i = 0; i < m_visualHitRects.size(); ++i)
         {
             const auto& r = m_visualHitRects[i];
+            if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    // v0.14 HTML motion lanes: selection, hit testing.
+    inline void TimelineEditorTimelineControl::SetHtmlSelection(std::string id)
+    {
+        if (m_htmlSelId == id) return;
+        m_htmlSelId = std::move(id);
+        if (!m_htmlSelId.empty())
+        {
+            // Mirror of the window's exclusive selections.
+            m_motionSelId.clear();
+            m_camMotionSelId.clear();
+            m_visualSelId.clear();
+            m_audioSelId.clear();
+            m_subSelId.clear();
+            m_selection.clear();
+        }
+        Rebuild();
+    }
+
+    inline bool TimelineEditorTimelineControl::HtmlLaneAt(double y, int& track, double& laneTop) const noexcept
+    {
+        for (int t = 0; t < m_htmlRows; ++t)
+        {
+            const double y0 = HtmlLaneRowTop(t);
+            if (y >= y0 && y <= y0 + te::kTeMotionLaneHeight)
+            {
+                track = t;
+                laneTop = y0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline int TimelineEditorTimelineControl::HitTestHtml(double x, double y) const noexcept
+    {
+        for (size_t i = 0; i < m_htmlHitRects.size(); ++i)
+        {
+            const auto& r = m_htmlHitRects[i];
             if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) return static_cast<int>(i);
         }
         return -1;
@@ -1442,6 +1618,7 @@ namespace mortalsc::ui
         wui::Color borderCol = m_theme.clipMediaBorder;
         if (clip.kind == EditClipKind::Freeze) { fill = m_theme.clipFreezeFill; borderCol = m_theme.clipFreezeBorder; }
         else if (clip.kind == EditClipKind::Black) { fill = te::TeArgb(255, 5, 6, 9); borderCol = m_theme.clipBlackBorder; }
+        else if (clip.kind == EditClipKind::Motion) { fill = m_theme.clipMotionFill; borderCol = m_theme.clipMotionBorder; }
         bg.Fill(te::TeBrush(fill));
         bg.Stroke(te::TeBrush(selected ? m_theme.playhead : borderCol));
         bg.StrokeThickness(selected ? 2.0 : 1.0);
@@ -1591,6 +1768,9 @@ namespace mortalsc::ui
         std::wstring label;
         if (clip.kind == EditClipKind::Black) label = clip.label.empty() ? std::wstring(TrSource(L"\u9ED1\u573A")) : Utf8ToWide(clip.label);
         else if (clip.kind == EditClipKind::Freeze) label = clip.label.empty() ? std::wstring(TrSource(L"\u5B9A\u683C")) : Utf8ToWide(clip.label);
+        else if (clip.kind == EditClipKind::Motion) label = clip.label.empty()
+            ? std::wstring(L"HTML ") + Utf8ToWide(mortalsc::HtmlMotionTemplateDisplayName(clip.htmlMotion.templateId))
+            : Utf8ToWide(clip.label);
         else if (!clip.label.empty()) label = Utf8ToWide(clip.label);
         else if (source) label = Utf8ToWide(source->displayName.empty() ? source->path : source->displayName);
         else label = Utf8ToWide(clip.sourceId);
@@ -1645,6 +1825,7 @@ namespace mortalsc::ui
         m_motionHitRects.clear();
         m_visualHitRects.clear();
         m_audioHitRects.clear();
+        m_htmlHitRects.clear();
         m_canvas.Children().Clear();
         m_canvas.Children().Append(m_hitBackdrop);
         const double width = m_width;
@@ -1686,9 +1867,13 @@ namespace mortalsc::ui
             }
             BuildMotionLanes(tl, width);
             BuildVisualLanes(tl, width);
+            BuildHtmlLanes(tl, width);
             BuildAudioLanes(tl, width);
         }
         // Overlay stack.
+        m_canvas.Children().Append(m_inspectBand);
+        m_canvas.Children().Append(m_inspectStartLine);
+        m_canvas.Children().Append(m_inspectEndLine);
         m_canvas.Children().Append(m_hoverLine);
         m_canvas.Children().Append(m_ghostRect);
         m_canvas.Children().Append(m_ghostLine);
@@ -1700,6 +1885,7 @@ namespace mortalsc::ui
         m_rebuilding = false;
         UpdatePlayheadVisual();
         UpdateHoverVisual(m_hover100ns);
+        UpdateInspectionVisual();
         UpdateGhostVisual();
         UpdateMotionGhostVisual();
         UpdateScrollBar();
@@ -1713,6 +1899,7 @@ namespace mortalsc::ui
             m_hitBackdrop.Height(FullHeight());
             UpdatePlayheadVisual();
             UpdateHoverVisual(m_hover100ns);
+            UpdateInspectionVisual();
             UpdateGhostVisual();
             UpdateMotionGhostVisual();
             if (callbacks.onVisualLanesChanged) callbacks.onVisualLanesChanged(block);
@@ -2031,6 +2218,89 @@ namespace mortalsc::ui
         }
     }
 
+    // v0.14: HTML motion overlay rows under the visual rows (one row per overlay
+    // track in use). Main-track chapter transitions are Motion clips and are
+    // drawn by BuildClipVisual on the main track.
+    inline void TimelineEditorTimelineControl::BuildHtmlLanes(const EditTimeline& tl, double width)
+    {
+        namespace x = te::xaml;
+        namespace c = te::ctl;
+        namespace s = te::shp;
+        const int rows = m_htmlRows;
+        if (rows <= 0) return;
+        const auto& hm = tl.htmlMotion;
+        const double h = te::kTeMotionLaneHeight - 2.0;
+        const double y0 = 1.0;
+        const te::wui::Color htmlAccent = te::TeArgb(255, 45, 212, 191);
+
+        const auto laneBg = [&](double top)
+        {
+            s::Rectangle bg{};
+            bg.Width(width);
+            bg.Height(te::kTeMotionLaneHeight);
+            bg.Fill(te::TeBrush(te::TeWithAlpha(m_theme.trackBackdrop, 255)));
+            te::ctl::Canvas::SetTop(bg, top);
+            AddDecorative(bg);
+        };
+        for (int t = 0; t < rows; ++t) laneBg(HtmlLaneRowTop(t));
+        {
+            s::Line close{};
+            const double bottom = LanesBottom();
+            close.X1(0); close.Y1(bottom); close.X2(width); close.Y2(bottom);
+            close.Stroke(te::TeBrush(m_theme.rulerLine));
+            close.StrokeThickness(1);
+            AddDecorative(close);
+        }
+
+        int drawn = 0;
+        for (const HtmlMotionClip& clip : hm.overlays)
+        {
+            const double x0 = TimeToX(clip.start100ns);
+            const double x1 = TimeToX(clip.End100ns());
+            if (x1 < 0 || x0 > width) continue;
+            const double top = HtmlLaneRowTop(std::clamp(clip.track, 0, kHtmlMotionMaxOverlayTracks - 1));
+            HtmlHitRect hr{};
+            hr.track = clip.track;
+            hr.id = clip.id;
+            hr.start100ns = clip.start100ns;
+            hr.duration100ns = clip.duration100ns;
+            hr.x0 = x0; hr.x1 = x1; hr.y0 = top + y0; hr.y1 = top + y0 + h;
+            m_htmlHitRects.push_back(hr);
+            std::wstring label = clip.label.empty()
+                ? mortalsc::Utf8ToWide(mortalsc::HtmlMotionTemplateDisplayName(clip.data.templateId))
+                : mortalsc::Utf8ToWide(clip.label);
+            if (clip.data.audioMuted) label += L" (静音)";
+            m_canvas.Children().Append(BuildMotionClipVisual(MotionClipKind::Zoom, false, false, clip.id, label, false,
+                IsHtmlSelected(clip.id), x0, x1, top + y0, h, 2));
+            ++drawn;
+        }
+
+        const double top = HtmlLaneTop();
+        c::Border chipBg{};
+        chipBg.Background(m_theme.card);
+        chipBg.BorderBrush(te::TeBrush(htmlAccent));
+        chipBg.BorderThickness(x::Thickness{ 1, 1, 1, 1 });
+        chipBg.CornerRadius(x::CornerRadius{ 4, 4, 4, 4 });
+        chipBg.Padding(x::Thickness{ 6, 0, 6, 0 });
+        auto chipText = te::TeText(m_theme, L"\u52A8\u6548", 10, true, false);   // 动效
+        chipText.Foreground(m_theme.textPrimary);
+        chipBg.Child(chipText);
+        chipBg.IsHitTestVisible(false);
+        te::ctl::Canvas::SetLeft(chipBg, 6);
+        te::ctl::Canvas::SetTop(chipBg, top + (te::kTeMotionLaneHeight - 18.0) * 0.5);
+        te::ctl::Canvas::SetZIndex(chipBg, 30);
+        m_canvas.Children().Append(chipBg);
+        if (drawn == 0 && width > 220.0)
+        {
+            auto hint = te::TeText(m_theme, L"\u70B9\u51FB\u6216\u62D6\u62FD\u7A7A\u767D\u5904\u65B0\u5EFA HTML \u52A8\u6548\uFF08\u6A21\u677F\u89C1\u5C5E\u6027\u533A\u300CHTML \u52A8\u6548\u300D\uFF09\uFF1B\u62D6\u62FD\u7247\u6BB5\u53EF\u79FB\u52A8 / \u4FEE\u526A", 10, false, false);
+            hint.Foreground(m_theme.textMuted);
+            hint.IsHitTestVisible(false);
+            te::ctl::Canvas::SetLeft(hint, 58);
+            te::ctl::Canvas::SetTop(hint, top + 5.0);
+            m_canvas.Children().Append(hint);
+        }
+    }
+
     // v0.11: audio rows under the motion lanes. Row 1 holds the music / sfx
     // clips, row 2 the voice-over clips; overlapping clips of one row (different
     // model lanes) are stacked into sub-rows. The sound synth is a whole-timeline
@@ -2249,11 +2519,13 @@ namespace mortalsc::ui
         bg.RadiusX(4);
         bg.RadiusY(4);
         // v0.12 visual lanes: privacy = violet, visual (B-Roll / sticker) = rose; v0.13 subtitle = blue.
+        // v0.14 HTML motion overlays = teal.
         te::wui::Color accent;
         te::med::Brush strokeBrush{ nullptr };
         if (visualFamily == 0) { accent = te::TeArgb(255, 167, 139, 250); strokeBrush = te::TeBrush(accent); }
         else if (visualFamily == 1) { accent = te::TeArgb(255, 244, 114, 182); strokeBrush = te::TeBrush(accent); }
         else if (isSubtitle) { accent = te::TeArgb(255, 59, 130, 246); strokeBrush = te::TeBrush(accent); }
+        else if (visualFamily == 2) { accent = te::TeArgb(255, 45, 212, 191); strokeBrush = te::TeBrush(accent); }
         else if (isCamera) { accent = te::TeArgb(255, 16, 185, 129); strokeBrush = m_theme.emerald; }
         else if (zoomKind) { accent = m_theme.cyanColor; strokeBrush = m_theme.cyan; }
         else { accent = m_theme.amberColor; strokeBrush = m_theme.amber; }
@@ -2301,13 +2573,32 @@ namespace mortalsc::ui
     // reported through onMotionClipDrag/onCameraMotionDrag(false); final (true).
     // -----------------------------------------------------------------------
 
-    inline void TimelineEditorTimelineControl::BeginMotionDrag(DragMode mode, int hitIndex, double x, bool visual)
+    inline void TimelineEditorTimelineControl::BeginMotionDrag(DragMode mode, int hitIndex, double x, bool visual, bool html)
     {
+        if (html)
+        {
+            if (hitIndex < 0 || hitIndex >= static_cast<int>(m_htmlHitRects.size())) return;
+            const HtmlHitRect& hr = m_htmlHitRects[static_cast<size_t>(hitIndex)];
+            m_dragHtmlLane = true;
+            m_dragHtmlTrack = hr.track;
+            m_dragVisualLane = false;
+            m_dragCameraLane = false;
+            m_dragMotionId = hr.id;
+            m_dragOrigStart = hr.start100ns;
+            m_dragOrigDur = hr.duration100ns;
+            m_dragLastStart = hr.start100ns;
+            m_dragLastDur = hr.duration100ns;
+            m_dragStartX = x;
+            m_dragMoved = false;
+            m_drag = mode;
+            return;
+        }
         if (visual)
         {
             if (hitIndex < 0 || hitIndex >= static_cast<int>(m_visualHitRects.size())) return;
             const VisualHitRect& hr = m_visualHitRects[static_cast<size_t>(hitIndex)];
             m_dragVisualLane = true;
+            m_dragHtmlLane = false;
             m_dragCameraLane = false;
             m_dragSubtitleLane = false;
             m_dragVisualFamily = hr.family;
@@ -2325,6 +2616,7 @@ namespace mortalsc::ui
         if (hitIndex < 0 || hitIndex >= static_cast<int>(m_motionHitRects.size())) return;
         const MotionHitRect& hr = m_motionHitRects[static_cast<size_t>(hitIndex)];
         m_dragVisualLane = false;
+        m_dragHtmlLane = false;
         m_dragMotionKind = hr.kind;
         m_dragCameraLane = hr.isCamera;
         m_dragSubtitleLane = hr.isSubtitle;
@@ -2357,7 +2649,19 @@ namespace mortalsc::ui
         int64_t prevEnd = 0;
         int64_t nextStart = total > 0 ? total : INT64_MAX;
         bool passed = false;
-        if (m_dragVisualLane)
+        if (m_dragHtmlLane)
+        {
+            // v0.14: overlays on different tracks may overlap; only clips of
+            // the same track bound the move / trim.
+            for (const HtmlMotionClip& c : m_timeline->htmlMotion.overlays)
+            {
+                if (c.track != m_dragHtmlTrack) continue;
+                if (c.id == m_dragMotionId) { passed = true; continue; }
+                if (passed) { nextStart = std::min(nextStart, c.start100ns); break; }
+                prevEnd = std::max(prevEnd, c.End100ns());
+            }
+        }
+        else if (m_dragVisualLane)
         {
             // Visual clips may overlap across tracks, so only clips of the same
             // family on the same track bound the move / trim.
@@ -2419,7 +2723,7 @@ namespace mortalsc::ui
                 prevEnd = std::max(prevEnd, c.End100ns());
             }
         }
-        const int64_t minDur = m_dragVisualLane ? te::TeSecTo100(te::kTeVisualMinClipSec)
+        const int64_t minDur = (m_dragVisualLane || m_dragHtmlLane) ? te::TeSecTo100(te::kTeVisualMinClipSec)
             : (m_dragSubtitleLane ? kSubtitleMinCueDuration100ns
             : (m_dragCameraLane ? kCameraMotionMinDuration100ns : kMotionMinClipDuration100ns));
         const int64_t origEnd = m_dragOrigStart + m_dragOrigDur;
@@ -2445,7 +2749,11 @@ namespace mortalsc::ui
         m_dragMoved = true;
         m_dragLastStart = start;
         m_dragLastDur = dur;
-        if (m_dragVisualLane)
+        if (m_dragHtmlLane)
+        {
+            if (callbacks.onHtmlClipDrag) callbacks.onHtmlClipDrag(m_dragMotionId, start, dur, false);
+        }
+        else if (m_dragVisualLane)
         {
             if (callbacks.onVisualClipDrag) callbacks.onVisualClipDrag(m_dragVisualFamily, m_dragMotionId, start, dur, false);
         }
@@ -2476,6 +2784,8 @@ namespace mortalsc::ui
             const MotionClipKind kind = m_dragMotionKind;
             const bool isCam = m_dragCameraLane;
             const bool isVisual = m_dragVisualLane;
+            const bool isHtml = m_dragHtmlLane;
+            const int htmlTrack = m_dragHtmlTrack;
             const VisualLaneFamily vFamily = m_dragVisualFamily;
             const bool isSub = m_dragSubtitleLane;
             m_motionGhostA = m_motionGhostB = -1;
@@ -2483,9 +2793,15 @@ namespace mortalsc::ui
             m_dragCameraLane = false;
             m_dragVisualLane = false;
             m_dragSubtitleLane = false;
+            m_dragHtmlLane = false;
             if (commit)
             {
-                if (isVisual)
+                if (isHtml)
+                {
+                    if (callbacks.onHtmlLaneCreate)
+                        callbacks.onHtmlLaneCreate(htmlTrack, std::max<int64_t>(0, a), moved ? std::max<int64_t>(0, b - a) : 0);
+                }
+                else if (isVisual)
                 {
                     if (callbacks.onVisualLaneCreate)
                         callbacks.onVisualLaneCreate(vFamily, std::max<int64_t>(0, a), moved ? std::max<int64_t>(0, b - a) : 0);
@@ -2512,6 +2828,7 @@ namespace mortalsc::ui
             const MotionClipKind kind = m_dragMotionKind;
             const bool isCam = m_dragCameraLane;
             const bool isVisual = m_dragVisualLane;
+            const bool isHtml = m_dragHtmlLane;
             const VisualLaneFamily vFamily = m_dragVisualFamily;
             const bool isSub = m_dragSubtitleLane;
             const std::string id = m_dragMotionId;
@@ -2522,9 +2839,14 @@ namespace mortalsc::ui
             m_dragCameraLane = false;
             m_dragVisualLane = false;
             m_dragSubtitleLane = false;
+            m_dragHtmlLane = false;
             if (commit && moved && !id.empty())
             {
-                if (isVisual)
+                if (isHtml)
+                {
+                    if (callbacks.onHtmlClipDrag) callbacks.onHtmlClipDrag(id, start, dur, true);
+                }
+                else if (isVisual)
                 {
                     if (callbacks.onVisualClipDrag) callbacks.onVisualClipDrag(vFamily, id, start, dur, true);
                 }
@@ -2552,10 +2874,12 @@ namespace mortalsc::ui
             m_motionGhostRect.Visibility(te::xaml::Visibility::Collapsed);
             return;
         }
-        const double top = m_dragVisualLane
-            ? VisualLaneRowTop(m_dragVisualFamily, m_dragVisualTrack)
-            : m_dragSubtitleLane
-                ? MotionSubtitleLaneTop()
+        const double top = m_dragHtmlLane
+            ? HtmlLaneRowTop(m_dragHtmlTrack)
+            : m_dragVisualLane
+                ? VisualLaneRowTop(m_dragVisualFamily, m_dragVisualTrack)
+                : m_dragSubtitleLane
+                    ? MotionSubtitleLaneTop()
                 : m_dragCameraLane
                     ? MotionCameraLaneTop()
                     : (m_dragMotionKind == MotionClipKind::Zoom ? MotionZoomLaneTop() : Motion3dLaneTop());
@@ -2604,6 +2928,54 @@ namespace mortalsc::ui
         te::ctl::Canvas::SetLeft(m_hoverTag, std::max(0.0, tagX));
         te::ctl::Canvas::SetTop(m_hoverTag, te::kTeRulerHeight - 20.0);
         te::ctl::Canvas::SetZIndex(m_hoverTag, 60);
+    }
+
+    inline void TimelineEditorTimelineControl::UpdateInspectionVisual()
+    {
+        if (!m_canvas || !m_inspectBand) return;
+        if (m_inspectStart100ns < 0)
+        {
+            m_inspectBand.Visibility(te::xaml::Visibility::Collapsed);
+            m_inspectStartLine.Visibility(te::xaml::Visibility::Collapsed);
+            m_inspectEndLine.Visibility(te::xaml::Visibility::Collapsed);
+            return;
+        }
+        const double h = FullHeight();
+        const double x0 = TimeToX(m_inspectStart100ns);
+        const double x1 = TimeToX(std::max(m_inspectEnd100ns, m_inspectStart100ns));
+        const double w = std::max(2.0, x1 - x0);
+        m_inspectBand.Height(h);
+        te::ctl::Canvas::SetLeft(m_inspectBand, x0);
+        te::ctl::Canvas::SetTop(m_inspectBand, 0.0);
+        te::ctl::Canvas::SetZIndex(m_inspectBand, 33);
+        te::ctl::Canvas::SetLeft(m_inspectStartLine, x0 - 1.0);
+        te::ctl::Canvas::SetTop(m_inspectStartLine, 0.0);
+        m_inspectStartLine.Height(h);
+        te::ctl::Canvas::SetZIndex(m_inspectStartLine, 34);
+        te::ctl::Canvas::SetLeft(m_inspectEndLine, x0 + w - 1.0);
+        te::ctl::Canvas::SetTop(m_inspectEndLine, 0.0);
+        m_inspectEndLine.Height(h);
+        te::ctl::Canvas::SetZIndex(m_inspectEndLine, 34);
+        m_inspectBand.Width(w);
+        m_inspectBand.Visibility(te::xaml::Visibility::Visible);
+        m_inspectStartLine.Visibility(te::xaml::Visibility::Visible);
+        m_inspectEndLine.Visibility(te::xaml::Visibility::Visible);
+    }
+
+    inline void TimelineEditorTimelineControl::SetInspectionRange(int64_t start100ns, int64_t end100ns)
+    {
+        if (start100ns < 0) { ClearInspectionRange(); return; }
+        if (end100ns < start100ns) std::swap(start100ns, end100ns);
+        m_inspectStart100ns = start100ns;
+        m_inspectEnd100ns = end100ns;
+        UpdateInspectionVisual();
+    }
+
+    inline void TimelineEditorTimelineControl::ClearInspectionRange()
+    {
+        m_inspectStart100ns = -1;
+        m_inspectEnd100ns = -1;
+        UpdateInspectionVisual();
     }
 
     inline void TimelineEditorTimelineControl::UpdateGhostVisual()

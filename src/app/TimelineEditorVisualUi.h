@@ -489,6 +489,9 @@ namespace mortalsc::ui
         if (!m_audioSelId.empty()) ClearAudioSelection();
         // v0.13: exclusive with the subtitle cue selection as well.
         if (!m_subSelId.empty()) ClearSubtitleSelection();
+        // v0.14: exclusive with the HTML motion clip selection as well.
+        m_pendingHtmlSelId.clear();
+        if (!m_htmlSelId.empty()) ClearHtmlSelection();
         m_timelineCtl.SetVisualSelection(id);
         const int64_t start = te_visual_ui::StartOf(*m_timeline, id);
         const int64_t end = start + te_visual_ui::DurationOf(*m_timeline, id);

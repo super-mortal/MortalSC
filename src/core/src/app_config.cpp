@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <locale>
 #include <sstream>
 #include <unordered_map>
@@ -23,6 +24,7 @@
 #endif
 #include <windows.h>
 #include <wincrypt.h>
+#include <winhttp.h>
 
 namespace mortalsc {
 
@@ -592,6 +594,7 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
         oss << "  \"editorInspectorVisible\": " << (ed.inspectorVisible ? "true" : "false") << ",\n";
         oss << "  \"editorLowResPreview\": " << (ed.lowResPreview ? "true" : "false") << ",\n";
         oss << "  \"editorSnapEnabled\": " << (ed.snapEnabled ? "true" : "false") << ",\n";
+        oss << "  \"editorPrerenderCacheEnabled\": " << (ed.prerenderCacheEnabled ? "true" : "false") << ",\n";
         oss << "  \"editorWindowX\": " << ed.windowX << ",\n";
         oss << "  \"editorWindowY\": " << ed.windowY << ",\n";
         oss << "  \"editorWindowWidth\": " << ed.windowWidth << ",\n";
@@ -615,6 +618,18 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
         : ProtectLocalSecretDpapi(config.speechApiKey);
     oss << "  \"speechApiKeyProtected\": \"" << EscapeJsonString(protectedKey) << "\",\n";
     oss << "  \"speechApiModel\": \"" << EscapeJsonString(config.speechApiModel) << "\",\n";
+    // v0.15 editing assistant (off by default: no background process, pipe or
+    // network activity until the user configures a provider).
+    oss << "  \"assistantEnabled\": " << (config.assistantEnabled ? "true" : "false") << ",\n";
+    oss << "  \"assistantProvider\": \"" << EscapeJsonString(config.assistantProvider) << "\",\n";
+    oss << "  \"assistantCliCommand\": \"" << EscapeJsonString(config.assistantCliCommand) << "\",\n";
+    oss << "  \"assistantApiBaseUrl\": \"" << EscapeJsonString(config.assistantApiBaseUrl) << "\",\n";
+    oss << "  \"assistantApiModel\": \"" << EscapeJsonString(config.assistantApiModel) << "\",\n";
+    const std::string protectedAssistantKey = config.assistantApiKey.empty()
+        ? std::string{}
+        : ProtectLocalSecretDpapi(config.assistantApiKey);
+    oss << "  \"assistantApiKeyProtected\": \"" << EscapeJsonString(protectedAssistantKey) << "\",\n";
+    oss << "  \"assistantTimeoutMs\": " << config.assistantTimeoutMs << ",\n";
     // v0.16 resident / localization / update settings (flat keys, all optional on load)
     oss << "  \"language\": \"" << EscapeJsonString(config.language) << "\",\n";
     oss << "  \"closeBehavior\": \"" << EscapeJsonString(config.closeBehavior) << "\",\n";
@@ -860,6 +875,7 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
         getBool("editorInspectorVisible", ed.inspectorVisible);
         getBool("editorLowResPreview", ed.lowResPreview);
         getBool("editorSnapEnabled", ed.snapEnabled);
+        getBool("editorPrerenderCacheEnabled", ed.prerenderCacheEnabled);   // v0.14 (missing -> default)
         if (getInt("editorWindowX", num)) ed.windowX = static_cast<int32_t>(num);
         if (getInt("editorWindowY", num)) ed.windowY = static_cast<int32_t>(num);
         if (getInt("editorWindowWidth", num)) ed.windowWidth = static_cast<int32_t>(num);
@@ -899,6 +915,38 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
             getStr("speechApiKey", cfg.speechApiKey, true);
         }
         getStr("speechApiModel", cfg.speechApiModel, false);
+    }
+
+    // v0.15 editing assistant: provider, optional local CLI agent command,
+    // optional compatible Tool-Calling endpoint (key via DPAPI only).
+    {
+        getBool("assistantEnabled", cfg.assistantEnabled);
+        std::string provider = cfg.assistantProvider;
+        getStr("assistantProvider", provider, false);
+        if (provider == "local" || provider == "cli" || provider == "api") cfg.assistantProvider = provider;
+        getStr("assistantCliCommand", cfg.assistantCliCommand, true);
+        getStr("assistantApiBaseUrl", cfg.assistantApiBaseUrl, true);
+        getStr("assistantApiModel", cfg.assistantApiModel, true);
+        std::string protectedKey;
+        getStr("assistantApiKeyProtected", protectedKey, true);
+        if (!protectedKey.empty()) {
+            std::string plain;
+            if (UnprotectLocalSecretDpapi(protectedKey, plain)) {
+                cfg.assistantApiKey = std::move(plain);
+            } else {
+                LogWarn("[app_config] Failed to decrypt assistantApiKeyProtected via Windows DPAPI; ignoring stored key.");
+            }
+        }
+        // The saved per-round timeout must be read back explicitly; without
+        // this the user's choice fell back to the default on every round
+        // (LoadAssistantConfig re-reads the file each time).
+        int64_t timeoutVal = 0;
+        if (getInt("assistantTimeoutMs", timeoutVal) && timeoutVal >= 0 && timeoutVal <= 0xFFFFFFFFLL) {
+            cfg.assistantTimeoutMs = static_cast<uint32_t>(timeoutVal);
+        }
+        if (cfg.assistantTimeoutMs < kAssistantTimeoutMinMs || cfg.assistantTimeoutMs > kAssistantTimeoutMaxMs) {
+            cfg.assistantTimeoutMs = kAssistantTimeoutDefaultMs;
+        }
     }
 
     // v0.16 resident / localization / update settings: validate enumerated values,
@@ -1079,6 +1127,11 @@ ErrorInfo SaveAppConfig(const AppConfig& config, const std::string& configFilePa
             ErrorCode::RuntimeError,
             "Windows DPAPI 加密本机语音转写 API 密钥失败，已中止保存配置。");
     }
+    if (!config.assistantApiKey.empty() && ProtectLocalSecretDpapi(config.assistantApiKey).empty()) {
+        return ErrorInfo::Make(
+            ErrorCode::RuntimeError,
+            "Windows DPAPI 加密智能助手 API 密钥失败，已中止保存配置。");
+    }
 
     if (!parentDir.empty()) {
         ErrorInfo dirErr = EnsureDirectoryExists(PathToUtf8(parentDir));
@@ -1114,6 +1167,81 @@ ErrorInfo SaveAppConfig(const AppConfig& config, const std::string& configFilePa
         }
     }
 
+    return ErrorInfo::Success();
+}
+
+ErrorInfo ValidateAssistantApiConfig(const std::string& baseUrl, const std::string& model, const std::string& apiKey) {
+    auto trim = [](const std::string& s) {
+        size_t a = 0, b = s.size();
+        while (a < b && static_cast<unsigned char>(s[a]) <= ' ') ++a;
+        while (b > a && static_cast<unsigned char>(s[b - 1]) <= ' ') --b;
+        return s.substr(a, b - a);
+    };
+    auto lower = [](std::string s) {
+        for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    auto hasControlOrSpace = [](const std::string& s) {
+        for (unsigned char ch : s) {
+            if (ch <= 0x20 || ch == 0x7F) return true;
+        }
+        return false;
+    };
+
+    const std::string url = trim(baseUrl);
+    if (url.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "智能助手 API 地址不能为空。");
+    }
+    if (hasControlOrSpace(url)) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "智能助手 API 地址包含非法空白或控制字符。");
+    }
+    if (!apiKey.empty() && hasControlOrSpace(apiKey)) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "智能助手 API 密钥包含非法空白或控制字符。");
+    }
+    if (trim(model).empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "智能助手 API 模型名称不能为空。");
+    }
+
+    const std::wstring wUrl = Utf8ToWide(url);
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t schemeBuf[32]{};
+    wchar_t hostBuf[256]{};
+    wchar_t userBuf[128]{};
+    wchar_t passBuf[128]{};
+    wchar_t pathBuf[2048]{};
+    uc.lpszScheme = schemeBuf;
+    uc.dwSchemeLength = static_cast<DWORD>(std::size(schemeBuf));
+    uc.lpszHostName = hostBuf;
+    uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
+    uc.lpszUserName = userBuf;
+    uc.dwUserNameLength = static_cast<DWORD>(std::size(userBuf));
+    uc.lpszPassword = passBuf;
+    uc.dwPasswordLength = static_cast<DWORD>(std::size(passBuf));
+    uc.lpszUrlPath = pathBuf;
+    uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
+
+    if (!WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc)) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "智能助手 API 地址格式无效，无法解析（需为 https://host/path 形式）。");
+    }
+    if (uc.dwUserNameLength > 0 || uc.dwPasswordLength > 0) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "智能助手 API 地址禁止包含用户名或密码（userinfo）。");
+    }
+    if (uc.dwHostNameLength == 0 || uc.nPort == 0) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "智能助手 API 地址缺少有效主机名或端口。");
+    }
+    const std::string host = lower(WideToUtf8(std::wstring(hostBuf, uc.dwHostNameLength)));
+    if (host.empty() || host.find('@') != std::string::npos || host.find('/') != std::string::npos) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "智能助手 API 主机名非法。");
+    }
+    const bool isHttps = (uc.nScheme == INTERNET_SCHEME_HTTPS);
+    const bool isHttpExactLoopback = (uc.nScheme == INTERNET_SCHEME_HTTP) &&
+                                     (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]");
+    if (!isHttps && !isHttpExactLoopback) {
+        return ErrorInfo::Make(
+            ErrorCode::InvalidArgument,
+            "智能助手 API 地址必须使用 https://（仅精确本机环回 localhost / 127.0.0.1 / [::1] 允许 http://）。");
+    }
     return ErrorInfo::Success();
 }
 
