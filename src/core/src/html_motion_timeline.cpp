@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -915,6 +916,43 @@ std::string RelativeInsidePackage(const std::filesystem::path& pkg, const std::f
     return normalized;
 }
 
+// Image-slot replacements are limited to the still-image formats the engine
+// serves (PNG / JPEG / WebP / GIF, see html_motion_engine.cpp) and to
+// kHtmlMotionImageMaxBytes, so a mis-pointed path (a video, a disc image, a
+// truncated or empty file) is rejected before anything is copied into the
+// package. The format is verified by file header, not by extension alone.
+ErrorInfo HtmlMotionImageFileProblem(const std::filesystem::path& file, const std::string& display) {
+    std::error_code ec;
+    const uintmax_t size = std::filesystem::file_size(file, ec);
+    if (ec) return ErrorInfo::Make(ErrorCode::IoError, "无法读取图片大小：" + display);
+    if (size == 0) return ErrorInfo::Make(ErrorCode::InvalidArgument, "图片文件为空：" + display);
+    if (size > kHtmlMotionImageMaxBytes) {
+        return ErrorInfo::Make(
+            ErrorCode::InvalidArgument,
+            "图片超过 " + std::to_string(kHtmlMotionImageMaxBytes / (1024ull * 1024ull)) + " MiB 上限：" + display);
+    }
+    unsigned char head[12] = {};
+    std::streamsize got = 0;
+    {
+        std::ifstream in(file, std::ios::binary);
+        if (!in.is_open()) return ErrorInfo::Make(ErrorCode::IoError, "无法打开图片：" + display);
+        in.read(reinterpret_cast<char*>(head), static_cast<std::streamsize>(sizeof(head)));
+        got = in.gcount();
+        if (got < 6) {
+            return ErrorInfo::Make(ErrorCode::InvalidArgument, "不是受支持的图片（仅支持 PNG / JPEG / WebP / GIF）：" + display);
+        }
+    }
+    auto starts = [&](const void* sig, size_t n) { return std::memcmp(head, sig, n) == 0; };
+    const bool png = starts("\x89PNG\r\n\x1a\n", 8);
+    const bool jpeg = starts("\xFF\xD8\xFF", 3);
+    const bool gif = starts("GIF87a", 6) || starts("GIF89a", 6);
+    const bool webp = got >= 12 && starts("RIFF", 4) && std::memcmp(head + 8, "WEBP", 4) == 0;
+    if (!(png || jpeg || gif || webp)) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "不是受支持的图片（仅支持 PNG / JPEG / WebP / GIF）：" + display);
+    }
+    return ErrorInfo::Success();
+}
+
 } // namespace
 
 Result<std::string> ResolveHtmlMotionPackageImagePath(
@@ -929,6 +967,7 @@ Result<std::string> ResolveHtmlMotionPackageImagePath(
     if (!std::filesystem::exists(src, ec) || !std::filesystem::is_regular_file(src, ec)) {
         return Result<std::string>::Failure(ErrorCode::IoError, "图片不存在：" + imagePathUtf8);
     }
+    if (ErrorInfo e = HtmlMotionImageFileProblem(src, imagePathUtf8); !e.Ok()) return Result<std::string>::Failure(e);
     const std::filesystem::path pkg = PathFromUtf8(packageDirUtf8);
     const std::string inside = RelativeInsidePackage(pkg, src);
     if (!inside.empty()) return Result<std::string>::Success(inside);
@@ -938,7 +977,8 @@ Result<std::string> ResolveHtmlMotionPackageImagePath(
 Result<std::string> CopyHtmlMotionImageIntoPackage(
     const std::string& packageDirUtf8,
     const std::string& imagePathUtf8,
-    bool* outCreatedNew)
+    bool* outCreatedNew,
+    const std::atomic<bool>* cancelFlag)
 {
     if (outCreatedNew) *outCreatedNew = false;
     if (packageDirUtf8.empty()) {
@@ -952,6 +992,7 @@ Result<std::string> CopyHtmlMotionImageIntoPackage(
     if (!std::filesystem::exists(src, ec) || !std::filesystem::is_regular_file(src, ec)) {
         return Result<std::string>::Failure(ErrorCode::IoError, "图片不存在：" + imagePathUtf8);
     }
+    if (ErrorInfo e = HtmlMotionImageFileProblem(src, imagePathUtf8); !e.Ok()) return Result<std::string>::Failure(e);
     const std::filesystem::path pkg = PathFromUtf8(packageDirUtf8);
 
     // Already stored inside the package: reference it as-is (no duplicate copy).
@@ -981,7 +1022,14 @@ Result<std::string> CopyHtmlMotionImageIntoPackage(
     }
     constexpr size_t kChunk = 1024u * 1024u;
     std::vector<char> buf(kChunk);
+    bool cancelled = false;
     while (in) {
+        // A 32 MiB cap bounds the loop; the flag is polled per 1 MiB chunk so a
+        // stopped MCP session never waits for the copy on its worker thread.
+        if (cancelFlag && cancelFlag->load()) {
+            cancelled = true;
+            break;
+        }
         in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
         const std::streamsize got = in.gcount();
         if (got <= 0) break;
@@ -989,11 +1037,12 @@ Result<std::string> CopyHtmlMotionImageIntoPackage(
         if (!out.good()) break;
     }
     out.flush();
-    const bool ok = out.good() && in.eof();
+    const bool ok = !cancelled && out.good() && in.eof();
     out.close();
     in.close();
     if (!ok) {
         std::filesystem::remove(dst, ec);
+        if (cancelled) return Result<std::string>::Failure(ErrorCode::Cancelled, "复制图片已取消：" + PathToUtf8(dst));
         return Result<std::string>::Failure(ErrorCode::IoError, "复制图片失败：" + PathToUtf8(dst));
     }
     const std::string rel = RelativeInsidePackage(pkg, dst);

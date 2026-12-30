@@ -501,7 +501,7 @@ std::vector<McpToolDefinition> MakeDefinitions() {
         s.Add("durationSec", PropNumber("Length (add_transition: required; add_overlay: template default; update: re-time an overlay).", 0.001, 43200.0));
         s.Add("track", PropInt("Overlay lane 0..1 (add_overlay: default = lowest free lane; update: move the card).", 0, kHtmlMotionMaxOverlayTracks - 1));
         s.Add("params", Prop("object", "Template parameter overrides name -> string (Lines / Code: '\\n' between rows). \"\" or the default value removes an override."));
-        s.Add("elements", Prop("array", "Element edits [{elementId (required), hidden, offsetX, offsetY, scale, rotation, color, fontWeight, imagePath}]; only the supplied fields change (color \"\" / fontWeight 0 restore the template)."));
+        s.Add("elements", Prop("array", "Element edits [{elementId (required), hidden, offsetX, offsetY, scale, rotation, color, fontWeight, imagePath}]; only the supplied fields change (color \"\" / fontWeight 0 restore the template). imagePath: PNG / JPEG / WebP / GIF up to 32 MiB, copied into <package>/html-motion."));
         s.Add("showCameraSlot", Prop("boolean", "Show / hide the embedded camera picture-in-picture slot."));
         s.Add("slotRect", Prop("object", "Camera slot rect {left, top, width, height}, canvas-normalized inside [0, 1]."));
         s.Add("slotCornerRadius", PropNumber("Camera slot corner radius 0..1 (0.5 = ellipse).", 0.0, 1.0));
@@ -2214,7 +2214,9 @@ McpToolResult ToolEditHtmlMotion(const JsonValue& args, McpToolContext& ctx) {
             return McpToolResult::Fail(mcp::kErrUnsupported, "no package is open; image replacements are stored inside the package");
         }
         bool createdNew = false;
-        Result<std::string> copied = CopyHtmlMotionImageIntoPackage(ctx.packageDirUtf8, *x.imagePath, &createdNew);
+        // The copy polls the cancellation flag between its 1 MiB chunks and
+        // removes the partial file when it fires.
+        Result<std::string> copied = CopyHtmlMotionImageIntoPackage(ctx.packageDirUtf8, *x.imagePath, &createdNew, ctx.cancelFlag);
         if (!copied.Ok()) return FailOf(copied.error);
         if (createdNew) {
             const std::filesystem::path abs = (PathFromUtf8(ctx.packageDirUtf8) / PathFromUtf8(copied.value)).lexically_normal();

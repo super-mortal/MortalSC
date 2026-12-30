@@ -2391,6 +2391,102 @@ void TestImageCopy() {
         Result<std::string> dir = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(tmp.dir));
         EXPECT_FALSE(dir.Ok());
     }
+    // Type / size / cancellation rules: the file header (not the extension) must be
+    // PNG / JPEG / WebP / GIF, the file may be at most kHtmlMotionImageMaxBytes, and a
+    // cancellation flag removes the partial copy. Dry runs (Resolve) apply the same
+    // type / size check so they report what the real copy would reject.
+    {
+        auto writeBytes = [](const fs::path& p, const std::vector<unsigned char>& bytes) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            if (!bytes.empty()) ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            return ofs.good();
+        };
+        // A text file named .png, an empty file and a truncated signature are rejected by both helpers; nothing is copied
+        const fs::path textPng = tmp.dir / L"text.png";
+        EXPECT_TRUE(writeBytes(textPng, {'n', 'o', 't', ' ', 'a', 'n', ' ', 'i', 'm', 'a', 'g', 'e'}));
+        const fs::path emptyPng = tmp.dir / L"empty.png";
+        EXPECT_TRUE(writeBytes(emptyPng, {}));
+        const fs::path shortPng = tmp.dir / L"short.png";
+        EXPECT_TRUE(writeBytes(shortPng, {0x89, 'P', 'N'}));
+        for (const fs::path& bad : {textPng, emptyPng, shortPng}) {
+            created = true;
+            Result<std::string> r = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(bad), &created);
+            EXPECT_FALSE(r.Ok());
+            EXPECT_FALSE(created);
+            Result<std::string> dry = ResolveHtmlMotionPackageImagePath(pkg, PathToUtf8(bad));
+            EXPECT_FALSE(dry.Ok());
+            if (bad == emptyPng) {
+                EXPECT_EQ(r.error.code, ErrorCode::InvalidArgument);
+                EXPECT_TRUE(Contains(r.error.message, "图片文件为空"));
+                EXPECT_TRUE(Contains(dry.error.message, "图片文件为空"));
+            } else {
+                EXPECT_EQ(r.error.code, ErrorCode::InvalidArgument);
+                EXPECT_TRUE(Contains(r.error.message, "不是受支持的图片"));
+                EXPECT_TRUE(Contains(dry.error.message, "不是受支持的图片"));
+            }
+        }
+        // Header-only JPEG / WebP / GIF files pass the sniff (the tool copies bytes, it never decodes)
+        struct Sig { const wchar_t* name; std::vector<unsigned char> bytes; };
+        const std::vector<Sig> signatures = {
+            {L"photo.jpg", {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01}},
+            {L"anim.webp", {'R', 'I', 'F', 'F', 0x10, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P'}},
+            {L"anim.gif", {'G', 'I', 'F', '8', '9', 'a', 0x01, 0x00}},
+        };
+        for (const Sig& sig : signatures) {
+            const fs::path f = tmp.dir / sig.name;
+            EXPECT_TRUE(writeBytes(f, sig.bytes));
+            created = false;
+            Result<std::string> r = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(f), &created);
+            EXPECT_TRUE(r.Ok());
+            EXPECT_TRUE(created);
+            EXPECT_EQ(r.value, std::string("html-motion/") + PathToUtf8(fs::path(sig.name).filename()));
+            std::vector<uint8_t> back;
+            EXPECT_TRUE(ReadFileBytes(tmp.dir / L"p.mortalsc" / L"html-motion" / fs::path(sig.name).filename(), back));
+            EXPECT_EQ(back.size(), sig.bytes.size());
+        }
+        // Exactly at the cap is accepted, one byte above is rejected (the header is a valid PNG)
+        {
+            std::vector<unsigned char> atCap(static_cast<size_t>(kHtmlMotionImageMaxBytes), 0x00);
+            const unsigned char pngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+            std::copy(pngSig, pngSig + 8, atCap.begin());
+            const fs::path atCapPng = tmp.dir / L"atcap.png";
+            EXPECT_TRUE(writeBytes(atCapPng, atCap));
+            Result<std::string> dry = ResolveHtmlMotionPackageImagePath(pkg, PathToUtf8(atCapPng));
+            EXPECT_TRUE(dry.Ok());
+            created = false;
+            Result<std::string> r = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(atCapPng), &created);
+            EXPECT_TRUE(r.Ok());
+            EXPECT_TRUE(created);
+            EXPECT_EQ(fs::file_size(tmp.dir / L"p.mortalsc" / L"html-motion" / L"atcap.png"), static_cast<uintmax_t>(kHtmlMotionImageMaxBytes));
+            atCap.push_back(0x00);
+            const fs::path overPng = tmp.dir / L"over.png";
+            EXPECT_TRUE(writeBytes(overPng, atCap));
+            created = true;
+            r = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(overPng), &created);
+            EXPECT_FALSE(r.Ok());
+            EXPECT_FALSE(created);
+            EXPECT_TRUE(Contains(r.error.message, "32 MiB"));
+            Result<std::string> dryOver = ResolveHtmlMotionPackageImagePath(pkg, PathToUtf8(overPng));
+            EXPECT_FALSE(dryOver.Ok());
+            EXPECT_TRUE(Contains(dryOver.error.message, "32 MiB"));
+            EXPECT_FALSE(fs::exists(tmp.dir / L"p.mortalsc" / L"html-motion" / L"over.png"));
+        }
+        // Cancellation: the flag is polled before the first chunk, the partial file is removed
+        {
+            std::atomic<bool> flag{true};
+            created = true;
+            Result<std::string> r = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(tmp.dir / L"anim.webp"), &created, &flag);
+            EXPECT_FALSE(r.Ok());
+            EXPECT_EQ(r.error.code, ErrorCode::Cancelled);
+            EXPECT_FALSE(created);
+            EXPECT_TRUE(Contains(r.error.message, "已取消"));
+            EXPECT_FALSE(fs::exists(tmp.dir / L"p.mortalsc" / L"html-motion" / L"anim_2.webp"));
+            // Without a flag the same copy succeeds (the API is backward compatible)
+            Result<std::string> ok = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(tmp.dir / L"anim.webp"), &created);
+            EXPECT_TRUE(ok.Ok());
+            EXPECT_EQ(ok.value, std::string("html-motion/anim_2.webp"));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

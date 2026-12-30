@@ -4,6 +4,7 @@
 #include "mortalsc/json_lite.h"
 #include "mortalsc/types.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -253,15 +254,24 @@ Result<EditTimeline> SetHtmlMotionAudio(const EditTimeline& timeline, const std:
 // collision-free name and returns the package-relative path
 // ("html-motion/<name>"). A file already inside the package is referenced
 // as-is without copying (outCreatedNew = false). A dry run never calls this.
+// Only still images the engine serves (PNG / JPEG / WebP / GIF, verified by
+// file header) of at most kHtmlMotionImageMaxBytes are accepted; the copy
+// polls `cancelFlag` between 1 MiB chunks and removes the partial file when
+// cancelled (ErrorCode::Cancelled).
 Result<std::string> CopyHtmlMotionImageIntoPackage(
     const std::string& packageDirUtf8,
     const std::string& imagePathUtf8,
-    bool* outCreatedNew = nullptr);
+    bool* outCreatedNew = nullptr,
+    const std::atomic<bool>* cancelFlag = nullptr);
 // Package-relative path a --html-image value would get ("" when the file does
-// not exist); resolves without copying (dry runs).
+// not exist); resolves without copying (dry runs). Applies the same type /
+// size check so a dry run reports what the real copy would reject.
 Result<std::string> ResolveHtmlMotionPackageImagePath(
     const std::string& packageDirUtf8,
     const std::string& imagePathUtf8);
+
+// Upper bound for one image-slot replacement (copied into the package).
+constexpr uint64_t kHtmlMotionImageMaxBytes = 32ull * 1024ull * 1024ull;
 
 // Locates the clip data of `id` (overlay or transition). `isTransition`
 // receives true for a main-track Motion clip.

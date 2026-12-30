@@ -3580,6 +3580,21 @@ void TestHtmlMotionTools() {
             EXPECT_EQ(r.errorCode, std::string(mcp::kErrCancelled));
             EXPECT_EQ(CountFiles(imageDir), 0u);
         }
+        // A non-image file under an image name (and an empty file) is rejected by the
+        // header / size check before anything is copied; the slot stays empty.
+        for (const char* content : {"not an image at all", ""}) {
+            const std::filesystem::path bogus = root / (content[0] ? "bogus.png" : "empty.png");
+            {
+                std::ofstream ofs(bogus, std::ios::binary | std::ios::trunc);
+                if (content[0]) ofs << content;
+            }
+            McpToolResult r = call(imageArgs(codeId, bogus), accept);
+            EXPECT_FALSE(r.ok);
+            EXPECT_EQ(r.errorCode, std::string(mcp::kErrOutOfRange));
+            EXPECT_TRUE(r.errorMessage.find(content[0] ? "不是受支持的图片" : "图片文件为空") != std::string::npos);
+            EXPECT_EQ(CountFiles(imageDir), 0u);
+            EXPECT_TRUE(cur.htmlMotion.Find(codeId)->data.FindEdit("image") == nullptr);
+        }
         // Accepted: copied once under a collision-free name, stored package-relative, reported in the result.
         const int appliesBefore = applies;
         McpToolResult okImg = call(imageArgs(codeId, img), accept);
