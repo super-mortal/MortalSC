@@ -1678,7 +1678,9 @@ TimelineAudioExportResult ExportEditTimelineToM4a(
         res.error = valid;
         return res;
     }
-    const std::vector<ErrorInfo> missing = ValidateEditSourceFiles(timeline, packageDirUtf8);
+    // The mix only reads video sources (main track + B-Roll audio); a missing
+    // sticker image is a video-only problem and must not block the .m4a.
+    const std::vector<ErrorInfo> missing = ValidateEditSourceFiles(timeline, packageDirUtf8, EditSourceFileScope::AudioMix);
     if (!missing.empty()) {
         res.error = ErrorInfo::Make(ErrorCode::IoError, "时间线引用的媒体文件缺失或无效：" + JoinErrors(missing) +
             "。请使用 --timeline-relink 重新链接后再导出。");

@@ -788,7 +788,8 @@ Result<std::string> ResolveEditSourcePathUtf8(
 
 std::vector<ErrorInfo> ValidateEditSourceFiles(
     const EditTimeline& timeline,
-    const std::string& packageDirUtf8)
+    const std::string& packageDirUtf8,
+    EditSourceFileScope scope)
 {
     std::vector<ErrorInfo> problems;
     std::vector<std::string> reported;
@@ -823,11 +824,15 @@ std::vector<ErrorInfo> ValidateEditSourceFiles(
     }
     // v0.12 B-Roll layers often reference a source that never sits on the main
     // track: check them here too so a missing file fails up front (before an
-    // encoder is created and half the film is rendered), not mid-export.
+    // encoder is created and half the film is rendered), not mid-export. Their
+    // own audio tracks are part of the mix, so the audio-only export checks
+    // them as well.
     for (const auto& ov : timeline.visual.overlays) {
         checkMediaSource(ov.id, ov.sourceId, "画中画");
     }
-    // Stickers are package-relative image files (<pkg>/stickers/...).
+    // Stickers are package-relative image files (<pkg>/stickers/...). Only the
+    // video path decodes them; the audio mix never does.
+    if (scope == EditSourceFileScope::AudioMix) return problems;
     for (const auto& st : timeline.visual.stickers) {
         if (st.imagePath.empty()) {
             problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, "贴纸 " + st.id + " 缺少图片路径。"));
