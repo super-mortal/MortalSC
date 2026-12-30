@@ -77,8 +77,8 @@ std::wstring FormatWithPlaceholders(std::wstring_view format, const std::vector<
 std::string_view LocalizeErrorCodeName(ErrorCode code, AppLanguage lang) noexcept;
 
 // Asserts dictionary invariants: strictly increasing keys, non-empty zh/en,
-// unique zh sources, every ErrorCode row present. Returns false and fills error
-// on the first violation.
+// unique zh sources, unique en renderings, every ErrorCode row present.
+// Returns false and fills error on the first violation.
 bool CheckLocalizationDictionaryIntegrity(std::string* error);
 
 // Number of rows whose en column differs from zh (coverage figure for reports).

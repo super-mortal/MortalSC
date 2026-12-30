@@ -222,13 +222,13 @@ jobs:
           }
           $v16Cases = [int]$Matches[1]
           $v16Passed = [int]$Matches[2]
-          if ($v16Cases -lt 12) {
-            throw "v0.16 resident/i18n unit test case count regressed: $v16Cases < 12."
+          if ($v16Cases -lt 23) {
+            throw "v0.16 resident/i18n unit test case count regressed: $v16Cases < 23."
           }
-          if ($v16Passed -lt 4171) {
-            throw "v0.16 resident/i18n unit assertion count regressed: $v16Passed < 4171."
+          if ($v16Passed -lt 4609) {
+            throw "v0.16 resident/i18n unit assertion count regressed: $v16Passed < 4609."
           }
-          Write-Host "v0.16 resident/i18n unit assertions PASSED: $v16Passed across $v16Cases cases (CI lower bound 4171 / 12 cases)"
+          Write-Host "v0.16 resident/i18n unit assertions PASSED: $v16Passed across $v16Cases cases (CI lower bound 4609 / 23 cases)"
 
       - name: CLI help self-check
         shell: pwsh

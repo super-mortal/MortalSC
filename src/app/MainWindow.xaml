@@ -1137,7 +1137,8 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
                                         <TextBlock Text="关闭主窗口时" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
-                                        <TextBlock Text="录制或导出进行中仍会先询问确认。" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" />
+                                        <!-- Follows the selected option (SettingsCloseBehaviorCombo); see MainWindow::UpdateCloseBehaviorHint -->
+                                        <TextBlock x:Name="SettingsCloseBehaviorHintText" Text="点击 × 直接隐藏到托盘，不中断录制；退出请右键托盘图标。" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" />
                                     </StackPanel>
                                     <ComboBox x:Name="SettingsCloseBehaviorCombo" Grid.Column="1" VerticalAlignment="Center" SelectionChanged="SettingsCloseBehaviorCombo_SelectionChanged">
                                         <ComboBoxItem Content="最小化到系统托盘（默认）" />

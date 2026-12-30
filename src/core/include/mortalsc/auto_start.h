@@ -23,10 +23,14 @@ struct AutoStartSettings {
 enum class AutoStartState {
     NotRegistered,       // value absent
     RegisteredMatching,  // value launches the expected executable with --minimized
-    RegisteredStale      // value exists but points elsewhere / lacks --minimized
+    RegisteredStale,     // value exists but points elsewhere / lacks --minimized
+    Unknown              // the Run key could not be read (permissions / hive not loaded)
 };
+const char* ToString(AutoStartState state) noexcept;
 
 // Canonical command line stored in the Run key: "\"<exe>\" --minimized".
+// Returns an empty string when the path cannot be quoted safely (empty, or
+// containing an embedded quote or control character).
 std::string MakeAutoStartCommand(const std::string& exePathUtf8);
 
 // Raw command line stored in the Run key (UTF-8); empty when absent.
@@ -34,6 +38,8 @@ std::string MakeAutoStartCommand(const std::string& exePathUtf8);
 // "value does not exist" (which is reported as an empty string + Ok).
 Result<std::string> ReadAutoStartCommand(const AutoStartSettings& settings);
 
+// RegisteredMatching / RegisteredStale / NotRegistered as before; a registry
+// read failure now yields Unknown instead of being mistaken for NotRegistered.
 AutoStartState QueryAutoStartState(const AutoStartSettings& settings, const std::string& exePathUtf8);
 
 // Writes the canonical command (REG_SZ). Idempotent.

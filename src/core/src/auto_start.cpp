@@ -43,7 +43,24 @@ std::string MakeAutoStartCommand(const std::string& exePathUtf8) {
     if (trimmed.size() >= 2 && trimmed.front() == '"' && trimmed.back() == '"') {
         trimmed = trimmed.substr(1, trimmed.size() - 2);
     }
+    // A path that cannot be represented as "<path>" must not be written: an
+    // empty path, an embedded quote or a control character (C0 range and DEL)
+    // would change what the shell executes at sign-in.
+    if (trimmed.empty()) return {};
+    for (unsigned char c : trimmed) {
+        if (c == '"' || c < 0x20 || c == 0x7f) return {};
+    }
     return "\"" + trimmed + "\" --minimized";
+}
+
+const char* ToString(AutoStartState state) noexcept {
+    switch (state) {
+        case AutoStartState::NotRegistered: return "not_registered";
+        case AutoStartState::RegisteredMatching: return "registered_matching";
+        case AutoStartState::RegisteredStale: return "registered_stale";
+        case AutoStartState::Unknown: return "unknown";
+        default: return "unknown";
+    }
 }
 
 Result<std::string> ReadAutoStartCommand(const AutoStartSettings& settings) {
@@ -73,7 +90,12 @@ Result<std::string> ReadAutoStartCommand(const AutoStartSettings& settings) {
 
 AutoStartState QueryAutoStartState(const AutoStartSettings& settings, const std::string& exePathUtf8) {
     Result<std::string> current = ReadAutoStartCommand(settings);
-    if (!current.Ok() || current.value.empty()) {
+    if (!current.Ok()) {
+        // Distinguish "could not read" from "not registered": the UI must not
+        // flip a toggle or claim "off" when the hive is merely inaccessible.
+        return AutoStartState::Unknown;
+    }
+    if (current.value.empty()) {
         return AutoStartState::NotRegistered;
     }
     const std::wstring expected = Utf8ToWide(MakeAutoStartCommand(exePathUtf8));
@@ -85,7 +107,12 @@ AutoStartState QueryAutoStartState(const AutoStartSettings& settings, const std:
 ErrorInfo EnableAutoStart(const AutoStartSettings& settings, const std::string& exePathUtf8) {
     const std::wstring subKey = Utf8ToWide(settings.runKeyPathUtf8);
     const std::wstring value = Utf8ToWide(settings.valueName);
-    const std::wstring command = Utf8ToWide(MakeAutoStartCommand(exePathUtf8));
+    const std::string commandUtf8 = MakeAutoStartCommand(exePathUtf8);
+    if (commandUtf8.empty()) {
+        return ErrorInfo::Make(ErrorCode::InvalidArgument, "EnableAutoStart: the executable path cannot be quoted safely",
+                               static_cast<int32_t>(E_INVALIDARG));
+    }
+    const std::wstring command = Utf8ToWide(commandUtf8);
 
     HKEY key = nullptr;
     LSTATUS st = RegCreateKeyExW(HKEY_CURRENT_USER, subKey.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);

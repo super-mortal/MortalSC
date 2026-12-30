@@ -270,6 +270,17 @@ bool CheckLocalizationDictionaryIntegrity(std::string* error) {
             return fail(std::string("duplicate zh source: ") + byZh[i]->zh);
         }
     }
+    // The English column must be unique too: the UI re-walk resolves untagged
+    // XAML text (tooltips, placeholders, headers) through the reverse index,
+    // so one rendering shared by two zh sources would make a hot switch pick
+    // an arbitrary row and swap terms.
+    const auto& byEn = Index().byEn;
+    for (size_t i = 1; i < byEn.size(); ++i) {
+        if (std::strcmp(byEn[i - 1]->en, byEn[i]->en) == 0) {
+            return fail(std::string("duplicate en rendering '") + byEn[i]->en + "' shared by '" +
+                        byEn[i - 1]->zh + "' and '" + byEn[i]->zh + "'");
+        }
+    }
     for (int c = 0; c <= static_cast<int>(ErrorCode::SchemaUnsupported); ++c) {
         const auto code = static_cast<ErrorCode>(c);
         std::string key = "error.";

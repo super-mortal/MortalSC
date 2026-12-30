@@ -39,6 +39,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -254,11 +255,21 @@ namespace winrt::MortalSC::implementation
         void StartMinimizedToTray();
         bool StartMinimizedRequested() const noexcept { return m_startMinimized; }
         // Starts (or re-arms) the one-shot timer that opens the first-run tour once the
-        // window is idle; waits while another dialog is on screen.
-        void ScheduleOnboardingStart();
+        // window is idle; waits while another dialog is on screen or a recording /
+        // export is running. Returns false (and shows nothing) while busy.
+        bool ScheduleOnboardingStart();
+        bool OnboardingBusy() const noexcept;
         // Window teardown: aborts an in-flight update transfer, stops v0.16 timers and
-        // deletes a downloaded installer that was never launched.
+        // discards a staged installer that was never launched.
         void AbortUpdateTransfersOnShutdown();
+        // `--minimized`: the recovery prompt and the startup update check wait for
+        // the first reveal of the main window instead of targeting a hidden XamlRoot.
+        void ScheduleStartupPrompts();
+        void RunDeferredStartupPrompts();
+        // Environmental self-check off the UI thread (encoder probing initializes
+        // Media Foundation / DXGI); the UI is re-rendered from the cached report.
+        void RefreshEnvironmentPageAsync();
+        void RenderEnvironmentReport(const mortalsc::EnvironmentReport& report);
 
     private:
         enum class ActiveView { Studio, Library, Settings, Complete };
@@ -453,7 +464,8 @@ namespace winrt::MortalSC::implementation
         void SetLanguagePreference(const std::string& language);
         void ApplyLanguageToUi();
         // v0.16 first-run onboarding
-        void StartOnboarding(bool animate);
+        // Opens the tour; returns false (and shows a hint) while a recording or export runs.
+        bool StartOnboarding(bool animate);
         void ShowOnboardingStep(int step);
         void FinishOnboarding();
         void PositionOnboardingRing(const winrt::Microsoft::UI::Xaml::FrameworkElement& target);
@@ -464,7 +476,14 @@ namespace winrt::MortalSC::implementation
         void CheckForUpdatesAsync(bool automatic);
         void DownloadAndInstallUpdateAsync(const mortalsc::UpdateManifest& manifest);
         void SetUpdateStatusText(const std::wstring& text);
-        void BeginShutdownForUpdateInstall(const std::wstring& installerPath);
+        // Gate for launching a verified installer: decides whether the exit
+        // confirmation (recording / export) must run first. The installer process
+        // is only created by PerformPendingUpdateInstallLaunch() after the
+        // confirmation completed; a cancelled confirmation discards the file.
+        void BeginShutdownForUpdateInstall(std::shared_ptr<mortalsc::StagedInstaller> installer);
+        void PerformPendingUpdateInstallLaunch();
+        void DiscardStagedInstaller(const char* reason);
+        void UpdateCloseBehaviorHint();
 
         // Automation smoke modes
         void StartSmokeTestMode(const std::wstring& cmdLine);
@@ -568,12 +587,20 @@ namespace winrt::MortalSC::implementation
         int m_onboardingStep{ -1 };          // -1 = not running, 0..3 = steps
         bool m_onboardingAnimate{ true };
         winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap m_onboardingHaloBitmap{ nullptr };
+        bool m_onboardingHaloFailureLogged{ false };
         bool m_updateCheckInProgress{ false };
-        std::wstring m_downloadedInstallerPath; // temp copy awaiting launch / cleanup
-        bool m_downloadedInstallerLaunched{ false };
+        // Verified installer waiting for the exit confirmation (handle kept open);
+        // the process is launched only once the gate confirmed the shutdown.
+        std::shared_ptr<mortalsc::StagedInstaller> m_stagedInstaller;
+        bool m_launchInstallerAfterExit{ false };
         std::shared_ptr<std::atomic<bool>> m_updateCancel;   // read on the worker thread
         uint64_t m_updateGeneration{ 0 };        // stale worker completions are dropped
         bool m_onboardingDeferred{ false };      // started minimized: show onboarding on first reveal
+        bool m_mainWindowVisible{ false };       // false after --minimized until first reveal
+        bool m_startupPromptsDeferred{ false };  // recovery / update prompt waiting for the reveal
+        std::optional<mortalsc::EnvironmentReport> m_envReport; // cache for the env page / onboarding
+        std::shared_ptr<std::atomic<bool>> m_envRefreshInProgress; // shared with the background thread (reset off-thread on failure)
+        std::atomic<uint32_t> m_envRefreshGeneration{ 0 };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_onboardingTimer{ nullptr };
         winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_onboardingAnimTimer{ nullptr };
         std::chrono::steady_clock::time_point m_onboardingAnimStart{};

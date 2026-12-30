@@ -25,13 +25,11 @@ std::string ToLowerAscii(std::string s) {
     return s;
 }
 
-// Reads the "Value" REG_SZ of HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\<capability>.
-bool ReadConsentStoreValue(HKEY root, const wchar_t* capability, std::string& out) {
-    std::wstring path = L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\";
-    path += capability;
-    wchar_t buffer[32] = {};
+// Reads the "Value" REG_SZ under <root>\<subKey>.
+bool ReadConsentStoreValue(HKEY root, const std::wstring& subKey, std::string& out) {
+    wchar_t buffer[64] = {};
     DWORD bytes = sizeof(buffer);
-    LSTATUS st = RegGetValueW(root, path.c_str(), L"Value", RRF_RT_REG_SZ, nullptr, buffer, &bytes);
+    LSTATUS st = RegGetValueW(root, subKey.c_str(), L"Value", RRF_RT_REG_SZ, nullptr, buffer, &bytes);
     if (st != ERROR_SUCCESS) return false;
     std::wstring value(buffer);
     while (!value.empty() && value.back() == L'\0') value.pop_back();
@@ -46,18 +44,54 @@ PrivacyCapabilityState ConsentValueToState(const std::string& value) {
     return PrivacyCapabilityState::Unknown;
 }
 
-PrivacyCapabilityState ReadCapabilityState(const wchar_t* capability) {
-    std::string policyValue;
-    if (ReadConsentStoreValue(HKEY_LOCAL_MACHINE, capability, policyValue)
-        && ConsentValueToState(policyValue) == PrivacyCapabilityState::Denied) {
-        return PrivacyCapabilityState::Denied; // organization / policy turned the device off
+HKEY ResolveRoot(const void* root, HKEY fallback) {
+    return root ? static_cast<HKEY>(const_cast<void*>(root)) : fallback;
+}
+
+// Everything the ConsentStore says about one capability for this executable.
+struct ConsentStoreReadings {
+    std::string policyValue; // HKLM <cap>\Value (organization policy)
+    std::string userValue;   // HKCU <cap>\Value (global toggle)
+    std::string perAppValue; // HKCU <cap>\NonPackaged\<app>\Value (this executable)
+    bool policyPresent = false;
+    bool userPresent = false;
+    bool perAppPresent = false;
+};
+
+ConsentStoreReadings ReadCapabilityReadings(const ConsentStoreRoots& roots, const wchar_t* capability,
+                                            const std::wstring& appKey) {
+    ConsentStoreReadings readings;
+    const HKEY policyRoot = ResolveRoot(roots.policyRoot, HKEY_LOCAL_MACHINE);
+    const HKEY userRoot = ResolveRoot(roots.userRoot, HKEY_CURRENT_USER);
+    readings.policyPresent = ReadConsentStoreValue(policyRoot, roots.policySubKey + L"\\" + capability, readings.policyValue);
+    readings.userPresent = ReadConsentStoreValue(userRoot, roots.userSubKey + L"\\" + capability, readings.userValue);
+    if (!appKey.empty()) {
+        // Windows 10/11 store Win32 (NonPackaged) overrides under the executable
+        // path with '\' replaced by '#'; tolerate a raw-path entry too.
+        const std::wstring nonPackaged = roots.userSubKey + L"\\" + capability + L"\\NonPackaged\\";
+        readings.perAppPresent = ReadConsentStoreValue(userRoot, nonPackaged + appKey, readings.perAppValue);
+        if (!readings.perAppPresent) {
+            std::wstring raw = appKey;
+            for (wchar_t& c : raw) {
+                if (c == L'#') c = L'\\';
+            }
+            readings.perAppPresent = ReadConsentStoreValue(userRoot, nonPackaged + raw, readings.perAppValue);
+        }
     }
-    std::string userValue;
-    if (ReadConsentStoreValue(HKEY_CURRENT_USER, capability, userValue)) {
-        const PrivacyCapabilityState state = ConsentValueToState(userValue);
-        if (state != PrivacyCapabilityState::Unknown) return state;
+    return readings;
+}
+
+struct EffectiveConsent {
+    PrivacyCapabilityState state = PrivacyCapabilityState::Unknown;
+    bool perAppOverride = false;
+};
+
+EffectiveConsent ResolveCapability(const ConsentStoreReadings& readings) {
+    if (readings.policyPresent && ConsentValueToState(readings.policyValue) == PrivacyCapabilityState::Denied) {
+        return {PrivacyCapabilityState::Denied, false}; // organization / policy turned the device off
     }
-    return PrivacyCapabilityState::Unknown;
+    const PrivacyCapabilityState state = ResolveConsentState(readings.userValue, readings.perAppValue, readings.perAppPresent);
+    return {state, readings.perAppPresent && state != PrivacyCapabilityState::Unknown};
 }
 
 } // namespace
@@ -71,10 +105,36 @@ const char* ToString(PrivacyCapabilityState state) noexcept {
     }
 }
 
-PrivacyConsentReport ReadPrivacyConsentStates() {
+std::wstring NonPackagedAppKeyValue(const std::string& exePathUtf8) {
+    if (exePathUtf8.empty()) return {};
+    std::wstring key = Utf8ToWide(exePathUtf8);
+    if (key.empty()) return {};
+    for (wchar_t& c : key) {
+        if (c == L'\\') c = L'#';
+    }
+    return key;
+}
+
+PrivacyCapabilityState ResolveConsentState(const std::string& globalValue, const std::string& perAppValue,
+                                           bool perAppPresent) {
+    // A per-application Allow/Deny entry is what Windows actually enforces for
+    // this executable, so it wins over the global toggle.
+    if (perAppPresent) {
+        const PrivacyCapabilityState override = ConsentValueToState(perAppValue);
+        if (override != PrivacyCapabilityState::Unknown) return override;
+    }
+    return ConsentValueToState(globalValue);
+}
+
+PrivacyConsentReport ReadPrivacyConsentStates(const std::string& exePathUtf8, const ConsentStoreRoots& roots) {
     PrivacyConsentReport report;
-    report.camera = ReadCapabilityState(L"webcam");
-    report.microphone = ReadCapabilityState(L"microphone");
+    const std::wstring appKey = NonPackagedAppKeyValue(exePathUtf8);
+    const EffectiveConsent camera = ResolveCapability(ReadCapabilityReadings(roots, L"webcam", appKey));
+    const EffectiveConsent microphone = ResolveCapability(ReadCapabilityReadings(roots, L"microphone", appKey));
+    report.camera = camera.state;
+    report.cameraPerAppOverride = camera.perAppOverride;
+    report.microphone = microphone.state;
+    report.microphonePerAppOverride = microphone.perAppOverride;
     return report;
 }
 
@@ -131,7 +191,7 @@ uint64_t DirectoryFreeSpaceBytesUtf8(const std::string& dirUtf8) {
     return freeForCaller.QuadPart;
 }
 
-EnvironmentReport CollectEnvironmentReport(const std::string& recordingDirUtf8) {
+EnvironmentReport CollectEnvironmentReport(const std::string& recordingDirUtf8, const std::string& exePathUtf8) {
     EnvironmentReport report;
     const EncoderCapabilities encoders = QueryEncoderCapabilities(-1);
     report.h264HardwareReady = encoders.h264HardwareAvailable;
@@ -139,9 +199,11 @@ EnvironmentReport CollectEnvironmentReport(const std::string& recordingDirUtf8) 
     report.hevcD3d11AwareOnAdapter = encoders.hevcD3d11AwareOnAdapter;
     report.gpuName = encoders.adapterName;
 
-    const PrivacyConsentReport privacy = ReadPrivacyConsentStates();
+    const PrivacyConsentReport privacy = ReadPrivacyConsentStates(exePathUtf8);
     report.camera = privacy.camera;
     report.microphone = privacy.microphone;
+    report.cameraPerAppOverride = privacy.cameraPerAppOverride;
+    report.microphonePerAppOverride = privacy.microphonePerAppOverride;
     report.perAppAudioCaptureSupported = IsProcessLoopbackSupported();
     report.windowsVersion = WindowsVersionString();
     report.windowsBuild = WindowsBuildNumber();

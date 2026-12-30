@@ -371,6 +371,8 @@ namespace winrt::MortalSC::implementation
         m_smokeV13Mode = (cmdLine.find(L"--smoke-v13") != std::wstring::npos);
         m_smokeV16Mode = (cmdLine.find(L"--smoke-v16") != std::wstring::npos);
         m_startMinimized = (cmdLine.find(L"--minimized") != std::wstring::npos) && !IsAutomationSmokeMode();
+        // Dialogs need a visible XamlRoot; `--minimized` reveals the window lazily.
+        m_mainWindowVisible = !m_startMinimized;
 
         // Load persistent config & ensure default folders exist (avoid mutating user files during smoke runs)
         auto cfgRes = mortalsc::LoadAppConfig();
@@ -749,21 +751,48 @@ namespace winrt::MortalSC::implementation
             {
                 ScheduleOnboardingStart();
             }
-            if (m_config.updateCheckEnabled)
+            // Installer staging directories left by earlier runs (GUID-named only).
+            (void)mortalsc::CleanUpStaleUpdateStagingDirectories();
+            // Warm the environment self-check cache (encoder probing runs off the UI
+            // thread) so the settings page and the tour render from it.
+            if (!m_startMinimized) RefreshEnvironmentPageAsync();
+            // Recovery / update prompts bind a ContentDialog to this window's
+            // XamlRoot: started with --minimized they wait for the first reveal.
+            if (m_startMinimized)
             {
-                m_updateStartupTimer = DispatcherQueue().CreateTimer();
-                m_updateStartupTimer.Interval(std::chrono::milliseconds(2500));
-                m_updateStartupTimer.IsRepeating(false);
-                m_updateStartupTimer.Tick([this](auto&&, auto&&) { CheckForUpdatesAsync(true); });
-                m_updateStartupTimer.Start();
+                m_startupPromptsDeferred = true;
             }
-            // v0.6: detect unfinished sessions left by a crash and offer one-click recovery.
-            m_startupRecoveryTimer = DispatcherQueue().CreateTimer();
-            m_startupRecoveryTimer.Interval(std::chrono::milliseconds(700));
-            m_startupRecoveryTimer.IsRepeating(false);
-            m_startupRecoveryTimer.Tick([this](auto&&, auto&&) { PromptRecoverUnfinishedSessions(); });
-            m_startupRecoveryTimer.Start();
+            else
+            {
+                ScheduleStartupPrompts();
+            }
         }
+    }
+
+    void MainWindow::ScheduleStartupPrompts()
+    {
+        if (m_config.updateCheckEnabled)
+        {
+            m_updateStartupTimer = DispatcherQueue().CreateTimer();
+            m_updateStartupTimer.Interval(std::chrono::milliseconds(2500));
+            m_updateStartupTimer.IsRepeating(false);
+            m_updateStartupTimer.Tick([this](auto&&, auto&&) { CheckForUpdatesAsync(true); });
+            m_updateStartupTimer.Start();
+        }
+        // v0.6: detect unfinished sessions left by a crash and offer one-click recovery.
+        m_startupRecoveryTimer = DispatcherQueue().CreateTimer();
+        m_startupRecoveryTimer.Interval(std::chrono::milliseconds(700));
+        m_startupRecoveryTimer.IsRepeating(false);
+        m_startupRecoveryTimer.Tick([this](auto&&, auto&&) { PromptRecoverUnfinishedSessions(); });
+        m_startupRecoveryTimer.Start();
+    }
+
+    void MainWindow::RunDeferredStartupPrompts()
+    {
+        if (!m_startupPromptsDeferred || m_windowClosing.load()) return;
+        m_startupPromptsDeferred = false;
+        RefreshEnvironmentPageAsync();
+        ScheduleStartupPrompts();
     }
 
     MainWindow::~MainWindow()
@@ -2860,6 +2889,16 @@ namespace winrt::MortalSC::implementation
             return;
         }
 
+        if (!m_mainWindowVisible && !IsAutomationSmokeMode())
+        {
+            // Started with --minimized or hidden to the tray: a ContentDialog bound
+            // to the hidden window's XamlRoot would never be seen. The request stays
+            // queued until ShowAndActivateMainWindow() reveals the window.
+            mortalsc::LogInfo("Dialog deferred until the main window is visible: " +
+                              mortalsc::WideToUtf8(m_dialogQueue.front().title));
+            return;
+        }
+
         if (m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode || m_smokeV06Mode)
         {
             while (!m_dialogQueue.empty())
@@ -4309,6 +4348,7 @@ namespace winrt::MortalSC::implementation
             RestoreDesktopGuard("stop-idle");
             if (exitAfterStop)
             {
+                PerformPendingUpdateInstallLaunch();
                 m_allowTrueClose = true;
                 Close();
             }
@@ -4373,6 +4413,10 @@ namespace winrt::MortalSC::implementation
 
                 if (exitAfterStop)
                 {
+                    // Exit confirmed before the stop began: the file is sealed now,
+                    // so a staged update installer may launch right before Close().
+                    if (result.success) PerformPendingUpdateInstallLaunch();
+                    else DiscardStagedInstaller("recording-seal-failed");
                     m_allowTrueClose = true;
                     Close();
                     return;
@@ -4380,8 +4424,10 @@ namespace winrt::MortalSC::implementation
 
                 ShowAndActivateMainWindow();
 
+                bool sealedOk = false;
                 if (result.success)
                 {
+                    sealedOk = true;
                     PopulateCompleteView(result, markerCount, markersPath);
                     SwitchView(ActiveView::Complete);
                     if (!result.stats.loopbackFallbackReason.empty())
@@ -4397,6 +4443,22 @@ namespace winrt::MortalSC::implementation
                     ShowMessageDialogAsync(
                         TrSource(L"录制保存异常"),
                         TrSource(L"结束录制时发生错误：\n") + mortalsc::Utf8ToWide(result.error.message));
+                }
+
+                // An update installer was verified while this very stop was already
+                // finalizing (BeginShutdownForUpdateInstall waits for Idle): continue
+                // the confirmed install now, or keep the app open on a failed seal so
+                // the error stays visible.
+                if (m_launchInstallerAfterExit && m_stagedInstaller)
+                {
+                    if (sealedOk)
+                    {
+                        RequestApplicationExit();
+                    }
+                    else
+                    {
+                        DiscardStagedInstaller("recording-seal-failed");
+                    }
                 }
             });
         });
@@ -5816,12 +5878,21 @@ namespace winrt::MortalSC::implementation
             SetForegroundWindow(m_hwnd);
         }
         Activate();
+        const bool revealed = !m_mainWindowVisible;
+        m_mainWindowVisible = true;
         if (m_onboardingDeferred)
         {
             // Started with --minimized before the first run finished: show the tour on
             // the first reveal of the main window.
             m_onboardingDeferred = false;
             ScheduleOnboardingStart();
+        }
+        if (revealed)
+        {
+            // Prompts that waited for a visible XamlRoot (recovery / startup update
+            // check / dialogs queued while hidden) run now.
+            RunDeferredStartupPrompts();
+            ShowNextQueuedDialog();
         }
     }
 
@@ -5831,6 +5902,7 @@ namespace winrt::MortalSC::implementation
         {
             appWin.Hide();
         }
+        m_mainWindowVisible = false;
         if (!m_config.minimizeToTrayHintShown)
         {
             m_tray.ShowBalloonHint(TrSource(L"MortalSC 已在后台运行"), TrSource(L"点击系统托盘图标可随时恢复窗口或右键退出程序。"));
@@ -5869,6 +5941,9 @@ namespace winrt::MortalSC::implementation
                 break;
         }
 
+        // Nothing is running: a staged update installer launches right before the
+        // window really closes (never earlier -- see BeginShutdownForUpdateInstall).
+        PerformPendingUpdateInstallLaunch();
         m_allowTrueClose = true;
         Close();
     }
@@ -5893,16 +5968,24 @@ namespace winrt::MortalSC::implementation
             if (!self || self->m_windowClosing.load()) return;
             self->StopRecordingWorkflow(true);
         };
-        req.onDismissed = [weakSelf]()
+        // "Keep recording" (or a dialog that could not be shown) cancels the whole
+        // exit: a staged update installer is deleted instead of being left behind.
+        const auto abortExit = [weakSelf]()
         {
             auto self = weakSelf.get();
-            if (self) self->m_exitConfirmPending = false;
+            if (!self) return;
+            self->m_exitConfirmPending = false;
+            self->m_launchInstallerAfterExit = false;
+            self->DiscardStagedInstaller("exit-cancelled");
         };
+        req.onDismissed = abortExit;
         req.onFailed = [weakSelf]()
         {
             auto self = weakSelf.get();
             if (!self) return;
             self->m_exitConfirmPending = false;
+            self->m_launchInstallerAfterExit = false;
+            self->DiscardStagedInstaller("exit-dialog-failed");
             self->ShowWarningBanner(TrSource(L"无法显示退出确认框，请重试。"));
         };
         EnqueueDialog(std::move(req));
@@ -12785,15 +12868,17 @@ namespace winrt::MortalSC::implementation
         // Used only when the executable carries no version resource (must match MortalSC.rc).
         constexpr const char* kFallbackAppVersion = "0.16.0";
 
+        std::wstring ExePathWide(); // defined below (growing-buffer GetModuleFileNameW)
+
         std::string CurrentAppVersionString()
         {
-            wchar_t exePath[MAX_PATH]{};
-            GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+            const std::wstring exePath = ExePathWide();
+            if (exePath.empty()) return kFallbackAppVersion;
             DWORD handle = 0;
-            const DWORD size = GetFileVersionInfoSizeW(exePath, &handle);
+            const DWORD size = GetFileVersionInfoSizeW(exePath.c_str(), &handle);
             if (size == 0) return kFallbackAppVersion;
             std::vector<uint8_t> data(size);
-            if (!GetFileVersionInfoW(exePath, 0, size, data.data())) return kFallbackAppVersion;
+            if (!GetFileVersionInfoW(exePath.c_str(), 0, size, data.data())) return kFallbackAppVersion;
             VS_FIXEDFILEINFO* info = nullptr;
             UINT len = 0;
             if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<LPVOID*>(&info), &len) || !info ||
@@ -12832,14 +12917,19 @@ namespace winrt::MortalSC::implementation
             }
         }
 
-        std::wstring PrivacyStateText(mortalsc::PrivacyCapabilityState state)
+        std::wstring PrivacyStateText(mortalsc::PrivacyCapabilityState state, bool perAppOverride = false)
         {
+            std::wstring text;
             switch (state)
             {
-                case mortalsc::PrivacyCapabilityState::Allowed: return Tr(L"env.privacy.allowed").str();
-                case mortalsc::PrivacyCapabilityState::Denied: return Tr(L"env.privacy.denied").str();
-                default: return Tr(L"env.privacy.unknown").str();
+                case mortalsc::PrivacyCapabilityState::Allowed: text = Tr(L"env.privacy.allowed").str(); break;
+                case mortalsc::PrivacyCapabilityState::Denied: text = Tr(L"env.privacy.denied").str(); break;
+                default: text = Tr(L"env.privacy.unknown").str(); break;
             }
+            // A NonPackaged entry for this executable decides the effective state
+            // even when the global toggle says otherwise.
+            if (perAppOverride) text += Tr(L"env.privacy.per_app").str();
+            return text;
         }
 
         std::wstring UpdateChannelDisplayName(mortalsc::UpdateChannel channel)
@@ -12849,11 +12939,31 @@ namespace winrt::MortalSC::implementation
                 : Tr(L"settings.update.channel.stable").str();
         }
 
+        // Grows the buffer until GetModuleFileNameW fits: a path longer than
+        // MAX_PATH must never be reported truncated (the autostart command and the
+        // ConsentStore per-app key are derived from it).
+        std::wstring ExePathWide()
+        {
+            std::wstring path(MAX_PATH, L'\0');
+            for (;;)
+            {
+                const DWORD len = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+                // Success returns the length without the terminator (< buffer size);
+                // truncation returns the buffer size and ERROR_INSUFFICIENT_BUFFER.
+                if (len == 0) return {};
+                if (len < path.size())
+                {
+                    path.resize(len);
+                    return path;
+                }
+                if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || path.size() >= 32768) return {};
+                path.resize(path.size() * 2);
+            }
+        }
+
         std::string ExePathUtf8()
         {
-            wchar_t exePath[MAX_PATH]{};
-            GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-            return mortalsc::WideToUtf8(exePath);
+            return mortalsc::WideToUtf8(ExePathWide());
         }
 
         bool IsHttpsUrlCi(const std::string& url)
@@ -12929,6 +13039,52 @@ namespace winrt::MortalSC::implementation
                 reason = Tr(L"update.dialog.network_error").str() + mortalsc::Utf8ToWide(errorDetail);
             }
             return Tr(L"settings.update.failed").str() + reason;
+        }
+
+        // Maps a rejected download (size / hash / signature / publisher / cancel /
+        // transport) from DownloadAndVerifyInstaller to a localized sentence. The
+        // gate reports "manifest:<code>:<detail>" and "signature:<status>:hr=<hr>".
+        std::wstring UpdateRejectionText(const mortalsc::ErrorInfo& failure)
+        {
+            const std::string& detail = failure.message;
+            if (failure.code == mortalsc::ErrorCode::Cancelled || detail.find("cancelled") != std::string::npos)
+            {
+                return Tr(L"settings.update.cancelled").str();
+            }
+            if (detail.find("manifest:hash_mismatch") != std::string::npos)
+            {
+                return Tr(L"settings.update.hash_mismatch").str();
+            }
+            if (detail.find("manifest:InvalidSize") != std::string::npos || detail.find("manifest:invalid_size") != std::string::npos)
+            {
+                return Tr(L"settings.update.size_mismatch").str();
+            }
+            if (detail.find("signature:publisher_mismatch") != std::string::npos)
+            {
+                return Tr(L"settings.update.publisher_mismatch").str();
+            }
+            if (detail.find("signature:publisher_not_configured") != std::string::npos)
+            {
+                return Tr(L"settings.update.publisher_unconfigured").str();
+            }
+            if (detail.rfind("signature:", 0) == 0)
+            {
+                return Tr(L"settings.update.sig_invalid").str();
+            }
+            if (detail.find("replaced during verification") != std::string::npos ||
+                detail.find("changed during verification") != std::string::npos)
+            {
+                return Tr(L"settings.update.sig_invalid").str();
+            }
+            if (detail.find("must be a valid https://") != std::string::npos)
+            {
+                return Tr(L"update.dialog.https_only").str();
+            }
+            if (detail.rfind("manifest:InvalidHash", 0) == 0)
+            {
+                return Tr(L"update.dialog.invalid_hash").str();
+            }
+            return Tr(L"settings.update.download_failed").str() + mortalsc::Utf8ToWide(detail);
         }
 
         bool IsManifestNewerThan(const mortalsc::UpdateManifest& manifest, const std::string& currentVersion)
@@ -13074,22 +13230,50 @@ namespace winrt::MortalSC::implementation
             mortalsc::UpdateChannelFromString(m_config.updateChannel) == mortalsc::UpdateChannel::Dev ? 1 : 0);
         SettingsUpdateAutoCheckToggle().IsOn(m_config.updateCheckEnabled);
         SettingsUpdateUrlBox().Text(mortalsc::Utf8ToWide(m_config.updateManifestUrl));
+        UpdateCloseBehaviorHint();
         RefreshAutoStartStatusText();
         m_suppressSettingsEvents = false;
+    }
+
+    void MainWindow::UpdateCloseBehaviorHint()
+    {
+        // The hint follows the selected option: the default hides to the tray
+        // without any prompt; only a real exit confirms a running recording / export.
+        const bool exitPolicy = m_config.closeBehavior == "exit";
+        SettingsCloseBehaviorHintText().Text(
+            Tr(exitPolicy ? L"settings.close.hint.exit" : L"settings.close.hint.tray").str());
     }
 
     void MainWindow::RefreshAutoStartStatusText()
     {
         mortalsc::AutoStartSettings settings{};
         const std::string exePath = ExePathUtf8();
-        const bool on = mortalsc::QueryAutoStartState(settings, exePath) == mortalsc::AutoStartState::RegisteredMatching;
+        const mortalsc::AutoStartState state = mortalsc::QueryAutoStartState(settings, exePath);
+        const bool on = state == mortalsc::AutoStartState::RegisteredMatching;
         if (SettingsAutoStartToggle().IsOn() != on)
         {
             m_suppressSettingsEvents = true;
             SettingsAutoStartToggle().IsOn(on);
             m_suppressSettingsEvents = false;
         }
-        SettingsAutoStartStatusText().Text(on ? Tr(L"settings.autostart.status.on") : Tr(L"settings.autostart.status.off"));
+        std::wstring status;
+        switch (state)
+        {
+            case mortalsc::AutoStartState::RegisteredMatching:
+                status = Tr(L"settings.autostart.status.on").str();
+                break;
+            // A registry read failure is reported as such instead of "off", so the
+            // user is not nudged into flipping a toggle that would then fail.
+            case mortalsc::AutoStartState::Unknown:
+                status = Tr(L"settings.autostart.status.unknown").str();
+                break;
+            case mortalsc::AutoStartState::NotRegistered:
+            case mortalsc::AutoStartState::RegisteredStale:
+            default:
+                status = Tr(L"settings.autostart.status.off").str();
+                break;
+        }
+        SettingsAutoStartStatusText().Text(status);
     }
 
     void MainWindow::RefreshSettingsDynamicTexts()
@@ -13103,6 +13287,7 @@ namespace winrt::MortalSC::implementation
             effectiveName += Tr(L"settings.lang.from_system").str();
         }
         SettingsLanguageStatusText().Text(mortalsc::FormatWithPlaceholders(Tr(L"settings.lang.effective").str(), { effectiveName }));
+        UpdateCloseBehaviorHint();
         RefreshAutoStartStatusText();
         RefreshAboutPage();
         PopulateEditorShortcutCheatsheet();
@@ -13168,7 +13353,61 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::RefreshEnvironmentPage()
     {
-        const mortalsc::EnvironmentReport report = mortalsc::CollectEnvironmentReport(m_config.recordingDir);
+        if (!m_envReport)
+        {
+            // First call (no warm-up finished yet): collect once synchronously so the
+            // page never opens empty; every later refresh runs off the UI thread.
+            m_envReport = mortalsc::CollectEnvironmentReport(m_config.recordingDir, ExePathUtf8());
+        }
+        RenderEnvironmentReport(*m_envReport);
+        RefreshEnvironmentPageAsync();
+    }
+
+    void MainWindow::RefreshEnvironmentPageAsync()
+    {
+        if (m_windowClosing.load()) return;
+        if (m_envRefreshInProgress && m_envRefreshInProgress->load()) return;
+        auto inProgress = std::make_shared<std::atomic<bool>>(true);
+        m_envRefreshInProgress = inProgress;
+        const uint32_t generation = ++m_envRefreshGeneration;
+        auto weakSelf = get_weak();
+        const auto dq = m_uiDispatcherQueue;
+        const std::string recordingDir = m_config.recordingDir;
+        const std::string exePath = ExePathUtf8();
+        // Encoder probing initializes Media Foundation / DXGI: never on the UI thread.
+        std::thread([weakSelf, dq, recordingDir, exePath, generation, inProgress]()
+        {
+            mortalsc::EnvironmentReport report = mortalsc::CollectEnvironmentReport(recordingDir, exePath);
+            bool enqueued = false;
+            if (dq)
+            {
+                enqueued = dq.TryEnqueue([weakSelf, report = std::move(report), generation, inProgress]() mutable
+                {
+                    inProgress->store(false);
+                    auto self = weakSelf.get();
+                    if (!self) return;
+                    if (self->m_windowClosing.load() || generation != self->m_envRefreshGeneration.load()) return;
+                    self->m_envReport = report;
+                    if (self->SettingsPageEnvironment().Visibility() == Visibility::Visible)
+                    {
+                        self->RenderEnvironmentReport(report);
+                    }
+                    if (self->m_onboardingStep == 2)
+                    {
+                        self->PopulateOnboardingEnvCheck();
+                    }
+                });
+            }
+            if (!enqueued)
+            {
+                // No dispatcher any more (teardown): a later call just refreshes again.
+                inProgress->store(false);
+            }
+        }).detach();
+    }
+
+    void MainWindow::RenderEnvironmentReport(const mortalsc::EnvironmentReport& report)
+    {
         const StackPanel host = SettingsEnvironmentHost();
         host.Children().Clear();
         const Brush primary = SettingsAboutVersionText().Foreground();
@@ -13188,8 +13427,8 @@ namespace winrt::MortalSC::implementation
             Tr(report.hevcHardwareReady ? L"env.encoder.ready" : L"env.encoder.fallback"), muted);
 
         AppendSettingsHeader(host, L"隐私权限（Windows 设置）", primary);
-        AppendSettingsRow(host, L"摄像头访问权限", PrivacyStateText(report.camera), muted);
-        AppendSettingsRow(host, L"麦克风访问权限", PrivacyStateText(report.microphone), muted);
+        AppendSettingsRow(host, L"摄像头访问权限", PrivacyStateText(report.camera, report.cameraPerAppOverride), muted);
+        AppendSettingsRow(host, L"麦克风访问权限", PrivacyStateText(report.microphone, report.microphonePerAppOverride), muted);
 
         AppendSettingsHeader(host, L"存储空间", primary);
         AppendSettingsRow(host, L"录制目录可用空间：",
@@ -13222,6 +13461,7 @@ namespace winrt::MortalSC::implementation
         if (m_suppressSettingsEvents) return;
         m_config.closeBehavior = SettingsCloseBehaviorCombo().SelectedIndex() == 1 ? "exit" : "tray";
         PersistConfig();
+        UpdateCloseBehaviorHint();
     }
 
     void MainWindow::SettingsAutoStartToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
@@ -13333,7 +13573,11 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::SettingsCopyVersionBtn_Click(IInspectable const&, RoutedEventArgs const&)
     {
-        const mortalsc::EnvironmentReport report = mortalsc::CollectEnvironmentReport(m_config.recordingDir);
+        if (!m_envReport)
+        {
+            m_envReport = mortalsc::CollectEnvironmentReport(m_config.recordingDir, ExePathUtf8());
+        }
+        const mortalsc::EnvironmentReport& report = *m_envReport;
         const mortalsc::UpdateChannel channel = mortalsc::UpdateChannelFromString(m_config.updateChannel);
         std::wstring info = L"MortalSC " + mortalsc::Utf8ToWide(CurrentAppVersionString()) + L"\n";
         info += Tr(L"about.schema").str() + L" " + std::to_wstring(mortalsc::kCurrentEditTimelineSchemaVersion) + L"\n";
@@ -13349,7 +13593,8 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::SettingsReplayOnboardingBtn_Click(IInspectable const&, RoutedEventArgs const&)
     {
-        StartOnboarding(true);
+        // StartOnboarding refuses (with a hint) while a recording or export runs.
+        (void)StartOnboarding(true);
     }
 
     void MainWindow::SettingsOpenEnvBtn_Click(IInspectable const&, RoutedEventArgs const&)
@@ -13389,19 +13634,30 @@ namespace winrt::MortalSC::implementation
             if (!self || self->m_windowClosing.load()) return;
             self->CancelAndJoinClipExport();
             self->CancelAndJoinProjectExport();
+            // Exports are joined: a staged update installer launches right before
+            // the window really closes (never earlier -- see BeginShutdownForUpdateInstall).
+            self->PerformPendingUpdateInstallLaunch();
             self->m_allowTrueClose = true;
             self->Close();
         };
-        req.onDismissed = [weakSelf]()
+        // "Keep exporting" (or a dialog that could not be shown) cancels the whole
+        // exit: a staged update installer is deleted instead of being left behind.
+        const auto abortExit = [weakSelf]()
         {
             auto self = weakSelf.get();
-            if (self) self->m_exportExitConfirmPending = false;
+            if (!self) return;
+            self->m_exportExitConfirmPending = false;
+            self->m_launchInstallerAfterExit = false;
+            self->DiscardStagedInstaller("exit-cancelled");
         };
+        req.onDismissed = abortExit;
         req.onFailed = [weakSelf]()
         {
             auto self = weakSelf.get();
             if (!self) return;
             self->m_exportExitConfirmPending = false;
+            self->m_launchInstallerAfterExit = false;
+            self->DiscardStagedInstaller("exit-dialog-failed");
             self->ShowWarningBanner(TrSource(L"无法显示退出确认框，请重试。"));
         };
         EnqueueDialog(std::move(req));
@@ -13414,15 +13670,21 @@ namespace winrt::MortalSC::implementation
         {
             appWin.Hide();
         }
+        m_mainWindowVisible = false;
         m_onboardingDeferred = !m_config.onboardingCompleted;
         m_tray.ShowBalloonHint(TrSource(L"MortalSC 已在后台运行"), Tr(L"tray.started_minimized.text"));
     }
 
     // ---------- First-run onboarding ----------
 
-    void MainWindow::ScheduleOnboardingStart()
+    bool MainWindow::OnboardingBusy() const noexcept
     {
-        if (m_windowClosing.load() || m_config.onboardingCompleted || m_onboardingStep >= 0) return;
+        return m_recorder.GetState() != mortalsc::RecorderState::Idle || IsExportBusy();
+    }
+
+    bool MainWindow::ScheduleOnboardingStart()
+    {
+        if (m_windowClosing.load() || m_config.onboardingCompleted || m_onboardingStep >= 0) return false;
         if (!m_onboardingTimer)
         {
             m_onboardingTimer = DispatcherQueue().CreateTimer();
@@ -13430,25 +13692,34 @@ namespace winrt::MortalSC::implementation
             m_onboardingTimer.IsRepeating(false);
             m_onboardingTimer.Tick([this](auto&&, auto&&)
             {
-                if (m_windowClosing.load()) return;
-                if (HasPendingDialog())
+                if (m_windowClosing.load() || m_config.onboardingCompleted || m_onboardingStep >= 0) return;
+                if (HasPendingDialog() || OnboardingBusy())
                 {
-                    // A crash-recovery or exit prompt is on screen: wait for it.
+                    // A crash-recovery / exit prompt is on screen, or a recording /
+                    // export is running: re-arm instead of giving up, so the first-run
+                    // tour still appears once the application is idle again.
                     m_onboardingTimer.Interval(std::chrono::milliseconds(1500));
                     m_onboardingTimer.Start();
                     return;
                 }
-                if (m_recorder.GetState() != mortalsc::RecorderState::Idle) return;
                 StartOnboarding(true);
             });
         }
+        m_onboardingTimer.Interval(std::chrono::milliseconds(800));
         m_onboardingTimer.Stop();
         m_onboardingTimer.Start();
+        return true;
     }
 
-    void MainWindow::StartOnboarding(bool animate)
+    bool MainWindow::StartOnboarding(bool animate)
     {
-        if (m_onboardingStep >= 0 || (!m_smokeV16Mode && IsAutomationSmokeMode()) || m_windowClosing.load()) return;
+        if (m_onboardingStep >= 0 || (!m_smokeV16Mode && IsAutomationSmokeMode()) || m_windowClosing.load()) return false;
+        if (OnboardingBusy())
+        {
+            // Never cover a running recording / export with the full-screen tour.
+            ShowWarningBanner(Tr(L"onboarding.busy").str());
+            return false;
+        }
         if (m_activeView != ActiveView::Studio)
         {
             SwitchView(ActiveView::Studio);
@@ -13461,6 +13732,7 @@ namespace winrt::MortalSC::implementation
         // handles Esc while the overlay is visible).
         (void)winrt::Microsoft::UI::Xaml::Input::FocusManager::TryFocusAsync(
             OnboardingOverlay(), winrt::Microsoft::UI::Xaml::FocusState::Programmatic);
+        return true;
     }
 
     void MainWindow::PositionOnboardingRing(const FrameworkElement& target)
@@ -13515,6 +13787,12 @@ namespace winrt::MortalSC::implementation
         std::vector<uint8_t> bgra;
         if (!mortalsc::ui::RenderOnboardingHaloBgra(kHaloPx, kHaloPx, progress, darkTheme, bgra))
         {
+            if (!m_onboardingHaloFailureLogged)
+            {
+                m_onboardingHaloFailureLogged = true;
+                // Degrade to the static ring highlight; log once instead of per frame.
+                mortalsc::LogWarn("Onboarding halo frame could not be rendered; using the static ring only.");
+            }
             return;
         }
         try
@@ -13534,14 +13812,34 @@ namespace winrt::MortalSC::implementation
                 OnboardingHaloImage().Source(m_onboardingHaloBitmap);
             }
         }
+        catch (const hresult_error& e)
+        {
+            if (!m_onboardingHaloFailureLogged)
+            {
+                m_onboardingHaloFailureLogged = true;
+                mortalsc::LogWarn(std::string("Onboarding halo update failed: ") + mortalsc::WideToUtf8(e.message()));
+            }
+        }
         catch (...)
         {
+            if (!m_onboardingHaloFailureLogged)
+            {
+                m_onboardingHaloFailureLogged = true;
+                mortalsc::LogWarn("Onboarding halo update failed with an unknown error.");
+            }
         }
     }
 
     void MainWindow::PopulateOnboardingEnvCheck()
     {
-        const mortalsc::EnvironmentReport report = mortalsc::CollectEnvironmentReport(m_config.recordingDir);
+        // Cached report (warmed up at startup / refreshed in the background) so the
+        // tour never probes encoders on the UI thread; synchronous only when no
+        // report exists yet (automation smoke runs).
+        if (!m_envReport)
+        {
+            m_envReport = mortalsc::CollectEnvironmentReport(m_config.recordingDir, ExePathUtf8());
+        }
+        const mortalsc::EnvironmentReport& report = *m_envReport;
         const StackPanel host = OnboardingEnvCheckHost();
         host.Children().Clear();
         const Brush muted = SettingsAutoStartStatusText().Foreground();
@@ -13549,8 +13847,8 @@ namespace winrt::MortalSC::implementation
             Tr(report.h264HardwareReady ? L"env.encoder.ready" : L"env.encoder.software"), muted);
         AppendSettingsRow(host, L"HEVC (H.265) 硬件编码",
             Tr(report.hevcHardwareReady ? L"env.encoder.ready" : L"env.encoder.fallback"), muted);
-        AppendSettingsRow(host, L"摄像头访问权限", PrivacyStateText(report.camera), muted);
-        AppendSettingsRow(host, L"麦克风访问权限", PrivacyStateText(report.microphone), muted);
+        AppendSettingsRow(host, L"摄像头访问权限", PrivacyStateText(report.camera, report.cameraPerAppOverride), muted);
+        AppendSettingsRow(host, L"麦克风访问权限", PrivacyStateText(report.microphone, report.microphonePerAppOverride), muted);
     }
 
     void MainWindow::AnimateOnboardingEntrance()
@@ -13737,12 +14035,10 @@ namespace winrt::MortalSC::implementation
         if (m_onboardingTimer) m_onboardingTimer.Stop();
         if (m_onboardingAnimTimer) m_onboardingAnimTimer.Stop();
         if (m_updateStartupTimer) m_updateStartupTimer.Stop();
-        if (!m_downloadedInstallerLaunched && !m_downloadedInstallerPath.empty())
-        {
-            std::error_code ec;
-            std::filesystem::remove(m_downloadedInstallerPath, ec);
-            m_downloadedInstallerPath.clear();
-        }
+        ++m_envRefreshGeneration;
+        // A staged installer that was never launched goes with its whole exclusive
+        // directory (the shared_ptr destructor does the same if we are torn down).
+        DiscardStagedInstaller("shutdown");
     }
 
     void MainWindow::CheckForUpdatesAsync(bool automatic)
@@ -13858,16 +14154,6 @@ namespace winrt::MortalSC::implementation
             SetUpdateStatusText(Tr(L"update.dialog.https_only"));
             return;
         }
-        std::error_code ec;
-        const std::filesystem::path dir = std::filesystem::temp_directory_path(ec) / L"mortalsc_update";
-        if (!ec) std::filesystem::create_directories(dir, ec);
-        if (ec)
-        {
-            SetUpdateStatusText(Tr(L"settings.update.download_failed") + mortalsc::Utf8ToWide(ec.message()));
-            return;
-        }
-        const std::filesystem::path dest = dir / mortalsc::Utf8ToWide("MortalSC-Setup-" + manifest.version + ".exe");
-        const std::string destUtf8 = mortalsc::PathToUtf8(dest);
 
         m_updateCheckInProgress = true;
         SettingsUpdateCheckBtn().IsEnabled(false);
@@ -13877,103 +14163,186 @@ namespace winrt::MortalSC::implementation
         const uint64_t generation = ++m_updateGeneration;
         auto weakSelf = get_weak();
         const auto dq = m_uiDispatcherQueue;
-        const std::string expectedSha256 = manifest.sha256;
-        const std::string installerUrl = manifest.installerUrl;
-        std::thread([weakSelf, dq, installerUrl, destUtf8, expectedSha256, cancel, generation]()
+
+        // The whole gate runs inside DownloadAndVerifyInstaller: an exclusive,
+        // randomly named staging directory (never derived from the manifest), the
+        // declared size, SHA-256, the Authenticode chain and the pinned publisher,
+        // all bound to one handle that stays open until launch. The UI thread only
+        // ever receives a fully verified StagedInstaller.
+        mortalsc::StagedDownloadOptions options;
+        options.expectedSha256Hex = manifest.sha256;
+        options.expectedSizeBytes = manifest.hasSizeBytes ? manifest.sizeBytes : 0;
+        options.cancel = cancel.get();
+        // Progress is reported to the UI thread at most every 5 %.
+        auto lastPercent = std::make_shared<std::atomic<int>>(-1);
+        options.progress = [weakSelf, dq, lastPercent](uint64_t done, uint64_t total)
         {
-            // Progress is reported to the UI thread at most every 5 %.
-            auto lastPercent = std::make_shared<std::atomic<int>>(-1);
-            mortalsc::DownloadProgressFn progress = [weakSelf, dq, lastPercent](uint64_t done, uint64_t total)
+            if (total == 0) return;
+            const int percent = static_cast<int>(static_cast<double>(done) * 100.0 / static_cast<double>(total));
+            int previous = lastPercent->load();
+            bool publish = false;
+            while (percent - previous >= 5 || previous < 0 || percent >= 100)
             {
-                if (total == 0) return;
-                const int percent = static_cast<int>(static_cast<double>(done) * 100.0 / static_cast<double>(total));
-                int previous = lastPercent->load();
-                bool publish = false;
-                while (percent - previous >= 5 || previous < 0 || percent >= 100)
+                if (lastPercent->compare_exchange_weak(previous, percent))
                 {
-                    if (lastPercent->compare_exchange_weak(previous, percent))
-                    {
-                        publish = true;
-                        break;
-                    }
+                    publish = true;
+                    break;
                 }
-                if (publish && dq)
-                {
-                    dq.TryEnqueue([weakSelf, percent]()
-                    {
-                        auto self = weakSelf.get();
-                        if (self && !self->m_windowClosing.load())
-                        {
-                            self->SetUpdateStatusText(Tr(L"settings.update.in_progress") + std::to_wstring(percent) + L" %");
-                        }
-                    });
-                }
-            };
-            mortalsc::ErrorInfo downloadError = mortalsc::DownloadHttpsToFile(
-                installerUrl, destUtf8, mortalsc::kUpdateMaxInstallerBytes, progress, cancel.get());
-            mortalsc::InstallerVerification verification{};
-            if (downloadError.Ok())
-            {
-                verification = mortalsc::VerifyDownloadedInstaller(destUtf8, expectedSha256);
             }
-            if (!verification.SafeToInstall())
+            if (publish && dq)
             {
-                std::error_code ec;
-                std::filesystem::remove(mortalsc::PathFromUtf8(destUtf8), ec);
-            }
-            const std::string failure = downloadError.Ok() ? std::string() : downloadError.message;
-            if (dq)
-            {
-                dq.TryEnqueue([weakSelf, destUtf8, verification, failure, generation]() mutable
+                dq.TryEnqueue([weakSelf, percent]()
                 {
                     auto self = weakSelf.get();
-                    if (!self || self->m_windowClosing.load() || generation != self->m_updateGeneration) return;
+                    if (self && !self->m_windowClosing.load())
+                    {
+                        self->SetUpdateStatusText(Tr(L"settings.update.in_progress") + std::to_wstring(percent) + L" %");
+                    }
+                });
+            }
+        };
+        std::thread([weakSelf, dq, installerUrl = manifest.installerUrl, options = std::move(options), cancel, generation]() mutable
+        {
+            auto staged = mortalsc::DownloadAndVerifyInstaller(installerUrl, options);
+            std::shared_ptr<mortalsc::StagedInstaller> installer = staged.Ok() ? std::move(staged.value) : nullptr;
+            const mortalsc::ErrorInfo failure = staged.Ok() ? mortalsc::ErrorInfo::Success() : staged.error;
+            if (!installer)
+            {
+                mortalsc::LogWarn("Update installer rejected: " + failure.message);
+            }
+            if (dq)
+            {
+                dq.TryEnqueue([weakSelf, installer = std::move(installer), failure, generation]() mutable
+                {
+                    auto self = weakSelf.get();
+                    if (!self || self->m_windowClosing.load() || generation != self->m_updateGeneration)
+                    {
+                        // Stale completion: `installer` goes out of scope here and its
+                        // staging directory is removed with it.
+                        return;
+                    }
                     self->m_updateCheckInProgress = false;
                     if (self->SettingsUpdateCheckBtn()) self->SettingsUpdateCheckBtn().IsEnabled(true);
-                    if (!failure.empty())
+                    if (!installer)
                     {
-                        self->SetUpdateStatusText(Tr(L"settings.update.download_failed") + mortalsc::Utf8ToWide(failure));
-                        return;
-                    }
-                    if (!verification.hashMatches)
-                    {
-                        mortalsc::LogWarn("Update installer rejected: SHA-256 mismatch.");
-                        self->SetUpdateStatusText(Tr(L"settings.update.hash_mismatch"));
-                        return;
-                    }
-                    if (verification.signature.status != mortalsc::SignatureStatus::Valid)
-                    {
-                        mortalsc::LogWarn(std::string("Update installer rejected: signature ") +
-                            mortalsc::ToString(verification.signature.status) + " hr=" +
-                            std::to_string(verification.signature.hresult) + " timeout=" +
-                            (verification.signature.timedOut ? "1" : "0"));
-                        self->SetUpdateStatusText(Tr(L"settings.update.sig_invalid"));
+                        self->SetUpdateStatusText(UpdateRejectionText(failure));
                         return;
                     }
                     self->SetUpdateStatusText(Tr(L"settings.update.install_done"));
-                    self->BeginShutdownForUpdateInstall(mortalsc::Utf8ToWide(destUtf8));
+                    self->BeginShutdownForUpdateInstall(std::move(installer));
                 });
             }
         }).detach();
     }
 
-    void MainWindow::BeginShutdownForUpdateInstall(const std::wstring& installerPath)
+    void MainWindow::DiscardStagedInstaller(const char* reason)
     {
-        SHELLEXECUTEINFOW sei{ sizeof(sei) };
-        sei.lpFile = installerPath.c_str();
-        sei.lpDirectory = nullptr;
-        sei.nShow = SW_SHOWNORMAL;
-        const bool launched = ShellExecuteExW(&sei) != FALSE;
-        if (!launched)
+        m_launchInstallerAfterExit = false;
+        if (!m_stagedInstaller) return;
+        mortalsc::LogInfo(std::string("Discarding staged update installer (") + reason + "); staging directory removed.");
+        m_stagedInstaller->Discard();
+        m_stagedInstaller.reset();
+    }
+
+    void MainWindow::BeginShutdownForUpdateInstall(std::shared_ptr<mortalsc::StagedInstaller> installer)
+    {
+        if (m_windowClosing.load() || !installer) return;
+        if (m_stagedInstaller && m_stagedInstaller != installer)
         {
-            SetUpdateStatusText(Tr(L"settings.update.launch_failed") + std::to_wstring(GetLastError()));
+            // A previous download never launched: it is replaced, never left behind.
+            m_stagedInstaller->Discard();
+        }
+        m_stagedInstaller = std::move(installer);
+        m_launchInstallerAfterExit = false;
+
+        if (m_recorder.GetState() == mortalsc::RecorderState::Stopping)
+        {
+            // A stop is already sealing the file: resume from StopRecordingWorkflow's
+            // completion once the recorder is Idle (nothing launches before that).
+            m_launchInstallerAfterExit = true;
             return;
         }
-        m_downloadedInstallerPath = installerPath;
-        m_downloadedInstallerLaunched = true;
-        // The installer replaces the executable; exit now (confirming if a recording or
-        // export is running so nothing is interrupted silently).
+
+        const bool recordingActive = m_recorder.GetState() == mortalsc::RecorderState::Recording ||
+            m_recorder.GetState() == mortalsc::RecorderState::Paused;
+        const mortalsc::InstallGateDecision gate =
+            mortalsc::DecideInstallGate(recordingActive, IsExportBusy(), m_stagedInstaller->Finalized());
+        mortalsc::LogInfo(std::string("Update install gate: ") + mortalsc::ToString(gate));
+        switch (gate)
+        {
+            case mortalsc::InstallGateDecision::AbortNoInstaller:
+                DiscardStagedInstaller("gate-no-verified-installer");
+                return;
+            case mortalsc::InstallGateDecision::LaunchAndExit:
+            case mortalsc::InstallGateDecision::ConfirmRecordingFirst:
+            case mortalsc::InstallGateDecision::ConfirmExportFirst:
+                break;
+        }
+        // RequestApplicationExit runs the exit confirmation (recording / export) first
+        // when needed; only the confirmed exit paths call
+        // PerformPendingUpdateInstallLaunch, so the installer process never exists
+        // before the user has agreed to shut down. A cancelled confirmation discards it.
+        m_launchInstallerAfterExit = true;
+        if (gate != mortalsc::InstallGateDecision::LaunchAndExit)
+        {
+            ShowAndActivateMainWindow();
+        }
         RequestApplicationExit();
+    }
+
+    void MainWindow::PerformPendingUpdateInstallLaunch()
+    {
+        if (!m_launchInstallerAfterExit) return;
+        m_launchInstallerAfterExit = false;
+        std::shared_ptr<mortalsc::StagedInstaller> staged = std::move(m_stagedInstaller);
+        if (!staged) return;
+        if (!staged->Finalized())
+        {
+            mortalsc::LogError("Update installer not finalized; refusing to launch.");
+            staged->Discard();
+            SetUpdateStatusText(Tr(L"settings.update.sig_invalid"));
+            return;
+        }
+        // The exit was confirmed: wind down the editor's export first (what the
+        // Closing handler would do) so the installer never meets a live export.
+        if (m_timelineEditor && (m_timelineEditor->ExportThreadRunning() || m_timelineEditor->AudioExportThreadRunning()))
+        {
+            m_timelineEditor->Close(true);
+            m_timelineEditor.reset();
+        }
+        if (!mortalsc::ShouldLaunchInstaller(m_recorder.GetState() != mortalsc::RecorderState::Idle, IsExportBusy(), true))
+        {
+            // Sequencing invariant violated: never start an installer next to a live
+            // recording / export.
+            mortalsc::LogError("Update installer launch refused: recording or export still active after confirmation.");
+            staged->Discard();
+            SetUpdateStatusText(Tr(L"settings.update.launch_failed") + L"(recording/export active)");
+            return;
+        }
+        // Re-hash through the still-open handle: the bytes launched are the bytes verified.
+        if (!staged->Revalidate())
+        {
+            mortalsc::LogError("Update installer changed after verification; refusing to launch.");
+            staged->Discard();
+            SetUpdateStatusText(Tr(L"settings.update.sig_invalid"));
+            return;
+        }
+        SHELLEXECUTEINFOW sei{ sizeof(sei) };
+        sei.lpFile = staged->Path().c_str();
+        sei.lpDirectory = nullptr;
+        sei.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&sei))
+        {
+            const DWORD code = GetLastError();
+            mortalsc::LogError("ShellExecuteExW for the update installer failed: " + std::to_string(code));
+            SetUpdateStatusText(Tr(L"settings.update.launch_failed") + std::to_wstring(code));
+            staged->Discard();
+            return;
+        }
+        mortalsc::LogInfo("Update installer launched; exiting for installation.");
+        // The running installer needs the file: release the handle and let the next
+        // start remove the directory (CleanUpStaleUpdateStagingDirectories).
+        staged->Release();
     }
 
     void MainWindow::SettingsUpdateCheckBtn_Click(IInspectable const&, RoutedEventArgs const&)

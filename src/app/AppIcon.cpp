@@ -281,6 +281,43 @@ bool MoveFileToRecycleBin(HWND ownerHwnd, const std::wstring& filePath) {
     return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
 }
 
+namespace
+{
+    // Per-process Direct2D/WIC surface for the onboarding halo. The animation runs
+    // on a 16 ms timer, so the factories, the WIC bitmap and the render target are
+    // created once and reused for every frame (only a size change recreates them).
+    // Intentionally leaked: COM / D2D objects must outlive the XAML teardown.
+    struct HaloSurface
+    {
+        ComPtr<IWICImagingFactory> wicFactory;
+        ComPtr<ID2D1Factory> d2dFactory;
+        ComPtr<IWICBitmap> bitmap;
+        ComPtr<ID2D1RenderTarget> target;
+        ComPtr<ID2D1SolidColorBrush> outerRingBrush; // created from `target`
+        ComPtr<ID2D1SolidColorBrush> arcBrush;
+        ComPtr<ID2D1SolidColorBrush> lensBrush;
+        ComPtr<ID2D1SolidColorBrush> coreBrush;
+        uint32_t width = 0;
+        uint32_t height = 0;
+
+        void ResetTarget()
+        {
+            outerRingBrush.Reset();
+            arcBrush.Reset();
+            lensBrush.Reset();
+            coreBrush.Reset();
+            target.Reset();
+            bitmap.Reset();
+        }
+    };
+
+    HaloSurface& HaloSurfaceCache()
+    {
+        static HaloSurface* instance = new HaloSurface();
+        return *instance;
+    }
+}
+
 bool RenderOnboardingHaloBgra(
     uint32_t width,
     uint32_t height,
@@ -292,26 +329,35 @@ bool RenderOnboardingHaloBgra(
     const float t = std::clamp(progress, 0.0f, 1.0f);
     const float eased = 1.0f - std::pow(1.0f - t, 3.0f);
 
-    ComPtr<IWICImagingFactory> wicFactory;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory)))) {
+    HaloSurface& surface = HaloSurfaceCache();
+    if (!surface.wicFactory &&
+        FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&surface.wicFactory)))) {
         return false;
     }
-    ComPtr<IWICBitmap> wicBitmap;
-    if (FAILED(wicFactory->CreateBitmap(width, height, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wicBitmap))) {
+    if (!surface.d2dFactory &&
+        FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, surface.d2dFactory.GetAddressOf()))) {
         return false;
     }
-    ComPtr<ID2D1Factory> d2dFactory;
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2dFactory.GetAddressOf()))) {
-        return false;
+    if (!surface.target || !surface.bitmap || surface.width != width || surface.height != height)
+    {
+        surface.ResetTarget();
+        if (FAILED(surface.wicFactory->CreateBitmap(width, height, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &surface.bitmap))) {
+            return false;
+        }
+        const D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        if (FAILED(surface.d2dFactory->CreateWicBitmapRenderTarget(surface.bitmap.Get(), rtProps, &surface.target))) {
+            surface.bitmap.Reset();
+            return false;
+        }
+        surface.width = width;
+        surface.height = height;
     }
-    const D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        96.0f, 96.0f);
-    ComPtr<ID2D1RenderTarget> rt;
-    if (FAILED(d2dFactory->CreateWicBitmapRenderTarget(wicBitmap.Get(), rtProps, &rt))) {
-        return false;
-    }
+    ID2D1RenderTarget* rt = surface.target.Get();
+    ID2D1Factory* d2dFactory = surface.d2dFactory.Get();
+    IWICBitmap* wicBitmap = surface.bitmap.Get();
 
     const float cx = static_cast<float>(width) * 0.5f;
     const float cy = static_cast<float>(height) * 0.5f;
@@ -342,23 +388,35 @@ bool RenderOnboardingHaloBgra(
         }
     }
 
-    // Concentric geometric rings.
-    ComPtr<ID2D1SolidColorBrush> outerRingBrush;
-    ComPtr<ID2D1SolidColorBrush> arcBrush;
-    ComPtr<ID2D1SolidColorBrush> lensBrush;
-    ComPtr<ID2D1SolidColorBrush> coreBrush;
-    rt->CreateSolidColorBrush(
-        D2D1::ColorF(0.976f, 0.451f, 0.086f, (darkTheme ? 0.32f : 0.28f) * eased), &outerRingBrush);
-    rt->CreateSolidColorBrush(
-        D2D1::ColorF(0.976f, 0.451f, 0.086f, (0.50f + 0.45f * eased)), &arcBrush);
-    rt->CreateSolidColorBrush(
-        darkTheme ? D2D1::ColorF(0.95f, 0.96f, 0.98f, 0.92f * eased) : D2D1::ColorF(0.14f, 0.17f, 0.24f, 0.88f * eased),
-        &lensBrush);
-    rt->CreateSolidColorBrush(D2D1::ColorF(0.976f, 0.451f, 0.086f, 0.98f * eased), &coreBrush);
+    // Concentric geometric rings. Brushes are cached with the surface; only the
+    // colour (alpha follows the animation) changes per frame.
+    if (!surface.outerRingBrush) {
+        rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &surface.outerRingBrush);
+        rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &surface.arcBrush);
+        rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &surface.lensBrush);
+        rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0), &surface.coreBrush);
+    }
+    ID2D1SolidColorBrush* outerRingBrush = surface.outerRingBrush.Get();
+    ID2D1SolidColorBrush* arcBrush = surface.arcBrush.Get();
+    ID2D1SolidColorBrush* lensBrush = surface.lensBrush.Get();
+    ID2D1SolidColorBrush* coreBrush = surface.coreBrush.Get();
+    if (outerRingBrush) {
+        outerRingBrush->SetColor(D2D1::ColorF(0.976f, 0.451f, 0.086f, (darkTheme ? 0.32f : 0.28f) * eased));
+    }
+    if (arcBrush) {
+        arcBrush->SetColor(D2D1::ColorF(0.976f, 0.451f, 0.086f, (0.50f + 0.45f * eased)));
+    }
+    if (lensBrush) {
+        lensBrush->SetColor(
+            darkTheme ? D2D1::ColorF(0.95f, 0.96f, 0.98f, 0.92f * eased) : D2D1::ColorF(0.14f, 0.17f, 0.24f, 0.88f * eased));
+    }
+    if (coreBrush) {
+        coreBrush->SetColor(D2D1::ColorF(0.976f, 0.451f, 0.086f, 0.98f * eased));
+    }
 
     const float outerR = radius * (0.72f + 0.20f * eased);
     if (outerRingBrush) {
-        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outerR, outerR), outerRingBrush.Get(), std::max(1.2f, radius * 0.032f));
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outerR, outerR), outerRingBrush, std::max(1.2f, radius * 0.032f));
     }
 
     // Two symmetric precision geometric halo arcs rotating gently into place.
@@ -381,7 +439,7 @@ bool RenderOnboardingHaloBgra(
                         D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
                     sink->EndFigure(D2D1_FIGURE_END_OPEN);
                     sink->Close();
-                    rt->DrawGeometry(arcGeo.Get(), arcBrush.Get(), std::max(1.8f, radius * 0.055f));
+                    rt->DrawGeometry(arcGeo.Get(), arcBrush, std::max(1.8f, radius * 0.055f));
                 }
             }
         }
@@ -390,14 +448,18 @@ bool RenderOnboardingHaloBgra(
     // Inner lens ring + central warm-orange recording aperture dot.
     const float lensR = radius * (0.40f + 0.08f * eased);
     if (lensBrush) {
-        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), lensR, lensR), lensBrush.Get(), std::max(2.0f, radius * 0.075f));
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), lensR, lensR), lensBrush, std::max(2.0f, radius * 0.075f));
     }
     const float dotR = radius * (0.14f + 0.10f * eased);
     if (coreBrush) {
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), dotR, dotR), coreBrush.Get());
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), dotR, dotR), coreBrush);
     }
 
-    if (FAILED(rt->EndDraw())) {
+    const HRESULT endResult = rt->EndDraw();
+    if (FAILED(endResult)) {
+        // Device loss / remoting glitch: drop the cached target so the next frame
+        // recreates it instead of failing for the rest of the session.
+        surface.ResetTarget();
         return false;
     }
 
