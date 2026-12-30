@@ -3,6 +3,7 @@
 #include "mortalsc/edit_timeline.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -31,6 +32,7 @@ public:
         undo_.clear();
         redo_.clear();
         current_ = std::move(initial);
+        ++generation_;
     }
 
     // Records a new state. Pushing the current snapshot again is a no-op.
@@ -43,6 +45,18 @@ public:
         }
         current_ = std::move(next);
         redo_.clear();
+        ++generation_;
+    }
+
+    // v0.15: replaces the current snapshot WITHOUT pushing the previous one
+    // onto the undo stack, so several writes that belong together (one
+    // assistant round) coalesce into a single undo step. The redo branch is
+    // discarded like Push; replacing with the same pointer is a no-op.
+    void ReplaceCurrent(std::shared_ptr<const EditTimeline> next) {
+        if (!next || next == current_) return;
+        current_ = std::move(next);
+        redo_.clear();
+        ++generation_;
     }
 
     bool Undo() {
@@ -50,6 +64,7 @@ public:
         if (current_) redo_.push_back(std::move(current_));
         current_ = std::move(undo_.back());
         undo_.pop_back();
+        ++generation_;
         return true;
     }
 
@@ -58,6 +73,7 @@ public:
         if (current_) undo_.push_back(std::move(current_));
         current_ = std::move(redo_.back());
         redo_.pop_back();
+        ++generation_;
         return true;
     }
 
@@ -66,6 +82,11 @@ public:
     size_t UndoDepth() const noexcept { return undo_.size(); }
     size_t RedoDepth() const noexcept { return redo_.size(); }
     size_t MaxDepth() const noexcept { return maxDepth_; }
+
+    // v0.15: monotonic counter incremented by every state change (Reset, Push,
+    // ReplaceCurrent, Undo, Redo). Two reads with the same generation saw the
+    // same committed snapshot; the editor exposes it as the MCP `revision`.
+    uint64_t Generation() const noexcept { return generation_; }
 
     // Current state (nullptr only when constructed/reset without an initial timeline).
     const std::shared_ptr<const EditTimeline>& Current() const noexcept { return current_; }
@@ -77,6 +98,7 @@ private:
     std::vector<std::shared_ptr<const EditTimeline>> redo_;
     std::shared_ptr<const EditTimeline> current_;
     size_t maxDepth_ = kDefaultEditHistoryDepth;
+    uint64_t generation_ = 0;
 };
 
 } // namespace mortalsc

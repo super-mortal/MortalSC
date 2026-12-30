@@ -614,7 +614,19 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
         ? std::string{}
         : ProtectLocalSecretDpapi(config.speechApiKey);
     oss << "  \"speechApiKeyProtected\": \"" << EscapeJsonString(protectedKey) << "\",\n";
-    oss << "  \"speechApiModel\": \"" << EscapeJsonString(config.speechApiModel) << "\"\n";
+    oss << "  \"speechApiModel\": \"" << EscapeJsonString(config.speechApiModel) << "\",\n";
+    // v0.15 editing assistant (off by default: no background process, pipe or
+    // network activity until the user configures a provider).
+    oss << "  \"assistantEnabled\": " << (config.assistantEnabled ? "true" : "false") << ",\n";
+    oss << "  \"assistantProvider\": \"" << EscapeJsonString(config.assistantProvider) << "\",\n";
+    oss << "  \"assistantCliCommand\": \"" << EscapeJsonString(config.assistantCliCommand) << "\",\n";
+    oss << "  \"assistantApiBaseUrl\": \"" << EscapeJsonString(config.assistantApiBaseUrl) << "\",\n";
+    oss << "  \"assistantApiModel\": \"" << EscapeJsonString(config.assistantApiModel) << "\",\n";
+    const std::string protectedAssistantKey = config.assistantApiKey.empty()
+        ? std::string{}
+        : ProtectLocalSecretDpapi(config.assistantApiKey);
+    oss << "  \"assistantApiKeyProtected\": \"" << EscapeJsonString(protectedAssistantKey) << "\",\n";
+    oss << "  \"assistantTimeoutMs\": " << config.assistantTimeoutMs << "\n";
     oss << "}\n";
     return oss.str();
 }
@@ -893,6 +905,31 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
         getStr("speechApiModel", cfg.speechApiModel, false);
     }
 
+    // v0.15 editing assistant: provider, optional local CLI agent command,
+    // optional compatible Tool-Calling endpoint (key via DPAPI only).
+    {
+        getBool("assistantEnabled", cfg.assistantEnabled);
+        std::string provider = cfg.assistantProvider;
+        getStr("assistantProvider", provider, false);
+        if (provider == "local" || provider == "cli" || provider == "api") cfg.assistantProvider = provider;
+        getStr("assistantCliCommand", cfg.assistantCliCommand, true);
+        getStr("assistantApiBaseUrl", cfg.assistantApiBaseUrl, true);
+        getStr("assistantApiModel", cfg.assistantApiModel, true);
+        std::string protectedKey;
+        getStr("assistantApiKeyProtected", protectedKey, true);
+        if (!protectedKey.empty()) {
+            std::string plain;
+            if (UnprotectLocalSecretDpapi(protectedKey, plain)) {
+                cfg.assistantApiKey = std::move(plain);
+            } else {
+                LogWarn("[app_config] Failed to decrypt assistantApiKeyProtected via Windows DPAPI; ignoring stored key.");
+            }
+        }
+        if (cfg.assistantTimeoutMs < kAssistantTimeoutMinMs || cfg.assistantTimeoutMs > kAssistantTimeoutMaxMs) {
+            cfg.assistantTimeoutMs = kAssistantTimeoutDefaultMs;
+        }
+    }
+
     // Compact HEVC only applies to HEVC; ignore stale true value saved with H.264.
     if (cfg.codec != VideoCodec::Hevc) {
         cfg.compactHevc = false;
@@ -1036,6 +1073,11 @@ ErrorInfo SaveAppConfig(const AppConfig& config, const std::string& configFilePa
         return ErrorInfo::Make(
             ErrorCode::RuntimeError,
             "Windows DPAPI 加密本机语音转写 API 密钥失败，已中止保存配置。");
+    }
+    if (!config.assistantApiKey.empty() && ProtectLocalSecretDpapi(config.assistantApiKey).empty()) {
+        return ErrorInfo::Make(
+            ErrorCode::RuntimeError,
+            "Windows DPAPI 加密智能助手 API 密钥失败，已中止保存配置。");
     }
 
     if (!parentDir.empty()) {

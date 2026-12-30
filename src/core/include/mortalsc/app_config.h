@@ -40,6 +40,11 @@ struct EditorLayoutConfig {
 EditorLayoutConfig MakeDefaultEditorLayout() noexcept;
 EditorLayoutConfig SanitizeEditorLayout(const EditorLayoutConfig& in) noexcept;
 
+// Bounds of AppConfig::assistantTimeoutMs (one assistant round, v0.15).
+constexpr uint32_t kAssistantTimeoutMinMs = 5'000;
+constexpr uint32_t kAssistantTimeoutMaxMs = 1'800'000;
+constexpr uint32_t kAssistantTimeoutDefaultMs = 120'000;
+
 struct AppConfig {
     std::string recordingDir;
     std::string exportDir;
@@ -129,6 +134,21 @@ struct AppConfig {
     std::string speechApiEndpoint;
     std::string speechApiKey;
     std::string speechApiModel = "whisper-1";
+
+    // v0.15 editing assistant (智能助手). Disabled by default: while it is off
+    // the editor starts no agent process, no bridge pipe and no network request.
+    // provider "local" = built-in demo script, "cli" = a user-configured local
+    // CLI agent command (it reaches the timeline through mortalsc-mcp.exe and
+    // the authenticated bridge), "api" = a user-configured compatible
+    // Tool-Calling endpoint (baseUrl/model/key). The key is stored only as
+    // DPAPI ciphertext ("assistantApiKeyProtected"), never in plaintext.
+    bool assistantEnabled = false;
+    std::string assistantProvider = "local";
+    std::string assistantCliCommand;
+    std::string assistantApiBaseUrl;
+    std::string assistantApiModel;
+    std::string assistantApiKey;
+    uint32_t assistantTimeoutMs = kAssistantTimeoutDefaultMs;
 };
 
 // Encrypts / decrypts a local secret using current-user Windows DPAPI (CryptProtectData).
