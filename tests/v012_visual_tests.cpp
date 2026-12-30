@@ -3546,7 +3546,10 @@ void TestCliVisual() {
             {"--timeline-visual cannot be combined with --timeline-info; run them as separate invocations."});
     runFail({tv, pkg, "--visual-organize", "--timeline-export", pkg, neverMp4, "--estimate-only"},
             {"--timeline-visual cannot be combined with --timeline-export; run them as separate invocations."});
-    runFail({"--timeline-export", pkg, neverMp4, "--estimate-only", tv, pkg, "--visual-organize"},
+    // ... and for a real (non --estimate-only) export request in the other argument
+    // order: the exclusivity check runs before any dispatch, so the export never
+    // starts and the output file is not created.
+    runFail({"--timeline-export", pkg, neverMp4, tv, pkg, "--visual-organize"},
             {"--timeline-visual cannot be combined with --timeline-export; run them as separate invocations."});
     EXPECT_FALSE(fs::exists(fx.root / L"never_written.mp4"));
     // Orphans and conflicts with the other command families
