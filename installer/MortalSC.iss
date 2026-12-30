@@ -3,7 +3,7 @@
 ; Never modifies or deletes user configuration data in %USERPROFILE%\.mortalsc.
 
 #define MyAppName "MortalSC"
-#define MyAppVersion "0.15.0"
+#define MyAppVersion "0.16.0"
 #define MyAppPublisher "MortalSC"
 #define MyAppExeName "MortalSC.exe"
 #ifndef PayloadDir
@@ -329,4 +329,74 @@ begin
   Result :=
     '无法关闭正在运行的 MortalSC 进程（等待退出超时）。' +
     '请手动从系统托盘或任务管理器结束当前安装目录下的 MortalSC.exe 后重新运行安装程序。';
+end;
+
+const
+  kRunSubKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+// Deletes the MortalSC autostart value from one Run key (Inno Setup's script
+// engine passes root keys as Integer: HKEY_CURRENT_USER / HKEY_USERS). Returns
+// True when the value is gone afterwards (absent or deleted); a failed
+// RegDeleteValue is logged instead of being ignored, so the uninstall log shows
+// a leftover entry. Only a value named after this application that launches
+// MortalSC.exe is touched.
+function RemoveAutoStartValue(RootKey: Integer; const KeyPath: string): Boolean;
+var
+  Value: string;
+begin
+  Result := True;
+  if not RegValueExists(RootKey, KeyPath, '{#MyAppName}') then
+    Exit;
+  if RegQueryStringValue(RootKey, KeyPath, '{#MyAppName}', Value) then
+  begin
+    if Pos('\mortalsc.exe', Lowercase(Value)) = 0 then
+    begin
+      // Keep '[' off the start of a line: Inno Setup parses such a line as a section tag.
+      Log(Format('Uninstall: Run value "%s" in %s does not launch MortalSC ("%s"); left untouched.', [
+        '{#MyAppName}', KeyPath, Value]));
+      Exit;
+    end;
+  end;
+  if RegDeleteValue(RootKey, KeyPath, '{#MyAppName}') then
+    Log(Format('Uninstall: removed autostart value from %s', [KeyPath]))
+  else
+  begin
+    Log(Format('Uninstall: RegDeleteValue failed for %s; the autostart entry is left behind. ' +
+      'Remove it manually (Task Manager > Startup apps) if it is no longer wanted.', [KeyPath]));
+    Result := False;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Sids: TArrayOfString;
+  KeyPath: string;
+  I: Integer;
+  RemovedAll: Boolean;
+begin
+  // Remove the per-user HKCU Run autostart entry on uninstall; user configuration
+  // under %USERPROFILE%\.mortalsc is intentionally preserved.
+  if CurUninstallStep <> usUninstall then
+    Exit;
+  RemovedAll := RemoveAutoStartValue(HKEY_CURRENT_USER, kRunSubKey);
+  // PrivilegesRequired=admin: HKEY_CURRENT_USER is the hive of the elevating
+  // administrator, which is not necessarily the user who enabled autostart. Every
+  // loaded user hive under HKEY_USERS is checked as well; only values named after
+  // this application that launch MortalSC.exe are removed. Hives of users who are
+  // not logged on are not loaded and cannot be cleaned here (documented limitation).
+  if RegGetSubkeyNames(HKEY_USERS, '', Sids) then
+  begin
+    for I := 0 to GetArrayLength(Sids) - 1 do
+    begin
+      if (Sids[I] = '.DEFAULT') or (Pos('_Classes', Sids[I]) > 0) then
+        Continue;
+      KeyPath := Sids[I] + '\' + kRunSubKey;
+      if not RegValueExists(HKEY_USERS, KeyPath, '{#MyAppName}') then
+        Continue;
+      if not RemoveAutoStartValue(HKEY_USERS, KeyPath) then
+        RemovedAll := False;
+    end;
+  end;
+  if not RemovedAll then
+    Log('Uninstall: at least one autostart entry could not be removed; see the lines above.');
 end;

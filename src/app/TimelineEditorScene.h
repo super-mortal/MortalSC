@@ -34,21 +34,21 @@ namespace mortalsc::ui::te_scene
     // Localized labels & combo mappings
     // -----------------------------------------------------------------------
 
-    inline const wchar_t* AspectPresetLabel(CanvasAspectPreset preset) noexcept
+    inline std::wstring AspectPresetLabel(CanvasAspectPreset preset)
     {
         switch (preset)
         {
-        case CanvasAspectPreset::Adaptive: return L"自适应源比例";
-        case CanvasAspectPreset::Ratio16x9: return L"16:9 横屏";
-        case CanvasAspectPreset::Ratio9x16: return L"9:16 竖屏";
-        case CanvasAspectPreset::Ratio4x3: return L"4:3 传统";
-        case CanvasAspectPreset::Ratio3x4: return L"3:4 竖版";
-        case CanvasAspectPreset::Ratio1x1: return L"1:1 方形";
-        case CanvasAspectPreset::Ratio239x100: return L"2.39:1 宽银幕";
-        case CanvasAspectPreset::Ratio100x239: return L"1:2.39 竖银幕";
-        case CanvasAspectPreset::Custom: return L"自定义宽高";
+        case CanvasAspectPreset::Adaptive: return TrSource(L"自适应源比例");
+        case CanvasAspectPreset::Ratio16x9: return TrSource(L"16:9 横屏");
+        case CanvasAspectPreset::Ratio9x16: return TrSource(L"9:16 竖屏");
+        case CanvasAspectPreset::Ratio4x3: return TrSource(L"4:3 传统");
+        case CanvasAspectPreset::Ratio3x4: return TrSource(L"3:4 竖版");
+        case CanvasAspectPreset::Ratio1x1: return TrSource(L"1:1 方形");
+        case CanvasAspectPreset::Ratio239x100: return TrSource(L"2.39:1 宽银幕");
+        case CanvasAspectPreset::Ratio100x239: return TrSource(L"1:2.39 竖银幕");
+        case CanvasAspectPreset::Custom: return TrSource(L"自定义宽高");
         }
-        return L"自适应源比例";
+        return TrSource(L"自适应源比例");
     }
 
     inline int AspectPresetToIndex(CanvasAspectPreset p) noexcept
@@ -133,33 +133,33 @@ namespace mortalsc::ui::te_scene
         }
     }
 
-    inline const wchar_t* MockupPresetLabel(MockupPreset p) noexcept
+    inline std::wstring MockupPresetLabel(MockupPreset p)
     {
         switch (p)
         {
-        case MockupPreset::None: return L"无边框";
-        case MockupPreset::DesktopWindowLight: return L"现代桌面窗口（浅色）";
-        case MockupPreset::DesktopWindowDark: return L"现代桌面窗口（深色）";
-        case MockupPreset::BrowserLight: return L"现代浏览器（浅色）";
-        case MockupPreset::BrowserDark: return L"现代浏览器（深色）";
-        case MockupPreset::PhoneAuto: return L"自适应手机外框";
-        case MockupPreset::TabletAuto: return L"自适应平板外框";
+        case MockupPreset::None: return TrSource(L"无边框");
+        case MockupPreset::DesktopWindowLight: return TrSource(L"现代桌面窗口（浅色）");
+        case MockupPreset::DesktopWindowDark: return TrSource(L"现代桌面窗口（深色）");
+        case MockupPreset::BrowserLight: return TrSource(L"现代浏览器（浅色）");
+        case MockupPreset::BrowserDark: return TrSource(L"现代浏览器（深色）");
+        case MockupPreset::PhoneAuto: return TrSource(L"自适应手机外框");
+        case MockupPreset::TabletAuto: return TrSource(L"自适应平板外框");
         }
-        return L"无边框";
+        return TrSource(L"无边框");
     }
 
-    inline const wchar_t* CameraShapeLabel(CameraShapePreset s) noexcept
+    inline std::wstring CameraShapeLabel(CameraShapePreset s)
     {
         switch (s)
         {
-        case CameraShapePreset::RoundedSquare: return L"圆角方形";
-        case CameraShapePreset::Landscape: return L"横向 16:9";
-        case CameraShapePreset::Portrait: return L"纵向 9:16";
-        case CameraShapePreset::Original: return L"原始比例";
-        case CameraShapePreset::Circle: return L"圆形";
-        case CameraShapePreset::FullScreen: return L"全屏口播";
+        case CameraShapePreset::RoundedSquare: return TrSource(L"圆角方形");
+        case CameraShapePreset::Landscape: return TrSource(L"横向 16:9");
+        case CameraShapePreset::Portrait: return TrSource(L"纵向 9:16");
+        case CameraShapePreset::Original: return TrSource(L"原始比例");
+        case CameraShapePreset::Circle: return TrSource(L"圆形");
+        case CameraShapePreset::FullScreen: return TrSource(L"全屏口播");
         }
-        return L"圆角方形";
+        return TrSource(L"圆角方形");
     }
 
     inline std::wstring CameraMotionClipLabel(const CameraMotionClip& c)
@@ -208,7 +208,7 @@ namespace mortalsc::ui::te_scene
         const int64_t total = tl.Duration100ns();
         if (total < kCameraMotionMinDuration100ns)
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "时间线为空，无法新建摄像头运镜段。");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("时间线为空，无法新建摄像头运镜段。"));
         }
         int64_t dur = std::clamp<int64_t>(dur100ns, kCameraMotionMinDuration100ns, total);
         int64_t pos = std::clamp<int64_t>(anchor100ns, 0, total - dur);
@@ -225,14 +225,14 @@ namespace mortalsc::ui::te_scene
             pos = hit->End100ns();
             if (pos >= total)
             {
-                return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "摄像头轨道尾部没有可用空位。");
+                return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("摄像头轨道尾部没有可用空位。"));
             }
             if (pos + dur > total)
             {
                 dur = total - pos;
                 if (dur < kCameraMotionMinDuration100ns)
                 {
-                    return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "摄像头轨道剩余空间过短。");
+                    return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("摄像头轨道剩余空间过短。"));
                 }
             }
         }
@@ -265,12 +265,12 @@ namespace mortalsc::ui::te_scene
         const CameraMotionClip* existing = FindCameraMotion(tl, id);
         if (!existing)
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "未找到摄像头运镜片段。");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("未找到摄像头运镜片段。"));
         }
         const int64_t total = tl.Duration100ns();
         if (duration100ns < kCameraMotionMinDuration100ns || start100ns < 0 || start100ns + duration100ns > total)
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "摄像头运镜片段时机超出时间线范围。");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("摄像头运镜片段时机超出时间线范围。"));
         }
         EditTimeline next = tl;
         for (auto& cm : next.scene.cameraMotions)
@@ -291,7 +291,7 @@ namespace mortalsc::ui::te_scene
     {
         if (!FindCameraMotion(tl, updated.id))
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "未找到摄像头运镜片段。");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("未找到摄像头运镜片段。"));
         }
         EditTimeline next = tl;
         for (auto& cm : next.scene.cameraMotions)
@@ -409,11 +409,11 @@ namespace mortalsc::ui::te_scene
     inline std::wstring FormatCodecClampNotice(const TimelineExportEstimate& est)
     {
         if (!est.clampedForCodec) return {};
-        return L"H.264 分辨率自动收敛：原画布 " +
+        return TrSource(L"H.264 分辨率自动收敛：原画布 ") +
             std::to_wstring(est.rawCanvasWidth) + L"\u00D7" + std::to_wstring(est.rawCanvasHeight) +
-            L" 超出 4096px 上限，已等比收敛为偶数尺寸 " +
+            TrSource(L" 超出 4096px 上限，已等比收敛为偶数尺寸 ") +
             std::to_wstring(est.width) + L"\u00D7" + std::to_wstring(est.height) +
-            L"（切换至 HEVC 编码可保留原生超高分辨率）。";
+            TrSource(L"（切换至 HEVC 编码可保留原生超高分辨率）。");
     }
 
     // -----------------------------------------------------------------------
@@ -440,7 +440,7 @@ namespace mortalsc::ui::te_scene
         }
         if (!found)
         {
-            return ErrorInfo::Make(ErrorCode::InvalidArgument, "未找到场景预设：" + presetId);
+            return ErrorInfo::Make(ErrorCode::InvalidArgument, TrS("未找到场景预设：") + presetId);
         }
         return ErrorInfo::Success();
     }

@@ -365,6 +365,10 @@ void CameraPreviewWindow::SetStatusText(const std::wstring& status) {
     if (hwnd_) Render();
 }
 
+void CameraPreviewWindow::RefreshLocalization() {
+    if (hwnd_) Render();
+}
+
 RECT CameraPreviewWindow::CloseButtonRect() const {
     const int size = static_cast<int>(std::lround(24.0f * dpiScale_));
     const int pad = static_cast<int>(std::lround(8.0f * dpiScale_));
@@ -477,7 +481,7 @@ void CameraPreviewWindow::Render() {
         }
     } else {
         fillShapeBackdrop();
-        const std::wstring placeholder = statusText_.empty() ? L"等待摄像头画面..." : statusText_;
+        const std::wstring placeholder = statusText_.empty() ? TrSource(L"等待摄像头画面...") : statusText_;
         if (textFormat_) {
             renderTarget_->DrawTextW(
                 placeholder.c_str(),

@@ -150,6 +150,16 @@ struct AppConfig {
     std::string assistantApiModel;
     std::string assistantApiKey;
     uint32_t assistantTimeoutMs = kAssistantTimeoutDefaultMs;
+
+    // v0.16 resident / localization / update settings. Every key is optional;
+    // older config files load with these defaults and unknown values fall back.
+    std::string language = "system";          // "system" | "zh" | "en" (see localization.h)
+    std::string closeBehavior = "tray";       // "tray" (default: minimize to tray) | "exit"
+    bool onboardingCompleted = false;         // first-run onboarding shown & finished / skipped
+    std::string updateChannel = "stable";     // "stable" | "dev" (see update_check.h)
+    bool updateCheckEnabled = false;          // automatic check at startup; default OFF (manual only)
+    std::string updateManifestUrl;            // empty = DefaultUpdateManifestUrl(channel); https only
+    std::string updateLastCheckedUtc;         // ISO-8601 timestamp of the last check (informational)
 };
 
 // Validates the assistant's compatible Tool-Calling endpoint with the same
@@ -215,5 +225,12 @@ Result<AppConfig> LoadAppConfig(
 // Persists AppConfig atomically to configFilePathUtf8 (defaults to ~/.mortalsc/config.json if empty).
 // Automatically creates parent directories if needed.
 ErrorInfo SaveAppConfig(const AppConfig& config, const std::string& configFilePathUtf8 = {});
+
+// Fields only the timeline editor writes (v0.13 speech settings, v0.15 editing
+// assistant settings). The editor saves them with a load-modify-save cycle on
+// the shared config.json; the main window caches AppConfig and persists it as
+// a whole, so it must merge these fields from disk first or its next save
+// would roll the editor's change back.
+void MergeEditorOwnedAppConfigFields(AppConfig& target, const AppConfig& disk) noexcept;
 
 } // namespace mortalsc

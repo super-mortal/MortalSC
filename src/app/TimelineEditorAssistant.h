@@ -567,19 +567,19 @@ namespace mortalsc::ui
         const std::string prompt = ai_detail::TrimCopy(promptUtf8);
         if (prompt.empty())
         {
-            SetStatus("请输入本轮指令");
+            SetStatus(TrS("请输入本轮指令"));
             return;
         }
         if (!AssistantEnabled())
         {
-            SetStatus("智能助手未启用：请在左侧「智能助手」页勾选启用并保存本机配置");
+            SetStatus(TrS("智能助手未启用：请在左侧「智能助手」页勾选启用并保存本机配置"));
             if (!inlineOnUiThread) SwitchLeftPaneTab(2);
             return;
         }
         AssistantRoundConfig cfg = LoadAssistantConfig();
         if (cfg.provider == "cli" && ai_detail::TrimCopy(cfg.cliCommand).empty())
         {
-            SetStatus("请先在本机配置中填写 CLI 代理命令（例如 mortalsc-mcp.exe serve --bridge）");
+            SetStatus(TrS("请先在本机配置中填写 CLI 代理命令（例如 mortalsc-mcp.exe serve --bridge）"));
             if (!inlineOnUiThread) SwitchLeftPaneTab(2);
             return;
         }
@@ -591,7 +591,7 @@ namespace mortalsc::ui
             const ErrorInfo apiErr = ValidateAssistantApiConfig(cfg.apiBaseUrl, cfg.apiModel, cfg.apiKey);
             if (!apiErr.Ok())
             {
-                SetStatus("API 配置无效：" + apiErr.message + "（请在左侧「智能助手」页修正并保存本机配置）");
+                SetStatus(TrS("API 配置无效：") + apiErr.message + TrS("（请在左侧「智能助手」页修正并保存本机配置）"));
                 if (!inlineOnUiThread) SwitchLeftPaneTab(2);
                 return;
             }
@@ -611,7 +611,7 @@ namespace mortalsc::ui
         if (m_aiThread.joinable() && m_aiThread.get_id() != std::this_thread::get_id()) m_aiThread.join();
         const std::string playheadLabel = WideToUtf8(te::TeFormatTimecode(m_playhead100ns));
         UpdateAssistantPane();
-        SetStatus("智能助手：正在处理本轮指令…（期间可手动编辑；手动编辑后本轮需逐步 Ctrl+Z 撤销）");
+        SetStatus(TrS("智能助手：正在处理本轮指令…（期间可手动编辑；手动编辑后本轮需逐步 Ctrl+Z 撤销）"));
         LogInfo("[assistant] round start provider=" + cfg.provider + " prompt=" + ai_detail::TruncateUtf8(prompt, 160));
         if (inlineOnUiThread)
         {
@@ -637,7 +637,7 @@ namespace mortalsc::ui
                 if (flag) flag->store(true);
             }
         }
-        SetStatus("正在取消智能助手本轮…");
+        SetStatus(TrS("正在取消智能助手本轮…"));
         LogInfo("[assistant] cancel requested");
         UpdateAssistantPane();
     }
@@ -654,13 +654,13 @@ namespace mortalsc::ui
         m_aiLastCancelled = cancelled;
         m_aiLastError = lastErrorCode;
         if (!text.empty()) m_aiFinalText = text;
-        else if (m_aiFinalText.empty()) m_aiFinalText = cancelled ? "本轮已取消。" : (ok ? "本轮完成。" : "本轮失败。");
+        else if (m_aiFinalText.empty()) m_aiFinalText = cancelled ? TrS("本轮已取消。") : (ok ? TrS("本轮完成。") : TrS("本轮失败。"));
         if (m_aiThread.joinable() && m_aiThread.get_id() != std::this_thread::get_id()) m_aiThread.join();
         m_aiRoundCancel.reset();
-        const std::string summary = "步骤 " + std::to_string(m_aiRound.StepCount()) + " · 写入 " + std::to_string(m_aiRound.WriteCount());
-        if (cancelled) SetStatus("已取消智能助手本轮（" + summary + "）");
-        else if (!ok) SetStatus("智能助手本轮失败（" + summary + "）：" + ai_detail::TruncateUtf8(m_aiFinalText, 160));
-        else SetStatus("智能助手本轮完成（" + summary + (m_aiRound.CanUndoRound(m_history) ? "，可撤销本轮" : "") + "）");
+        const std::string summary = TrS("步骤 ") + std::to_string(m_aiRound.StepCount()) + TrS(" · 写入 ") + std::to_string(m_aiRound.WriteCount());
+        if (cancelled) SetStatus(TrS("已取消智能助手本轮（") + summary + TrS("）"));
+        else if (!ok) SetStatus(TrS("智能助手本轮失败（") + summary + TrS("）：") + ai_detail::TruncateUtf8(m_aiFinalText, 160));
+        else SetStatus(TrS("智能助手本轮完成（") + summary + (m_aiRound.CanUndoRound(m_history) ? TrS("，可撤销本轮") : "") + TrS("）"));
         LogInfo("[assistant] round finished ok=" + std::string(ok ? "true" : "false") + " cancelled=" +
                 std::string(cancelled ? "true" : "false") + " " + summary);
         UpdateAssistantPane();
@@ -675,13 +675,13 @@ namespace mortalsc::ui
         CommitSubtitleLive();
         if (!m_aiRound.CanUndoRound(m_history))
         {
-            SetStatus("本轮无法整体撤销（期间有手动编辑或已被撤销），可用 Ctrl+Z 逐步撤销");
+            SetStatus(TrS("本轮无法整体撤销（期间有手动编辑或已被撤销），可用 Ctrl+Z 逐步撤销"));
             UpdateAssistantPane();
             return;
         }
         if (!m_history.Undo())
         {
-            SetStatus("没有可撤销的操作");
+            SetStatus(TrS("没有可撤销的操作"));
             return;
         }
         m_timeline = m_history.Current();
@@ -689,7 +689,7 @@ namespace mortalsc::ui
         m_timelineCtl.ClearInspectionRange();
         AfterTimelineChanged(true);
         ScheduleSave();
-        SetStatus("已撤销本轮助手修改（一次 Ctrl+Z 还原为一个历史快照）");
+        SetStatus(TrS("已撤销本轮助手修改（一次 Ctrl+Z 还原为一个历史快照）"));
         LogInfo("[assistant] round undone");
         UpdateAssistantPane();
     }
@@ -833,12 +833,12 @@ namespace mortalsc::ui
                 if (!summary.ok)
                 {
                     ok = false;
-                    finalText = "读取项目摘要失败：" + summary.text;
+                    finalText = TrS("读取项目摘要失败：") + summary.text;
                 }
                 else
                 {
                     std::ostringstream out;
-                    out << "【内置演示脚本】" << ai_detail::TruncateUtf8(summary.text, 220) << "\n";
+                    out << TrS("【内置演示脚本】") << ai_detail::TruncateUtf8(summary.text, 220) << "\n";
                     const double durationSec = summary.structured.GetNumber("durationSec", 0.0);
                     const JsonValue* clips = summary.structured.Find("clips");
                     if (wantSplit && clips && clips->IsArray() && !clips->arrayVal.empty() && !cancelled())
@@ -855,12 +855,12 @@ namespace mortalsc::ui
                             s["clipId"] = JsonValue::MakeString(clipId);
                             s["atSec"] = JsonValue::MakeNumber(std::round((cs + (ce - cs) * 0.5) * 100.0) / 100.0);
                             McpToolResult r = call(mcp::kToolTimelineCut, s);
-                            out << (r.ok ? "· 已在首个片段中点分割（一次历史快照）\n" : "· 分割未执行：" + r.text + "\n");
+                            out << (r.ok ? TrS("· 已在首个片段中点分割（一次历史快照）\n") : TrS("· 分割未执行：") + r.text + "\n");
                             if (!r.ok) ok = false;
                         }
                         else
                         {
-                            out << "· 首个片段过短（< 1 s），跳过分割\n";
+                            out << TrS("· 首个片段过短（< 1 s），跳过分割\n");
                         }
                     }
                     if (wantSubtitle && durationSec >= 1.0 && !cancelled())
@@ -871,11 +871,11 @@ namespace mortalsc::ui
                         JsonValue cue = JsonValue::MakeObject();
                         cue["startSec"] = JsonValue::MakeNumber(std::round(durationSec * 0.2 * 100.0) / 100.0);
                         cue["endSec"] = JsonValue::MakeNumber(std::round(durationSec * 0.8 * 100.0) / 100.0);
-                        cue["primary"] = JsonValue::MakeString("智能助手演示字幕（可撤销本轮）");
+                        cue["primary"] = JsonValue::MakeString(TrS("智能助手演示字幕（可撤销本轮）"));
                         cue["secondary"] = JsonValue::MakeString("Demo cue added by the assistant (undo the round with one Ctrl+Z)");
                         s["cue"] = std::move(cue);
                         McpToolResult r = call(mcp::kToolSubtitleWrite, s);
-                        out << (r.ok ? "· 已添加一条双语演示字幕\n" : "· 字幕未添加：" + r.text + "\n");
+                        out << (r.ok ? TrS("· 已添加一条双语演示字幕\n") : TrS("· 字幕未添加：") + r.text + "\n");
                         if (!r.ok) ok = false;
                     }
                     if (wantSnapshot && durationSec > 0.05 && !cancelled())
@@ -884,12 +884,12 @@ namespace mortalsc::ui
                         s["atSec"] = JsonValue::MakeNumber(std::round(durationSec * 0.5 * 100.0) / 100.0);
                         s["maxWidth"] = JsonValue::MakeNumber(640.0);
                         McpToolResult r = call(mcp::kToolCanvasSnapshot, s);
-                        out << (r.ok ? "· 已输出画面快照：" + r.structured.GetString("path") + "\n" : "· 快照未生成：" + r.text + "\n");
+                        out << (r.ok ? TrS("· 已输出画面快照：") + r.structured.GetString("path") + "\n" : TrS("· 快照未生成：") + r.text + "\n");
                     }
                     finalText = out.str();
                     if (lastError == mcp::kErrRevisionConflict)
                     {
-                        finalText += "注意：检测到时间线在本轮期间被手动修改，冲突的写入未生效。";
+                        finalText += TrS("注意：检测到时间线在本轮期间被手动修改，冲突的写入未生效。");
                     }
                 }
             }
@@ -906,17 +906,17 @@ namespace mortalsc::ui
                 if (cliTimedOut)
                 {
                     ok = false;
-                    finalText = "CLI 代理超过单轮超时（" + std::to_string(cfg.timeoutMs / 1000) + " s），已终止；已完成的步骤保留在本轮记录中。";
+                    finalText = TrS("CLI 代理超过单轮超时（") + std::to_string(cfg.timeoutMs / 1000) + TrS(" s），已终止；已完成的步骤保留在本轮记录中。");
                 }
                 else if (!err.empty())
                 {
                     ok = false;
-                    finalText = "CLI 代理运行失败：" + err;
+                    finalText = TrS("CLI 代理运行失败：") + err;
                 }
                 else
                 {
                     finalText = ai_detail::TrimCopy(out).empty()
-                        ? "CLI 代理已结束（无文本输出）。它发起的工具调用通过本机 MCP 桥接执行，见上方步骤记录。"
+                        ? TrS("CLI 代理已结束（无文本输出）。它发起的工具调用通过本机 MCP 桥接执行，见上方步骤记录。")
                         : ai_detail::TruncateUtf8(ai_detail::TrimCopy(out), 2000);
                 }
             }
@@ -963,7 +963,7 @@ namespace mortalsc::ui
                     if (resp.empty())
                     {
                         ok = false;
-                        finalText = "API 请求失败：" + err;
+                        finalText = TrS("API 请求失败：") + err;
                         break;
                     }
                     JsonValue j;
@@ -971,7 +971,7 @@ namespace mortalsc::ui
                     if (!ParseJson(resp, j, &perr))
                     {
                         ok = false;
-                        finalText = "API 返回的不是合法 JSON：" + perr;
+                        finalText = TrS("API 返回的不是合法 JSON：") + perr;
                         break;
                     }
                     const JsonValue* choices = j.Find("choices");
@@ -980,7 +980,7 @@ namespace mortalsc::ui
                     if (!msg || !msg->IsObject())
                     {
                         ok = false;
-                        finalText = "API 返回缺少 choices[0].message：" + ai_detail::TruncateUtf8(redact(resp), 300);
+                        finalText = TrS("API 返回缺少 choices[0].message：") + ai_detail::TruncateUtf8(redact(resp), 300);
                         break;
                     }
                     const JsonValue* tcs = msg->Find("tool_calls");
@@ -1030,21 +1030,21 @@ namespace mortalsc::ui
                 if (!haveFinal)
                 {
                     ok = false;
-                    if (timedOut() && !(cancel && cancel->load())) finalText = "API 本轮超过单轮超时，已停止。";
+                    if (timedOut() && !(cancel && cancel->load())) finalText = TrS("API 本轮超过单轮超时，已停止。");
                     else if (!finalText.empty()) { /* keep the API error text */ }
-                    else finalText = "达到最大工具轮数（12），本轮停止。";
+                    else finalText = TrS("达到最大工具轮数（12），本轮停止。");
                 }
             }
         }
         catch (const std::exception& e)
         {
             ok = false;
-            finalText = std::string("本轮异常：") + e.what();
+            finalText = std::string(TrS("本轮异常：")) + e.what();
         }
         catch (...)
         {
             ok = false;
-            finalText = "本轮发生未知异常";
+            finalText = TrS("本轮发生未知异常");
         }
         const bool wasCancelled = (cancel && cancel->load()) || !alive->alive.load() || stopping() || staleSession();
         if (wasCancelled) ok = false;
@@ -1080,7 +1080,7 @@ namespace mortalsc::ui
         while (url.size() > 1 && url.back() == '/') url.pop_back();
         if (url.empty())
         {
-            errorOut = "API Base URL 为空";
+            errorOut = TrS("API Base URL 为空");
             return {};
         }
         static const std::string kSuffix = "/chat/completions";
@@ -1099,7 +1099,7 @@ namespace mortalsc::ui
         uc.dwUrlPathLength = 2048;
         if (!WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc) || uc.dwHostNameLength == 0)
         {
-            errorOut = "无法解析 API 地址（需为 http(s)://host/path 形式）：" + SanitizeEndpointForDisplay(url);
+            errorOut = TrS("无法解析 API 地址（需为 http(s)://host/path 形式）：") + SanitizeEndpointForDisplay(url);
             return {};
         }
         struct HInternet
@@ -1110,7 +1110,7 @@ namespace mortalsc::ui
         HInternet session{ WinHttpOpen(L"MortalSC/0.15", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0) };
         if (!session.h)
         {
-            errorOut = "WinHttpOpen 失败 (" + std::to_string(GetLastError()) + ")";
+            errorOut = TrS("WinHttpOpen 失败 (") + std::to_string(GetLastError()) + ")";
             return {};
         }
         const int timeoutMs = static_cast<int>(std::min<uint32_t>(cfg.timeoutMs, 120'000u));
@@ -1118,7 +1118,7 @@ namespace mortalsc::ui
         HInternet connect{ WinHttpConnect(session.h, std::wstring(uc.lpszHostName, uc.dwHostNameLength).c_str(), uc.nPort, 0) };
         if (!connect.h)
         {
-            errorOut = "WinHttpConnect 失败 (" + std::to_string(GetLastError()) + ")";
+            errorOut = TrS("WinHttpConnect 失败 (") + std::to_string(GetLastError()) + ")";
             return {};
         }
         const DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
@@ -1127,14 +1127,14 @@ namespace mortalsc::ui
             WINHTTP_DEFAULT_ACCEPT_TYPES, flags) };
         if (!request.h)
         {
-            errorOut = "WinHttpOpenRequest 失败 (" + std::to_string(GetLastError()) + ")";
+            errorOut = TrS("WinHttpOpenRequest 失败 (") + std::to_string(GetLastError()) + ")";
             return {};
         }
         std::string headers = "Content-Type: application/json\r\n";
         if (!cfg.apiKey.empty()) headers += "Authorization: Bearer " + cfg.apiKey + "\r\n";
         if (cancel.load())
         {
-            errorOut = "已取消";
+            errorOut = TrS("已取消");
             return {};
         }
         std::string body = bodyJson;
@@ -1142,17 +1142,17 @@ namespace mortalsc::ui
         if (!WinHttpSendRequest(request.h, wHeaders.c_str(), static_cast<DWORD>(-1L), body.empty() ? nullptr : static_cast<LPVOID>(body.data()),
                 static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0))
         {
-            errorOut = "WinHttpSendRequest 失败 (" + std::to_string(GetLastError()) + ")";
+            errorOut = TrS("WinHttpSendRequest 失败 (") + std::to_string(GetLastError()) + ")";
             return {};
         }
         if (!WinHttpReceiveResponse(request.h, nullptr))
         {
-            errorOut = "WinHttpReceiveResponse 失败 (" + std::to_string(GetLastError()) + ")";
+            errorOut = TrS("WinHttpReceiveResponse 失败 (") + std::to_string(GetLastError()) + ")";
             return {};
         }
         if (cancel.load())
         {
-            errorOut = "已取消";
+            errorOut = TrS("已取消");
             return {};
         }
         DWORD status = 0;
@@ -1165,7 +1165,7 @@ namespace mortalsc::ui
             DWORD avail = 0;
             if (!WinHttpQueryDataAvailable(request.h, &avail))
             {
-                errorOut = "WinHttpQueryDataAvailable 失败 (" + std::to_string(GetLastError()) + ")";
+                errorOut = TrS("WinHttpQueryDataAvailable 失败 (") + std::to_string(GetLastError()) + ")";
                 return {};
             }
             if (avail == 0) break;
@@ -1173,18 +1173,18 @@ namespace mortalsc::ui
             DWORD read = 0;
             if (!WinHttpReadData(request.h, chunk.data(), avail, &read))
             {
-                errorOut = "WinHttpReadData 失败 (" + std::to_string(GetLastError()) + ")";
+                errorOut = TrS("WinHttpReadData 失败 (") + std::to_string(GetLastError()) + ")";
                 return {};
             }
             resp.append(chunk.data(), read);
             if (cancel.load())
             {
-                errorOut = "已取消";
+                errorOut = TrS("已取消");
                 return {};
             }
             if (resp.size() > 16u * 1024u * 1024u)
             {
-                errorOut = "API 响应过大（> 16 MB）";
+                errorOut = TrS("API 响应过大（> 16 MB）");
                 return {};
             }
         }
@@ -1192,7 +1192,7 @@ namespace mortalsc::ui
         {
             // Some gateways echo the request's Authorization header in error bodies.
             // Redact before truncating so a secret cut across the boundary is never leaked.
-            errorOut = "HTTP " + std::to_string(status) + "：" + ai_detail::TruncateUtf8(redact(resp), 300);
+            errorOut = "HTTP " + std::to_string(status) + TrS("：") + ai_detail::TruncateUtf8(redact(resp), 300);
             return {};
         }
         return resp;
@@ -1211,7 +1211,7 @@ namespace mortalsc::ui
         std::string cmd = ai_detail::TrimCopy(cfg.cliCommand);
         if (cmd.empty())
         {
-            errorOut = "CLI 代理命令为空";
+            errorOut = TrS("CLI 代理命令为空");
             return {};
         }
         // `{prompt}` in the template becomes ONE safely quoted command-line
@@ -1237,7 +1237,7 @@ namespace mortalsc::ui
         Handle outR, outW, errR, errW, inR, inW;
         if (!CreatePipe(&outR.h, &outW.h, &sa, 0) || !CreatePipe(&errR.h, &errW.h, &sa, 0))
         {
-            errorOut = "CreatePipe 失败 (" + std::to_string(GetLastError()) + ")";
+            errorOut = TrS("CreatePipe 失败 (") + std::to_string(GetLastError()) + ")";
             return {};
         }
         SetHandleInformation(outR.h, HANDLE_FLAG_INHERIT, 0);
@@ -1246,7 +1246,7 @@ namespace mortalsc::ui
         {
             if (!CreatePipe(&inR.h, &inW.h, &sa, 0))
             {
-                errorOut = "CreatePipe(stdin) 失败 (" + std::to_string(GetLastError()) + ")";
+                errorOut = TrS("CreatePipe(stdin) 失败 (") + std::to_string(GetLastError()) + ")";
                 return {};
             }
             SetHandleInformation(inW.h, HANDLE_FLAG_INHERIT, 0);
@@ -1279,7 +1279,7 @@ namespace mortalsc::ui
         inR.Close();
         if (!created)
         {
-            errorOut = "CreateProcess 失败 (" + std::to_string(GetLastError()) + ")：" + cmd;
+            errorOut = TrS("CreateProcess 失败 (") + std::to_string(GetLastError()) + ")" + TrS("：") + cmd;
             return {};
         }
         Handle proc{ pi.hProcess };
@@ -1351,7 +1351,7 @@ namespace mortalsc::ui
         if (tOut.joinable()) tOut.join();
         if (tErr.joinable()) tErr.join();
         if (!errBuf.empty()) LogInfo("[assistant] cli stderr: " + ai_detail::TruncateUtf8(errBuf, 500));
-        if (killed && !timedOut) errorOut = "已取消";
+        if (killed && !timedOut) errorOut = TrS("已取消");
         return outBuf;
     }
 

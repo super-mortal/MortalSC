@@ -28,10 +28,10 @@ namespace mortalsc::ui
         {
             if (rep.pauses.empty())
             {
-                return L"未检测到 ≥ 0.35 秒的静音停顿。";
+                return TrSource(L"未检测到 ≥ 0.35 秒的静音停顿。");
             }
             wchar_t buf[256]{};
-            swprintf_s(buf, L"检测到 %zu 处停顿（总计 %.2f s），保留两侧换气余量后可收紧 %zu 处、节省 %.2f s（底噪 %.1f dBFS / 阈值 %.1f dBFS）",
+            swprintf_s(buf, TrSource(L"检测到 %zu 处停顿（总计 %.2f s），保留两侧换气余量后可收紧 %zu 处、节省 %.2f s（底噪 %.1f dBFS / 阈值 %.1f dBFS）").c_str(),
                 rep.pauses.size(),
                 static_cast<double>(rep.totalPauseDuration100ns) / 1e7,
                 plan.cuts.size(),
@@ -52,12 +52,14 @@ namespace mortalsc::ui
             {
                 dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
             }
+            const std::wstring specLabel0 = TrSource(L"SRT 字幕文件 (*.srt)");
+            const std::wstring specLabel1 = TrSource(L"所有文件 (*.*)");
             const COMDLG_FILTERSPEC spec[] = {
-                { L"SRT 字幕文件 (*.srt)", L"*.srt" },
-                { L"所有文件 (*.*)", L"*.*" }
+                { specLabel0.c_str(), L"*.srt" },
+                { specLabel1.c_str(), L"*.*" },
             };
             dlg->SetFileTypes(2, spec);
-            dlg->SetTitle(L"导入 SRT 字幕文件");
+            dlg->SetTitle(TrSource(L"导入 SRT 字幕文件").c_str());
             if (SUCCEEDED(dlg->Show(owner)))
             {
                 winrt::com_ptr<IShellItem> item;
@@ -86,12 +88,13 @@ namespace mortalsc::ui
             {
                 dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT);
             }
+            const std::wstring specLabel0 = TrSource(L"SRT 字幕文件 (*.srt)");
             const COMDLG_FILTERSPEC spec[] = {
-                { L"SRT 字幕文件 (*.srt)", L"*.srt" }
+                { specLabel0.c_str(), L"*.srt" },
             };
             dlg->SetFileTypes(1, spec);
             dlg->SetDefaultExtension(L"srt");
-            dlg->SetTitle(L"导出 SRT 字幕文件");
+            dlg->SetTitle(TrSource(L"导出 SRT 字幕文件").c_str());
             if (!defaultName.empty()) dlg->SetFileName(defaultName.c_str());
             if (SUCCEEDED(dlg->Show(owner)))
             {

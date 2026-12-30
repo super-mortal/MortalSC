@@ -289,7 +289,7 @@ void CountdownOverlay::Render() {
     renderTarget_->SetTransform(D2D1::Matrix3x2F::Identity());
 
     // Bottom cancel hint
-    const std::wstring hint = L"点击或按 Esc 取消";
+    const std::wstring hint = TrSource(L"点击或按 Esc 取消");
     if (captionFormat_) {
         renderTarget_->DrawTextW(
             hint.c_str(),

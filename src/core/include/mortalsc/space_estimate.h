@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mortalsc/localization.h"
 #include "mortalsc/types.h"
 
 #include <cstdint>
@@ -31,5 +32,10 @@ SpaceEstimate EstimateRecordingSpace(
 
 // UTF-8 Chinese UI string: "预计每分钟约占 XX MB"
 std::string FormatSpaceEstimateText(const SpaceEstimate& estimate);
+
+// Same text selected from the localization dictionary for `lang` ("space.estimate.per_minute");
+// `AppLanguage::System` resolves to the current app language. Falls back to the Chinese format
+// when the dictionary entry is unavailable.
+std::string FormatSpaceEstimateText(const SpaceEstimate& estimate, AppLanguage lang);
 
 } // namespace mortalsc

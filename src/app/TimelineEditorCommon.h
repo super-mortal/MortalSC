@@ -192,17 +192,17 @@ namespace mortalsc::ui::te
         wchar_t buf[48]{};
         if (sec >= 3600.0)
         {
-            swprintf_s(buf, L"%lld 小时 %02lld 分", static_cast<long long>(sec) / 3600,
+            swprintf_s(buf, TrSource(L"%lld 小时 %02lld 分").c_str(), static_cast<long long>(sec) / 3600,
                 (static_cast<long long>(sec) % 3600) / 60);
         }
         else if (sec >= 60.0)
         {
             const long long total = static_cast<long long>(sec + 0.5);
-            swprintf_s(buf, L"%lld 分 %02lld 秒", total / 60, total % 60);
+            swprintf_s(buf, TrSource(L"%lld 分 %02lld 秒").c_str(), total / 60, total % 60);
         }
         else
         {
-            swprintf_s(buf, L"%.2f 秒", sec);
+            swprintf_s(buf, TrSource(L"%.2f 秒").c_str(), sec);
         }
         return buf;
     }
@@ -478,10 +478,13 @@ namespace mortalsc::ui::te
     // Small element factories shared by the panes
     // -----------------------------------------------------------------------
 
+    // The text factories translate their zh source through the dictionary at
+    // creation time and record the source in Tag so a language switch can
+    // re-localize code-built elements exactly like XAML-declared ones.
     inline ctl::TextBlock TeText(const TeTheme& th, const std::wstring& text, double size, bool muted = false, bool mono = false)
     {
         ctl::TextBlock tb;
-        tb.Text(winrt::hstring(text));
+        tb.Text(winrt::hstring(mortalsc::ui::LocalizeAtCreation(text, tb)));
         tb.FontFamily(mono ? th.monoFont : th.appFont);
         tb.FontSize(size);
         tb.Foreground(muted ? th.textMuted : th.textPrimary);
@@ -504,7 +507,7 @@ namespace mortalsc::ui::te
         b.Padding(xaml::Thickness{ 10, 5, 10, 5 });
         b.FontSize(fontSize);
         b.FontFamily(th.appFont);
-        b.Content(winrt::box_value(winrt::hstring(text)));
+        b.Content(winrt::box_value(winrt::hstring(mortalsc::ui::LocalizeAtCreation(text, b))));
         b.VerticalAlignment(xaml::VerticalAlignment::Center);
         return b;
     }
@@ -529,7 +532,7 @@ namespace mortalsc::ui::te
         btn.Height(size);
         btn.Padding(xaml::Thickness{ 0, 0, 0, 0 });
         btn.Content(TeIcon(th, glyph, 14.0, th.textPrimary));
-        ctl::ToolTipService::SetToolTip(btn, winrt::box_value(winrt::hstring(tooltip)));
+        ctl::ToolTipService::SetToolTip(btn, winrt::box_value(winrt::hstring(mortalsc::ui::LocalizeAtCreation(tooltip, btn))));
         btn.VerticalAlignment(xaml::VerticalAlignment::Center);
         return btn;
     }
@@ -568,7 +571,7 @@ namespace mortalsc::ui::te
         badge.VerticalAlignment(xaml::VerticalAlignment::Center);
         badge.Margin(xaml::Thickness{ 0, 0, 0, 0 });
         ctl::TextBlock tb;
-        tb.Text(winrt::hstring(text));
+        tb.Text(winrt::hstring(mortalsc::ui::LocalizeAtCreation(text, tb)));
         tb.FontSize(fontSize);
         tb.Foreground(foreground);
         tb.FontFamily(med::FontFamily(L"Segoe UI Variable, Segoe UI, Microsoft YaHei UI"));
@@ -661,15 +664,15 @@ namespace mortalsc::ui::te
 
     enum class TeCacheState { Idle = 0, Loading, Ready, Failed, Cancelled, Unsupported };
 
-    inline const wchar_t* TeCacheStateLabel(TeCacheState s) noexcept
+    inline std::wstring TeCacheStateLabel(TeCacheState s)
     {
         switch (s)
         {
-        case TeCacheState::Loading: return L"加载中…";
-        case TeCacheState::Ready: return L"已就绪";
-        case TeCacheState::Failed: return L"不可用";
-        case TeCacheState::Cancelled: return L"已取消";
-        case TeCacheState::Unsupported: return L"不适用";
+        case TeCacheState::Loading: return TrSource(L"加载中…");
+        case TeCacheState::Ready: return TrSource(L"已就绪");
+        case TeCacheState::Failed: return TrSource(L"不可用");
+        case TeCacheState::Cancelled: return TrSource(L"已取消");
+        case TeCacheState::Unsupported: return TrSource(L"不适用");
         default: return L"";
         }
     }
@@ -791,9 +794,11 @@ namespace mortalsc::ui::te
         {
             dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST);
         }
-        static const COMDLG_FILTERSPEC specs[] = {
-            { L"视频文件 (MP4 / M4V / MOV)", L"*.mp4;*.m4v;*.mov" },
-            { L"所有文件", L"*.*" },
+        const std::wstring specsLabel0 = TrSource(L"视频文件 (MP4 / M4V / MOV)");
+        const std::wstring specsLabel1 = TrSource(L"所有文件");
+        const COMDLG_FILTERSPEC specs[] = {
+            { specsLabel0.c_str(), L"*.mp4;*.m4v;*.mov" },
+            { specsLabel1.c_str(), L"*.*" },
         };
         dialog->SetFileTypes(static_cast<UINT>(ARRAYSIZE(specs)), specs);
         if (!title.empty()) dialog->SetTitle(title.c_str());

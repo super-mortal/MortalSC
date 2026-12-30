@@ -135,7 +135,7 @@ jobs:
             throw "mortal_core_tests failed with exit code $LASTEXITCODE"
           }
 
-      # v0.10 / v0.12 / v0.13 / v0.14 unit steps run even when an earlier unit step failed
+      # v0.10 / v0.12 / v0.13 / v0.14 / v0.15 / v0.16 unit steps run even when an earlier unit step failed
       # (always() && !cancelled()), so one CI run reports every failing suite.
       - name: Run v0.10 foundation unit tests
         if: always() && !cancelled()
@@ -277,7 +277,7 @@ jobs:
           $mcpExe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortalsc-mcp.exe"
           if (-not (Test-Path $mcpExe)) { throw "mortalsc-mcp.exe not found: $mcpExe" }
           $mcpVersion = (& $mcpExe --version | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $mcpVersion -notmatch 'mortalsc-mcp 0\.15\.0 \(MCP 2025-06-18\)') {
+          if ($LASTEXITCODE -ne 0 -or $mcpVersion -notmatch 'mortalsc-mcp 0\.16\.0 \(MCP 2025-06-18\)') {
             throw "mortalsc-mcp --version failed or unexpected: $mcpVersion"
           }
           $mcpToolList = (& $mcpExe --list-tools | Out-String)
@@ -285,6 +285,34 @@ jobs:
           $mcpToolCount = ([regex]::Matches($mcpToolList, '"name":\s*"[a-z_]+"')).Count
           if ($mcpToolCount -ne 14) { throw "mortalsc-mcp --list-tools expected 14 tools, got $mcpToolCount" }
           Write-Host "mortalsc-mcp verified: $($mcpVersion.Trim()); --list-tools tools=$mcpToolCount"
+
+      - name: Run v0.16 resident, i18n & update-check unit tests
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
+          $v16Exe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortal_v016_resident_i18n_tests.exe"
+          if (-not (Test-Path $v16Exe)) { throw "v0.16 resident/i18n test binary not found: $v16Exe" }
+          $v16Out = (& $v16Exe 2>&1)
+          $v16Exit = $LASTEXITCODE
+          $v16Out | ForEach-Object { Write-Host $_ }
+          if ($v16Exit -ne 0) { throw "mortal_v016_resident_i18n_tests failed with exit code $v16Exit" }
+          $v16Text = ($v16Out | Out-String)
+          if ($v16Text -notmatch 'Cases:\s+(\d+)\s*\|\s*Passed:\s+(\d+)\s*\|\s*Failed:\s*0') {
+            throw "Could not parse v0.16 resident/i18n unit test totals or failures detected."
+          }
+          $v16Cases = [int]$Matches[1]
+          $v16Passed = [int]$Matches[2]
+          if ($v16Cases -lt 24) {
+            throw "v0.16 resident/i18n unit test case count regressed: $v16Cases < 24."
+          }
+          if ($v16Passed -lt 5141) {
+            throw "v0.16 resident/i18n unit assertion count regressed: $v16Passed < 5141."
+          }
+          Write-Host "v0.16 resident/i18n unit assertions PASSED: $v16Passed across $v16Cases cases (CI lower bound 5141 / 24 cases)"
 
       - name: CLI help self-check
         shell: pwsh
@@ -454,3 +482,56 @@ jobs:
           $leftover = Get-Process -Name "MortalSC" -ErrorAction SilentlyContinue
           if ($leftover) { throw "Leftover MortalSC.exe process detected after the v0.15 smoke" }
           if (-not $smokeSkipped) { Write-Host "Smoke v0.15 PASSED (schema $schema)" }
+
+      # v0.16 resident settings, hot i18n switch, onboarding & update helpers smoke: the app
+      # switches the whole window to English and back (XAML text, code-built text, ComboBox
+      # items), walks the 7-category settings center (default page, about version, environment
+      # rows, shortcut cheatsheet, assistant page), checks the pure close-policy decisions and
+      # an autostart round trip against an isolated HKCU test subkey (never the real Run key),
+      # steps through the 4-step Direct2D halo onboarding incl. skip, and verifies the update
+      # helpers without network (version resource, HTTPS manifest defaults, semver gate). The
+      # profile root is isolated under RUNNER_TEMP; no recording or hardware GPU is needed, so
+      # there is no runner-capability skip gate here.
+      - name: WinUI 3 app v0.16 resident, localization & onboarding smoke test (--smoke-v16)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $appDir = Join-Path $env:GITHUB_WORKSPACE "build\app\Release"
+          $appExe = Join-Path $appDir "MortalSC.exe"
+          if (-not (Test-Path $appExe)) { throw "MortalSC.exe not found: $appExe" }
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-smoke-v16-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
+          $log = Join-Path $appDir "mortalsc_smoke_v16.log"
+          if (Test-Path $log) { Remove-Item -Force $log }
+          Start-Sleep -Seconds 3
+          $proc = Start-Process -FilePath $appExe -ArgumentList "--smoke-v16" -PassThru
+          if (-not $proc.WaitForExit(300000)) {
+            try { $proc.Kill() } catch {}
+            if (Test-Path $log) { Get-Content -Path $log -Encoding UTF8 | ForEach-Object { Write-Host $_ } }
+            throw "MortalSC.exe --smoke-v16 timed out after 300s"
+          }
+          $proc.WaitForExit()
+          $text = ""
+          if (Test-Path $log) {
+            $text = Get-Content -Path $log -Encoding UTF8 -Raw
+            $text -split "\r?\n" | Where-Object { $_ } | ForEach-Object { Write-Host $_ }
+          }
+          if ($text -match 'SMOKE_V16_FAILED\s+reason=([^\r\n]+)') {
+            throw "MortalSC.exe --smoke-v16 failed (exit=$($proc.ExitCode)): reason=$($Matches[1].Trim())"
+          }
+          if ($proc.ExitCode -ne 0) { throw "MortalSC.exe --smoke-v16 exited with code $($proc.ExitCode)" }
+          if (-not (Test-Path $log)) { throw "Smoke v0.16 log file was not created: $log" }
+          if (($text -notmatch "SMOKE_V16_START") -or
+              ($text -notmatch "SMOKE_V16_LANG ok=true label_en=true start_btn_en=true categories_en=true combo_en=true toggle_en=true status_en=true back_zh=true assistant_toggle_en=true assistant_row_en=true assistant_badge_en=true assistant_hint_en=true assistant_row_zh=true") -or
+              ($text -notmatch "SMOKE_V16_SETTINGS ok=true default_general=true about=true version=0\.16\.0 .* env=true hotkeys=true assistant=true page=true cli_panel=true cli_empty_rejected=true api_panel=true api_rejected=true dirty_kept=true reload=true save=true restore=true") -or
+              ($text -notmatch "SMOKE_V16_CLOSE_POLICY ok=true autostart=true initial_off=true enable=true command=true disable=true") -or
+              ($text -notmatch "SMOKE_V16_ONBOARDING ok=true halo_d2d=true step0=true step1=true step2_env=true step3=true back=true completed=true replay=true skip=true ") -or
+              ($text -notmatch "SMOKE_V16_UPDATE ok=true version=0\.16\.0 semver_newer=true https_defaults=true channels_isolated=true ") -or
+              ($text -notmatch "SMOKE_V16_SUMMARY lang=true settings=true close_policy=true autostart=true onboarding=true update=true all=true") -or
+              ($text -notmatch "SMOKE_V16_DONE")) {
+            throw "Smoke v0.16 log missing expected markers."
+          }
+          $leftover = Get-Process -Name "MortalSC" -ErrorAction SilentlyContinue
+          if ($leftover) { throw "Leftover MortalSC.exe process detected after the v0.16 smoke" }
+          Write-Host "Smoke v0.16 PASSED"

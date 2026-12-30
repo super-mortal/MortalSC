@@ -104,7 +104,7 @@ bool TrayIconManager::Initialize(TrayCallbacks callbacks) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = trayMsgId_;
     nid.hIcon = iconIdle_;
-    wcscpy_s(nid.szTip, L"MortalSC · 就绪");
+    wcscpy_s(nid.szTip, TrSource(L"MortalSC · 就绪").c_str());
 
     iconAdded_ = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
     if (iconAdded_) {
@@ -155,25 +155,25 @@ void TrayIconManager::ApplyIconAndTooltip() {
     switch (state_) {
         case mortalsc::RecorderState::Recording:
             nid.hIcon = iconRecording_ ? iconRecording_ : iconIdle_;
-            tip = L"MortalSC · 正在录制";
+            tip = TrSource(L"MortalSC · 正在录制");
             if (!elapsedText_.empty()) tip += L" (" + elapsedText_ + L")";
             break;
         case mortalsc::RecorderState::Paused:
             nid.hIcon = iconPaused_ ? iconPaused_ : iconIdle_;
-            tip = L"MortalSC · 已暂停";
+            tip = TrSource(L"MortalSC · 已暂停");
             if (!elapsedText_.empty()) tip += L" (" + elapsedText_ + L")";
             break;
         case mortalsc::RecorderState::Starting:
             nid.hIcon = iconIdle_;
-            tip = L"MortalSC · 正在准备录制...";
+            tip = TrSource(L"MortalSC · 正在准备录制...");
             break;
         case mortalsc::RecorderState::Stopping:
             nid.hIcon = iconIdle_;
-            tip = L"MortalSC · 正在保存视频...";
+            tip = TrSource(L"MortalSC · 正在保存视频...");
             break;
         default:
             nid.hIcon = iconIdle_;
-            tip = L"MortalSC · 就绪";
+            tip = TrSource(L"MortalSC · 就绪");
             break;
     }
     wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
@@ -198,25 +198,25 @@ void TrayIconManager::ShowContextMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    AppendMenuW(menu, MF_STRING, kCmdShowMain, L"显示主窗口");
+    AppendMenuW(menu, MF_STRING, kCmdShowMain, TrSource(L"显示主窗口").c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     if (state_ == mortalsc::RecorderState::Recording) {
-        AppendMenuW(menu, MF_STRING, kCmdTogglePause, L"暂停录制");
-        AppendMenuW(menu, MF_STRING, kCmdStopRecording, L"停止录制");
+        AppendMenuW(menu, MF_STRING, kCmdTogglePause, TrSource(L"暂停录制").c_str());
+        AppendMenuW(menu, MF_STRING, kCmdStopRecording, TrSource(L"停止录制").c_str());
     } else if (state_ == mortalsc::RecorderState::Paused) {
-        AppendMenuW(menu, MF_STRING, kCmdTogglePause, L"继续录制");
-        AppendMenuW(menu, MF_STRING, kCmdStopRecording, L"停止录制");
+        AppendMenuW(menu, MF_STRING, kCmdTogglePause, TrSource(L"继续录制").c_str());
+        AppendMenuW(menu, MF_STRING, kCmdStopRecording, TrSource(L"停止录制").c_str());
     } else {
         const UINT flags = (state_ == mortalsc::RecorderState::Idle) ? MF_STRING : (MF_STRING | MF_GRAYED);
-        AppendMenuW(menu, flags, kCmdStartRecording, L"开始录制");
+        AppendMenuW(menu, flags, kCmdStartRecording, TrSource(L"开始录制").c_str());
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdOpenFolder, L"打开录制文件夹");
-    AppendMenuW(menu, MF_STRING, kCmdSettings, L"设置");
+    AppendMenuW(menu, MF_STRING, kCmdOpenFolder, TrSource(L"打开录制文件夹").c_str());
+    AppendMenuW(menu, MF_STRING, kCmdSettings, TrSource(L"设置").c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdExit, L"退出 MortalSC");
+    AppendMenuW(menu, MF_STRING, kCmdExit, TrSource(L"退出 MortalSC").c_str());
 
     POINT pt{};
     GetCursorPos(&pt);

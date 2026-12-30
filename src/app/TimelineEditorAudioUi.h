@@ -64,7 +64,7 @@ namespace mortalsc::ui
         }
         inline std::vector<std::wstring> DenoiseLabels()
         {
-            return { L"关闭", L"轻度", L"标准", L"强烈" };
+            return { TrSource(L"关闭"), TrSource(L"轻度"), TrSource(L"标准"), TrSource(L"强烈") };
         }
         inline int ClipKindIndex(AudioClipKind kind) noexcept
         {
@@ -78,23 +78,23 @@ namespace mortalsc::ui
         {
             switch (kind)
             {
-            case AudioClipKind::Music: return L"音乐";
-            case AudioClipKind::Sfx: return L"音效";
-            case AudioClipKind::Voiceover: return L"旁白";
+            case AudioClipKind::Music: return TrSource(L"音乐");
+            case AudioClipKind::Sfx: return TrSource(L"音效");
+            case AudioClipKind::Voiceover: return TrSource(L"旁白");
             }
-            return L"音频";
+            return TrSource(L"音频");
         }
         inline std::vector<std::wstring> TypingSoundLabels()
         {
-            return { L"机械", L"薄膜", L"柔和", L"打字机" };
+            return { TrSource(L"机械"), TrSource(L"薄膜"), TrSource(L"柔和"), TrSource(L"打字机") };
         }
         inline std::vector<std::wstring> ClickSoundLabels()
         {
-            return { L"清脆", L"轻柔", L"低沉" };
+            return { TrSource(L"清脆"), TrSource(L"轻柔"), TrSource(L"低沉") };
         }
         inline std::vector<std::wstring> WhooshSoundLabels()
         {
-            return { L"空气", L"电影感" };
+            return { TrSource(L"空气"), TrSource(L"电影感") };
         }
 
         // Picks a local audio file (WAV / MP3 / M4A / FLAC / OGG / WMA / MP4).
@@ -109,13 +109,16 @@ namespace mortalsc::ui
             {
                 dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST);
             }
+            const std::wstring specLabel0 = TrSource(L"音频文件 (*.wav;*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.wma)");
+            const std::wstring specLabel1 = TrSource(L"视频文件 (*.mp4;*.mov;*.mkv)");
+            const std::wstring specLabel2 = TrSource(L"所有文件 (*.*)");
             const COMDLG_FILTERSPEC spec[] = {
-                { L"音频文件 (*.wav;*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.wma)", L"*.wav;*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.wma" },
-                { L"视频文件 (*.mp4;*.mov;*.mkv)", L"*.mp4;*.mov;*.mkv" },
-                { L"所有文件 (*.*)", L"*.*" }
+                { specLabel0.c_str(), L"*.wav;*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.wma" },
+                { specLabel1.c_str(), L"*.mp4;*.mov;*.mkv" },
+                { specLabel2.c_str(), L"*.*" },
             };
             dlg->SetFileTypes(3, spec);
-            dlg->SetTitle(L"选择音乐 / 音效文件");
+            dlg->SetTitle(TrSource(L"选择音乐 / 音效文件").c_str());
             if (SUCCEEDED(dlg->Show(owner)))
             {
                 winrt::com_ptr<IShellItem> item;
@@ -203,7 +206,7 @@ namespace mortalsc::ui
     // Live edits (one undo entry per gesture, committed by CommitSceneLive)
     // -----------------------------------------------------------------------
 
-    inline void TimelineEditorWindow::ApplyAudioLive(EditTimeline next, const char* status)
+    inline void TimelineEditorWindow::ApplyAudioLive(EditTimeline next, const std::string& status)
     {
         auto shared = std::make_shared<EditTimeline>(std::move(next));
         if (!m_sceneLive)
@@ -212,7 +215,7 @@ namespace mortalsc::ui
             m_sceneLiveBase = m_timeline;
         }
         m_audioLive = true;
-        if (status) m_sceneLiveStatus = status;
+        if (!status.empty()) m_sceneLiveStatus = status;
         m_timeline = shared;
         m_dirty = true;
         // Clip gain / fades / mute are drawn on the lanes.
@@ -236,10 +239,10 @@ namespace mortalsc::ui
         Result<EditTimeline> r = SetTimelineAudioBus(*m_timeline, role, settings);
         if (!r.Ok())
         {
-            SetStatus(std::string("音频总线设置无效：") + r.error.message);
+            SetStatus(std::string(TrS("音频总线设置无效：")) + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, "已更新音频总线");
+        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, TrS("已更新音频总线"));
         return true;
     }
 
@@ -249,10 +252,10 @@ namespace mortalsc::ui
         Result<EditTimeline> r = SetTimelineAudioDucking(*m_timeline, settings);
         if (!r.Ok())
         {
-            SetStatus(std::string("闪避设置无效：") + r.error.message);
+            SetStatus(std::string(TrS("闪避设置无效：")) + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, "已更新人声闪避");
+        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, TrS("已更新人声闪避"));
         return true;
     }
 
@@ -262,10 +265,10 @@ namespace mortalsc::ui
         Result<EditTimeline> r = SetTimelineAudioLoudness(*m_timeline, settings);
         if (!r.Ok())
         {
-            SetStatus(std::string("响度设置无效：") + r.error.message);
+            SetStatus(std::string(TrS("响度设置无效：")) + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, "已更新响度标准化");
+        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, TrS("已更新响度标准化"));
         return true;
     }
 
@@ -275,10 +278,10 @@ namespace mortalsc::ui
         Result<EditTimeline> r = SetTimelineAudioLimiter(*m_timeline, settings);
         if (!r.Ok())
         {
-            SetStatus(std::string("限幅设置无效：") + r.error.message);
+            SetStatus(std::string(TrS("限幅设置无效：")) + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, "已更新峰值限幅");
+        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, TrS("已更新峰值限幅"));
         return true;
     }
 
@@ -288,10 +291,10 @@ namespace mortalsc::ui
         Result<EditTimeline> r = SetTimelineSoundSynth(*m_timeline, settings);
         if (!r.Ok())
         {
-            SetStatus(std::string("合成音效设置无效：") + r.error.message);
+            SetStatus(std::string(TrS("合成音效设置无效：")) + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, "已更新合成音效");
+        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, TrS("已更新合成音效"));
         return true;
     }
 
@@ -304,11 +307,11 @@ namespace mortalsc::ui
         Result<EditTimeline> r = SetTimelineSoundSynth(*m_timeline, settings);
         if (!r.Ok())
         {
-            SetStatus(std::string("合成音效设置无效：") + r.error.message);
+            SetStatus(std::string(TrS("合成音效设置无效：")) + r.error.message);
             return false;
         }
         ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true,
-            enabled ? "已开启程序化操作音效" : "已关闭程序化操作音效");
+            enabled ? TrS("已开启程序化操作音效") : TrS("已关闭程序化操作音效"));
         return true;
     }
 
@@ -394,11 +397,11 @@ namespace mortalsc::ui
         Result<EditTimeline> r = SplitAudioClip(*m_timeline, clipId, t100ns);
         if (!r.Ok())
         {
-            SetStatus("无法分割音频片段：" + r.error.message);
+            SetStatus(TrS("无法分割音频片段：") + r.error.message);
             return false;
         }
         m_pendingAudioSelId = clipId;   // the head keeps the id
-        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, "已分割音频片段");
+        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, TrS("已分割音频片段"));
         return true;
     }
 
@@ -408,11 +411,11 @@ namespace mortalsc::ui
         Result<EditTimeline> r = RemoveAudioClip(*m_timeline, m_audioSelId);
         if (!r.Ok())
         {
-            SetStatus("无法删除音频片段：" + r.error.message);
+            SetStatus(TrS("无法删除音频片段：") + r.error.message);
             return false;
         }
         ClearAudioSelection();
-        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, "已删除音频片段");
+        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, TrS("已删除音频片段"));
         return true;
     }
 
@@ -422,10 +425,10 @@ namespace mortalsc::ui
         Result<EditTimeline> r = CompactTimelineAudioLanes(*m_timeline);
         if (!r.Ok())
         {
-            SetStatus("无法整理音频轨道：" + r.error.message);
+            SetStatus(TrS("无法整理音频轨道：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, "已整理音频轨道（压缩空轨）");
+        ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, TrS("已整理音频轨道（压缩空轨）"));
         return true;
     }
 
@@ -438,23 +441,23 @@ namespace mortalsc::ui
         if (pathUtf8.empty() || !m_timeline) return false;
         if (m_timeline->clips.empty())
         {
-            SetStatus("时间线为空，无法导入音频");
+            SetStatus(TrS("时间线为空，无法导入音频"));
             return false;
         }
         if (m_bgRunning.load())
         {
-            SetStatus("上一个后台任务尚未完成，请稍候");
+            SetStatus(TrS("上一个后台任务尚未完成，请稍候"));
             return false;
         }
         if (m_voJob)
         {
-            SetStatus("旁白录制中，无法导入音频");
+            SetStatus(TrS("旁白录制中，无法导入音频"));
             return false;
         }
         auto job = std::make_shared<BgEditJob>();
-        job->title = "正在导入音频";
-        job->successMessage = "已导入音频并放置到时间线";
-        job->failurePrefix = "导入音频失败：";
+        job->title = TrS("正在导入音频");
+        job->successMessage = TrS("已导入音频并放置到时间线");
+        job->failurePrefix = TrS("导入音频失败：");
         std::shared_ptr<const EditTimeline> base = m_timeline;
         const std::string packageDir = m_packageDirUtf8;
         const std::string mediaPath = pathUtf8;
@@ -498,20 +501,20 @@ namespace mortalsc::ui
         if (wavPathUtf8.empty() || !m_timeline || m_timeline->clips.empty()) return false;
         if (m_bgRunning.load())
         {
-            SetStatus("上一个后台任务尚未完成，请稍候");
+            SetStatus(TrS("上一个后台任务尚未完成，请稍候"));
             return false;
         }
         auto job = std::make_shared<BgEditJob>();
-        job->title = "正在放置旁白";
-        job->successMessage = "旁白已落到时间线";
-        job->failurePrefix = "旁白放置失败：";
+        job->title = TrS("正在放置旁白");
+        job->successMessage = TrS("旁白已落到时间线");
+        job->failurePrefix = TrS("旁白放置失败：");
         std::shared_ptr<const EditTimeline> base = m_timeline;
         const std::string packageDir = m_packageDirUtf8;
         const std::string wav = wavPathUtf8;
         const int64_t at = at100ns;
         job->work = [base, packageDir, wav, at](BgEditJob& j) -> bool
         {
-            Result<AudioImportOutcome> r = PlaceVoiceoverClip(*base, packageDir, wav, at, "旁白", &j.cancel);
+            Result<AudioImportOutcome> r = PlaceVoiceoverClip(*base, packageDir, wav, at, TrS("旁白"), &j.cancel);
             if (!r.Ok())
             {
                 j.error = r.error.message;
@@ -537,7 +540,7 @@ namespace mortalsc::ui
         auto& ui = m_audioUi;
 
         ui.section = te::TeStack(c::Orientation::Vertical, 6);
-        ui.section.Children().Append(MakeSectionTitle(L"音频混音 (v0.11)"));
+        ui.section.Children().Append(MakeSectionTitle(TrSource(L"音频混音 (v0.11)")));
 
         auto makeCombo = [&](const std::wstring& label, const std::vector<std::wstring>& items, c::ComboBox& out) -> c::Grid
         {
@@ -561,14 +564,14 @@ namespace mortalsc::ui
             row.Children().Append(out);
             return row;
         };
-        auto compactButton = [&](const std::wstring& text, x::Style style, c::Button& out, const wchar_t* tooltip)
+        auto compactButton = [&](const std::wstring& text, x::Style style, c::Button& out, const std::wstring& tooltip)
         {
             out = te::TeButton(m_theme, text, style, 11.0);
             out.Padding(x::Thickness{ 8, 3, 8, 3 });
             out.VerticalAlignment(x::VerticalAlignment::Center);
             c::ToolTipService::SetToolTip(out, winrt::box_value(winrt::hstring(tooltip)));
         };
-        auto checkRow = [&](const std::wstring& caption, c::CheckBox& out, const wchar_t* tooltip) -> c::CheckBox
+        auto checkRow = [&](const std::wstring& caption, c::CheckBox& out, const std::wstring& tooltip) -> c::CheckBox
         {
             out = c::CheckBox{};
             out.Content(winrt::box_value(winrt::hstring(caption)));
@@ -587,10 +590,10 @@ namespace mortalsc::ui
         trackBody.Children().Append(ui.trackInfoText);
         {
             auto row = te::TeStack(c::Orientation::Horizontal, 6);
-            compactButton(L"导入音频…", m_theme.secondaryStyle, ui.importBtn, L"导入本地音乐 / 音效文件（复制进项目），放置到播放头；导入后可在下方修改类型");
-            compactButton(L"整理轨道", m_theme.ghostStyle, ui.compactBtn, L"一键整理：把所有音频片段重新排到最低可用轨道，压缩空轨");
-            compactButton(L"录制旁白", m_theme.secondaryStyle, ui.voiceoverBtn, L"在播放头处用麦克风录制旁白（录制期间原片静音播放；空格落轨，Esc 放弃）");
-            compactButton(L"导出纯音频 .m4a", m_theme.primaryStyle, ui.exportM4aBtn, L"按与预览 / MP4 导出相同的混音管线导出 AAC 48 kHz 立体声 .m4a");
+            compactButton(TrSource(L"导入音频…"), m_theme.secondaryStyle, ui.importBtn, TrSource(L"导入本地音乐 / 音效文件（复制进项目），放置到播放头；导入后可在下方修改类型"));
+            compactButton(TrSource(L"整理轨道"), m_theme.ghostStyle, ui.compactBtn, TrSource(L"一键整理：把所有音频片段重新排到最低可用轨道，压缩空轨"));
+            compactButton(TrSource(L"录制旁白"), m_theme.secondaryStyle, ui.voiceoverBtn, TrSource(L"在播放头处用麦克风录制旁白（录制期间原片静音播放；空格落轨，Esc 放弃）"));
+            compactButton(TrSource(L"导出纯音频 .m4a"), m_theme.primaryStyle, ui.exportM4aBtn, TrSource(L"按与预览 / MP4 导出相同的混音管线导出 AAC 48 kHz 立体声 .m4a"));
             row.Children().Append(ui.importBtn);
             row.Children().Append(ui.compactBtn);
             row.Children().Append(ui.voiceoverBtn);
@@ -607,17 +610,17 @@ namespace mortalsc::ui
             auto row = c::Grid{};
             row.ColumnDefinitions().Append(te::TeColumnStar());
             row.ColumnDefinitions().Append(te::TeColumnAuto());
-            auto sliderRow = MakeAudioSliderRow(L"系统声", ui.systemGainSlider, kAudioBusGainMinDb, kAudioBusGainMaxDb, 0.5, 1, L" dB",
+            auto sliderRow = MakeAudioSliderRow(TrSource(L"系统声"), ui.systemGainSlider, kAudioBusGainMinDb, kAudioBusGainMaxDb, 0.5, 1, L" dB",
                 [this](double v)
                 {
                     if (m_updatingUi || !m_timeline) return;
                     AudioBusSettings s = m_timeline->audio.system;
                     s.gainDb = v;
                     Result<EditTimeline> r = SetTimelineAudioBus(*m_timeline, AudioBusRole::System, s);
-                    if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整系统声音量");
+                    if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整系统声音量"));
                 });
             ui.systemMuteCheck = c::CheckBox{};
-            ui.systemMuteCheck.Content(winrt::box_value(winrt::hstring(L"静音")));
+            ui.systemMuteCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"静音"))));
             ui.systemMuteCheck.FontSize(11.5);
             ui.systemMuteCheck.FontFamily(m_theme.appFont);
             ui.systemMuteCheck.VerticalAlignment(x::VerticalAlignment::Center);
@@ -631,17 +634,17 @@ namespace mortalsc::ui
             auto row = c::Grid{};
             row.ColumnDefinitions().Append(te::TeColumnStar());
             row.ColumnDefinitions().Append(te::TeColumnAuto());
-            auto sliderRow = MakeAudioSliderRow(L"麦克风", ui.micGainSlider, kAudioBusGainMinDb, kAudioBusGainMaxDb, 0.5, 1, L" dB",
+            auto sliderRow = MakeAudioSliderRow(TrSource(L"麦克风"), ui.micGainSlider, kAudioBusGainMinDb, kAudioBusGainMaxDb, 0.5, 1, L" dB",
                 [this](double v)
                 {
                     if (m_updatingUi || !m_timeline) return;
                     AudioBusSettings s = m_timeline->audio.microphone;
                     s.gainDb = v;
                     Result<EditTimeline> r = SetTimelineAudioBus(*m_timeline, AudioBusRole::Microphone, s);
-                    if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整麦克风音量");
+                    if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整麦克风音量"));
                 });
             ui.micMuteCheck = c::CheckBox{};
-            ui.micMuteCheck.Content(winrt::box_value(winrt::hstring(L"静音")));
+            ui.micMuteCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"静音"))));
             ui.micMuteCheck.FontSize(11.5);
             ui.micMuteCheck.FontFamily(m_theme.appFont);
             ui.micMuteCheck.VerticalAlignment(x::VerticalAlignment::Center);
@@ -651,7 +654,7 @@ namespace mortalsc::ui
             row.Children().Append(ui.micMuteCheck);
             ui.busCard.Children().Append(row);
         }
-        ui.busCard.Children().Append(makeCombo(L"麦克风降噪", te_audio_ui::DenoiseLabels(), ui.denoiseCombo));
+        ui.busCard.Children().Append(makeCombo(TrSource(L"麦克风降噪"), te_audio_ui::DenoiseLabels(), ui.denoiseCombo));
         {
             auto card = te::TeCard(m_theme, 8.0, x::Thickness{ 8, 8, 8, 8 });
             card.Child(ui.busCard);
@@ -660,44 +663,44 @@ namespace mortalsc::ui
 
         // ---- 3. Ducking ----
         c::StackPanel duckCard = te::TeStack(c::Orientation::Vertical, 6);
-        (void)checkRow(L"人声闪避（旁白出现时自动压低音乐 / 音效）", ui.duckEnableCheck, L"Audio Ducking：以麦克风 / 旁白轨为侧链，按攻击 / 释放曲线压低音乐、音效与合成音效");
+        (void)checkRow(TrSource(L"人声闪避（旁白出现时自动压低音乐 / 音效）"), ui.duckEnableCheck, TrSource(L"Audio Ducking：以麦克风 / 旁白轨为侧链，按攻击 / 释放曲线压低音乐、音效与合成音效"));
         duckCard.Children().Append(ui.duckEnableCheck);
         ui.duckBody = te::TeStack(c::Orientation::Vertical, 6);
-        ui.duckBody.Children().Append(MakeAudioSliderRow(L"攻击", ui.duckAttackSlider, kAudioDuckingAttackMinMs, kAudioDuckingAttackMaxMs, 1.0, 0, L" ms",
+        ui.duckBody.Children().Append(MakeAudioSliderRow(TrSource(L"攻击"), ui.duckAttackSlider, kAudioDuckingAttackMinMs, kAudioDuckingAttackMaxMs, 1.0, 0, L" ms",
             [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 AudioDuckingSettings s = m_timeline->audio.ducking;
                 s.attackMs = v;
                 Result<EditTimeline> r = SetTimelineAudioDucking(*m_timeline, s);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整闪避攻击时间");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整闪避攻击时间"));
             }));
-        ui.duckBody.Children().Append(MakeAudioSliderRow(L"释放", ui.duckReleaseSlider, kAudioDuckingReleaseMinMs, kAudioDuckingReleaseMaxMs, 10.0, 0, L" ms",
+        ui.duckBody.Children().Append(MakeAudioSliderRow(TrSource(L"释放"), ui.duckReleaseSlider, kAudioDuckingReleaseMinMs, kAudioDuckingReleaseMaxMs, 10.0, 0, L" ms",
             [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 AudioDuckingSettings s = m_timeline->audio.ducking;
                 s.releaseMs = v;
                 Result<EditTimeline> r = SetTimelineAudioDucking(*m_timeline, s);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整闪避释放时间");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整闪避释放时间"));
             }));
-        ui.duckBody.Children().Append(MakeAudioSliderRow(L"压低量", ui.duckDepthSlider, kAudioDuckingDepthMinDb, kAudioDuckingDepthMaxDb, 0.5, 1, L" dB",
+        ui.duckBody.Children().Append(MakeAudioSliderRow(TrSource(L"压低量"), ui.duckDepthSlider, kAudioDuckingDepthMinDb, kAudioDuckingDepthMaxDb, 0.5, 1, L" dB",
             [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 AudioDuckingSettings s = m_timeline->audio.ducking;
                 s.depthDb = v;
                 Result<EditTimeline> r = SetTimelineAudioDucking(*m_timeline, s);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整闪避压低量");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整闪避压低量"));
             }));
-        ui.duckBody.Children().Append(MakeAudioSliderRow(L"阈值", ui.duckThresholdSlider, kAudioDuckingThresholdMinDb, kAudioDuckingThresholdMaxDb, 1.0, 0, L" dB",
+        ui.duckBody.Children().Append(MakeAudioSliderRow(TrSource(L"阈值"), ui.duckThresholdSlider, kAudioDuckingThresholdMinDb, kAudioDuckingThresholdMaxDb, 1.0, 0, L" dB",
             [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 AudioDuckingSettings s = m_timeline->audio.ducking;
                 s.thresholdDb = v;
                 Result<EditTimeline> r = SetTimelineAudioDucking(*m_timeline, s);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整闪避阈值");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整闪避阈值"));
             }));
         duckCard.Children().Append(ui.duckBody);
         {
@@ -708,30 +711,30 @@ namespace mortalsc::ui
 
         // ---- 4. Loudness + limiter ----
         c::StackPanel loudCard = te::TeStack(c::Orientation::Vertical, 6);
-        (void)checkRow(L"全片响度标准化（LUFS）", ui.loudEnableCheck, L"整片 EBU R128 综合响度归一到目标值；分析在后台进行并缓存，不阻塞编辑");
+        (void)checkRow(TrSource(L"全片响度标准化（LUFS）"), ui.loudEnableCheck, TrSource(L"整片 EBU R128 综合响度归一到目标值；分析在后台进行并缓存，不阻塞编辑"));
         loudCard.Children().Append(ui.loudEnableCheck);
-        loudCard.Children().Append(MakeAudioSliderRow(L"目标响度", ui.loudTargetSlider, kAudioLoudnessTargetMinLufs, kAudioLoudnessTargetMaxLufs, 0.5, 1, L" LUFS",
+        loudCard.Children().Append(MakeAudioSliderRow(TrSource(L"目标响度"), ui.loudTargetSlider, kAudioLoudnessTargetMinLufs, kAudioLoudnessTargetMaxLufs, 0.5, 1, L" LUFS",
             [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 AudioLoudnessSettings s = m_timeline->audio.loudness;
                 s.targetLufs = v;
                 Result<EditTimeline> r = SetTimelineAudioLoudness(*m_timeline, s);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整目标响度");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整目标响度"));
             }));
         ui.loudInfoText = te::TeText(m_theme, L"", 10.5, true);
         ui.loudInfoText.TextWrapping(x::TextWrapping::Wrap);
         loudCard.Children().Append(ui.loudInfoText);
-        (void)checkRow(L"峰值软限幅（master 输出）", ui.limiterEnableCheck, L"软限幅器把样本峰值平滑压到上限以下，不产生硬削波");
+        (void)checkRow(TrSource(L"峰值软限幅（master 输出）"), ui.limiterEnableCheck, TrSource(L"软限幅器把样本峰值平滑压到上限以下，不产生硬削波"));
         loudCard.Children().Append(ui.limiterEnableCheck);
-        loudCard.Children().Append(MakeAudioSliderRow(L"上限", ui.limiterCeilingSlider, kAudioLimiterCeilingMinDb, kAudioLimiterCeilingMaxDb, 0.5, 1, L" dB",
+        loudCard.Children().Append(MakeAudioSliderRow(TrSource(L"上限"), ui.limiterCeilingSlider, kAudioLimiterCeilingMinDb, kAudioLimiterCeilingMaxDb, 0.5, 1, L" dB",
             [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 AudioLimiterSettings s = m_timeline->audio.limiter;
                 s.ceilingDb = v;
                 Result<EditTimeline> r = SetTimelineAudioLimiter(*m_timeline, s);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整限幅上限");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整限幅上限"));
             }));
         {
             auto card = te::TeCard(m_theme, 8.0, x::Thickness{ 8, 8, 8, 8 });
@@ -741,79 +744,79 @@ namespace mortalsc::ui
 
         // ---- 5. Sound synth ----
         c::StackPanel synthCard = te::TeStack(c::Orientation::Vertical, 6);
-        (void)checkRow(L"程序化操作音效（打字 / 鼠标点击 / 缩放呼啸）", ui.synthEnableCheck, L"纯数学合成的操作音效，自动对齐真实按键、点击与缩放时间点；停顿处保持安静；设置随场景预设保存");
+        (void)checkRow(TrSource(L"程序化操作音效（打字 / 鼠标点击 / 缩放呼啸）"), ui.synthEnableCheck, TrSource(L"纯数学合成的操作音效，自动对齐真实按键、点击与缩放时间点；停顿处保持安静；设置随场景预设保存"));
         synthCard.Children().Append(ui.synthEnableCheck);
         ui.synthBody = te::TeStack(c::Orientation::Vertical, 6);
         {
             auto row = te::TeStack(c::Orientation::Horizontal, 12);
-            (void)checkRow(L"打字", ui.synthTypingCheck, L"按键事件 → 打字音（按最小间隔节流）");
-            (void)checkRow(L"鼠标点击", ui.synthClickCheck, L"鼠标按下事件 → 点击音");
-            (void)checkRow(L"缩放呼啸", ui.synthWhooshCheck, L"缩放段 → 呼啸音");
+            (void)checkRow(TrSource(L"打字"), ui.synthTypingCheck, TrSource(L"按键事件 → 打字音（按最小间隔节流）"));
+            (void)checkRow(TrSource(L"鼠标点击"), ui.synthClickCheck, TrSource(L"鼠标按下事件 → 点击音"));
+            (void)checkRow(TrSource(L"缩放呼啸"), ui.synthWhooshCheck, TrSource(L"缩放段 → 呼啸音"));
             row.Children().Append(ui.synthTypingCheck);
             row.Children().Append(ui.synthClickCheck);
             row.Children().Append(ui.synthWhooshCheck);
             ui.synthBody.Children().Append(row);
         }
-        ui.synthBody.Children().Append(makeCombo(L"打字音色", te_audio_ui::TypingSoundLabels(), ui.synthTypingCombo));
-        ui.synthBody.Children().Append(MakeAudioSliderRow(L"打字音量", ui.synthTypingGainSlider, kSynthGainMinDb, kSynthGainMaxDb, 0.5, 1, L" dB",
+        ui.synthBody.Children().Append(makeCombo(TrSource(L"打字音色"), te_audio_ui::TypingSoundLabels(), ui.synthTypingCombo));
+        ui.synthBody.Children().Append(MakeAudioSliderRow(TrSource(L"打字音量"), ui.synthTypingGainSlider, kSynthGainMinDb, kSynthGainMaxDb, 0.5, 1, L" dB",
             [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 SoundSynthSettings s = m_timeline->audio.synth;
                 s.typingGainDb = v;
                 Result<EditTimeline> r = SetTimelineSoundSynth(*m_timeline, s);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整打字音量");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整打字音量"));
             }));
-        ui.synthBody.Children().Append(makeCombo(L"点击音色", te_audio_ui::ClickSoundLabels(), ui.synthClickCombo));
-        ui.synthBody.Children().Append(MakeAudioSliderRow(L"点击音量", ui.synthClickGainSlider, kSynthGainMinDb, kSynthGainMaxDb, 0.5, 1, L" dB",
+        ui.synthBody.Children().Append(makeCombo(TrSource(L"点击音色"), te_audio_ui::ClickSoundLabels(), ui.synthClickCombo));
+        ui.synthBody.Children().Append(MakeAudioSliderRow(TrSource(L"点击音量"), ui.synthClickGainSlider, kSynthGainMinDb, kSynthGainMaxDb, 0.5, 1, L" dB",
             [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 SoundSynthSettings s = m_timeline->audio.synth;
                 s.clickGainDb = v;
                 Result<EditTimeline> r = SetTimelineSoundSynth(*m_timeline, s);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整点击音量");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整点击音量"));
             }));
-        ui.synthBody.Children().Append(makeCombo(L"呼啸音色", te_audio_ui::WhooshSoundLabels(), ui.synthWhooshCombo));
-        ui.synthBody.Children().Append(MakeAudioSliderRow(L"呼啸音量", ui.synthWhooshGainSlider, kSynthGainMinDb, kSynthGainMaxDb, 0.5, 1, L" dB",
+        ui.synthBody.Children().Append(makeCombo(TrSource(L"呼啸音色"), te_audio_ui::WhooshSoundLabels(), ui.synthWhooshCombo));
+        ui.synthBody.Children().Append(MakeAudioSliderRow(TrSource(L"呼啸音量"), ui.synthWhooshGainSlider, kSynthGainMinDb, kSynthGainMaxDb, 0.5, 1, L" dB",
             [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 SoundSynthSettings s = m_timeline->audio.synth;
                 s.whooshGainDb = v;
                 Result<EditTimeline> r = SetTimelineSoundSynth(*m_timeline, s);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整呼啸音量");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整呼啸音量"));
             }));
-        ui.synthBody.Children().Append(MakeAudioSliderRow(L"音高", ui.synthPitchSlider, kSynthPitchMin, kSynthPitchMax, 0.05, 2, L"\u00D7",
+        ui.synthBody.Children().Append(MakeAudioSliderRow(TrSource(L"音高"), ui.synthPitchSlider, kSynthPitchMin, kSynthPitchMax, 0.05, 2, L"\u00D7",
             [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 SoundSynthSettings s = m_timeline->audio.synth;
                 s.pitch = v;
                 Result<EditTimeline> r = SetTimelineSoundSynth(*m_timeline, s);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整合成音效音高");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整合成音效音高"));
             }));
-        ui.synthBody.Children().Append(MakeAudioSliderRow(L"打字间隔", ui.synthGapSlider, kSynthTypingGapMinMs, kSynthTypingGapMaxMs, 10.0, 0, L" ms",
+        ui.synthBody.Children().Append(MakeAudioSliderRow(TrSource(L"打字间隔"), ui.synthGapSlider, kSynthTypingGapMinMs, kSynthTypingGapMaxMs, 10.0, 0, L" ms",
             [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 SoundSynthSettings s = m_timeline->audio.synth;
                 s.typingMinGapMs = v;
                 Result<EditTimeline> r = SetTimelineSoundSynth(*m_timeline, s);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整打字音最小间隔");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整打字音最小间隔"));
             }));
         {
             auto row = te::TeStack(c::Orientation::Horizontal, 6);
-            compactButton(L"试听打字", m_theme.ghostStyle, ui.synthAuditionTypingBtn, L"通过预览设备试听当前打字音色");
-            compactButton(L"试听点击", m_theme.ghostStyle, ui.synthAuditionClickBtn, L"通过预览设备试听当前点击音色");
-            compactButton(L"试听呼啸", m_theme.ghostStyle, ui.synthAuditionWhooshBtn, L"通过预览设备试听当前呼啸音色");
+            compactButton(TrSource(L"试听打字"), m_theme.ghostStyle, ui.synthAuditionTypingBtn, TrSource(L"通过预览设备试听当前打字音色"));
+            compactButton(TrSource(L"试听点击"), m_theme.ghostStyle, ui.synthAuditionClickBtn, TrSource(L"通过预览设备试听当前点击音色"));
+            compactButton(TrSource(L"试听呼啸"), m_theme.ghostStyle, ui.synthAuditionWhooshBtn, TrSource(L"通过预览设备试听当前呼啸音色"));
             row.Children().Append(ui.synthAuditionTypingBtn);
             row.Children().Append(ui.synthAuditionClickBtn);
             row.Children().Append(ui.synthAuditionWhooshBtn);
             ui.synthBody.Children().Append(row);
         }
         ui.synthInfoText = te::TeText(m_theme,
-            L"对齐规则：打字音对齐按键、点击音对齐鼠标按下、呼啸对齐缩放段；预览与导出使用同一合成结果。", 10.5, true);
+            TrSource(L"对齐规则：打字音对齐按键、点击音对齐鼠标按下、呼啸对齐缩放段；预览与导出使用同一合成结果。"), 10.5, true);
         ui.synthInfoText.TextWrapping(x::TextWrapping::Wrap);
         ui.synthBody.Children().Append(ui.synthInfoText);
         synthCard.Children().Append(ui.synthBody);
@@ -837,7 +840,7 @@ namespace mortalsc::ui
             row.Children().Append(cap);
             ui.clipLabelBox = c::TextBox{};
             ui.clipLabelBox.FontSize(11.5);
-            ui.clipLabelBox.PlaceholderText(L"片段标签（回车应用）");
+            ui.clipLabelBox.PlaceholderText(TrSource(L"片段标签（回车应用）"));
             c::Grid::SetColumn(ui.clipLabelBox, 1);
             row.Children().Append(ui.clipLabelBox);
             ui.clipCard.Children().Append(row);
@@ -847,54 +850,54 @@ namespace mortalsc::ui
             row.ColumnDefinitions().Append(te::TeColumnStar());
             row.ColumnDefinitions().Append(te::TeColumn(8.0));
             row.ColumnDefinitions().Append(te::TeColumnStar());
-            auto kindGrid = makeCombo(L"类型", { L"音乐", L"音效", L"旁白" }, ui.clipKindCombo);
+            auto kindGrid = makeCombo(TrSource(L"类型"), { TrSource(L"音乐"), TrSource(L"音效"), TrSource(L"旁白") }, ui.clipKindCombo);
             c::Grid::SetColumn(kindGrid, 0);
             row.Children().Append(kindGrid);
             std::vector<std::wstring> lanes;
-            for (int i = 0; i < kAudioMaxLanes; ++i) lanes.push_back(L"轨 " + std::to_wstring(i + 1));
-            auto laneGrid = makeCombo(L"轨道", lanes, ui.clipLaneCombo);
+            for (int i = 0; i < kAudioMaxLanes; ++i) lanes.push_back(TrSource(L"轨 ") + std::to_wstring(i + 1));
+            auto laneGrid = makeCombo(TrSource(L"轨道"), lanes, ui.clipLaneCombo);
             c::Grid::SetColumn(laneGrid, 2);
             row.Children().Append(laneGrid);
             ui.clipCard.Children().Append(row);
         }
-        ui.clipCard.Children().Append(MakeAudioSliderRow(L"增益", ui.clipGainSlider, kAudioClipGainMinDb, kAudioClipGainMaxDb, 0.5, 1, L" dB",
+        ui.clipCard.Children().Append(MakeAudioSliderRow(TrSource(L"增益"), ui.clipGainSlider, kAudioClipGainMinDb, kAudioClipGainMaxDb, 0.5, 1, L" dB",
             [this](double v)
             {
                 if (m_updatingUi || m_timeline == nullptr || m_audioSelId.empty()) return;
                 Result<EditTimeline> r = SetAudioClipGain(*m_timeline, m_audioSelId, v);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整音频片段增益");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整音频片段增益"));
             }));
-        ui.clipCard.Children().Append(MakeAudioSliderRow(L"淡入", ui.clipFadeInSlider, 0.0, 5000.0, 50.0, 0, L" ms",
+        ui.clipCard.Children().Append(MakeAudioSliderRow(TrSource(L"淡入"), ui.clipFadeInSlider, 0.0, 5000.0, 50.0, 0, L" ms",
             [this](double v)
             {
                 if (m_updatingUi || m_timeline == nullptr || m_audioSelId.empty()) return;
                 const AudioClip* clip = m_timeline->audio.FindClip(m_audioSelId);
                 if (!clip) return;
                 Result<EditTimeline> r = SetAudioClipFades(*m_timeline, m_audioSelId, te::TeSecTo100(v / 1000.0), clip->fadeOut100ns);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整音频片段淡入");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整音频片段淡入"));
             }));
-        ui.clipCard.Children().Append(MakeAudioSliderRow(L"淡出", ui.clipFadeOutSlider, 0.0, 5000.0, 50.0, 0, L" ms",
+        ui.clipCard.Children().Append(MakeAudioSliderRow(TrSource(L"淡出"), ui.clipFadeOutSlider, 0.0, 5000.0, 50.0, 0, L" ms",
             [this](double v)
             {
                 if (m_updatingUi || m_timeline == nullptr || m_audioSelId.empty()) return;
                 const AudioClip* clip = m_timeline->audio.FindClip(m_audioSelId);
                 if (!clip) return;
                 Result<EditTimeline> r = SetAudioClipFades(*m_timeline, m_audioSelId, clip->fadeIn100ns, te::TeSecTo100(v / 1000.0));
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整音频片段淡出");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整音频片段淡出"));
             }));
-        ui.clipCard.Children().Append(MakeAudioSliderRow(L"倍速", ui.clipSpeedSlider, kAudioClipSpeedMin, kAudioClipSpeedMax, 0.05, 2, L"\u00D7",
+        ui.clipCard.Children().Append(MakeAudioSliderRow(TrSource(L"倍速"), ui.clipSpeedSlider, kAudioClipSpeedMin, kAudioClipSpeedMax, 0.05, 2, L"\u00D7",
             [this](double v)
             {
                 if (m_updatingUi || m_timeline == nullptr || m_audioSelId.empty()) return;
                 Result<EditTimeline> r = SetAudioClipSpeed(*m_timeline, m_audioSelId, v);
-                if (r.Ok()) ApplyAudioLive(std::move(r.value), "已调整音频片段倍速");
+                if (r.Ok()) ApplyAudioLive(std::move(r.value), TrS("已调整音频片段倍速"));
             }));
         {
             auto row = te::TeStack(c::Orientation::Horizontal, 8);
-            (void)checkRow(L"静音", ui.clipMuteCheck, L"静音该片段");
-            (void)checkRow(L"锁定", ui.clipLockCheck, L"锁定的片段不参与涟漪重映射，也不能被分割 / 删除 / 修剪");
-            compactButton(L"在播放头分割", m_theme.ghostStyle, ui.clipSplitBtn, L"Alt+点击片段也可在点击处分割");
-            compactButton(L"删除", m_theme.dangerStyle, ui.clipDeleteBtn, L"删除所选音频片段（D / Delete）");
+            (void)checkRow(TrSource(L"静音"), ui.clipMuteCheck, TrSource(L"静音该片段"));
+            (void)checkRow(TrSource(L"锁定"), ui.clipLockCheck, TrSource(L"锁定的片段不参与涟漪重映射，也不能被分割 / 删除 / 修剪"));
+            compactButton(TrSource(L"在播放头分割"), m_theme.ghostStyle, ui.clipSplitBtn, TrSource(L"Alt+点击片段也可在点击处分割"));
+            compactButton(TrSource(L"删除"), m_theme.dangerStyle, ui.clipDeleteBtn, TrSource(L"删除所选音频片段（D / Delete）"));
             row.Children().Append(ui.clipMuteCheck);
             row.Children().Append(ui.clipLockCheck);
             row.Children().Append(ui.clipSplitBtn);
@@ -1075,7 +1078,7 @@ namespace mortalsc::ui
             const AudioClip* clip = self->m_timeline->audio.FindClip(self->m_audioSelId);
             if (!clip || clip->label == label) return;
             Result<EditTimeline> r = SetAudioClipLabel(*self->m_timeline, self->m_audioSelId, label);
-            if (r.Ok()) self->ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, "已修改音频片段标签");
+            if (r.Ok()) self->ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, TrS("已修改音频片段标签"));
         };
         ui.clipLabelBox.LostFocus([applyClipLabel](auto&&, auto&&) { applyClipLabel(); });
         ui.clipLabelBox.KeyDown([guard, applyClipLabel](auto&&, te::inp::KeyRoutedEventArgs const& e)
@@ -1093,8 +1096,8 @@ namespace mortalsc::ui
             if (!self || self->m_updatingUi || !self->m_timeline || self->m_audioSelId.empty()) return;
             Result<EditTimeline> r = SetAudioClipKind(*self->m_timeline, self->m_audioSelId,
                 te_audio_ui::ClipKindFromIndex(self->m_audioUi.clipKindCombo.SelectedIndex()));
-            if (r.Ok()) self->ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, "已修改音频片段类型");
-            else self->SetStatus("无法修改片段类型：" + r.error.message);
+            if (r.Ok()) self->ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, TrS("已修改音频片段类型"));
+            else self->SetStatus(TrS("无法修改片段类型：") + r.error.message);
         });
         ui.clipLaneCombo.SelectionChanged([guard](auto&&, auto&&)
         {
@@ -1103,10 +1106,10 @@ namespace mortalsc::ui
             const int lane = std::clamp(self->m_audioUi.clipLaneCombo.SelectedIndex(), 0, kAudioMaxLanes - 1);
             if (self->m_timeline->audio.FindClip(self->m_audioSelId) && self->m_timeline->audio.FindClip(self->m_audioSelId)->lane == lane) return;
             Result<EditTimeline> r = SetAudioClipLane(*self->m_timeline, self->m_audioSelId, lane);
-            if (r.Ok()) self->ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, "已移动音频片段到其他轨道");
-            else self->SetStatus("无法移动片段：" + r.error.message);
+            if (r.Ok()) self->ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, TrS("已移动音频片段到其他轨道"));
+            else self->SetStatus(TrS("无法移动片段：") + r.error.message);
         });
-        auto setClipFlag = [guard](bool AudioClip::* member, bool value, const char* status)
+        auto setClipFlag = [guard](bool AudioClip::* member, bool value, const std::string& status)
         {
             auto self = guard();
             if (!self || self->m_updatingUi || !self->m_timeline || self->m_audioSelId.empty()) return;
@@ -1116,12 +1119,12 @@ namespace mortalsc::ui
                 ? SetAudioClipMuted(*self->m_timeline, self->m_audioSelId, value)
                 : SetAudioClipLocked(*self->m_timeline, self->m_audioSelId, value);
             if (r.Ok()) self->ApplyTimeline(std::make_shared<const EditTimeline>(std::move(r.value)), true, status);
-            else self->SetStatus(std::string("无法修改片段：") + r.error.message);
+            else self->SetStatus(std::string(TrS("无法修改片段：")) + r.error.message);
         };
-        ui.clipMuteCheck.Checked([guard, setClipFlag](auto&&, auto&&) { setClipFlag(&AudioClip::muted, true, "已静音音频片段"); });
-        ui.clipMuteCheck.Unchecked([guard, setClipFlag](auto&&, auto&&) { setClipFlag(&AudioClip::muted, false, "已取消静音音频片段"); });
-        ui.clipLockCheck.Checked([guard, setClipFlag](auto&&, auto&&) { setClipFlag(&AudioClip::locked, true, "已锁定音频片段"); });
-        ui.clipLockCheck.Unchecked([guard, setClipFlag](auto&&, auto&&) { setClipFlag(&AudioClip::locked, false, "已解锁音频片段"); });
+        ui.clipMuteCheck.Checked([guard, setClipFlag](auto&&, auto&&) { setClipFlag(&AudioClip::muted, true, TrS("已静音音频片段")); });
+        ui.clipMuteCheck.Unchecked([guard, setClipFlag](auto&&, auto&&) { setClipFlag(&AudioClip::muted, false, TrS("已取消静音音频片段")); });
+        ui.clipLockCheck.Checked([guard, setClipFlag](auto&&, auto&&) { setClipFlag(&AudioClip::locked, true, TrS("已锁定音频片段")); });
+        ui.clipLockCheck.Unchecked([guard, setClipFlag](auto&&, auto&&) { setClipFlag(&AudioClip::locked, false, TrS("已解锁音频片段")); });
         ui.clipSplitBtn.Click([guard](auto&&, auto&&)
         {
             auto self = guard();
@@ -1148,7 +1151,7 @@ namespace mortalsc::ui
         switch (AudioAnalysisState())
         {
         case 1:
-            text = L"响度：后台分析中…（不阻塞编辑）";
+            text = TrSource(L"响度：后台分析中…（不阻塞编辑）");
             break;
         case 2:
         {
@@ -1156,24 +1159,24 @@ namespace mortalsc::ui
             wchar_t buf[160]{};
             if (an.loudnessApplied)
             {
-                swprintf_s(buf, L"实测 %.1f LUFS → 增益 %+.1f dB%ls", an.integratedLufs, an.loudnessGainDb,
-                    an.loudnessFromCache ? L"（命中缓存）" : L"");
+                swprintf_s(buf, TrSource(L"实测 %.1f LUFS → 增益 %+.1f dB%ls").c_str(), an.integratedLufs, an.loudnessGainDb,
+                    an.loudnessFromCache ? TrSource(L"（命中缓存）") : L"");
             }
             else
             {
-                swprintf_s(buf, L"实测 %.1f LUFS · 峰值 %.1f dBFS%ls", an.integratedLufs, an.samplePeakDbfs,
-                    an.loudnessFromCache ? L"（命中缓存）" : L"");
+                swprintf_s(buf, TrSource(L"实测 %.1f LUFS · 峰值 %.1f dBFS%ls").c_str(), an.integratedLufs, an.samplePeakDbfs,
+                    an.loudnessFromCache ? TrSource(L"（命中缓存）") : L"");
             }
             text = buf;
-            if (m_timeline && !m_timeline->audio.loudness.enabled) text += L" · 标准化未启用";
-            if (an.duckingApplied) text += L" · 闪避包络已就绪";
+            if (m_timeline && !m_timeline->audio.loudness.enabled) text += TrSource(L" · 标准化未启用");
+            if (an.duckingApplied) text += TrSource(L" · 闪避包络已就绪");
             break;
         }
         case 3:
-            text = L"响度分析失败：" + Utf8ToWide(m_audioAnalysis ? m_audioAnalysis->error.message : std::string());
+            text = TrSource(L"响度分析失败：") + Utf8ToWide(m_audioAnalysis ? m_audioAnalysis->error.message : std::string());
             break;
         default:
-            text = L"响度：编辑停止后自动在后台分析并缓存（%USERPROFILE%\\.mortalsc\\cache\\loudness）";
+            text = TrSource(L"响度：编辑停止后自动在后台分析并缓存（%USERPROFILE%\\.mortalsc\\cache\\loudness）");
             break;
         }
         // Preview device state (copied under the audio mutex).
@@ -1183,7 +1186,7 @@ namespace mortalsc::ui
         }
         if (!m_audioErrorForUi.empty())
         {
-            text += L"\n音频预览不可用：" + Utf8ToWide(m_audioErrorForUi) + L"（播放改用系统时钟）";
+            text += TrSource(L"\n音频预览不可用：") + Utf8ToWide(m_audioErrorForUi) + TrSource(L"（播放改用系统时钟）");
         }
         return text;
     }
@@ -1241,7 +1244,7 @@ namespace mortalsc::ui
             {
                 if (const AudioClip* clip = a.FindClip(m_audioSelId))
                 {
-                    line += L"\n所选：" + Utf8ToWide(FormatAudioClipLine(a, *clip, 0));
+                    line += TrSource(L"\n所选：") + Utf8ToWide(FormatAudioClipLine(a, *clip, 0));
                 }
             }
             ui.trackInfoText.Text(winrt::hstring(line));
@@ -1313,9 +1316,9 @@ namespace mortalsc::ui
             const AudioFileSource* source = a.FindSource(clip->sourceId);
             std::wstring name = source ? Utf8ToWide(source->displayName.empty() ? te_detail::FileNameOf(source->path) : source->displayName) : L"?";
             wchar_t buf[256]{};
-            swprintf_s(buf, L"%ls · 轨 %d · %ls · %ls", te_audio_ui::ClipKindLabel(clip->kind).c_str(), clip->lane + 1,
+            swprintf_s(buf, TrSource(L"%ls · 轨 %d · %ls · %ls").c_str(), te_audio_ui::ClipKindLabel(clip->kind).c_str(), clip->lane + 1,
                 te_detail::SpanText(clip->start100ns, clip->End100ns()).c_str(), name.c_str());
-            if (ui.clipInfoText) ui.clipInfoText.Text(winrt::hstring(std::wstring(buf) + (clip->locked ? L" · 已锁定" : L"")));
+            if (ui.clipInfoText) ui.clipInfoText.Text(winrt::hstring(std::wstring(buf) + (clip->locked ? TrSource(L" · 已锁定") : L"")));
             if (ui.clipLabelBox && ui.clipLabelBox.Text() != winrt::hstring(Utf8ToWide(clip->label)))
             {
                 ui.clipLabelBox.Text(winrt::hstring(Utf8ToWide(clip->label)));
@@ -1348,7 +1351,7 @@ namespace mortalsc::ui
         const x::Visibility voVis = vo ? x::Visibility::Visible : x::Visibility::Collapsed;
         if (ui.voCardBorder) ui.voCardBorder.Visibility(voVis);
         if (ui.voCard) ui.voCard.Visibility(voVis);
-        if (vo && ui.voStatusText) ui.voStatusText.Text(winrt::hstring(L"旁白录制中…"));
+        if (vo && ui.voStatusText) ui.voStatusText.Text(winrt::hstring(TrSource(L"旁白录制中…")));
     }
 
     // -----------------------------------------------------------------------
@@ -1413,7 +1416,7 @@ namespace mortalsc::ui
                 ErrorInfo started = player.Start(te_audio_ui::kSampleRate, 2, te_audio_ui::kTargetBufferFrames);
                 if (!started.Ok())
                 {
-                    setError("无法打开音频输出设备：" + started.message);
+                    setError(TrS("无法打开音频输出设备：") + started.message);
                     return false;
                 }
                 player.SetMuted(muted);
@@ -1431,7 +1434,7 @@ namespace mortalsc::ui
                 for (const std::string& w : warnings) LogWarn("[timeline-editor] audio preview: " + w);
                 if (!opened.Ok())
                 {
-                    setError("无法打开音频混音会话：" + opened.message);
+                    setError(TrS("无法打开音频混音会话：") + opened.message);
                     return false;
                 }
                 openedTimeline = tl;
@@ -1521,7 +1524,7 @@ namespace mortalsc::ui
                             const uint32_t accepted = player.Write(buf.data() + static_cast<size_t>(done) * 2, n - done, 40);
                             if (accepted == 0 && !player.IsRunning())
                             {
-                                setError("音频输出设备已停止：" + player.LastError());
+                                setError(TrS("音频输出设备已停止：") + player.LastError());
                                 stop = true;
                                 break;
                             }
@@ -1907,22 +1910,22 @@ namespace mortalsc::ui
         if (m_voJob) return true;
         if (m_host.automation)
         {
-            SetStatus("自动化模式没有麦克风，无法录制旁白");
+            SetStatus(TrS("自动化模式没有麦克风，无法录制旁白"));
             return false;
         }
         if (!m_timeline || m_timeline->clips.empty())
         {
-            SetStatus("时间线为空，无法录制旁白");
+            SetStatus(TrS("时间线为空，无法录制旁白"));
             return false;
         }
         if (m_bgRunning.load())
         {
-            SetStatus("后台任务进行中，请稍候再录制旁白");
+            SetStatus(TrS("后台任务进行中，请稍候再录制旁白"));
             return false;
         }
         if (m_audioExportState == ExportState::Running)
         {
-            SetStatus(".m4a 导出进行中，请稍候再录制旁白");
+            SetStatus(TrS(".m4a 导出进行中，请稍候再录制旁白"));
             return false;
         }
         if (m_playing) StopPlayback();
@@ -1935,7 +1938,7 @@ namespace mortalsc::ui
         ErrorInfo made = EnsureDirectoryExists(audioDir);
         if (!made.Ok())
         {
-            SetStatus("无法创建旁白目录：" + made.message);
+            SetStatus(TrS("无法创建旁白目录：") + made.message);
             return false;
         }
         SYSTEMTIME st{};
@@ -1956,7 +1959,7 @@ namespace mortalsc::ui
         ErrorInfo opened = job->writer.Open(wavPath);
         if (!opened.Ok())
         {
-            SetStatus("无法创建旁白文件：" + opened.message);
+            SetStatus(TrS("无法创建旁白文件：") + opened.message);
             return false;
         }
         const std::shared_ptr<VoiceoverJob> j = job;
@@ -1967,7 +1970,7 @@ namespace mortalsc::ui
             if (!w.Ok())
             {
                 std::lock_guard<std::mutex> lock(j->mutex);
-                j->micStatus = "旁白文件写入失败：" + w.message;
+                j->micStatus = TrS("旁白文件写入失败：") + w.message;
                 j->micOk.store(false);
                 return;
             }
@@ -1992,7 +1995,7 @@ namespace mortalsc::ui
         auto onMicDisconnected = [j]()
         {
             std::lock_guard<std::mutex> lock(j->mutex);
-            j->micStatus = "麦克风已断开";
+            j->micStatus = TrS("麦克风已断开");
             j->micOk.store(false);
         };
 
@@ -2003,12 +2006,12 @@ namespace mortalsc::ui
         cfg.enableLoopback = false;
         cfg.enableMic = true;
         cfg.micGain = 1.0f;
-        SetStatus("正在打开麦克风…");
+        SetStatus(TrS("正在打开麦克风…"));
         const bool started = m_voMixer->Start(&m_voTimeline, cfg, onChunk, onWarning, onMicDisconnected);
         AudioMixerStats stats = started ? m_voMixer->GetStats() : AudioMixerStats{};
         if (!started || !stats.micOk)
         {
-            const std::string why = started ? stats.micStatus : std::string("录音混音器启动失败");
+            const std::string why = started ? stats.micStatus : std::string(TrS("录音混音器启动失败"));
             if (m_voMixer)
             {
                 m_voMixer->Stop();
@@ -2017,7 +2020,7 @@ namespace mortalsc::ui
             job->writer.Finalize();
             std::error_code ec;
             std::filesystem::remove(PathFromUtf8(wavPath), ec);
-            SetStatus("麦克风不可用：" + why + "（请检查系统默认录音设备）");
+            SetStatus(TrS("麦克风不可用：") + why + TrS("（请检查系统默认录音设备）"));
             LogWarn("[timeline-editor] voiceover start failed: " + why);
             return false;
         }
@@ -2033,7 +2036,7 @@ namespace mortalsc::ui
         AudioPreviewSetMuted(true);
         StartPlayback();
         if (m_voTimer) m_voTimer.Start();
-        SetStatus("旁白录制中：对着麦克风说话，空格落轨，Esc 放弃");
+        SetStatus(TrS("旁白录制中：对着麦克风说话，空格落轨，Esc 放弃"));
         LogInfo("[timeline-editor] voiceover start: " + wavPath + " at=" + std::to_string(m_playhead100ns));
         UpdateToolbarState();
         UpdateStatusBar();
@@ -2086,23 +2089,23 @@ namespace mortalsc::ui
             std::filesystem::remove(PathFromUtf8(wav), ec);
             if (!shuttingDown)
             {
-                if (placeClip && micLost) SetStatus("麦克风不可用：" + micStatus + "，旁白录制已放弃");
-                else if (placeClip && frames == 0) SetStatus("旁白录制为空，已放弃");
-                else SetStatus("已放弃旁白录制");
+                if (placeClip && micLost) SetStatus(TrS("麦克风不可用：") + micStatus + TrS("，旁白录制已放弃"));
+                else if (placeClip && frames == 0) SetStatus(TrS("旁白录制为空，已放弃"));
+                else SetStatus(TrS("已放弃旁白录制"));
             }
             LogInfo("[timeline-editor] voiceover discarded: frames=" + std::to_string(frames) + " micLost=" + std::to_string(micLost ? 1 : 0));
         }
         else
         {
             auto bg = std::make_shared<BgEditJob>();
-            bg->title = "正在放置旁白";
-            bg->successMessage = "旁白已落到播放头处";
-            bg->failurePrefix = "旁白放置失败：";
+            bg->title = TrS("正在放置旁白");
+            bg->successMessage = TrS("旁白已落到播放头处");
+            bg->failurePrefix = TrS("旁白放置失败：");
             std::shared_ptr<const EditTimeline> base = m_timeline;
             const std::string packageDir = m_packageDirUtf8;
             bg->work = [base, packageDir, wav, start, leadTrim100ns](BgEditJob& b) -> bool
             {
-                Result<AudioImportOutcome> r = PlaceVoiceoverClip(*base, packageDir, wav, start, "旁白", &b.cancel);
+                Result<AudioImportOutcome> r = PlaceVoiceoverClip(*base, packageDir, wav, start, TrS("旁白"), &b.cancel);
                 if (!r.Ok())
                 {
                     b.error = r.error.message;
@@ -2156,7 +2159,7 @@ namespace mortalsc::ui
         }
         if (micLost)
         {
-            SetStatus("麦克风不可用：" + micStatus + "，旁白录制已放弃");
+            SetStatus(TrS("麦克风不可用：") + micStatus + TrS("，旁白录制已放弃"));
             FinishVoiceover(false);
             return;
         }
@@ -2172,7 +2175,7 @@ namespace mortalsc::ui
         {
             const int64_t recorded100ns = te_audio_ui::FramesTo100ns(static_cast<int64_t>(job->frames.load()));
             wchar_t buf[200]{};
-            swprintf_s(buf, L"录制中 %ls · 峰值 %ls · 麦克风 %ls", te::TeFormatTimecode(recorded100ns).c_str(),
+            swprintf_s(buf, TrSource(L"录制中 %ls · 峰值 %ls · 麦克风 %ls").c_str(), te::TeFormatTimecode(recorded100ns).c_str(),
                 te_audio_ui::PeakDbText(job->lastPeak.load()).c_str(), Utf8ToWide(micStatus).c_str());
             m_audioUi.voStatusText.Text(winrt::hstring(buf));
         }
@@ -2232,17 +2235,17 @@ namespace mortalsc::ui
     {
         if (m_audioExportState == ExportState::Running)
         {
-            SetStatus("已有 .m4a 导出任务在运行");
+            SetStatus(TrS("已有 .m4a 导出任务在运行"));
             return false;
         }
         if (!m_timeline || m_timeline->clips.empty())
         {
-            SetStatus("时间线为空，无法导出纯音频");
+            SetStatus(TrS("时间线为空，无法导出纯音频"));
             return false;
         }
         if (m_voJob)
         {
-            SetStatus("旁白录制中，无法导出纯音频");
+            SetStatus(TrS("旁白录制中，无法导出纯音频"));
             return false;
         }
         CommitLiveSpeed();
@@ -2258,8 +2261,8 @@ namespace mortalsc::ui
             if (made.Ok()) made = CheckDirectoryWritable(dir);
             if (!made.Ok())
             {
-                SetStatus("导出目录不可用");
-                ShowMessage(L"无法导出", L"导出目录不可用：\n" + Utf8ToWide(dir) + L"\n" + Utf8ToWide(made.message));
+                SetStatus(TrS("导出目录不可用"));
+                ShowMessage(TrSource(L"无法导出"), TrSource(L"导出目录不可用：\n") + Utf8ToWide(dir) + L"\n" + Utf8ToWide(made.message));
                 return false;
             }
             std::string base = BuildUniqueRecordingFilePath(dir);
@@ -2290,7 +2293,7 @@ namespace mortalsc::ui
         m_audioExportPercent = -1;
         SetExportPanelVisible(false);
         SetShortcutSheetVisible(false);
-        SetStatus("正在导出纯音频 .m4a…");
+        SetStatus(TrS("正在导出纯音频 .m4a…"));
         UpdateToolbarState();
         UpdateStatusBar();
         UpdateAudioInspector();
@@ -2331,12 +2334,12 @@ namespace mortalsc::ui
         catch (const std::exception& ex)
         {
             result = TimelineAudioExportResult{};
-            result.error = ErrorInfo::Make(ErrorCode::RuntimeError, std::string("音频导出线程异常：") + ex.what());
+            result.error = ErrorInfo::Make(ErrorCode::RuntimeError, std::string(TrS("音频导出线程异常：")) + ex.what());
         }
         catch (...)
         {
             result = TimelineAudioExportResult{};
-            result.error = ErrorInfo::Make(ErrorCode::RuntimeError, "音频导出线程异常");
+            result.error = ErrorInfo::Make(ErrorCode::RuntimeError, TrS("音频导出线程异常"));
         }
         if (job->cancel.load()) result.cancelled = true;
         if (result.cancelled || !result.success)
@@ -2384,7 +2387,7 @@ namespace mortalsc::ui
             m_audioExportLastError.clear();
             m_audioExportLastPath.clear();
             m_audioExportPercent = -1;
-            SetStatus("已取消 .m4a 导出，未完成的文件已清理");
+            SetStatus(TrS("已取消 .m4a 导出，未完成的文件已清理"));
             LogInfo("[timeline-editor] audio export cancelled: " + job->outputPathUtf8);
         }
         else if (result.success)
@@ -2394,10 +2397,10 @@ namespace mortalsc::ui
             m_audioExportLastError.clear();
             m_audioExportPercent = 100;
             wchar_t buf[160]{};
-            swprintf_s(buf, L"（%.0f kb/s，实测 %.1f LUFS，增益 %+.1f dB，%.1f 秒）", static_cast<double>(result.audioKbps),
+            swprintf_s(buf, TrSource(L"（%.0f kb/s，实测 %.1f LUFS，增益 %+.1f dB，%.1f 秒）").c_str(), static_cast<double>(result.audioKbps),
                 result.audioIntegratedLufs, result.audioLoudnessGainDb, static_cast<double>(result.duration100ns) / 1e7);
-            SetStatus("纯音频导出完成：" + te_detail::FileNameOf(m_audioExportLastPath) + "（" +
-                FormatFileSizeHuman(result.fileSizeBytes) + "）" + WideToUtf8(buf));
+            SetStatus(TrS("纯音频导出完成：") + te_detail::FileNameOf(m_audioExportLastPath) + TrS("（") +
+                FormatFileSizeHuman(result.fileSizeBytes) + TrS("）") + WideToUtf8(buf));
             LogInfo("[timeline-editor] audio export finished: " + m_audioExportLastPath +
                 " bytes=" + std::to_string(result.fileSizeBytes) +
                 " frames=" + std::to_string(result.audioFramesWritten) +
@@ -2418,7 +2421,7 @@ namespace mortalsc::ui
             m_audioExportLastError = result.error.message;
             m_audioExportLastPath.clear();
             m_audioExportPercent = -1;
-            SetStatus("纯音频导出失败：" + result.error.message);
+            SetStatus(TrS("纯音频导出失败：") + result.error.message);
             LogError("[timeline-editor] audio export failed: " + result.error.message);
         }
         for (const std::string& warning : result.warnings)
@@ -2430,8 +2433,8 @@ namespace mortalsc::ui
         UpdateInspector();
         if (m_audioExportState == ExportState::Failed && !m_host.automation && !shuttingDown)
         {
-            ShowMessage(L"纯音频导出失败",
-                L"导出失败：\n" + Utf8ToWide(result.error.message) + L"\n\n输出：" + Utf8ToWide(job->outputPathUtf8));
+            ShowMessage(TrSource(L"纯音频导出失败"),
+                TrSource(L"导出失败：\n") + Utf8ToWide(result.error.message) + TrSource(L"\n\n输出：") + Utf8ToWide(job->outputPathUtf8));
         }
     }
 
@@ -2440,7 +2443,7 @@ namespace mortalsc::ui
         const std::shared_ptr<AudioExportJob> job = m_audioExportJob;
         if (m_audioExportState != ExportState::Running || !job) return;
         job->cancel.store(true);
-        SetStatus("正在取消 .m4a 导出…");
+        SetStatus(TrS("正在取消 .m4a 导出…"));
         UpdateToolbarState();
     }
 

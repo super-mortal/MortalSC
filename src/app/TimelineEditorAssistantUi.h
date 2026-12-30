@@ -20,7 +20,7 @@ namespace mortalsc::ui
             return tb;
         }
 
-        inline te::ctl::TextBox Box(const wchar_t* placeholder, double size = 11.0)
+        inline te::ctl::TextBox Box(const std::wstring& placeholder, double size = 11.0)
         {
             te::ctl::TextBox tb;
             tb.PlaceholderText(winrt::hstring(placeholder));
@@ -29,9 +29,18 @@ namespace mortalsc::ui
             return tb;
         }
 
-        inline winrt::Windows::Foundation::IInspectable Boxed(const wchar_t* text)
+        inline winrt::Windows::Foundation::IInspectable Boxed(const std::wstring& text)
         {
             return winrt::box_value(winrt::hstring(text));
+        }
+
+        // Combo entries are ComboBoxItem containers (not boxed strings) so the
+        // v0.16 language re-walk can re-translate them through the ComboBoxItem branch.
+        inline te::ctl::ComboBoxItem ComboItem(const std::wstring& text)
+        {
+            te::ctl::ComboBoxItem item;
+            item.Content(winrt::box_value(winrt::hstring(text)));
+            return item;
         }
 
         inline te::ctl::Grid LabelRow(const te::TeTheme& th, const std::wstring& label, te::xaml::FrameworkElement control)
@@ -71,12 +80,12 @@ namespace mortalsc::ui
         // ---- Card 1: configuration + zero-cost guidance ------------------
         auto configCard = te::TeCard(m_theme, 6.0, x::Thickness{ 8, 8, 8, 8 });
         auto configStack = te::TeStack(c::Orientation::Vertical, 6);
-        configStack.Children().Append(MakeSectionTitle(L"智能助手 (v0.15)"));
+        configStack.Children().Append(MakeSectionTitle(TrSource(L"智能助手 (v0.15)")));
         m_ai.statusText = ai_ui::WrapText(m_theme, L"", 11.0, false);
         configStack.Children().Append(m_ai.statusText);
 
         m_ai.enabledCheck = c::CheckBox{};
-        m_ai.enabledCheck.Content(ai_ui::Boxed(L"启用智能助手（未启用时不启动任何后台进程 / 命名管道 / 网络连接）"));
+        m_ai.enabledCheck.Content(ai_ui::Boxed(TrSource(L"启用智能助手（未启用时不启动任何后台进程 / 命名管道 / 网络连接）")));
         m_ai.enabledCheck.FontSize(11.0);
         m_ai.enabledCheck.FontFamily(m_theme.appFont);
         configStack.Children().Append(m_ai.enabledCheck);
@@ -84,28 +93,27 @@ namespace mortalsc::ui
         m_ai.providerCombo = c::ComboBox{};
         m_ai.providerCombo.FontSize(11.5);
         m_ai.providerCombo.MinWidth(250);
-        m_ai.providerCombo.Items().Append(ai_ui::Boxed(L"内置演示脚本（无进程、无网络）"));
-        m_ai.providerCombo.Items().Append(ai_ui::Boxed(L"本机 CLI 代理（经 mortalsc-mcp 本机桥接）"));
-        m_ai.providerCombo.Items().Append(ai_ui::Boxed(L"兼容 Tool-Calling API（自备地址 / 模型 / 密钥）"));
+        m_ai.providerCombo.Items().Append(ai_ui::ComboItem(TrSource(L"内置演示脚本（无进程、无网络）")));
+        m_ai.providerCombo.Items().Append(ai_ui::ComboItem(TrSource(L"本机 CLI 代理（经 mortalsc-mcp 本机桥接）")));
+        m_ai.providerCombo.Items().Append(ai_ui::ComboItem(TrSource(L"兼容 Tool-Calling API（自备地址 / 模型 / 密钥）")));
         m_ai.providerCombo.SelectedIndex(0);
-        configStack.Children().Append(ai_ui::LabelRow(m_theme, L"提供方", m_ai.providerCombo));
+        configStack.Children().Append(ai_ui::LabelRow(m_theme, TrSource(L"提供方"), m_ai.providerCombo));
 
         m_ai.cliBox = te::TeStack(c::Orientation::Vertical, 4);
         m_ai.cliBox.Children().Append(ai_ui::WrapText(m_theme,
-            L"CLI 代理命令（建议省略 {prompt} 通过 stdin 传入指令以避免 shell 解释；若使用 {prompt} 将按 Windows 命令行规则安全转义）：", 10.5, true));
-        m_ai.cliBoxEdit = ai_ui::Box(L"例如：\"C:\\Program Files\\MortalSC\\mortalsc-mcp.exe\" serve --bridge");
+            TrSource(L"CLI 代理命令（建议省略 {prompt} 通过 stdin 传入指令以避免 shell 解释；若使用 {prompt} 将按 Windows 命令行规则安全转义）："), 10.5, true));
+        m_ai.cliBoxEdit = ai_ui::Box(TrSource(L"例如：\"C:\\Program Files\\MortalSC\\mortalsc-mcp.exe\" serve --bridge"));
         m_ai.cliBox.Children().Append(m_ai.cliBoxEdit);
         m_ai.cliHint = ai_ui::WrapText(m_theme,
-            L"仅当提供方为本机 CLI 代理、已启用且工程已打开时，才启动本机命名管道桥接（DACL 仅当前用户、拒绝远程连接、"
-            L"客户端 PID→SID 校验、每会话随机令牌；端点文件 %USERPROFILE%\\.mortalsc\\mcp-bridge.json）。", 10.5, true);
+            TrSource(L"仅当提供方为本机 CLI 代理、已启用且工程已打开时，才启动本机命名管道桥接（DACL 仅当前用户、拒绝远程连接、客户端 PID→SID 校验、每会话随机令牌；端点文件 %USERPROFILE%\\.mortalsc\\mcp-bridge.json）。"), 10.5, true);
         m_ai.cliBox.Children().Append(m_ai.cliHint);
         configStack.Children().Append(m_ai.cliBox);
 
         m_ai.apiBox = te::TeStack(c::Orientation::Vertical, 4);
-        m_ai.apiUrlBox = ai_ui::Box(L"Base URL，例如 https://api.example.com/v1（自动追加 /chat/completions）");
-        m_ai.apiModelBox = ai_ui::Box(L"模型名（由你的服务提供）");
+        m_ai.apiUrlBox = ai_ui::Box(TrSource(L"Base URL，例如 https://api.example.com/v1（自动追加 /chat/completions）"));
+        m_ai.apiModelBox = ai_ui::Box(TrSource(L"模型名（由你的服务提供）"));
         m_ai.apiKeyBox = c::PasswordBox{};
-        m_ai.apiKeyBox.PlaceholderText(winrt::hstring(L"API 密钥（仅以当前用户 Windows DPAPI 加密保存到本机配置，不写入工程 / 日志）"));
+        m_ai.apiKeyBox.PlaceholderText(winrt::hstring(TrSource(L"API 密钥（仅以当前用户 Windows DPAPI 加密保存到本机配置，不写入工程 / 日志）")));
         m_ai.apiKeyBox.FontSize(11.0);
         m_ai.apiBox.Children().Append(m_ai.apiUrlBox);
         m_ai.apiBox.Children().Append(m_ai.apiModelBox);
@@ -114,16 +122,16 @@ namespace mortalsc::ui
 
         m_ai.timeoutCombo = c::ComboBox{};
         m_ai.timeoutCombo.FontSize(11.5);
-        m_ai.timeoutCombo.Items().Append(ai_ui::Boxed(L"30 秒"));
-        m_ai.timeoutCombo.Items().Append(ai_ui::Boxed(L"60 秒"));
-        m_ai.timeoutCombo.Items().Append(ai_ui::Boxed(L"2 分钟"));
-        m_ai.timeoutCombo.Items().Append(ai_ui::Boxed(L"5 分钟"));
-        m_ai.timeoutCombo.Items().Append(ai_ui::Boxed(L"10 分钟"));
+        m_ai.timeoutCombo.Items().Append(ai_ui::ComboItem(TrSource(L"30 秒")));
+        m_ai.timeoutCombo.Items().Append(ai_ui::ComboItem(TrSource(L"60 秒")));
+        m_ai.timeoutCombo.Items().Append(ai_ui::ComboItem(TrSource(L"2 分钟")));
+        m_ai.timeoutCombo.Items().Append(ai_ui::ComboItem(TrSource(L"5 分钟")));
+        m_ai.timeoutCombo.Items().Append(ai_ui::ComboItem(TrSource(L"10 分钟")));
         m_ai.timeoutCombo.SelectedIndex(2);
-        configStack.Children().Append(ai_ui::LabelRow(m_theme, L"单轮超时", m_ai.timeoutCombo));
+        configStack.Children().Append(ai_ui::LabelRow(m_theme, TrSource(L"单轮超时"), m_ai.timeoutCombo));
 
         auto saveRow = te::TeStack(c::Orientation::Horizontal, 8);
-        m_ai.saveConfigBtn = te::TeButton(m_theme, L"保存本机配置", m_theme.secondaryStyle, 11.0);
+        m_ai.saveConfigBtn = te::TeButton(m_theme, TrSource(L"保存本机配置"), m_theme.secondaryStyle, 11.0);
         m_ai.saveStatusText = ai_ui::WrapText(m_theme, L"", 10.5, true);
         m_ai.saveStatusText.VerticalAlignment(x::VerticalAlignment::Center);
         saveRow.Children().Append(m_ai.saveConfigBtn);
@@ -135,7 +143,7 @@ namespace mortalsc::ui
         // ---- Card 2: the prompt of this round ----------------------------
         auto promptCard = te::TeCard(m_theme, 6.0, x::Thickness{ 8, 8, 8, 8 });
         auto promptStack = te::TeStack(c::Orientation::Vertical, 6);
-        promptStack.Children().Append(MakeSectionTitle(L"本轮指令"));
+        promptStack.Children().Append(MakeSectionTitle(TrSource(L"本轮指令")));
         m_ai.promptBox = c::TextBox{};
         m_ai.promptBox.FontSize(11.5);
         m_ai.promptBox.FontFamily(m_theme.appFont);
@@ -143,18 +151,17 @@ namespace mortalsc::ui
         m_ai.promptBox.TextWrapping(x::TextWrapping::Wrap);
         m_ai.promptBox.MinHeight(64);
         m_ai.promptBox.PlaceholderText(winrt::hstring(
-            L"例如：在播放头分割片段并添加字幕 / 为 0-3 秒添加隐私模糊 / 截取 2 秒处的画面快照"));
+            TrSource(L"例如：在播放头分割片段并添加字幕 / 为 0-3 秒添加隐私模糊 / 截取 2 秒处的画面快照")));
         promptStack.Children().Append(m_ai.promptBox);
         promptStack.Children().Append(ai_ui::WrapText(m_theme,
-            L"一次回合约等于一个历史快照：「撤销本轮」或一次 Ctrl+Z 即可整体还原；期间的手动编辑保持逐步撤销语义，"
-            L"冲突的写入不会进入历史。时间线上的蓝色指针只用于指示助手关注的区间，不会移动播放头。Ctrl+K 可在任意位置呼出快捷指令栏。",
+            TrSource(L"一次回合约等于一个历史快照：「撤销本轮」或一次 Ctrl+Z 即可整体还原；期间的手动编辑保持逐步撤销语义，冲突的写入不会进入历史。时间线上的蓝色指针只用于指示助手关注的区间，不会移动播放头。Ctrl+K 可在任意位置呼出快捷指令栏。"),
             10.5, true));
 
         auto actionRow = te::TeStack(c::Orientation::Horizontal, 6);
-        m_ai.runBtn = te::TeButton(m_theme, L"执行本轮", m_theme.primaryStyle, 11.5);
-        m_ai.cancelBtn = te::TeButton(m_theme, L"取消本轮", m_theme.dangerStyle, 11.0);
-        m_ai.undoRoundBtn = te::TeButton(m_theme, L"撤销本轮", m_theme.secondaryStyle, 11.0);
-        m_ai.clearInspectionBtn = te::TeButton(m_theme, L"清除指针", m_theme.ghostStyle, 11.0);
+        m_ai.runBtn = te::TeButton(m_theme, TrSource(L"执行本轮"), m_theme.primaryStyle, 11.5);
+        m_ai.cancelBtn = te::TeButton(m_theme, TrSource(L"取消本轮"), m_theme.dangerStyle, 11.0);
+        m_ai.undoRoundBtn = te::TeButton(m_theme, TrSource(L"撤销本轮"), m_theme.secondaryStyle, 11.0);
+        m_ai.clearInspectionBtn = te::TeButton(m_theme, TrSource(L"清除指针"), m_theme.ghostStyle, 11.0);
         actionRow.Children().Append(m_ai.runBtn);
         actionRow.Children().Append(m_ai.cancelBtn);
         actionRow.Children().Append(m_ai.undoRoundBtn);
@@ -176,14 +183,14 @@ namespace mortalsc::ui
         auto logHead = c::Grid{};
         logHead.ColumnDefinitions().Append(te::TeColumnStar());
         logHead.ColumnDefinitions().Append(te::TeColumnAuto());
-        logHead.Children().Append(MakeSectionTitle(L"本轮步骤记录"));
-        m_ai.toggleStepsBtn = te::TeButton(m_theme, L"展开详情", m_theme.ghostStyle, 10.5);
+        logHead.Children().Append(MakeSectionTitle(TrSource(L"本轮步骤记录")));
+        m_ai.toggleStepsBtn = te::TeButton(m_theme, TrSource(L"展开详情"), m_theme.ghostStyle, 10.5);
         c::Grid::SetColumn(m_ai.toggleStepsBtn, 1);
         logHead.Children().Append(m_ai.toggleStepsBtn);
         logStack.Children().Append(logHead);
         m_ai.stepsPanel = te::TeStack(c::Orientation::Vertical, 6);
         logStack.Children().Append(m_ai.stepsPanel);
-        logStack.Children().Append(te::TeText(m_theme, L"回复", 11.0, true));
+        logStack.Children().Append(te::TeText(m_theme, TrSource(L"回复"), 11.0, true));
         m_ai.resultText = ai_ui::WrapText(m_theme, L"", 11.0, false);
         logStack.Children().Append(m_ai.resultText);
         logCard.Child(logStack);
@@ -197,7 +204,8 @@ namespace mortalsc::ui
             auto self = weak.lock();
             if (!self || !alive->alive.load()) return;
             // Selecting only changes the UI; "保存本机配置" applies it (and starts / stops the bridge).
-            if (self->m_ai.saveStatusText) self->m_ai.saveStatusText.Text(winrt::hstring(L"有未保存的更改：点击「保存本机配置」后生效"));
+            self->m_ai.saveStatus = AssistantPaneUi::SaveStatus::Dirty;
+            self->UpdateAssistantSaveStatusText();
             self->UpdateAssistantPane();
         });
         m_ai.enabledCheck.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&)
@@ -205,7 +213,8 @@ namespace mortalsc::ui
             auto self = weak.lock();
             if (!self || !alive->alive.load()) return;
             // Toggling only changes the UI; "保存本机配置" applies it (and starts / stops the bridge).
-            self->m_ai.saveStatusText.Text(winrt::hstring(L"有未保存的更改：点击「保存本机配置」后生效"));
+            self->m_ai.saveStatus = AssistantPaneUi::SaveStatus::Dirty;
+            self->UpdateAssistantSaveStatusText();
         });
         m_ai.saveConfigBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&)
         {
@@ -282,7 +291,7 @@ namespace mortalsc::ui
         m_aiQuickBox.FontSize(13.0);
         m_aiQuickBox.FontFamily(m_theme.appFont);
         m_aiQuickBox.AcceptsReturn(false);
-        m_aiQuickBox.PlaceholderText(winrt::hstring(L"输入指令后回车，例如：在播放头分割片段并添加字幕（Esc 关闭）"));
+        m_aiQuickBox.PlaceholderText(winrt::hstring(TrSource(L"输入指令后回车，例如：在播放头分割片段并添加字幕（Esc 关闭）")));
         m_aiQuickBox.KeyDown([weak, alive](te::wf::IInspectable const&, te::inp::KeyRoutedEventArgs const& e)
         {
             auto self = weak.lock();
@@ -302,8 +311,7 @@ namespace mortalsc::ui
             }
         });
         m_aiQuickHint = ai_ui::WrapText(m_theme,
-            L"智能助手 (v0.15) · 一次回合约等于一个历史快照，「撤销本轮」或一次 Ctrl+Z 整体还原 · "
-            L"未启用时请在左侧「智能助手」页配置（不启用则零后台开销）", 10.5, true);
+            TrSource(L"智能助手 (v0.15) · 一次回合约等于一个历史快照，「撤销本轮」或一次 Ctrl+Z 整体还原 · 未启用时请在左侧「智能助手」页配置（不启用则零后台开销）"), 10.5, true);
         stack.Children().Append(m_aiQuickBox);
         stack.Children().Append(m_aiQuickHint);
         card.Child(stack);
@@ -350,31 +358,31 @@ namespace mortalsc::ui
         std::wstring status;
         if (!enabled)
         {
-            status = L"未启用。启用并保存后可选三种提供方；未启用时不启动任何后台进程、命名管道或网络连接。\n"
-                     L"· 内置演示脚本：无进程、无网络，走与真实提供方完全相同的工具事务路径；\n"
-                     L"· 本机 CLI 代理：例如 mortalsc-mcp.exe serve --bridge，经仅限当前用户的命名管道桥接；\n"
-                     L"· 兼容 Tool-Calling API：自备 Base URL / 模型 / 密钥（密钥仅以 DPAPI 密文保存）。";
+            status = TrSource(L"未启用。启用并保存后可选三种提供方；未启用时不启动任何后台进程、命名管道或网络连接。\n") +
+                     TrSource(L"· 内置演示脚本：无进程、无网络，走与真实提供方完全相同的工具事务路径；\n") +
+                     TrSource(L"· 本机 CLI 代理：例如 mortalsc-mcp.exe serve --bridge，经仅限当前用户的命名管道桥接；\n") +
+                     TrSource(L"· 兼容 Tool-Calling API：自备 Base URL / 模型 / 密钥（密钥仅以 DPAPI 密文保存）。");
         }
         else if (cfg.provider == "local")
         {
-            status = L"已启用 · 提供方：内置演示脚本（无进程 / 无网络 / 无桥接）。";
+            status = TrSource(L"已启用 · 提供方：内置演示脚本（无进程 / 无网络 / 无桥接）。");
         }
         else if (cfg.provider == "cli")
         {
             if (m_aiBridge.Running())
             {
-                status = L"已启用 · 提供方：本机 CLI 代理 · 桥接管道：" + mortalsc::Utf8ToWide(m_aiBridge.Endpoint().pipeName) +
-                         L"（仅当前用户可连接；端点文件 %USERPROFILE%\\.mortalsc\\mcp-bridge.json）";
+                status = TrSource(L"已启用 · 提供方：本机 CLI 代理 · 桥接管道：") + mortalsc::Utf8ToWide(m_aiBridge.Endpoint().pipeName) +
+                         TrSource(L"（仅当前用户可连接；端点文件 %USERPROFILE%\\.mortalsc\\mcp-bridge.json）");
             }
             else
             {
-                status = L"已启用 · 提供方：本机 CLI 代理 · 桥接未运行（需要已打开的工程，且编辑器不在关闭流程中）。";
+                status = TrSource(L"已启用 · 提供方：本机 CLI 代理 · 桥接未运行（需要已打开的工程，且编辑器不在关闭流程中）。");
             }
         }
         else
         {
-            status = L"已启用 · 提供方：兼容 Tool-Calling API（" + mortalsc::Utf8ToWide(mortalsc::SanitizeEndpointForDisplay(cfg.apiBaseUrl)) +
-                     L" / " + mortalsc::Utf8ToWide(cfg.apiModel) + L"）。密钥仅以 DPAPI 密文保存在本机配置。";
+            status = TrSource(L"已启用 · 提供方：兼容 Tool-Calling API（") + mortalsc::Utf8ToWide(mortalsc::SanitizeEndpointForDisplay(cfg.apiBaseUrl)) +
+                     L" / " + mortalsc::Utf8ToWide(cfg.apiModel) + TrSource(L"）。密钥仅以 DPAPI 密文保存在本机配置。");
         }
         m_ai.statusText.Text(winrt::hstring(status));
 
@@ -410,25 +418,25 @@ namespace mortalsc::ui
             const size_t writes = m_aiRound.WriteCount();
             if (running)
             {
-                round = L"本轮进行中… 已记录 " + std::to_wstring(steps) + L" 步 · " + std::to_wstring(writes) + L" 次写入";
+                round = TrSource(L"本轮进行中… 已记录 ") + std::to_wstring(steps) + TrSource(L" 步 · ") + std::to_wstring(writes) + TrSource(L" 次写入");
             }
             else if (steps == 0)
             {
-                round = L"尚无记录。执行一轮后，这里逐步列出工具、参数摘要、结果 / 耗时 / 冲突。";
+                round = TrSource(L"尚无记录。执行一轮后，这里逐步列出工具、参数摘要、结果 / 耗时 / 冲突。");
             }
             else if (m_aiRound.Broken())
             {
-                round = L"最近一轮：" + std::to_wstring(steps) + L" 步 · " + std::to_wstring(writes) +
-                        L" 次写入 · 期间有手动编辑：本轮需逐步 Ctrl+Z 撤销";
+                round = TrSource(L"最近一轮：") + std::to_wstring(steps) + TrSource(L" 步 · ") + std::to_wstring(writes) +
+                        TrSource(L" 次写入 · 期间有手动编辑：本轮需逐步 Ctrl+Z 撤销");
             }
             else if (m_aiRound.CanUndoRound(m_history))
             {
-                round = L"最近一轮：" + std::to_wstring(steps) + L" 步 · " + std::to_wstring(writes) + L" 次写入 · 可整体撤销（一次 Ctrl+Z）";
+                round = TrSource(L"最近一轮：") + std::to_wstring(steps) + TrSource(L" 步 · ") + std::to_wstring(writes) + TrSource(L" 次写入 · 可整体撤销（一次 Ctrl+Z）");
             }
             else
             {
-                round = L"最近一轮：" + std::to_wstring(steps) + L" 步 · " + std::to_wstring(writes) +
-                        L" 次写入 · 已不是最新历史状态（无法整体撤销，可逐步 Ctrl+Z）";
+                round = TrSource(L"最近一轮：") + std::to_wstring(steps) + TrSource(L" 步 · ") + std::to_wstring(writes) +
+                        TrSource(L" 次写入 · 已不是最新历史状态（无法整体撤销，可逐步 Ctrl+Z）");
             }
             m_ai.roundText.Text(winrt::hstring(round));
         }
@@ -447,7 +455,7 @@ namespace mortalsc::ui
         namespace c = te::ctl;
         if (m_ai.toggleStepsBtn)
         {
-            m_ai.toggleStepsBtn.Content(ai_ui::Boxed(m_ai.stepsExpanded ? L"收起详情" : L"展开详情"));
+            m_ai.toggleStepsBtn.Content(ai_ui::Boxed(m_ai.stepsExpanded ? TrSource(L"收起详情") : TrSource(L"展开详情")));
         }
         const auto& steps = m_aiRound.Steps();
         std::string key = std::to_string(steps.size()) + (m_ai.stepsExpanded ? "|1" : "|0") + (m_aiRoundRunning.load() ? "|r" : "|i");
@@ -475,9 +483,9 @@ namespace mortalsc::ui
             auto title = te::TeText(m_theme, L"#" + std::to_wstring(index + 1) + L" " + mortalsc::Utf8ToWide(s.tool), 11.0, false, true);
             head.Children().Append(title);
             std::wstring tag = std::to_wstring(static_cast<long long>(s.durationMs)) + L" ms";
-            if (s.persisted) tag += L" · 已写入历史";
-            if (s.conflicted) tag += L" · 版本冲突（未写入）";
-            else if (!s.ok) tag += L" · 失败 " + mortalsc::Utf8ToWide(s.code);
+            if (s.persisted) tag += TrSource(L" · 已写入历史");
+            if (s.conflicted) tag += TrSource(L" · 版本冲突（未写入）");
+            else if (!s.ok) tag += TrSource(L" · 失败 ") + mortalsc::Utf8ToWide(s.code);
             auto tagText = te::TeText(m_theme, tag, 10.0, true);
             tagText.Foreground(s.ok ? m_theme.textMuted : (s.conflicted ? m_theme.amber : m_theme.red));
             c::Grid::SetColumn(tagText, 1);
@@ -525,7 +533,30 @@ namespace mortalsc::ui
             if (cfg.assistantTimeoutMs == kTimeouts[i]) { ti = i; break; }
         }
         m_ai.timeoutCombo.SelectedIndex(ti);
-        if (m_ai.saveStatusText) m_ai.saveStatusText.Text(winrt::hstring(L""));
+        m_ai.saveStatus = AssistantPaneUi::SaveStatus::Clean;
+        UpdateAssistantSaveStatusText();
+    }
+
+    inline void TimelineEditorWindow::UpdateAssistantSaveStatusText()
+    {
+        // The sentence is rebuilt from the card state (clean / dirty / saved) so a
+        // hot language switch covers it like every other derived text.
+        if (!m_ai.saveStatusText) return;
+        switch (m_ai.saveStatus)
+        {
+        case AssistantPaneUi::SaveStatus::Dirty:
+            m_ai.saveStatusText.Text(winrt::hstring(TrSource(L"有未保存的更改：点击「保存本机配置」后生效")));
+            break;
+        case AssistantPaneUi::SaveStatus::SavedEnabled:
+            m_ai.saveStatusText.Text(winrt::hstring(TrSource(L"已保存到本机配置并生效（密钥以 DPAPI 密文保存）")));
+            break;
+        case AssistantPaneUi::SaveStatus::SavedDisabled:
+            m_ai.saveStatusText.Text(winrt::hstring(TrSource(L"已保存到本机配置；智能助手处于关闭状态（零后台开销）")));
+            break;
+        default:
+            m_ai.saveStatusText.Text(winrt::hstring(L""));
+            break;
+        }
     }
 
     inline void TimelineEditorWindow::SaveAssistantConfigFromUi()
@@ -554,7 +585,7 @@ namespace mortalsc::ui
         };
         if (cfg.assistantProvider == "cli" && ai_detail::TrimCopy(cfg.assistantCliCommand).empty())
         {
-            say(L"请填写 CLI 代理命令（例如 mortalsc-mcp.exe serve --bridge）");
+            say(TrSource(L"请填写 CLI 代理命令（例如 mortalsc-mcp.exe serve --bridge）"));
             return;
         }
         if (cfg.assistantProvider == "api")
@@ -565,29 +596,39 @@ namespace mortalsc::ui
             const ErrorInfo apiErr = ValidateAssistantApiConfig(cfg.assistantApiBaseUrl, cfg.assistantApiModel, cfg.assistantApiKey);
             if (!apiErr.Ok())
             {
-                say(L"API 配置无效：" + mortalsc::Utf8ToWide(apiErr.message));
+                say(TrSource(L"API 配置无效：") + mortalsc::Utf8ToWide(apiErr.message));
                 return;
             }
         }
         if (m_host.automation)
         {
             // Smoke mode never rewrites the user's configuration file.
-            say(L"自动化模式：配置未写入磁盘");
+            say(TrSource(L"自动化模式：配置未写入磁盘"));
             UpdateAssistantPane();
             return;
         }
         const ErrorInfo err = SaveAppConfig(cfg);
         if (!err.Ok())
         {
-            say(L"保存失败：" + mortalsc::Utf8ToWide(err.message));
+            say(TrSource(L"保存失败：") + mortalsc::Utf8ToWide(err.message));
             LogError("[assistant] config save failed: " + err.message);
             return;
         }
-        say(cfg.assistantEnabled
-            ? L"已保存到本机配置并生效（密钥以 DPAPI 密文保存）"
-            : L"已保存到本机配置；智能助手处于关闭状态（零后台开销）");
+        m_ai.saveStatus = cfg.assistantEnabled ? AssistantPaneUi::SaveStatus::SavedEnabled : AssistantPaneUi::SaveStatus::SavedDisabled;
+        UpdateAssistantSaveStatusText();
         LogInfo(std::string("[assistant] config saved provider=") + cfg.assistantProvider + " enabled=" +
                 (cfg.assistantEnabled ? "true" : "false"));
+        RefreshAssistantEnvironment();
+        UpdateAssistantBridge();
+        UpdateAssistantPane();
+    }
+
+    inline void TimelineEditorWindow::ReloadAssistantConfigFromDisk()
+    {
+        if (m_closed || !m_constructed) return;
+        // Saved values become the truth: pending (unsaved) edits of the config
+        // card are replaced by what the main window wrote.
+        LoadAssistantConfigIntoUi();
         RefreshAssistantEnvironment();
         UpdateAssistantBridge();
         UpdateAssistantPane();
@@ -620,7 +661,9 @@ namespace mortalsc::ui
         m_ai.cliBoxEdit.Text(winrt::hstring(L"mortalsc-mcp.exe serve --bridge"));
         SaveAssistantConfigFromUi();
         const std::string cliSaveMsg = mortalsc::WideToUtf8(m_ai.saveStatusText.Text());
-        const bool cliValidAccepted = cliSaveMsg.find("\xE8\x87\xAA\xE5\x8A\xA8\xE5\x8C\x96\xE6\xA8\xA1\xE5\xBC\x8F") != std::string::npos;
+        // zh "自动化模式" / en "Automation mode" (smoke runs force zh, the check stays language-agnostic)
+        const bool cliValidAccepted = cliSaveMsg.find("\xE8\x87\xAA\xE5\x8A\xA8\xE5\x8C\x96\xE6\xA8\xA1\xE5\xBC\x8F") != std::string::npos ||
+                                      cliSaveMsg.find("Automation mode") != std::string::npos;
 
         // Switching to API (without saving yet) reveals apiBox and hides cliBox.
         m_ai.providerCombo.SelectedIndex(2);
@@ -637,7 +680,8 @@ namespace mortalsc::ui
         m_ai.apiUrlBox.Text(winrt::hstring(L"https://api.example.com/v1"));
         SaveAssistantConfigFromUi();
         const std::string apiGoodMsg = mortalsc::WideToUtf8(m_ai.saveStatusText.Text());
-        const bool apiGoodAccepted = apiGoodMsg.find("\xE8\x87\xAA\xE5\x8A\xA8\xE5\x8C\x96\xE6\xA8\xA1\xE5\xBC\x8F") != std::string::npos;
+        const bool apiGoodAccepted = apiGoodMsg.find("\xE8\x87\xAA\xE5\x8A\xA8\xE5\x8C\x96\xE6\xA8\xA1\xE5\xBC\x8F") != std::string::npos ||
+                                     apiGoodMsg.find("Automation mode") != std::string::npos;
 
         // Restore UI controls to saved config state.
         LoadAssistantConfigIntoUi();

@@ -242,7 +242,7 @@ bool FloatingRecordingBar::Show(int32_t savedX, int32_t savedY, FloatingBarCallb
         ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
         ti.hwnd = hwnd_;
         ti.uId = reinterpret_cast<UINT_PTR>(hwnd_);
-        ti.lpszText = const_cast<LPWSTR>(L"拖动可移动录制条位置");
+        ti.lpszText = const_cast<LPWSTR>(TrSource(L"拖动可移动录制条位置").c_str());
         SendMessageW(tooltipHwnd_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
         SendMessageW(tooltipHwnd_, TTM_SETMAXTIPWIDTH, 0, 320);
     }
@@ -331,21 +331,27 @@ void FloatingRecordingBar::TriggerMarkerFeedback() {
     }
 }
 
+void FloatingRecordingBar::RefreshLocalization() {
+    if (!hwnd_) return;
+    UpdateTooltipText(hoveredBtn_);
+    Render();
+}
+
 void FloatingRecordingBar::UpdateTooltipText(int hoveredButton) {
     if (!tooltipHwnd_ || !hwnd_) return;
     std::wstring text;
     switch (hoveredButton) {
         case 1:
-            text = (state_ == mortalsc::RecorderState::Paused) ? L"继续录制" : L"暂停录制";
+            text = (state_ == mortalsc::RecorderState::Paused) ? TrSource(L"继续录制") : TrSource(L"暂停录制");
             break;
         case 2:
-            text = L"添加时间轴标记";
+            text = TrSource(L"添加时间轴标记");
             break;
         case 3:
-            text = L"结束录制并保存视频";
+            text = TrSource(L"结束录制并保存视频");
             break;
         default:
-            text = L"拖动可调整悬浮录制条位置";
+            text = TrSource(L"拖动可调整悬浮录制条位置");
             break;
     }
     TTTOOLINFOW ti{};
@@ -547,7 +553,7 @@ void FloatingRecordingBar::Render() {
         }
         const std::wstring mLabel = (markerFlash > 0.15f)
             ? L"+1"
-            : (markerCount_ > 0 ? std::to_wstring(markerCount_) : L"标");
+            : (markerCount_ > 0 ? std::to_wstring(markerCount_) : TrSource(L"标"));
         if (labelFormat_) {
             renderTarget_->DrawTextW(
                 mLabel.c_str(),
@@ -570,10 +576,10 @@ void FloatingRecordingBar::Render() {
             D2D1::RoundedRect(D2D1::RectF(sx, cy - 5.0f * s, sx + 10.0f * s, cy + 5.0f * s), 2.2f * s, 2.2f * s),
             textPrimary.Get());
 
-        const wchar_t* stopLabel = L"结束";
+        const std::wstring stopLabel = TrSource(L"结束");
         if (labelFormat_) {
             renderTarget_->DrawTextW(
-                stopLabel, 2, labelFormat_.Get(),
+                stopLabel.c_str(), static_cast<UINT32>(stopLabel.size()), labelFormat_.Get(),
                 D2D1::RectF(static_cast<float>(rcStopBtn_.left) + 24.0f * s, static_cast<float>(rcStopBtn_.top),
                             static_cast<float>(rcStopBtn_.right) - 6.0f * s, static_cast<float>(rcStopBtn_.bottom)),
                 textPrimary.Get());

@@ -149,7 +149,7 @@ namespace mortalsc::ui::te_motion
         std::string msg;
         for (size_t i = 0; i < problems.size(); ++i)
         {
-            if (i) msg += "\uFF1B";
+            if (i) msg += TrS("\uFF1B");
             msg += problems[i].message;
         }
         return msg;
@@ -271,7 +271,7 @@ namespace mortalsc::ui::te_motion
         cb.zoom.easing = easing;
         cb.zoom.holdMode = holdMode;
         cb.zoom.automatic = false;
-        cb.zoom.label = "\u7F29\u653E";
+        cb.zoom.label = TrS("\u7F29\u653E");
         return cb;
     }
 
@@ -334,7 +334,7 @@ namespace mortalsc::ui::te_motion
         }
         if (!target)
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u7F29\u653E\u7247\u6BB5\u4E0D\u5B58\u5728\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u7F29\u653E\u7247\u6BB5\u4E0D\u5B58\u5728\u3002"));
         }
         fn(*target);
         SanitizeZoom(*target);
@@ -356,7 +356,7 @@ namespace mortalsc::ui::te_motion
         }
         if (!target)
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "3D \u7247\u6BB5\u4E0D\u5B58\u5728\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("3D \u7247\u6BB5\u4E0D\u5B58\u5728\u3002"));
         }
         fn(*target);
         Sanitize3dClip(*target);
@@ -367,7 +367,7 @@ namespace mortalsc::ui::te_motion
     {
         if (!ClipExists(tl, kind, id))
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u8FD0\u955C\u7247\u6BB5\u4E0D\u5B58\u5728\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u8FD0\u955C\u7247\u6BB5\u4E0D\u5B58\u5728\u3002"));
         }
         return RemoveMotionClip(tl, id);
     }
@@ -394,7 +394,7 @@ namespace mortalsc::ui::te_motion
         const int64_t total = tl.Duration100ns();
         if (total <= 0)
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u65F6\u95F4\u7EBF\u4E3A\u7A7A\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u65F6\u95F4\u7EBF\u4E3A\u7A7A\u3002"));
         }
         int64_t dur = std::max<int64_t>(kMotionMinClipDuration100ns, std::min<int64_t>(duration100ns, total));
         int64_t start = std::max<int64_t>(0, start100ns);
@@ -407,7 +407,7 @@ namespace mortalsc::ui::te_motion
             {
                 return Result<EditTimeline>::Failure(
                     ErrorCode::InvalidArgument,
-                    "\u4E0E\u7F29\u653E\u7247\u6BB5 " + z.id + " \u91CD\u53E0\u3002");
+                    TrS("\u4E0E\u7F29\u653E\u7247\u6BB5 ") + z.id + TrS(" \u91CD\u53E0\u3002"));
             }
         }
         return MutateZoom(tl, id, [&](ZoomClip& z)
@@ -426,7 +426,7 @@ namespace mortalsc::ui::te_motion
         const int64_t total = tl.Duration100ns();
         if (total <= 0)
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u65F6\u95F4\u7EBF\u4E3A\u7A7A\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u65F6\u95F4\u7EBF\u4E3A\u7A7A\u3002"));
         }
         int64_t dur = std::max<int64_t>(kMotionMinClipDuration100ns, std::min<int64_t>(duration100ns, total));
         int64_t start = std::max<int64_t>(0, start100ns);
@@ -439,7 +439,7 @@ namespace mortalsc::ui::te_motion
             {
                 return Result<EditTimeline>::Failure(
                     ErrorCode::InvalidArgument,
-                    "\u4E0E 3D \u7247\u6BB5 " + c.id + " \u91CD\u53E0\u3002");
+                    TrS("\u4E0E 3D \u7247\u6BB5 ") + c.id + TrS(" \u91CD\u53E0\u3002"));
             }
         }
         return Mutate3d(tl, id, [&](Motion3dClip& c)
@@ -517,18 +517,18 @@ namespace mortalsc::ui::te_motion
         const Motion3dClip* c = Find3d(tl, id);
         if (!c)
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "3D \u7247\u6BB5\u4E0D\u5B58\u5728\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("3D \u7247\u6BB5\u4E0D\u5B58\u5728\u3002"));
         }
         if (c->keyframes.size() >= static_cast<size_t>(kMotionMaxKeyframes))
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u5173\u952E\u5E27\u6700\u591A 16 \u4E2A\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u5173\u952E\u5E27\u6700\u591A 16 \u4E2A\u3002"));
         }
         int64_t t = std::max<int64_t>(0, std::min<int64_t>(rel100ns, c->duration100ns));
         for (const auto& k : c->keyframes)
         {
             if (k.time100ns == t)
             {
-                return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u8BE5\u4F4D\u7F6E\u5DF2\u6709\u5173\u952E\u5E27\u3002");
+                return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u8BE5\u4F4D\u7F6E\u5DF2\u6709\u5173\u952E\u5E27\u3002"));
             }
         }
         if (c->keyframes.empty())
@@ -567,11 +567,11 @@ namespace mortalsc::ui::te_motion
         const Motion3dClip* c = Find3d(tl, id);
         if (!c || index >= c->keyframes.size())
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u5173\u952E\u5E27\u4E0D\u5B58\u5728\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u5173\u952E\u5E27\u4E0D\u5B58\u5728\u3002"));
         }
         if (c->keyframes.size() <= 1)
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u5173\u952E\u5E27\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u81F3\u5C11\u4FDD\u7559\u4E00\u4E2A\u5173\u952E\u5E27\u3002"));
         }
         return Mutate3d(tl, id, [&](Motion3dClip& m)
         {
@@ -593,20 +593,20 @@ namespace mortalsc::ui::te_motion
         const Motion3dClip* c = Find3d(tl, id);
         if (!c || index >= c->keyframes.size())
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u5173\u952E\u5E27\u4E0D\u5B58\u5728\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u5173\u952E\u5E27\u4E0D\u5B58\u5728\u3002"));
         }
         if (edit.time100ns)
         {
             if (index == 0)
             {
-                return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u9996\u5173\u952E\u5E27\u5FC5\u987B\u4F4D\u4E8E\u7247\u6BB5\u8D77\u70B9\u3002");
+                return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u9996\u5173\u952E\u5E27\u5FC5\u987B\u4F4D\u4E8E\u7247\u6BB5\u8D77\u70B9\u3002"));
             }
             const int64_t prev = c->keyframes[index - 1].time100ns;
             const int64_t next = index + 1 < c->keyframes.size() ? c->keyframes[index + 1].time100ns : c->duration100ns;
             const int64_t t = *edit.time100ns;
             if (t <= prev || (index + 1 < c->keyframes.size() && t >= next) || t > c->duration100ns)
             {
-                return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u5173\u952E\u5E27\u65F6\u95F4\u5FC5\u987B\u4F4D\u4E8E\u524D\u540E\u5173\u952E\u5E27\u4E4B\u95F4\u3002");
+                return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u5173\u952E\u5E27\u65F6\u95F4\u5FC5\u987B\u4F4D\u4E8E\u524D\u540E\u5173\u952E\u5E27\u4E4B\u95F4\u3002"));
             }
         }
         return Mutate3d(tl, id, [&](Motion3dClip& m)
@@ -722,7 +722,7 @@ namespace mortalsc::ui::te_motion
         const EditMediaSource* primary = tl.PrimaryScreenSource();
         if (!primary || primary->width < 2 || primary->height < 2)
         {
-            return Result<AutoZoomOutcome>::Failure(ErrorCode::InvalidArgument, "\u65F6\u95F4\u7EBF\u6CA1\u6709\u53EF\u805A\u7126\u7684\u5C4F\u5E55\u6E90\u3002");
+            return Result<AutoZoomOutcome>::Failure(ErrorCode::InvalidArgument, TrS("\u65F6\u95F4\u7EBF\u6CA1\u6709\u53EF\u805A\u7126\u7684\u5C4F\u5E55\u6E90\u3002"));
         }
         // Focus anchors are canvas -> source-normalized through the geometry
         // of the default export (original resolution, exporter letterbox rule).
@@ -735,7 +735,7 @@ namespace mortalsc::ui::te_motion
         if (!manifest.Ok())
         {
             return Result<AutoZoomOutcome>::Failure(
-                manifest.error.code, "\u5DE5\u7A0B\u6E05\u5355\u8BFB\u53D6\u5931\u8D25\uFF1A" + manifest.error.message);
+                manifest.error.code, TrS("\u5DE5\u7A0B\u6E05\u5355\u8BFB\u53D6\u5931\u8D25\uFF1A") + manifest.error.message);
         }
         const ProjectTrack* screenTrack = FindProjectTrack(manifest.value, ProjectTrackType::Screen);
         if (screenTrack && screenTrack->hasCaptureMetadata)
@@ -773,7 +773,7 @@ namespace mortalsc::ui::te_motion
                 Result<std::vector<MouseEventRecord>> ev = LoadMouseEventsJsonl(PathToUtf8(mousePath), cancelFlag);
                 if (!ev.Ok())
                 {
-                    return Result<AutoZoomOutcome>::Failure(ev.error.code, "\u9F20\u6807\u4E8B\u4EF6\u8BFB\u53D6\u5931\u8D25\uFF1A" + ev.error.message);
+                    return Result<AutoZoomOutcome>::Failure(ev.error.code, TrS("\u9F20\u6807\u4E8B\u4EF6\u8BFB\u53D6\u5931\u8D25\uFF1A") + ev.error.message);
                 }
                 events = RemapMouseEventsToOutputClock(tl, ev.value);
             }
@@ -873,12 +873,12 @@ namespace mortalsc::ui::te_motion
         const int64_t dur = cb.kind == MotionClipKind::Zoom ? cb.zoom.duration100ns : cb.clip3d.duration100ns;
         if (dur <= 0)
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u526A\u8D34\u677F\u4E2D\u6CA1\u6709\u8FD0\u955C\u7247\u6BB5\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u526A\u8D34\u677F\u4E2D\u6CA1\u6709\u8FD0\u955C\u7247\u6BB5\u3002"));
         }
         const int64_t slot = NextFreeSlot(tl, cb.kind, at100ns, dur);
         if (slot < 0)
         {
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "\u6CA1\u6709\u8DB3\u591F\u7684\u7A7A\u4F4D\u7C98\u8D34\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("\u6CA1\u6709\u8DB3\u591F\u7684\u7A7A\u4F4D\u7C98\u8D34\u3002"));
         }
         Result<EditTimeline> r = PasteMotionClip(tl, cb, slot);
         if (r.Ok() && outAt100ns) *outAt100ns = slot;
@@ -1132,7 +1132,7 @@ namespace mortalsc::ui::te_motion
 
     inline std::wstring ZoomClipLabel(const ZoomClip& z)
     {
-        if (z.automatic) return std::wstring(L"\u81EA\u52A8 ") + FormatZoom(z.zoom);
+        if (z.automatic) return std::wstring(TrSource(L"\u81EA\u52A8 ")) + FormatZoom(z.zoom);
         return FormatZoom(z.zoom);
     }
 
@@ -1149,32 +1149,32 @@ namespace mortalsc::ui::te_motion
         Motion3dValues v{};
         if (!c.keyframes.empty()) v = c.keyframes.front().values;
         std::wstring s = L"3D ";
-        if (v.pitchDeg != 0.0) s += std::wstring(L"\u4FEF\u4EF0 ") + FormatDeg(v.pitchDeg);
-        else if (v.yawDeg != 0.0) s += std::wstring(L"\u504F\u822A ") + FormatDeg(v.yawDeg);
-        else if (v.rollDeg != 0.0) s += std::wstring(L"\u6EDA\u8F6C ") + FormatDeg(v.rollDeg);
-        else if (v.zoom != 1.0) s += std::wstring(L"\u7F29\u653E ") + FormatZoom(v.zoom);
-        else if (v.perspective != 0.0) s += L"\u900F\u89C6";
-        else if (v.offsetX != 0.0 || v.offsetY != 0.0) s += L"\u504F\u79FB";
-        else s += L"\u5173\u952E\u5E27";
+        if (v.pitchDeg != 0.0) s += std::wstring(TrSource(L"\u4FEF\u4EF0 ")) + FormatDeg(v.pitchDeg);
+        else if (v.yawDeg != 0.0) s += std::wstring(TrSource(L"\u504F\u822A ")) + FormatDeg(v.yawDeg);
+        else if (v.rollDeg != 0.0) s += std::wstring(TrSource(L"\u6EDA\u8F6C ")) + FormatDeg(v.rollDeg);
+        else if (v.zoom != 1.0) s += std::wstring(TrSource(L"\u7F29\u653E ")) + FormatZoom(v.zoom);
+        else if (v.perspective != 0.0) s += TrSource(L"\u900F\u89C6");
+        else if (v.offsetX != 0.0 || v.offsetY != 0.0) s += TrSource(L"\u504F\u79FB");
+        else s += TrSource(L"\u5173\u952E\u5E27");
         if (c.keyframes.size() > 1)
         {
             wchar_t buf[32]{};
-            swprintf_s(buf, L" \u00B7 %u \u5E27", static_cast<unsigned>(c.keyframes.size()));
+            swprintf_s(buf, TrSource(L" \u00B7 %u \u5E27").c_str(), static_cast<unsigned>(c.keyframes.size()));
             s += buf;
         }
         return s;
     }
 
-    inline const wchar_t* EasingLabel(MotionEasing e) noexcept
+    inline std::wstring EasingLabel(MotionEasing e)
     {
         switch (e)
         {
-        case MotionEasing::Linear: return L"\u7EBF\u6027";
-        case MotionEasing::Quad: return L"\u4E8C\u6B21";
-        case MotionEasing::Cubic: return L"\u4E09\u6B21";
-        case MotionEasing::Quint: return L"\u4E94\u6B21";
-        case MotionEasing::Spring: return L"\u5F39\u7C27";
-        default: return L"\u8D1D\u585E\u5C14";
+        case MotionEasing::Linear: return TrSource(L"\u7EBF\u6027");
+        case MotionEasing::Quad: return TrSource(L"\u4E8C\u6B21");
+        case MotionEasing::Cubic: return TrSource(L"\u4E09\u6B21");
+        case MotionEasing::Quint: return TrSource(L"\u4E94\u6B21");
+        case MotionEasing::Spring: return TrSource(L"\u5F39\u7C27");
+        default: return TrSource(L"\u8D1D\u585E\u5C14");
         }
     }
 
@@ -1196,19 +1196,19 @@ namespace mortalsc::ui::te_motion
         }
     }
 
-    inline const wchar_t* HoldModeLabel(ZoomHoldMode m) noexcept
+    inline std::wstring HoldModeLabel(ZoomHoldMode m)
     {
-        return m == ZoomHoldMode::SlowPush ? L"\u6162\u63A8" : L"\u4FDD\u6301";
+        return m == ZoomHoldMode::SlowPush ? TrSource(L"\u6162\u63A8") : TrSource(L"\u4FDD\u6301");
     }
 
-    inline const wchar_t* PresetLabel(OpeningPreset p) noexcept
+    inline std::wstring PresetLabel(OpeningPreset p)
     {
         switch (p)
         {
-        case OpeningPreset::Gather: return L"\u805A\u62E2";
-        case OpeningPreset::Slide: return L"\u4FA7\u6ED1";
-        case OpeningPreset::Light3d: return L"\u8F7B 3D";
-        default: return L"\u5173\u95ED";
+        case OpeningPreset::Gather: return TrSource(L"\u805A\u62E2");
+        case OpeningPreset::Slide: return TrSource(L"\u4FA7\u6ED1");
+        case OpeningPreset::Light3d: return TrSource(L"\u8F7B 3D");
+        default: return TrSource(L"\u5173\u95ED");
         }
     }
 
@@ -1240,12 +1240,12 @@ namespace mortalsc::ui::te_motion
         wchar_t buf[256]{};
         if (hardwareGpu)
         {
-            swprintf_s(buf, L"\u786C\u4EF6 GPU \u00B7 \u8D85\u91C7\u6837 %d\u00D7 \u00B7 \u5B50\u5E27\u4E0A\u9650 %d%s",
-                q.supersample, q.maxSubframes, q.allowDof ? L" \u00B7 \u5141\u8BB8\u666F\u6DF1" : L"");
+            swprintf_s(buf, TrSource(L"\u786C\u4EF6 GPU \u00B7 \u8D85\u91C7\u6837 %d\u00D7 \u00B7 \u5B50\u5E27\u4E0A\u9650 %d%s").c_str(),
+                q.supersample, q.maxSubframes, q.allowDof ? TrSource(L" \u00B7 \u5141\u8BB8\u666F\u6DF1") : L"");
         }
         else
         {
-            swprintf_s(buf, L"\u8F6F\u4EF6\u6E32\u67D3 (WARP) \u00B7 \u65E0\u8D85\u91C7\u6837 \u00B7 \u5B50\u5E27\u4E0A\u9650 %d \u00B7 \u65E0\u666F\u6DF1", q.maxSubframes);
+            swprintf_s(buf, TrSource(L"\u8F6F\u4EF6\u6E32\u67D3 (WARP) \u00B7 \u65E0\u8D85\u91C7\u6837 \u00B7 \u5B50\u5E27\u4E0A\u9650 %d \u00B7 \u65E0\u666F\u6DF1").c_str(), q.maxSubframes);
         }
         return buf;
     }
