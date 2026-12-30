@@ -36,6 +36,7 @@
 #include "TimelineEditorScene.h"
 #include "TimelineEditorVisual.h"
 #include "TimelineEditorSubtitle.h"
+#include "TimelineEditorHtmlMotion.h"
 #include "AppIcon.h"
 
 #include <mmsystem.h>
@@ -44,6 +45,8 @@
 #include "mortalsc/audio_mixer.h"
 #include "mortalsc/audio_player.h"
 #include "mortalsc/audio_session.h"
+#include "mortalsc/prerender_cache.h"
+#include "mortalsc/project.h"
 #include "mortalsc/wav_writer.h"
 // v0.15 editing assistant: atomic rounds, the local MCP bridge (named pipe) and
 // the tool registry shared with mortalsc-mcp.exe.
@@ -441,6 +444,9 @@ namespace mortalsc::ui
         bool LowResPreview() const noexcept { return m_layout.lowResPreview; }
         void SetSnapEnabled(bool enabled);
         bool SnapEnabled() const noexcept { return m_layout.snapEnabled; }
+        // v0.14 idle pre-render cache preference (toolbar toggle; remembered).
+        void SetPrerenderCacheEnabled(bool enabled);
+        bool PrerenderCacheEnabled() const noexcept { return m_layout.prerenderCacheEnabled; }
         void SetTimelineHeight(double px);
         void SetMediaBinWidth(double px);
         void SetInspectorWidth(double px);
@@ -671,6 +677,29 @@ namespace mortalsc::ui
         bool LastFrameVisualApplied() const noexcept { return m_lastFrameVisualApplied; }
         void SetVisualLanesPinned(bool pinned);
         bool VisualLanesPinned() const noexcept { return m_timelineCtl.VisualLanesPinned(); }
+        // ---- v0.14 HTML motion (automation / smoke API) ----
+        // Adds an overlay clip (`track` < 0 = lowest free layer); returns the
+        // new clip id through `outId`.
+        bool AddHtmlOverlayAt(int64_t start100ns, double durationSec, const std::string& templateId, std::string* outId = nullptr, int track = -1);
+        // Inserts a full-screen chapter transition (Motion clip) on the main
+        // track at `at100ns`; later clips shift by the transition duration.
+        bool InsertHtmlTransitionAt(int64_t at100ns, double durationSec, const std::string& templateId, std::string* outId = nullptr);
+        bool SelectHtmlClip(const std::string& id);
+        void ClearHtmlSelection();
+        bool RemoveHtmlClipSelected();
+        bool SetHtmlParamSelected(const std::string& name, const std::string& value);
+        bool SetHtmlElementEditSelected(const std::string& elementId, const MotionElementEdit& edit);
+        bool SetHtmlElementHiddenSelected(const std::string& elementId, bool hidden);
+        bool SetHtmlTrack(const std::string& id, int track);
+        int HtmlClipCount() const noexcept;
+        int HtmlTransitionCount() const noexcept;
+        const std::string& SelectedHtmlClipId() const noexcept { return m_htmlSelId; }
+        const std::string& SelectedHtmlElementId() const noexcept { return m_htmlSelElementId; }
+        std::string HtmlSummaryUtf8() const;
+        bool ProbeHtmlGainSlider(double& outValue) const noexcept;
+        bool LastFrameHtmlApplied() const noexcept { return m_lastFrameHtmlApplied; }
+        bool HtmlRuntimeAvailable() const noexcept;
+        std::string HtmlRuntimeStateUtf8() const;
 
     private:
         friend struct te_detail::AliveToken;
@@ -739,6 +768,21 @@ namespace mortalsc::ui
             std::shared_ptr<const EditTimeline> timeline;   // result (worker)
             std::string error;                               // failure (worker)
             std::function<bool(BgEditJob&)> work;
+        };
+
+        // v0.14 idle pre-render job (one at a time; caller-owned thread).
+        struct PrerenderJob
+        {
+            std::atomic<bool> cancel{ false };
+            std::atomic<bool> done{ false };
+            uint64_t generation = 0;
+            std::string packageDirUtf8;
+            std::shared_ptr<const EditTimeline> timeline;
+            PrerenderKeyInputs inputs{};
+            PrerenderSegment segment{};
+            size_t plannedCount = 0;
+            size_t cachedCount = 0;
+            PrerenderJobResult result{};
         };
 
         // v0.11 audio-only export (.m4a) job; same lifetime rules as ExportJob.
@@ -816,7 +860,7 @@ namespace mortalsc::ui
         // (state, the visual crop-drag flags and the control mirrors; no UI
         // refresh, the caller refreshes once at the end). Pending requests of the
         // other lanes are left alone, so a later pending lane still wins as before.
-        enum class LaneSelection : uint8_t { MainTrack, Motion, CameraMotion, Audio, Visual, Subtitle };
+        enum class LaneSelection : uint8_t { MainTrack, Motion, CameraMotion, Audio, Visual, Subtitle, Html };
         void DropOtherLaneSelections(LaneSelection keep);
         void RecomputeMergeBoundaries();
         void CommitLiveSpeed();
@@ -1271,6 +1315,100 @@ namespace mortalsc::ui
         bool AddVisualClipTiming(int64_t start100ns, double durationSec, int64_t* outStart, int64_t* outDur) const noexcept;
         void SetVisualRectLive(const std::string& id, const NormalizedRect2D& rect, const char* status);
         bool SetVisualTrackSelected(int newTrack);
+        // ---- v0.14 HTML motion: overlay-lane clips + main-track transitions --
+        // Monitor overlay for the selected element of the selected clip
+        // (click = select, drag = move, 8 handles = scale, stem = rotate).
+        // Every gesture becomes a MotionElementEdit on the clip.
+        struct HtmlOverlay
+        {
+            te::ctl::Canvas canvas{ nullptr };
+            te::ctl::Canvas outlines{ nullptr };
+            te::shp::Rectangle box{ nullptr };
+            te::shp::Rectangle handles[8]{ nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+            te::shp::Line rotStem{ nullptr };
+            te::shp::Rectangle rotHandle{ nullptr };
+            te::ctl::Border tagBg{ nullptr };
+            te::ctl::TextBlock tag{ nullptr };
+        };
+        struct HtmlInspectorUi
+        {
+            te::ctl::StackPanel section{ nullptr };
+            te::ctl::Border addCard{ nullptr };
+            te::ctl::ComboBox templateCombo{ nullptr };
+            te::ctl::Button addOverlayBtn{ nullptr };
+            te::ctl::Button insertTransitionBtn{ nullptr };
+            te::ctl::TextBlock runtimeText{ nullptr };
+            te::ctl::TextBlock infoText{ nullptr };
+            // Selected clip card.
+            te::ctl::Border clipCard{ nullptr };
+            te::ctl::TextBlock clipTitle{ nullptr };
+            te::ctl::Button deleteBtn{ nullptr };
+            te::ctl::ComboBox clipTemplateCombo{ nullptr };
+            te::ctl::TextBlock timingText{ nullptr };
+            te::ctl::StackPanel trackRow{ nullptr };
+            te::ctl::Button trackUpBtn{ nullptr };
+            te::ctl::Button trackDownBtn{ nullptr };
+            te::ctl::TextBlock trackText{ nullptr };
+            te::ctl::StackPanel overlayRows{ nullptr };
+            MotionSlider opacitySlider, fadeInSlider, fadeOutSlider;
+            te::ctl::StackPanel paramsHost{ nullptr };
+            std::vector<std::pair<std::string, te::ctl::TextBox>> paramBoxes;   // declared parameter -> text box
+            std::string paramsKey;                 // clip|template when the rows were last built
+            te::ctl::ComboBox elementCombo{ nullptr };
+            std::string elementComboKey;
+            te::ctl::StackPanel elementRows{ nullptr };
+            te::ctl::CheckBox hiddenCheck{ nullptr };
+            te::ctl::StackPanel transformRows{ nullptr };
+            MotionSlider offXSlider, offYSlider, scaleSlider, rotSlider;
+            te::xaml::UIElement colorRow{ nullptr };
+            te::ctl::TextBox colorBox{ nullptr };
+            te::xaml::UIElement weightRow{ nullptr };
+            te::ctl::ComboBox weightCombo{ nullptr };
+            te::ctl::StackPanel imageRow{ nullptr };
+            te::ctl::Button imageBtn{ nullptr };
+            te::ctl::TextBlock imageText{ nullptr };
+            te::ctl::Button resetElementBtn{ nullptr };
+            te::ctl::StackPanel cameraRows{ nullptr };
+            te::ctl::CheckBox cameraCheck{ nullptr };
+            MotionSlider camXSlider, camYSlider, camWSlider, camHSlider, camRadiusSlider;
+            te::ctl::StackPanel audioRows{ nullptr };
+            te::ctl::CheckBox audioMuteCheck{ nullptr };
+            MotionSlider gainSlider;
+            te::xaml::UIElement labelRow{ nullptr };
+            te::ctl::TextBox labelBox{ nullptr };
+        };
+        void BuildHtmlOverlays();
+        void UpdateHtmlOverlays();
+        void BuildHtmlInspector(te::ctl::StackPanel& body);
+        void UpdateHtmlInspector();
+        void SelectHtmlElement(const std::string& elementId);
+        void BeginHtmlElementDrag(CropDragHandle handle, const std::string& elementId, const HtmlMotionClipData& data,
+            const te_scene::OverlayRectDip& box, double px, double py) noexcept;
+        void ApplyHtmlLive(Result<EditTimeline> next, const char* status);
+        void CommitHtmlLive();
+        void SetHtmlElementEditLive(const std::string& elementId, const MotionElementEdit& edit, const char* status);
+        void OnHtmlClipClicked(const std::string& id, bool ctrl);
+        void OnHtmlLaneCreate(int track, int64_t start100ns, int64_t duration100ns);
+        void OnHtmlClipDrag(const std::string& id, int64_t start100ns, int64_t duration100ns, bool final);
+        bool SetHtmlTrackSelected(int newTrack);
+        bool AddHtmlOverlayTiming(int64_t start100ns, double durationSec, double maxSec, int64_t* outStart, int64_t* outDur) const noexcept;
+        int FreeHtmlTrackFor(int64_t start100ns, int64_t end100ns, const std::string& excludeId) const noexcept;
+        std::string SelectedTemplateIdForAdd() const;
+        MotionElementEdit CurrentHtmlElementEdit() const noexcept;
+        void ApplyHtmlCameraRectLive(int field, double value);
+        bool ReplaceHtmlImageSlotSelected();
+        void RebuildHtmlParamRows(const HtmlMotionTemplateInfo& tpl, const std::string& clipId);
+
+        // ---- v0.14 idle pre-render cache ----
+        // AC power + user idle + editor not busy: renders the first uncached
+        // chunk (>= 10 s clips, <= 30 s pieces) of the current export settings
+        // on an IDLE-priority thread so that a later export reuses the video.
+        void StartPrerenderScheduler();
+        void StopPrerenderScheduler(bool joinWorker);
+        void PrerenderTick();
+        bool PrerenderBusy() const noexcept;
+        void LaunchPrerenderJob();
+        void OnPrerenderFinished(uint64_t generation, bool ok, bool cancelled, uint64_t bytes, const std::string& error);
 
         // ---- v0.13 subtitle workbench & acoustic pause helpers (defined in TimelineEditorSubtitleUi.h)
         void BuildSubtitleWorkbench(te::ctl::Grid const& binLayout, te::ctl::ScrollViewer const& mediaScroll);
@@ -1476,6 +1614,7 @@ namespace mortalsc::ui
         te::ctl::Button m_fitBtn{ nullptr };
         te::prim::ToggleButton m_snapBtn{ nullptr };
         te::prim::ToggleButton m_lowResBtn{ nullptr };
+        te::prim::ToggleButton m_prerenderBtn{ nullptr };   // v0.14 idle pre-render cache toggle
         te::prim::ToggleButton m_binToggleBtn{ nullptr };
         te::prim::ToggleButton m_inspectorToggleBtn{ nullptr };
         te::ctl::Button m_helpBtn{ nullptr };
@@ -1636,6 +1775,15 @@ namespace mortalsc::ui
         std::atomic<uint64_t> m_bgGen{ 0 };
         std::atomic<bool> m_bgRunning{ false };
 
+        // v0.14 idle pre-render (one low-priority worker; keys = export keys)
+        std::shared_ptr<PrerenderJob> m_prerenderJob;
+        std::thread m_prerenderThread;
+        std::atomic<uint64_t> m_prerenderGen{ 0 };
+        std::atomic<bool> m_prerenderRunning{ false };
+        std::string m_prerenderLastStatus;      // last finished chunk (status bar / log)
+        size_t m_prerenderPlannedCount = 0;
+        size_t m_prerenderCachedCount = 0;
+
         // export
         std::shared_ptr<ExportJob> m_exportJob;
         std::thread m_exportThread;
@@ -1695,6 +1843,27 @@ namespace mortalsc::ui
         double m_visualDragStartY = 0.0;
         CanvasSnapResult m_visualSnap{};      // last snap result (guide highlights)
         bool m_lastFrameVisualApplied = false;
+        // v0.14 HTML motion
+        HtmlOverlay m_htmlOverlay;
+        HtmlInspectorUi m_htmlUi;
+        std::string m_htmlSelId;
+        std::string m_pendingHtmlSelId;
+        std::string m_htmlSelElementId;
+        bool m_htmlDragging = false;
+        CropDragHandle m_htmlDragHandle = CropDragHandle::None;
+        std::string m_htmlDragElementId;
+        MotionElementEdit m_htmlDragStartEdit{};
+        te_scene::OverlayRectDip m_htmlDragBox{};
+        double m_htmlDragStartX = 0.0;
+        double m_htmlDragStartY = 0.0;
+        double m_htmlDragCentreX = 0.0;
+        double m_htmlDragCentreY = 0.0;
+        double m_htmlDragAngleDeg = 0.0;
+        std::vector<HtmlMotionLayerLayout> m_lastFrameHtmlLayers;   // element boxes of the frame on screen
+        bool m_lastFrameHtmlApplied = false;
+        uint64_t m_htmlOutlineEpoch = 0;      // shown epoch the outlines were built for (0 = none)
+        std::string m_htmlOutlineClip;
+        std::string m_htmlOutlineSel;
         std::vector<WallpaperEntry> m_windowsWallpapers;
         std::vector<ScenePreset> m_cachedScenePresets;
 
@@ -1773,6 +1942,7 @@ namespace mortalsc::ui
         std::unique_ptr<AudioCaptureMixer> m_voMixer;
         RecordingTimeline m_voTimeline;
         te::dqns::DispatcherQueueTimer m_voTimer{ nullptr };
+        te::dqns::DispatcherQueueTimer m_prerenderTimer{ nullptr };   // v0.14 idle pre-render tick
         int64_t m_voStart100ns = 0;
         bool m_voPlaybackStarted = false;
         int m_voTicks = 0;
@@ -2019,6 +2189,16 @@ namespace mortalsc::ui
             if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
             self->CommitSubtitleLive();
         });
+        // v0.14: idle pre-render scheduler (AC power + user idle + not busy).
+        m_prerenderTimer = m_dq.CreateTimer();
+        m_prerenderTimer.Interval(std::chrono::milliseconds(5000));
+        m_prerenderTimer.IsRepeating(true);
+        m_prerenderTimer.Tick([weakTimer, aliveTimer](auto&&, auto&&)
+        {
+            auto self = weakTimer.lock();
+            if (!self || !aliveTimer->alive.load() || self->m_closed || self->m_closingStarted) return;
+            self->PrerenderTick();
+        });
 
         BuildUi();
         m_window.Content(m_root);
@@ -2056,6 +2236,7 @@ namespace mortalsc::ui
         if (!m_appWindow) LogWarn("[timeline-editor] AppWindow unavailable; using window-handle fallback");
         FocusRoot();
         RequestPreviewFrame(m_playhead100ns, true);
+        StartPrerenderScheduler();
         LogInfo("[timeline-editor] opened package: " + m_packageDirUtf8);
     }
 
@@ -2393,6 +2574,11 @@ namespace mortalsc::ui
         m_lowResBtn.Checked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetLowResPreview(true); FocusRoot(); });
         m_lowResBtn.Unchecked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetLowResPreview(false); FocusRoot(); });
         bar.Children().Append(m_lowResBtn);
+        // v0.14: idle pre-render cache (scheduler + reuse on export) on / off.
+        m_prerenderBtn = MakeToolToggle(L"\uE8C8", L"缓存", L"空闲预渲染缓存：编辑空闲时后台预渲染长片段，导出时复用（关闭则始终实时渲染）");
+        m_prerenderBtn.Checked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetPrerenderCacheEnabled(true); FocusRoot(); });
+        m_prerenderBtn.Unchecked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetPrerenderCacheEnabled(false); FocusRoot(); });
+        bar.Children().Append(m_prerenderBtn);
         m_binToggleBtn = MakeToolToggle(L"\uE8B7", L"媒体区", L"显示 / 隐藏左侧媒体区");
         m_binToggleBtn.Checked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetMediaBinVisible(true); FocusRoot(); });
         m_binToggleBtn.Unchecked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetMediaBinVisible(false); FocusRoot(); });
@@ -2653,6 +2839,10 @@ namespace mortalsc::ui
         // takes the pointer while a visual clip is selected).
         BuildVisualOverlays();
         m_monitorFrame.Children().Append(m_visualOverlay.canvas);
+        // v0.14 HTML motion element overlay sits above the visual clip overlay
+        // (only takes the pointer while an HTML motion clip is selected).
+        BuildHtmlOverlays();
+        m_monitorFrame.Children().Append(m_htmlOverlay.canvas);
         m_monitorGrid.Children().Append(m_monitorFrame);
 
         // Focus-board drag on the monitor overlay (the frozen board is the
@@ -2846,6 +3036,8 @@ namespace mortalsc::ui
         BuildSceneInspector(body);
         // v0.12 visual layers: privacy blur / spotlight, B-Roll overlays, stickers.
         BuildVisualInspector(body);
+        // v0.14 HTML motion: offline templates, overlays + chapter transitions, element editing.
+        BuildHtmlInspector(body);
 
         // v0.11 audio mix: buses, ducking, loudness / limiter, sound synth, audio clip, track actions, voice-over.
         BuildAudioInspector(body);
@@ -3624,6 +3816,10 @@ namespace mortalsc::ui
         {
             OnVisualClipDrag(family, id, start, dur, final);
         };
+        // v0.14 HTML motion lanes
+        cb.onHtmlClipClicked = [this](const std::string& id, bool ctrl) { OnHtmlClipClicked(id, ctrl); };
+        cb.onHtmlLaneCreate = [this](int track, int64_t start, int64_t dur) { OnHtmlLaneCreate(track, start, dur); };
+        cb.onHtmlClipDrag = [this](const std::string& id, int64_t start, int64_t dur, bool final) { OnHtmlClipDrag(id, start, dur, final); };
         cb.onVisualLanesChanged = [this](double block)
         {
             if (!m_timelineHost) return;
@@ -3720,6 +3916,19 @@ namespace mortalsc::ui
         m_timelineCtl.SetSnapEnabled(enabled);
         UpdateToolbarState();
         SchedulePersistLayout();
+    }
+
+    inline void TimelineEditorWindow::SetPrerenderCacheEnabled(bool enabled)
+    {
+        if (m_layout.prerenderCacheEnabled == enabled) return;
+        m_layout.prerenderCacheEnabled = enabled;
+        UpdateToolbarState();
+        SchedulePersistLayout();
+        // Off: cancel the chunk being rendered (cached chunks stay valid for
+        // the next time the toggle is switched back on). On: the next idle
+        // tick starts planning again.
+        if (!enabled) StopPrerenderScheduler(true);
+        else StartPrerenderScheduler();
     }
 
     inline void TimelineEditorWindow::SetTimelineHeight(double px)
@@ -3873,6 +4082,14 @@ namespace mortalsc::ui
         m_pendingVisualSelId.clear();
         m_visualDragging = false;
         m_visualDragHandle = CropDragHandle::None;
+        m_htmlSelId.clear();
+        m_pendingHtmlSelId.clear();
+        m_htmlSelElementId.clear();
+        m_htmlDragging = false;
+        m_htmlDragHandle = CropDragHandle::None;
+        m_lastFrameHtmlLayers.clear();
+        m_lastFrameHtmlApplied = false;
+        m_htmlOutlineEpoch = 0;
         m_sceneLive = false;
         m_sceneLiveBase.reset();
         m_3dKeyframeIndex = 0;
@@ -3941,6 +4158,10 @@ namespace mortalsc::ui
         if (m_bgThread.joinable() && m_bgThread.get_id() != std::this_thread::get_id()) m_bgThread.join();
         m_bgRunning.store(false);
         m_bgJob.reset();
+        // v0.14: the pre-render of the old project is stale; stop it (the
+        // cached chunks stay valid through their keys) and tidy the cache.
+        ++m_prerenderGen;
+        StopPrerenderScheduler(true);
         StopPreviewWorker();
         CancelVisualRequests();
         for (auto& visual : m_visuals) visual->thumbBitmaps.clear();
@@ -3967,6 +4188,8 @@ namespace mortalsc::ui
         m_window.Activate();
         FocusRoot();
         SetStatus("已打开项目：" + m_projectName);
+        RunPrerenderCacheMaintenance();
+        StartPrerenderScheduler();
     }
 
     inline void TimelineEditorWindow::Activate()
@@ -4134,6 +4357,53 @@ namespace mortalsc::ui
             m_visualDragHandle = CropDragHandle::None;
             m_timelineCtl.SetVisualSelection({});
         }
+        // v0.14 HTML motion clip selection sync (pending first, then prune)
+        if (!m_pendingHtmlSelId.empty())
+        {
+            if (te_html_ui::ClipExists(*m_timeline, m_pendingHtmlSelId))
+            {
+                m_htmlSelId = m_pendingHtmlSelId;
+                m_htmlSelElementId.clear();
+                m_htmlDragging = false;
+                m_htmlDragHandle = CropDragHandle::None;
+                m_motionSel.Clear();
+                m_camMotionSelId.clear();
+                m_pendingCamMotionSelId.clear();
+                m_pendingAudioSelId.clear();
+                m_audioSelId.clear();
+                m_visualSelId.clear();
+                // v0.13: exclusive with the subtitle cue selection as well.
+                if (!m_subSelId.empty())
+                {
+                    m_subSelId.clear();
+                    m_timelineCtl.SetSubtitleSelection(std::string());
+                }
+                m_timelineCtl.SetHtmlSelection(m_htmlSelId);
+                m_timelineCtl.SetVisualSelection(std::string());
+                m_timelineCtl.SetCameraMotionSelection({});
+                m_timelineCtl.SetAudioSelection(std::string());
+                m_timelineCtl.SetMotionSelection(m_motionSel.kind, std::string());
+                if (!m_selection.empty())
+                {
+                    m_selection.clear();
+                    m_timelineCtl.SetSelection({});
+                }
+                m_playhead100ns = te_html_ui::StartOf(*m_timeline, m_htmlSelId);
+            }
+            m_pendingHtmlSelId.clear();
+        }
+        else if (!m_htmlSelId.empty() && !te_html_ui::ClipExists(*m_timeline, m_htmlSelId))
+        {
+            m_htmlSelId.clear();
+            m_htmlSelElementId.clear();
+            m_timelineCtl.SetHtmlSelection(std::string());
+        }
+        else if (!m_htmlSelElementId.empty() && !m_htmlSelId.empty())
+        {
+            // The element must still exist in the (possibly switched) template.
+            const HtmlMotionTemplateInfo* tpl = te_html_ui::TemplateInfoOf(*m_timeline, m_htmlSelId);
+            if (!tpl || !FindMotionElementDecl(*tpl, m_htmlSelElementId)) m_htmlSelElementId.clear();
+        }
         m_timelineCtl.SetPlayhead(m_playhead100ns);
         InvalidateStalePausePlanIfNeeded();
         if (structureChanged) RebuildSourceList();
@@ -4189,6 +4459,16 @@ namespace mortalsc::ui
             m_visualDragging = false;
             m_visualDragHandle = CropDragHandle::None;
             m_timelineCtl.SetVisualSelection(std::string());
+        }
+        // v0.14: the HTML motion clip selection (a pending one included).
+        if (keep != LaneSelection::Html && (!m_htmlSelId.empty() || !m_pendingHtmlSelId.empty()))
+        {
+            m_htmlSelId.clear();
+            m_pendingHtmlSelId.clear();
+            m_htmlSelElementId.clear();
+            m_htmlDragging = false;
+            m_htmlDragHandle = CropDragHandle::None;
+            m_timelineCtl.SetHtmlSelection(std::string());
         }
         if (keep != LaneSelection::MainTrack && !m_selection.empty())
         {
@@ -4785,6 +5065,16 @@ namespace mortalsc::ui
         {
             ClearSubtitleSelection();
         }
+        // v0.14: ... and the HTML motion clip selection (element selection included).
+        if (!ids.empty() && (!m_htmlSelId.empty() || !m_pendingHtmlSelId.empty()))
+        {
+            m_htmlSelId.clear();
+            m_pendingHtmlSelId.clear();
+            m_htmlSelElementId.clear();
+            m_htmlDragging = false;
+            m_htmlDragHandle = CropDragHandle::None;
+            m_timelineCtl.SetHtmlSelection(std::string());
+        }
         UpdateSelectionUi();
         UpdateSceneOverlays();
         UpdateInspector();
@@ -5079,6 +5369,9 @@ namespace mortalsc::ui
         if (m_audioAnalysisTimer) m_audioAnalysisTimer.Stop();
         ShutdownAudio();
         if (m_subCommitTimer) m_subCommitTimer.Stop();
+        // v0.14: idle pre-render scheduler off; cancel the chunk being rendered
+        // and wait briefly for the low-priority worker before the preview joins.
+        StopPrerenderScheduler(true);
         // Background edit: cooperative cancel + bounded wait on the worker's own
         // `done` flag (the UI thread cannot pump the completion callback here).
         if (m_bgJob)
@@ -5866,6 +6159,8 @@ namespace mortalsc::ui
         // v0.13 subtitle workbench & style inspector.
         UpdateSubtitleWorkbench();
         UpdateSubtitleInspector();
+        // v0.14 HTML motion section (nested under the same guard).
+        UpdateHtmlInspector();
     }
 
     inline void TimelineEditorWindow::UpdateMarkerList()
@@ -5969,6 +6264,7 @@ namespace mortalsc::ui
         te_detail::TeSetToggle(m_snapBtn, m_layout.snapEnabled);
         te_detail::TeSetToggle(m_snapToggleBtn, m_layout.snapEnabled);
         te_detail::TeSetToggle(m_lowResBtn, m_layout.lowResPreview);
+        te_detail::TeSetToggle(m_prerenderBtn, m_layout.prerenderCacheEnabled);
         te_detail::TeSetToggle(m_binToggleBtn, m_layout.mediaBinVisible);
         te_detail::TeSetToggle(m_inspectorToggleBtn, m_layout.inspectorVisible);
         te_detail::TeSetToggle(m_cropToggleBtn, m_cropOverlayActive);
@@ -6056,6 +6352,12 @@ namespace mortalsc::ui
                     : std::wstring();
             }
             if (m_bgRunning.load()) stats += L" \u00B7 \u540E\u53F0\u4EFB\u52A1\u4E2D";
+            // v0.14: idle pre-render in progress (low priority) / chunks cached
+            if (m_prerenderRunning.load()) stats += L" \u00B7 \u7A7A\u95F2\u9884\u6E32\u67D3";
+            else if (m_prerenderPlannedCount > 0)
+            {
+                stats += L" \u00B7 \u9884\u6E32\u67D3 " + std::to_wstring(m_prerenderCachedCount) + L"/" + std::to_wstring(m_prerenderPlannedCount);
+            }
             if (m_exportState == ExportState::Running) stats += L" \u00B7 \u5BFC\u51FA\u4E2D";
             // v0.11 audio
             if (m_voJob) stats += L" \u00B7 \u65C1\u767D\u5F55\u5236\u4E2D";
@@ -6853,6 +7155,9 @@ namespace mortalsc::ui
         m_lastFrameMotionSupersample = frame.supersample;
         m_lastFrameSceneApplied = frame.sceneApplied;
         m_lastFrameVisualApplied = frame.sceneApplied && m_timeline && !IsVisualIdentity(m_timeline->visual);
+        // v0.14: the element boxes of the frame on screen drive the monitor overlay.
+        m_lastFrameHtmlApplied = frame.htmlApplied;
+        m_lastFrameHtmlLayers = std::move(frame.htmlLayers);
         for (const std::string& warning : frame.warnings)
         {
             LogWarn("[timeline-editor] preview frame: " + warning);
@@ -6922,6 +7227,10 @@ namespace mortalsc::ui
         options.quality = static_cast<TimelineExportQuality>(quality);
         options.tempFileTag = tempTag;
         options.estimateOnly = estimateOnly;
+        // v0.14: the idle pre-render cache is reused by default (the lossless
+        // fast path still wins when the project is eligible); the toolbar
+        // toggle turns both the scheduler and the reuse off.
+        options.usePrerenderCache = m_layout.prerenderCacheEnabled;
         return options;
     }
 
@@ -7442,10 +7751,16 @@ namespace mortalsc::ui
             return true;
         case 'D':
         case VK_DELETE:
-            // A selected motion, camera motion, visual, audio or subtitle item takes precedence over the main-track clip.
+            // A selected motion, camera motion, visual, audio, subtitle or HTML motion item takes precedence over the main-track clip.
             if (!m_motionSel.Empty()) RemoveMotionClipSelected();
             else if (!m_camMotionSelId.empty()) RemoveCameraMotionClipSelected();
             else if (!m_visualSelId.empty()) RemoveVisualClipSelected();
+            else if (!m_htmlSelId.empty())
+            {
+                // v0.14: Delete hides / restores the selected template element, otherwise removes the clip.
+                if (!m_htmlSelElementId.empty()) SetHtmlElementHiddenSelected(m_htmlSelElementId, !CurrentHtmlElementEdit().hidden);
+                else RemoveHtmlClipSelected();
+            }
             else if (!m_audioSelId.empty()) RemoveAudioClipSelected();
             else if (!m_subSelId.empty()) RemoveSubtitleCueSelected();
             else DeleteSelected();
@@ -7675,6 +7990,14 @@ namespace mortalsc::ui
         if (!m_subSelId.empty())
         {
             ClearSubtitleSelection();
+        }
+        // v0.14: ... and with the HTML motion clip selection.
+        if (!m_htmlSelId.empty() || !m_pendingHtmlSelId.empty())
+        {
+            m_htmlSelId.clear();
+            m_pendingHtmlSelId.clear();
+            m_htmlSelElementId.clear();
+            m_timelineCtl.SetHtmlSelection(std::string());
         }
         int64_t start = 0;
         int64_t end = 0;
@@ -9403,6 +9726,8 @@ namespace mortalsc::ui
 #include "TimelineEditorAudioUi.h"
 #include "TimelineEditorVisualUi.h"
 #include "TimelineEditorSubtitleUi.h"
+#include "TimelineEditorHtmlMotionUi.h"
+#include "TimelineEditorPrerender.h"
 // v0.15 editing assistant: logic (snapshot / bridge / worker tool path /
 // providers) first, then the WinUI pane + quick bar built on top of it.
 #include "TimelineEditorAssistant.h"

@@ -61,12 +61,21 @@
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
 
+  <!-- v0.14 HTML motion engine: import the WebView2 SDK path resolved by CMake for mortal_core.lib
+       so the app always links the exact same WebView2LoaderStatic.lib version (or none when CMake
+       built the fallback path). Never downloads or installs any package. -->
+  <Import Project="$(MSBuildProjectDirectory)\..\..\build\cmake\$(Configuration)\MortalSC.WebView2.props" Condition="Exists('$(MSBuildProjectDirectory)\..\..\build\cmake\$(Configuration)\MortalSC.WebView2.props')" />
+
   <PropertyGroup>
     <OutDir>$(MSBuildProjectDirectory)\..\..\build\app\$(Configuration)\</OutDir>
     <IntDir>$(MSBuildProjectDirectory)\..\..\build\app-obj\$(Platform)\$(Configuration)\</IntDir>
     <ProjectPriFullPath>$(OutDir)resources.pri</ProjectPriFullPath>
     <!-- Align C++/WinRT projection generator with Windows 11 SDK version used by mortal_core -->
     <CppWinRTPath Condition="Exists('$(WindowsSdkDir)bin\$(TargetPlatformVersion)\x64\cppwinrt.exe')">"$(WindowsSdkDir)bin\$(TargetPlatformVersion)\x64\"</CppWinRTPath>
+    <MortalScWebView2NugetRoot Condition="'$(MortalScWebView2NugetRoot)' == '' and '$(NUGET_PACKAGES)' != '' and Exists('$(NUGET_PACKAGES)\microsoft.web.webview2')">$(NUGET_PACKAGES)</MortalScWebView2NugetRoot>
+    <MortalScWebView2NugetRoot Condition="'$(MortalScWebView2NugetRoot)' == '' and Exists('$(USERPROFILE)\.nuget\packages\microsoft.web.webview2')">$(USERPROFILE)\.nuget\packages</MortalScWebView2NugetRoot>
+    <MortalScWebView2LibDir Condition="'$(MortalScWebView2SdkDir)' != '' and Exists('$(MortalScWebView2SdkDir)\x64\WebView2LoaderStatic.lib')">$(MortalScWebView2SdkDir)\x64;</MortalScWebView2LibDir>
+    <MortalScWebView2StaticLibs Condition="'$(MortalScWebView2LibDir)' != ''">WebView2LoaderStatic.lib;version.lib;</MortalScWebView2StaticLibs>
   </PropertyGroup>
 
   <ItemDefinitionGroup>
@@ -83,10 +92,28 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateWindowsMetadata>false</GenerateWindowsMetadata>
-      <AdditionalLibraryDirectories>$(MSBuildProjectDirectory)\..\..\build\cmake\$(Configuration);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>mortal_core.lib;d3d11.lib;dxgi.lib;d2d1.lib;dwrite.lib;gdi32.lib;windowscodecs.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;mf.lib;ole32.lib;avrt.lib;mmdevapi.lib;dwmapi.lib;shcore.lib;shell32.lib;comctl32.lib;propsys.lib;strmiids.lib;winhttp.lib;crypt32.lib;advapi32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(MSBuildProjectDirectory)\..\..\build\cmake\$(Configuration);$(MortalScWebView2LibDir)%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>mortal_core.lib;$(MortalScWebView2StaticLibs)d3d11.lib;dxgi.lib;d2d1.lib;dwrite.lib;gdi32.lib;windowscodecs.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;mf.lib;ole32.lib;avrt.lib;mmdevapi.lib;dwmapi.lib;shcore.lib;shell32.lib;comctl32.lib;propsys.lib;strmiids.lib;winhttp.lib;crypt32.lib;advapi32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
+
+  <!-- Fallback when MSBuild is invoked without CMake's MortalSC.WebView2.props: probe any locally
+       cached microsoft.web.webview2\*\build\native\x64\WebView2LoaderStatic.lib without hardcoding
+       a single version. -->
+  <Target Name="ResolveMortalScWebView2Fallback" BeforeTargets="Link" Condition="'$(MortalScWebView2PropsLoaded)' != 'true' and '$(MortalScWebView2LibDir)' == '' and '$(MortalScWebView2NugetRoot)' != ''">
+    <ItemGroup>
+      <_MortalScWv2Lib Include="$(MortalScWebView2NugetRoot)\microsoft.web.webview2\*\build\native\x64\WebView2LoaderStatic.lib" />
+    </ItemGroup>
+    <PropertyGroup Condition="'@(_MortalScWv2Lib)' != ''">
+      <_MortalScWv2LibDir>$([System.IO.Path]::GetDirectoryName('%(_MortalScWv2Lib.FullPath)'))</_MortalScWv2LibDir>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(_MortalScWv2LibDir)' != ''">
+      <Link>
+        <AdditionalLibraryDirectories>$(_MortalScWv2LibDir);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+        <AdditionalDependencies>WebView2LoaderStatic.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      </Link>
+    </ItemGroup>
+  </Target>
 
   <ItemGroup>
     <Manifest Include="app.manifest" />

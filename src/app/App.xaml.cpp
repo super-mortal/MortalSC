@@ -116,6 +116,7 @@ namespace winrt::MortalSC::implementation
             (cmdLine.find(L"--smoke-v11") != std::wstring::npos) ||
             (cmdLine.find(L"--smoke-v12") != std::wstring::npos) ||
             (cmdLine.find(L"--smoke-v13") != std::wstring::npos) ||
+            (cmdLine.find(L"--smoke-v14") != std::wstring::npos) ||
             (cmdLine.find(L"--smoke-v15") != std::wstring::npos);
 
         if (!isAutomationSmoke)

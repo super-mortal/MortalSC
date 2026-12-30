@@ -66,6 +66,12 @@ struct TimelineExportOptions {
     // Only compute sizes / bitrate / estimated file size; no media is opened
     // and no file is written.
     bool estimateOnly = false;
+    // v0.14: reuse the idle pre-render cache (prerender_cache.h) for long
+    // main-track clips whose video-affecting inputs match a cached chunk; the
+    // chunk is decoded and re-encoded instead of composed again. Off by
+    // default; the lossless v0.7 fast path still takes precedence when the
+    // project is eligible for it (byte-compatible outputs stay intact).
+    bool usePrerenderCache = false;
 };
 
 struct TimelineExportEstimate {
@@ -124,6 +130,14 @@ struct TimelineExportResult {
     double audioLoudnessGainDb = 0.0;
     double audioIntegratedLufs = -70.0;
     bool audioLoudnessFromCache = false;
+    // v0.14 HTML motion: template layers were rendered through the WebView2
+    // engine (implies the scene pipeline), and how many frames carried one.
+    bool htmlApplied = false;
+    uint64_t htmlFrames = 0;
+    // v0.14 pre-render cache: chunks decoded from the idle cache and
+    // re-encoded instead of being composed again.
+    uint32_t prerenderSegmentsUsed = 0;
+    uint64_t prerenderFrames = 0;
     std::vector<std::string> warnings;
 };
 

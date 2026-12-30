@@ -1,6 +1,6 @@
 // v0.12 visual overlay unit tests: privacy blur / spotlight, multi-layer
 // B-Roll overlay video, image stickers with animations, canvas snapping,
-// one-click layer organization, JSON persistence (schema 5), ripple remaps,
+// one-click layer organization, JSON persistence (visual block since schema 5), ripple remaps,
 // GPU composition (preview == export), the asset cache and the CLI surface.
 //
 // Every expectation below was derived from the implementation constants
@@ -1075,7 +1075,7 @@ void TestJsonPersistence() {
         EditTimeline tl = PaperTimeline(4.0);
         const std::string js = SerializeEditTimelineJson(tl);
         EXPECT_EQ(js.find("\"visual\""), std::string::npos);
-        EXPECT_TRUE(Contains(js, "\"schemaVersion\": 6"));
+        EXPECT_TRUE(Contains(js, "\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion)));
         Result<EditTimeline> back = ParseEditTimelineJson(js);
         EXPECT_TRUE(back.Ok());
         EXPECT_TRUE(IsVisualIdentity(back.value.visual));
@@ -1198,31 +1198,32 @@ void TestJsonPersistence() {
         EXPECT_TRUE(HasEditTimelineFile(dir));
         Result<EditTimeline> loaded = LoadEditTimeline(dir);
         EXPECT_TRUE(loaded.Ok());
-        EXPECT_EQ(loaded.value.schemaVersion, 6);
+        EXPECT_EQ(loaded.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
         EXPECT_FALSE(loaded.value.derivedFromLegacyProject);
         EXPECT_EQ(SerializeEditTimelineJson(loaded.value), fullJson);
     }
-    // Schema 1/2/3/4/5 files with a visual block load, upgrade to 6 and reserialize identically
-    for (int v = 1; v <= 5; ++v) {
-        const std::string older = ReplaceAll(fullJson, "\"schemaVersion\": 6", "\"schemaVersion\": " + std::to_string(v));
+    // Schema 1..5 files with a visual block load, upgrade to the current version and reserialize identically
+    const std::string schemaKey = "\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion);
+    for (int v = 1; v < kCurrentEditTimelineSchemaVersion; ++v) {
+        const std::string older = ReplaceAll(fullJson, schemaKey, "\"schemaVersion\": " + std::to_string(v));
         Result<EditTimeline> o = ParseEditTimelineJson(older);
         EXPECT_TRUE(o.Ok());
-        EXPECT_EQ(o.value.schemaVersion, 6);
+        EXPECT_EQ(o.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
         EXPECT_TRUE(IsAudioIdentity(o.value.audio));
         EXPECT_TRUE(IsSubtitleTrackIdentity(o.value.subtitles));
         EXPECT_EQ(SerializeEditTimelineJson(o.value), fullJson);
     }
     // Future schema is refused
     {
-        const std::string newer = ReplaceAll(fullJson, "\"schemaVersion\": 6", "\"schemaVersion\": 7");
-        Result<EditTimeline> s7 = ParseEditTimelineJson(newer);
-        EXPECT_FALSE(s7.Ok());
-        EXPECT_EQ(s7.error.code, ErrorCode::SchemaUnsupported);
+        const std::string newer = ReplaceAll(fullJson, schemaKey, "\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion + 1));
+        Result<EditTimeline> s6 = ParseEditTimelineJson(newer);
+        EXPECT_FALSE(s6.Ok());
+        EXPECT_EQ(s6.error.code, ErrorCode::SchemaUnsupported);
     }
     // Malformed visual blocks
     auto bad = [](const std::string& visualJson, const std::string& needle) {
         Result<EditTimeline> r = ParseEditTimelineJson(
-            "{\"schemaVersion\": 6, \"sources\": [], \"clips\": [], \"markers\": [], \"visual\": " + visualJson + "}");
+            "{\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion) + ", \"sources\": [], \"clips\": [], \"markers\": [], \"visual\": " + visualJson + "}");
         EXPECT_FALSE(r.Ok());
         EXPECT_EQ(r.error.code, ErrorCode::InvalidArgument);
         EXPECT_TRUE(Contains(r.error.message, "edit_timeline.json 内容无效："));
@@ -3431,7 +3432,7 @@ void TestCliVisual() {
     {
         Result<EditTimeline> tl = LoadEditTimeline(pkg);
         EXPECT_TRUE(tl.Ok());
-        EXPECT_EQ(tl.value.schemaVersion, 6);
+        EXPECT_EQ(tl.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
         EXPECT_EQ(tl.value.visual.blurRegions.size(), size_t(1));
         EXPECT_NEAR(tl.value.visual.blurRegions[0].blurStrength, 0.8, 1e-12);
         EXPECT_NEAR(tl.value.visual.blurRegions[0].rect.width, 0.3, 1e-12);

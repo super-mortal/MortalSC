@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mortalsc/canvas_layout.h"
 #include "mortalsc/cursor_motion.h"
 #include "mortalsc/motion_track.h"
 #include "mortalsc/scene_timeline.h"
@@ -152,6 +153,18 @@ struct VisualBitmapRef {
     std::shared_ptr<const void> keepAlive;
 };
 
+// v0.14: one HTML motion layer of a frame (premultiplied B8G8R8A8 at canvas
+// size, rendered offline by HtmlMotionEngine::RenderFrame for exactly this
+// output time). Layers are matched to EvaluatedHtmlMotionFrame::layers by id.
+struct HtmlLayerBitmapRef {
+    std::string id;
+    const uint8_t* bgra = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    double alpha = 1.0;             // opacity x fade (0 -> skipped)
+    std::shared_ptr<const void> keepAlive;
+};
+
 // v0.10 unified scene composition request: renders background (solid/gradient/
 // 5 geometric patterns/3 GPU HLSL dynamic flows/image/loop-video/Windows
 // wallpaper + optional blur), lossless cropped screen + source-aligned cursor/
@@ -206,6 +219,17 @@ struct SceneCompositeRequest {
     EvaluatedVisualFrame visual{};
     std::vector<VisualBitmapRef> overlayFrames;   // one per active overlay layer (by id)
     std::vector<VisualBitmapRef> stickerImages;   // one per active sticker layer (by id, PBGRA)
+
+    // v0.14 HTML motion layers (full-canvas premultiplied bitmaps, transition
+    // first then the overlay lanes) drawn above the camera picture and below
+    // the key hints. An identity timeline leaves this empty (v0.12 output).
+    std::vector<HtmlLayerBitmapRef> htmlLayers;
+    // When true the camera picture is drawn INSIDE the camera slot of the
+    // active HTML layer (rounded, aspect-fill) instead of the scene camera
+    // post geometry, so the embedded slot frames the picture.
+    bool htmlCameraSlotActive = false;
+    NormalizedRect2D htmlCameraSlotRect{0.70, 0.66, 0.24, 0.28};
+    double htmlCameraSlotRadius = 0.08;          // fraction of min(w, h) / 2
 
     // Output targets (at least one of outNv12 or outBgra must be non-null).
     uint8_t* outNv12 = nullptr;

@@ -1317,6 +1317,17 @@ namespace mortalsc::ui
         }
         if (!m_visualSelId.empty()) ClearVisualSelection();
         if (!m_audioSelId.empty()) ClearAudioSelection();
+        // v0.14: ... and with the HTML motion clip selection (a pending one
+        // included), so one lane highlights and the inspector shows one of them.
+        if (!m_htmlSelId.empty() || !m_pendingHtmlSelId.empty())
+        {
+            m_htmlSelId.clear();
+            m_pendingHtmlSelId.clear();
+            m_htmlSelElementId.clear();
+            m_htmlDragging = false;
+            m_htmlDragHandle = CropDragHandle::None;
+            m_timelineCtl.SetHtmlSelection(std::string());
+        }
         m_timelineCtl.SetSubtitleSelection(id);
         if (seekPlayhead && m_timeline)
         {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mortalsc/audio_mix.h"
+#include "mortalsc/html_motion_timeline.h"
 #include "mortalsc/motion_track.h"
 #include "mortalsc/project.h"
 #include "mortalsc/scene_timeline.h"
@@ -55,9 +56,16 @@ namespace mortalsc {
 //       style inspector settings, entrance animations, holdToNext). v1..v5
 //       files load with an empty default subtitle track; the key is omitted
 //       when the subtitle track is identity.
+//   7 - v0.14 adds the optional `htmlMotion` object (HTML motion overlay
+//       clips on two overlay lanes) and the main-track clip kind "motion"
+//       (full-screen chapter transitions carrying an inline `htmlMotion`
+//       object with template / parameter overrides / element edits). v1..v6
+//       files load with an empty html motion track; both keys are omitted
+//       while unused, so projects without v0.14 data stay byte-identical
+//       apart from the version number.
 // ---------------------------------------------------------------------------
 
-constexpr int kCurrentEditTimelineSchemaVersion = 6;
+constexpr int kCurrentEditTimelineSchemaVersion = 7;
 constexpr const char* kEditTimelineFileName = "edit_timeline.json";
 
 constexpr int64_t kEditTimeUnitsPerSecond = 10'000'000LL;
@@ -69,9 +77,10 @@ constexpr int64_t kEditMinClipDuration100ns = 10'000LL;
 constexpr int64_t kEditMaxClipDuration100ns = 12LL * 3600LL * kEditTimeUnitsPerSecond;
 
 enum class EditClipKind {
-    Media = 0,  // plays a source range [sourceIn, sourceOut) at `speed`
-    Freeze = 1, // holds the frame of `sourceId` at `sourceIn` for `duration`
-    Black = 2   // solid black for `duration`
+    Media = 0,   // plays a source range [sourceIn, sourceOut) at `speed`
+    Freeze = 1,  // holds the frame of `sourceId` at `sourceIn` for `duration`
+    Black = 2,   // solid black for `duration`
+    Motion = 3   // v0.14 full-screen HTML motion chapter transition (`htmlMotion`)
 };
 
 const char* ToString(EditClipKind kind) noexcept;
@@ -119,8 +128,12 @@ struct EditClip {
     int64_t sourceOut100ns = 0;     // Media: out-point (exclusive); Freeze: == sourceIn
     double speed = 1.0;             // Media only, [kEditMinClipSpeed, kEditMaxClipSpeed]
     int64_t timelineStart100ns = 0; // output position; always recomputed by normalization
-    int64_t duration100ns = 0;      // Media: round((out - in) / speed); Freeze/Black: explicit
+    int64_t duration100ns = 0;      // Media: round((out - in) / speed); Freeze/Black/Motion: explicit
     std::string label;
+    // v0.14: template / params / element edits of a Motion clip (default for
+    // every other kind). Ripple edits move the clip as a whole; its content
+    // is driven by the clip-local time, so nothing inside needs remapping.
+    HtmlMotionClipData htmlMotion;
 
     int64_t TimelineEnd100ns() const noexcept { return timelineStart100ns + duration100ns; }
 };
@@ -154,6 +167,10 @@ struct EditTimeline {
     // v0.13 bilingual subtitle track (output clock). Empty/default for older
     // projects; ripple edits remap subtitle cues together with markers/motion/scene/visual.
     SubtitleTrack subtitles;
+    // v0.14 HTML motion overlay clips (two lanes, rendered by the WebView2
+    // motion engine). Empty for every v0.8..v0.12 project; ripple edits remap
+    // the overlays exactly like the visual clips.
+    HtmlMotionTrack htmlMotion;
     // Runtime-only: true when synthesized from a package without edit_timeline.json.
     bool derivedFromLegacyProject = false;
 
@@ -214,7 +231,7 @@ Result<std::string> ResolveEditSourcePathUtf8(
 struct EditSourceTimeRef {
     int clipIndex = -1;
     const EditClip* clip = nullptr;         // nullptr when outside every clip
-    const EditMediaSource* source = nullptr; // nullptr for Black clips / outside
+    const EditMediaSource* source = nullptr; // nullptr for Black/Motion clips / outside
     int64_t source100ns = 0;                 // valid when source != nullptr
     bool frozen = false;                     // Freeze clip: source time is held
 };
@@ -294,7 +311,8 @@ Result<EditTimeline> InsertFreezeFrame(
     int64_t duration100ns);
 
 // Inserts a Black clip at timeline100ns (splits the covered clip; appends
-// when timeline100ns == total duration).
+// when timeline100ns == total duration). The v0.14 chapter transition is the
+// analogous Motion clip: InsertHtmlMotionTransition (html_motion_timeline.h).
 Result<EditTimeline> InsertBlack(
     const EditTimeline& timeline,
     int64_t timeline100ns,
@@ -541,12 +559,16 @@ Result<std::string> CopyMediaIntoPackage(
 // - schemaVersion > kCurrentEditTimelineSchemaVersion -> SchemaUnsupported
 // - schemaVersion < 1 -> InvalidArgument
 // The result is normalized; inconsistent/invalid fields are rejected. The
-// optional `motion`, `scene` and `audio` objects are parsed strictly
-// (present keys must have the expected type; absent keys keep their
-// defaults) and validated.
+// optional `motion`, `scene`, `audio`, `visual`, `subtitles` and `htmlMotion`
+// objects are parsed strictly (present keys must have the expected type;
+// absent keys keep their defaults) and validated. Schema 1..6 files are
+// normalized to the current version.
 Result<EditTimeline> ParseEditTimelineJson(const std::string& jsonText);
 
 // Deterministic serialization (stable key order, stable number formatting).
+// `motion`, `scene`, `audio`, `visual` and `htmlMotion` are omitted while
+// they carry no data, so older projects stay byte-identical apart from the
+// version number.
 std::string SerializeEditTimelineJson(const EditTimeline& timeline, int indent = 2);
 
 std::string EditTimelinePathUtf8(const std::string& packageDirUtf8);

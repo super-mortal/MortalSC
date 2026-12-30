@@ -6,7 +6,9 @@
 #include "mortalsc/audio_mix_engine.h"
 #include "mortalsc/clip_exporter.h"
 #include "mortalsc/frame_compositor.h"
+#include "mortalsc/html_motion_engine.h"
 #include "mortalsc/mp4_duration.h"
+#include "mortalsc/prerender_cache.h"
 #include "mortalsc/project.h"
 #include "mortalsc/wav_writer.h"
 #include "export_shared.h"
@@ -24,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -91,6 +94,33 @@ int64_t OutputSampleTime100ns(uint32_t sampleIndex, int64_t chunkStart100ns) {
         kOutAudioSampleRate);
 }
 
+// v0.14 pre-render chunk lookup by frame index. A chunk is written by this
+// exporter on the output frame grid, so its frame `frameIndex` carries the
+// timestamp firstFrameTs100ns + OutputFrameTimeStamp100ns(frameIndex). The
+// anchor is the chunk's first presentation timestamp rather than 0: encoders
+// that emit B-frames (the software H.264 MFT on machines without a hardware
+// encoder) start the stream one frame after zero and the MP4 sink stores no
+// edit list for that, so the floor rule applied from 0 would hand out frame
+// frameIndex - 1 (the first frame twice). Apart from the anchor the FrameAt
+// floor / seek / hold rules apply unchanged.
+const std::vector<uint8_t>* PrerenderChunkFrameAt(
+    SourceVideoReader& rd, int64_t firstFrameTs100ns, uint64_t frameIndex, uint32_t fps) {
+    const int64_t gridTs = OutputFrameTimeStamp100ns(frameIndex, fps);
+    const int64_t halfFrame = std::max<int64_t>(
+        1, (OutputFrameTimeStamp100ns(frameIndex + 1u, fps) - gridTs) / 2);
+    // Half a frame of slack on both sides: the frame nearest to the grid time
+    // is the one wanted, however the container rounded its timestamps.
+    const int64_t target = firstFrameTs100ns + gridTs + halfFrame;
+    if (rd.readerNeedsSeek || (rd.haveCurrent && target < rd.currentTs) ||
+        (rd.haveNext && rd.haveCurrent && target - rd.nextTs > export_detail::kVideoSeekGapThreshold100ns)) {
+        // FrameAt() would seek straight to `target` and reach the first sample
+        // at or after it (frameIndex + 1); seek half a frame early so the floor
+        // rule lands on frameIndex itself after decoding forward.
+        rd.Seek(std::max<int64_t>(0, firstFrameTs100ns + gridTs - halfFrame));
+    }
+    return rd.FrameAt(target);
+}
+
 std::string JoinErrors(const std::vector<ErrorInfo>& errors, size_t maxItems = 5) {
     std::string joined;
     for (size_t i = 0; i < errors.size() && i < maxItems; ++i) {
@@ -110,12 +140,24 @@ std::string JoinErrors(const std::vector<ErrorInfo>& errors, size_t maxItems = 5
 
 struct ExportSegment {
     int clipIndex = -1;
-    int sourceIndex = -1; // index into plan.sources (-1 for Black)
+    int sourceIndex = -1; // index into plan.sources (-1 for Black / Motion)
     EditClipKind kind = EditClipKind::Black;
     int64_t outStart100ns = 0;
     int64_t outEnd100ns = 0;
     int64_t srcStart100ns = 0;
     const EditClip* clip = nullptr;
+    // v0.14 pre-render cache: frames of this sub-segment come ready-made
+    // from a cached chunk (index into the prerender readers, chunk start on
+    // the output clock); nothing is composed for them. sourceIndex stays
+    // the live source so a chunk that fails to open falls back to a live
+    // render of the same clip.
+    bool prerendered = false;
+    int prerenderIndex = -1;
+    int64_t prerenderChunkStart100ns = 0;
+    // Presentation timestamp of the chunk's frame 0 (0 for most encoders, one
+    // frame later for B-frame encoders; see PrerenderChunkFrameAt).
+    int64_t prerenderChunkFirstFrameTs100ns = 0;
+    std::string prerenderPathUtf8;
 };
 
 // ---------------------------------------------------------------------------
@@ -529,6 +571,12 @@ bool IsTimelineExportFastPathEligible(
     if (!IsVisualIdentity(timeline.visual)) return false;
     // v0.13 subtitles need the GPU compositor; the v0.7 exporter cannot render them.
     if (timeline.subtitles.enabled && !timeline.subtitles.cues.empty()) return false;
+    // v0.14 HTML motion layers need the WebView2 engine + scene pipeline, and
+    // the v0.7 exporter cannot render them.
+    if (!IsHtmlMotionIdentity(timeline)) return false;
+    // v0.14 cache reuse: the lossless stream-copy fast path always wins over
+    // decoding + re-encoding a cached chunk; the cache is only consulted on
+    // the composing path (ExportEditTimelineToMp4 checks this first).
     const uint32_t sourceFps = static_cast<uint32_t>(std::lround(
         static_cast<double>(primaryFpsNum) / static_cast<double>(std::max(1u, primaryFpsDen))));
     return sourceFps == options.fps;
@@ -714,7 +762,19 @@ TimelineExportResult ExportEditTimelineToMp4(
     // v0.12: privacy / overlay / sticker tracks are rendered by the scene
     // pipeline, so a visual track forces it even when the scene is identity.
     const bool visualActive = !IsVisualIdentity(timeline.visual);
-    const bool scenePath = sceneActive || visualActive;
+    // v0.14: HTML motion layers (transition clips + overlay lanes) inside the
+    // export range are drawn by the scene pipeline's final D2D pass.
+    bool htmlActive = false;
+    for (const EditClip& c : timeline.clips) {
+        if (c.kind == EditClipKind::Motion && c.TimelineEnd100ns() > range.start100ns &&
+            c.timelineStart100ns < range.end100ns) {
+            htmlActive = true;
+        }
+    }
+    for (const HtmlMotionClip& o : timeline.htmlMotion.overlays) {
+        if (o.End100ns() > range.start100ns && o.start100ns < range.end100ns) htmlActive = true;
+    }
+    const bool scenePath = sceneActive || visualActive || htmlActive;
     const int64_t totalDur100ns = range.Duration100ns();
     const uint64_t totalVideoFrames = static_cast<uint64_t>(
         (static_cast<uint64_t>(totalDur100ns) * opts.fps + static_cast<uint64_t>(kHnsPerSecond) - 1) /
@@ -772,7 +832,7 @@ TimelineExportResult ExportEditTimelineToMp4(
         seg.srcStart100ns = (clip.kind == EditClipKind::Media)
             ? MapOutputTimeToClipSource(clip, std::max(cs, range.start100ns))
             : clip.sourceIn100ns;
-        if (clip.kind != EditClipKind::Black) {
+        if (clip.kind != EditClipKind::Black && clip.kind != EditClipKind::Motion) {
             const EditMediaSource* source = timeline.FindSource(clip.sourceId);
             if (!source) {
                 res.error = ErrorInfo::Make(ErrorCode::InvalidArgument, "片段 " + clip.id + " 引用了不存在的媒体源。");
@@ -784,6 +844,16 @@ TimelineExportResult ExportEditTimelineToMp4(
     }
     if (segments.empty()) {
         res.error = ErrorInfo::Make(ErrorCode::InvalidArgument, "导出范围内没有任何片段。");
+        return res;
+    }
+    // v0.14: HTML motion inside the range needs the WebView2 engine. A missing
+    // runtime is an actionable error with the official guidance (never a
+    // crash, never a download); nothing has been written at this point.
+    HtmlMotionEngine& htmlEngine = HtmlMotionEngine::Shared();
+    if (htmlActive && htmlEngine.Probe() != HtmlMotionEngine::Availability::Available) {
+        res.error = ErrorInfo::Make(
+            ErrorCode::RuntimeError,
+            "导出范围包含 HTML 动效，但 " + HtmlMotionEngine::MissingRuntimeGuidance());
         return res;
     }
     if (posterClip) {
@@ -862,6 +932,111 @@ TimelineExportResult ExportEditTimelineToMp4(
             res.warnings.push_back("源屏幕轨已包含原始硬件光标（cursorMode=baked），已默认跳过后期矢量光标绘制以避免重影。");
             compositorSettings.cursorEnabled = false;
         }
+    }
+
+    // v0.14 idle pre-render cache: long clips whose cached chunks match every
+    // video-affecting input are decoded from the cache and re-encoded. The
+    // segment list is split into live / cached sub-segments; audio is still
+    // mixed live (the chunks are video only).
+    std::vector<std::unique_ptr<SourceVideoReader>> prerenderReaders;
+    std::vector<int64_t> prerenderFirstFrameTs100ns;   // per reader: first frame's timestamp
+    uint32_t prerenderSegmentsUsed = 0;
+    if (opts.usePrerenderCache) {
+        // Same key inputs the idle scheduler / the CLI build (prerender_cache.h).
+        // The resolved settings are hashed (before the baked-cursor guard):
+        // the guard's outcome is already implied by the screen cursor-mode
+        // token and the mouse events file stamp inside the key.
+        PrerenderKeyInputs keyInputs = BuildPrerenderKeyInputs(
+            manifest, packageDirUtf8, opts, res.estimate, resolvedCompositor.settings, !hasCaptureMetadata);
+
+        std::vector<PrerenderSegment> plan = PlanPrerenderSegments(timeline, opts.fps);
+        std::vector<ExportSegment> rebuilt;
+        rebuilt.reserve(segments.size());
+        for (const ExportSegment& seg : segments) {
+            if (seg.kind != EditClipKind::Media || !seg.clip) {
+                rebuilt.push_back(seg);
+                continue;
+            }
+            const int64_t absStart = range.start100ns + seg.outStart100ns;
+            const int64_t absEnd = range.start100ns + seg.outEnd100ns;
+            std::vector<const PrerenderSegment*> hits;
+            for (PrerenderSegment& ps : plan) {
+                if (ps.clipIndex >= timeline.clips.size() ||
+                    timeline.clips[ps.clipIndex].id != seg.clip->id) continue;
+                if (ps.End100ns() <= absStart || ps.start100ns >= absEnd) continue;
+                ps.key = ComputePrerenderSegmentKey(timeline, keyInputs, ps.start100ns, ps.duration100ns);
+                if (LookupPrerenderSegment(ps)) hits.push_back(&ps);
+            }
+            if (hits.empty()) {
+                rebuilt.push_back(seg);
+                continue;
+            }
+            int64_t cursor = absStart;
+            auto pushLive = [&](int64_t a, int64_t b) {
+                if (b <= a) return;
+                ExportSegment live = seg;
+                live.outStart100ns = a - range.start100ns;
+                live.outEnd100ns = b - range.start100ns;
+                live.srcStart100ns = MapOutputTimeToClipSource(*seg.clip, a);
+                rebuilt.push_back(live);
+            };
+            for (const PrerenderSegment* ps : hits) {
+                const int64_t a = std::max(ps->start100ns, absStart);
+                const int64_t b = std::min(ps->End100ns(), absEnd);
+                pushLive(cursor, a);
+                ExportSegment cached = seg;    // sourceIndex kept: see ExportSegment
+                cached.outStart100ns = a - range.start100ns;
+                cached.outEnd100ns = b - range.start100ns;
+                cached.prerendered = true;
+                cached.prerenderChunkStart100ns = ps->start100ns;
+                cached.prerenderPathUtf8 = ps->mp4PathUtf8;
+                rebuilt.push_back(cached);
+                cursor = b;
+            }
+            pushLive(cursor, absEnd);
+        }
+        segments = std::move(rebuilt);
+        // One decoder per cached chunk; a chunk that fails to open falls back
+        // to a live sub-segment (never a failed export).
+        std::map<std::string, int> chunkIndex;
+        for (ExportSegment& seg : segments) {
+            if (!seg.prerendered) continue;
+            auto it = chunkIndex.find(seg.prerenderPathUtf8);
+            if (it == chunkIndex.end()) {
+                auto reader = std::make_unique<SourceVideoReader>();
+                reader->sourceId = "prerender:" + seg.prerenderPathUtf8;
+                reader->path = PathFromUtf8(seg.prerenderPathUtf8);
+                reader->cancelFlag = opts.cancelFlag;
+                bool opened = reader->Open().Ok();
+                int64_t firstFrameTs = 0;
+                if (opened) {
+                    // Anchor of the chunk's frame grid (PrerenderChunkFrameAt):
+                    // decoded once here; the first lookup seeks back into place.
+                    opened = (reader->FrameAt(0) != nullptr);
+                    firstFrameTs = reader->currentTs;
+                    reader->readerNeedsSeek = true;
+                }
+                if (!opened) {
+                    it = chunkIndex.emplace(seg.prerenderPathUtf8, -1).first;
+                } else {
+                    it = chunkIndex.emplace(seg.prerenderPathUtf8, static_cast<int>(prerenderReaders.size())).first;
+                    prerenderFirstFrameTs100ns.push_back(firstFrameTs);
+                    prerenderReaders.push_back(std::move(reader));
+                }
+            }
+            seg.prerenderIndex = it->second;
+            if (seg.prerenderIndex >= 0) {
+                seg.prerenderChunkFirstFrameTs100ns =
+                    prerenderFirstFrameTs100ns[static_cast<size_t>(seg.prerenderIndex)];
+            }
+            if (seg.prerenderIndex < 0) {
+                seg.prerendered = false;
+                seg.srcStart100ns = MapOutputTimeToClipSource(*seg.clip, range.start100ns + seg.outStart100ns);
+            } else {
+                ++prerenderSegmentsUsed;
+            }
+        }
+        if (prerenderSegmentsUsed == 0) prerenderReaders.clear();
     }
     const bool cursorOverlayWanted =
         !mouseEvents.empty() && compositorSettings.cursorEnabled &&
@@ -962,6 +1137,8 @@ TimelineExportResult ExportEditTimelineToMp4(
     uint64_t cameraPipFrames = 0;
     uint64_t motionFrames = 0;
     uint64_t subtitleFrames = 0;
+    uint64_t htmlFrames = 0;          // v0.14 frames carrying an HTML motion layer
+    uint64_t prerenderFrames = 0;     // v0.14 frames served from the idle cache
     std::vector<uint8_t> cameraBgra; // GPU PiP upload buffer (motion/scene path)
 
     // v0.11 audio: the shared mix engine (bus gains / denoise / music + sfx +
@@ -1039,6 +1216,7 @@ TimelineExportResult ExportEditTimelineToMp4(
     auto failExport = [&](ErrorInfo err) -> TimelineExportResult {
         sink.writer.Reset();
         for (auto& r : readers) r->reader.Reset();
+        for (auto& r : prerenderReaders) r->reader.Reset();
         cameraReader.reader.Reset();
         wallpaperCache.Clear();
         visualAssets.Clear();
@@ -1153,12 +1331,37 @@ TimelineExportResult ExportEditTimelineToMp4(
         bool primarySegment = false;
         const EditMediaSource* segSource = (seg.sourceIndex >= 0) ? planSources[static_cast<size_t>(seg.sourceIndex)] : nullptr;
         const bool isBlack = (seg.kind == EditClipKind::Black) || !segSource;
+        const bool preComposited = seg.prerendered;   // v0.14 cache chunk: picture complete, never composed again
         bool havePicture = false;
         const std::vector<uint8_t>* rawSceneSrcFrame = nullptr;
         uint32_t rawSceneSrcW = outW;
         uint32_t rawSceneSrcH = outH;
 
-        if (!isBlack) {
+        if (preComposited) {
+            // v0.14 pre-render cache: the composed frame comes ready-made from
+            // the cached chunk (same frame grid as this export; indexed from
+            // the chunk's first frame, see PrerenderChunkFrameAt).
+            SourceVideoReader* rd = prerenderReaders[static_cast<size_t>(seg.prerenderIndex)].get();
+            rd->cancelFlag = opts.cancelFlag;
+            const double relFrames = static_cast<double>(range.start100ns + outTs - seg.prerenderChunkStart100ns) *
+                static_cast<double>(opts.fps) / 1e7;
+            const int64_t idx = std::max<int64_t>(0, static_cast<int64_t>(std::floor(relFrames + 1e-6)));
+            const std::vector<uint8_t>* srcFrame = PrerenderChunkFrameAt(
+                *rd, seg.prerenderChunkFirstFrameTs100ns, static_cast<uint64_t>(idx), opts.fps);
+            if (!srcFrame) {
+                if (rd->lastError == "cancelled") return cancelExport();
+                return failExport(ErrorInfo::Make(
+                    ErrorCode::MediaFoundationError, "预渲染缓存片段解码失败：" + rd->lastError));
+            }
+            if (srcFrame->size() == frameBytes) {
+                std::memcpy(frame.data(), srcFrame->data(), frameBytes);
+            } else if (!ScaleNv12Letterbox(
+                           srcFrame->data(), rd->frameW, rd->frameH, frame.data(), frameBytes, outW, outH)) {
+                return failExport(ErrorInfo::Make(ErrorCode::RuntimeError, "预渲染缓存帧缩放失败。"));
+            }
+            havePicture = true;
+            ++prerenderFrames;
+        } else if (!isBlack) {
             if (seg.kind == EditClipKind::Media) {
                 srcTime = MapOutputTimeToClipSource(*seg.clip, range.start100ns + outTs);
                 SourceVideoReader* rd = readersByPlanIndex[static_cast<size_t>(seg.sourceIndex)];
@@ -1244,7 +1447,7 @@ TimelineExportResult ExportEditTimelineToMp4(
 
         // Camera PiP: apply ±10s multi-anchor sync offset when v0.10 scene is active.
         EvaluatedSceneFrameState prelimScene{};
-        if (scenePath) {
+        if (scenePath && !preComposited) {
             prelimScene = EvaluateSceneFrame(
                 timeline, absTimelineT, outW, outH,
                 cameraReader.width > 0 ? cameraReader.width : 1920u,
@@ -1262,7 +1465,8 @@ TimelineExportResult ExportEditTimelineToMp4(
             cameraFrameReady = cameraReader.latest.valid;
         }
 
-        if (scenePath) {
+        uint64_t htmlLayerCount = 0;
+        if (scenePath && !preComposited) {
             motion_pipeline::MotionFramePlan plan{};
             if (motionActive && !isBlack && havePicture) {
                 const FittedRect letterbox = export_detail::LetterboxDstRect(rawSceneSrcW, rawSceneSrcH, outW, outH);
@@ -1377,6 +1581,45 @@ TimelineExportResult ExportEditTimelineToMp4(
             sreq.visual = std::move(evalVisual);
             sreq.overlayFrames = std::move(overlayFrames);
             sreq.stickerImages = std::move(stickerImages);
+
+            // v0.14 HTML motion: every active layer (transition first, then
+            // the overlay lanes) is rendered offline at exactly this output
+            // time and drawn full-canvas above the camera picture.
+            if (htmlActive) {
+                const EvaluatedHtmlMotionFrame evalHtml = EvaluateHtmlMotionFrame(timeline, absTimelineT);
+                const bool cameraVisible = hasCamera && primarySegment && cameraFrameReady &&
+                    evalScene.cameraGeometry.visible;
+                bool slotAssigned = false;
+                std::vector<std::shared_ptr<HtmlMotionBitmap>> htmlBitmaps;
+                htmlBitmaps.reserve(evalHtml.layers.size());
+                for (const EvaluatedHtmlMotionLayer& layer : evalHtml.layers) {
+                    if (!layer.data || layer.alpha <= 1e-4) continue;
+                    const HtmlMotionTemplateInfo* tpl = FindHtmlMotionTemplate(layer.data->templateId);
+                    if (!tpl) continue;
+                    const bool slotHere = cameraVisible && !slotAssigned && layer.data->showCameraSlot && tpl->hasCameraSlot;
+                    auto bitmap = std::make_shared<HtmlMotionBitmap>();
+                    const HtmlMotionRenderRequest hreq = MakeHtmlMotionRenderRequest(
+                        *layer.data, layer.localSec, outW, outH, slotHere, false, packageDirUtf8);
+                    ErrorInfo hErr = htmlEngine.RenderFrame(hreq, *bitmap);
+                    if (!hErr.Ok()) return failExport(hErr);
+                    if (slotHere) {
+                        slotAssigned = true;
+                        sreq.htmlCameraSlotActive = true;
+                        sreq.htmlCameraSlotRect = layer.data->cameraSlotRect;
+                        sreq.htmlCameraSlotRadius = layer.data->slotCornerRadius;
+                    }
+                    HtmlLayerBitmapRef ref{};
+                    ref.id = layer.id;
+                    ref.bgra = bitmap->bgra.data();
+                    ref.width = bitmap->width;
+                    ref.height = bitmap->height;
+                    ref.alpha = layer.alpha;
+                    ref.keepAlive = bitmap;
+                    htmlBitmaps.push_back(std::move(bitmap));
+                    sreq.htmlLayers.push_back(std::move(ref));
+                }
+                htmlLayerCount = sreq.htmlLayers.size();
+            }
             sreq.outNv12 = frame.data();
             sreq.outNv12Bytes = frameBytes;
             ErrorInfo sceneErr = frameCompositor.CompositeSceneFrame(sreq);
@@ -1384,7 +1627,8 @@ TimelineExportResult ExportEditTimelineToMp4(
             if (sreq.capturePoster) posterCaptured = true;
             if (sreq.drawCamera && evalScene.cameraGeometry.visible) ++cameraPipFrames;
             if (plan.motionActive) ++motionFrames;
-        } else if (motionActive && !isBlack && havePicture) {
+            if (htmlLayerCount > 0) ++htmlFrames;
+        } else if (motionActive && !isBlack && havePicture && !preComposited) {
             // v0.9: letterboxed 1x picture + source-aligned overlays -> GPU
             // warp (zoom / 3D / opening, vignette, motion blur, DoF) -> poster
             // -> GPU camera PiP + canvas-aligned key hints. One evaluation for
@@ -1431,7 +1675,10 @@ TimelineExportResult ExportEditTimelineToMp4(
             if (req.capturePoster) posterCaptured = true;
             if (drawPip) ++cameraPipFrames;
             ++motionFrames;
-        } else {
+        } else if (!preComposited) {
+            // A pre-rendered frame arrives complete (cursor, camera, motion,
+            // scene, HTML layers and v0.13 subtitles are baked into the chunk):
+            // composing here again would draw the subtitles twice.
             if (cameraFrameReady) {
                 const bool composed = export_detail::CompositeCameraPipNv12Checked(
                     frame.data(), frameBytes, outW, outH, cameraReader.latest, camPip, camMirror);
@@ -1485,6 +1732,7 @@ TimelineExportResult ExportEditTimelineToMp4(
     HRESULT hr = sink.writer->Finalize();
     sink.writer.Reset();
     for (auto& r : readers) r->reader.Reset();
+    for (auto& r : prerenderReaders) r->reader.Reset();
     cameraReader.reader.Reset();
     wallpaperCache.Clear();
     visualAssets.Clear();
@@ -1541,6 +1789,10 @@ TimelineExportResult ExportEditTimelineToMp4(
     res.subtitleFrames = subtitleFrames;
     res.videoFramesWritten = videoFramesWritten;
     res.audioFramesWritten = audioFramesFed;
+    res.htmlApplied = htmlActive;
+    res.htmlFrames = htmlFrames;
+    res.prerenderSegmentsUsed = prerenderSegmentsUsed;
+    res.prerenderFrames = prerenderFrames;
     reportProgress(1.0);
     return res;
 }
