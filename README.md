@@ -169,7 +169,7 @@ MortalSC/
 
 构建与测试产物（`build/`、`dist/`）以及本地开发文档与辅助脚本目录均已由 `.gitignore` 忽略，不随源码仓库分发。
 
-GitHub Actions（`.github/workflows/ci.yml`）在 PR 与推送 `main` 时自动执行版本一致性检查（校验 `CMakeLists.txt`、`src/app/MortalSC.rc`、`installer/MortalSC.iss` 与 `README.md` 中的版本号及安装包名一致），随后执行 Release 构建、核心单元测试、v0.10 / v0.12 / v0.13 / v0.14 独立单元测试（各带断言数下限门禁）、CLI `--help` 自检与 WinUI 应用 `--smoke-v14` 冒烟步骤。更新版本号或用户可见行为时，请同步更新 `README.md` 中的版本标记（`vX.Y.Z`）、安装包名（`MortalSC-Setup-X.Y.Z.exe`）以及功能、CLI 与单测数说明，避免版本一致性检查失败；该检查为机械校验，不替代版本收尾的完整文档核对。
+GitHub Actions（`.github/workflows/ci.yml`）在 PR 与推送 `main` 时自动执行版本一致性检查（校验 `CMakeLists.txt`、`src/app/MortalSC.rc`、`installer/MortalSC.iss` 与 `README.md` 中的版本号及安装包名一致），随后执行 Release 构建、核心单元测试、v0.10 / v0.12 / v0.13 / v0.14 独立单元测试（各带断言数下限门禁）、CLI `--help` 自检与 WinUI 应用 `--smoke-v14` 冒烟步骤（GitHub 托管运行器没有硬件 D3D11 设备、录制器无法启动，该步骤在运行器上只核对应用启动与这一精确原因并报告 SKIPPED；完整冒烟由本地门禁真实执行）。更新版本号或用户可见行为时，请同步更新 `README.md` 中的版本标记（`vX.Y.Z`）、安装包名（`MortalSC-Setup-X.Y.Z.exe`）以及功能、CLI 与单测数说明，避免版本一致性检查失败；该检查为机械校验，不替代版本收尾的完整文档核对。
 
 ## 环境要求
 
@@ -443,7 +443,7 @@ msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x
   - **叠加轨道**：最多 2 条叠加轨道，同一轨道允许时间重叠（渲染按 轨道 → 开始时间 → 时长 → ID 排序，后出现者覆盖），不做自动避让；插入 / 删除转场时位于其后的叠加片段按时机同步平移。
   - **预渲染缓存**：复用 = 解码缓存分段后重新编码（二次压缩，画质略低于一次性合成；无损单片段快速路径优先，不受影响）；缓存键覆盖导出分辨率 / 帧率 / 编码 / 画质 / 摄像头与运镜开关、估算宽高与码率、合成器设置、事件文件与源文件指纹，任何视觉输入变化都重新渲染；仅媒体片段 ≥ 10 s 的工程受益，分段 ≤ 30 s 且按帧对齐，区间导出的起点非帧对齐时最多偏移 1 帧；缓存只存视频（音频始终实时混音），LRU 2 GB 配额，残留临时文件在维护时清理；预渲染只在交流电源 + 用户空闲 ≥ 8 s + 编辑器空闲时进行，自动化冒烟模式与工具栏「缓存」关闭时从不调度；工具栏开关关闭后已缓存分段仍保留（键仍有效）。
   - **CLI**：v0.14 命令彼此独占且不能与任何其他命令（含 `--timeline-info`）混用；`--prerender-cache-run` 不要求交流电源 / 空闲，渲染的视频分段与编辑器空闲预渲染共用同一缓存与键。
-  - **CI 与本地门禁**：GitHub Actions 按独立步骤运行 `mortal_v014_html_motion_tests.exe`（无 WebView2 SDK / 运行时的构建走 `RuntimeMissing` 降级断言，下限 2204，且不少于 14 组；带 WebView2 SDK 与运行时的运行器走完整断言，2462 项）与 WinUI 应用的 `--smoke-v14` 冒烟步骤（自包含应用在运行器上真实录制 2.5 秒区域工程并导出 MP4；GitHub 托管运行器自带 WebView2 运行时，单测按完整断言执行，CI 下限 2204 为无 SDK / 运行时构建走 `RuntimeMissing` 降级路径的实测值）；本地门禁脚本完整覆盖 v0.14 单测、CLI 正反向用例与 `--smoke-v14`。
+  - **CI 与本地门禁**：GitHub Actions 按独立步骤运行 `mortal_v014_html_motion_tests.exe`（无 WebView2 SDK / 运行时的构建走 `RuntimeMissing` 降级断言，下限 2204，且不少于 14 组；带 WebView2 SDK 与运行时的运行器走完整断言，2462 项）与 WinUI 应用的 `--smoke-v14` 冒烟步骤（自包含应用在运行器上启动并执行完整流程——录制 2.5 秒区域工程 → 编辑器 → 导出 MP4；GitHub 托管运行器自带 WebView2 运行时，单测按完整断言执行，CI 下限 2204 为无 SDK / 运行时构建走 `RuntimeMissing` 降级路径的实测值；但运行器没有硬件 D3D11 设备，录制器以 0x887A0004 无法启动，步骤只在这一精确原因下报告 SKIPPED，其余任何失败仍判为失败）；完整冒烟（真实录制 → HTML 合成 → 导出）由本地门禁脚本真实执行并通过，脚本完整覆盖 v0.14 单测、CLI 正反向用例与 `--smoke-v14`。
 
 - **v0.13.0 声学停顿、双语字幕与语音识别**：
   - **v0.11 混音管线集成**：默认音频提取提供者 `V011MixTimelineAudioSource` 直接通过 v0.11 `AudioMixEngine` 与 `PackageAudioBusSource` 渲染用于声学分析与语音识别的单声道音频（支持麦克风降噪、补录旁白、EBU R128 响度归一化、人声闪避、峰值限幅以及 v0.12 B-Roll 音轨），保留 `LegacyTimelineAudioSource` 与 `SetDefaultTranscriptAudioSource` 钩子以兼容自定义注入。

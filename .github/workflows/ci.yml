@@ -251,7 +251,11 @@ jobs:
       # undoes / redoes, saves, reopens, exports a real MP4 and closes cleanly. Without the
       # WebView2 runtime the app takes its RuntimeMissing path (HTML compositing skipped, every
       # other step asserted). The profile root is isolated under RUNNER_TEMP and the expected
-      # schema is read from the header constant (never pinned here).
+      # schema is read from the header constant (never pinned here). GitHub-hosted runners have
+      # no hardware D3D11 device, so the recorder cannot start there (DXGI_ERROR_UNSUPPORTED at
+      # step 0, before any editor work); only that exact outcome is tolerated and reported as
+      # SKIPPED -- every other failure still fails the step, and the complete smoke (real
+      # recording -> HTML -> export) runs in the local gate (scripts/test.ps1).
       - name: WinUI 3 app v0.14 HTML motion editor smoke test (--smoke-v14)
         shell: pwsh
         run: |
@@ -282,12 +286,22 @@ jobs:
             $text = Get-Content -Path $log -Encoding UTF8 -Raw
             $text -split "\r?\n" | Where-Object { $_ } | ForEach-Object { Write-Host $_ }
           }
+          $smokeSkipped = $false
           if ($text -match 'SMOKE_V14_FAILED\s+reason=([^\r\n]+)') {
-            throw "MortalSC.exe --smoke-v14 failed (exit=$($proc.ExitCode)): reason=$($Matches[1].Trim())"
+            $reason = $Matches[1].Trim()
+            # Narrow runner-capability gate: the recorder's hardware D3D11 device creation is
+            # unsupported on this runner (0x887A0004) at step 0, before any editor work.
+            $runnerCannotRecord = '^recorder_start_failed:D3D11CreateDevice failed: 0x887A0004 \(.*\) step=0 status=no_editor '
+            if ($reason -match $runnerCannotRecord) {
+              $smokeSkipped = $true
+              Write-Host "Smoke v0.14 SKIPPED on this runner: no hardware D3D11 device, the recorder cannot start (reason=$reason); the complete smoke runs in the local gate."
+            } else {
+              throw "MortalSC.exe --smoke-v14 failed (exit=$($proc.ExitCode)): reason=$reason"
+            }
           }
-          if ($proc.ExitCode -ne 0) { throw "MortalSC.exe --smoke-v14 exited with code $($proc.ExitCode)" }
+          if (-not $smokeSkipped -and $proc.ExitCode -ne 0) { throw "MortalSC.exe --smoke-v14 exited with code $($proc.ExitCode)" }
           if (-not (Test-Path $log)) { throw "Smoke v0.14 log file was not created: $log" }
-          if (($text -notmatch "SMOKE_V14_START") -or
+          if (-not $smokeSkipped -and (($text -notmatch "SMOKE_V14_START") -or
               ($text -notmatch "SMOKE_V14_OPEN ok=true schema=$schema ") -or
               ($text -notmatch "SMOKE_V14_ADD ok=true transition=true shifted=true placed=true selected_last=true counts=true unknown_template_rejected=true ") -or
               ($text -notmatch "SMOKE_V14_EDIT ok=true select=true params=true rejected=true element=true element_rejected=true gain=true gain_value=1\.000000 lanes=true template_untouched=true overrides=true edits=true sibling=true ") -or
@@ -298,10 +312,10 @@ jobs:
               ($text -notmatch "SMOKE_V14_EXPORT ok=true state=2 percent=100 valid=true size=[1-9]\d* inside_work_dir=true") -or
               ($text -notmatch "SMOKE_V14_FINAL_CLOSE ok=true host_released=true export_thread_running=false") -or
               ($text -notmatch "SMOKE_V14_SUMMARY open=true add=true edit=true preview=true remove_undo=true save_reopen=true export=true close=true .* all=true") -or
-              ($text -notmatch "SMOKE_V14_DONE")) {
+              ($text -notmatch "SMOKE_V14_DONE"))) {
             throw "Smoke v0.14 log missing expected markers."
           }
           if (Test-Path $workDir) { throw "Smoke v0.14 left its temporary work directory behind: $workDir" }
           $leftover = Get-Process -Name "MortalSC" -ErrorAction SilentlyContinue
           if ($leftover) { throw "Leftover MortalSC.exe process detected after the v0.14 smoke" }
-          Write-Host "Smoke v0.14 PASSED (schema $schema)"
+          if (-not $smokeSkipped) { Write-Host "Smoke v0.14 PASSED (schema $schema)" }
