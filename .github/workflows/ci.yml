@@ -202,6 +202,58 @@ jobs:
           }
           Write-Host "v0.13 subtitle unit assertions PASSED: $v13Passed (CI lower bound 566)"
 
+      - name: Run v0.15 MCP & assistant unit tests
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
+          $v15Exe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortal_v015_mcp_tests.exe"
+          if (-not (Test-Path $v15Exe)) { throw "v0.15 MCP test binary not found: $v15Exe" }
+          # The binary writes bridge diagnostics (pipe DACL, endpoint file) to stderr; keep stderr
+          # lines from being treated as terminating errors while they are captured.
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          try {
+            $v15Raw = (& $v15Exe 2>&1)
+            $v15Exit = $LASTEXITCODE
+          } finally { $ErrorActionPreference = $prevEap }
+          $v15Out = @($v15Raw | ForEach-Object { "$_" })
+          $v15Out | ForEach-Object { Write-Host $_ }
+          if ($v15Exit -ne 0) { throw "mortal_v015_mcp_tests failed with exit code $v15Exit" }
+          $v15Text = ($v15Out -join "`n")
+          if ($v15Text -notmatch 'Cases:\s+(\d+)\s*\|\s*Passed:\s+(\d+)\s*\|\s*Failed:\s*0') {
+            throw "Could not parse v0.15 MCP unit test totals or failures detected."
+          }
+          $v15Cases = [int]$Matches[1]
+          $v15Passed = [int]$Matches[2]
+          if ($v15Cases -lt 7) {
+            throw "v0.15 MCP unit test case count regressed: $v15Cases < 7."
+          }
+          if ($v15Passed -lt 690) {
+            throw "v0.15 MCP unit assertion count regressed: $v15Passed < 690."
+          }
+          Write-Host "v0.15 MCP unit assertions PASSED: $v15Passed across $v15Cases cases (CI lower bound 690 / 7 cases)"
+
+      - name: Local MCP server self-check (mortalsc-mcp.exe)
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $mcpExe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortalsc-mcp.exe"
+          if (-not (Test-Path $mcpExe)) { throw "mortalsc-mcp.exe not found: $mcpExe" }
+          $mcpVersion = (& $mcpExe --version | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $mcpVersion -notmatch 'mortalsc-mcp 0\.15\.0 \(MCP 2025-06-18\)') {
+            throw "mortalsc-mcp --version failed or unexpected: $mcpVersion"
+          }
+          $mcpToolList = (& $mcpExe --list-tools | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "mortalsc-mcp --list-tools failed with exit code $LASTEXITCODE" }
+          $mcpToolCount = ([regex]::Matches($mcpToolList, '"name":\s*"[a-z_]+"')).Count
+          if ($mcpToolCount -ne 13) { throw "mortalsc-mcp --list-tools expected 13 tools, got $mcpToolCount" }
+          Write-Host "mortalsc-mcp verified: $($mcpVersion.Trim()); --list-tools tools=$mcpToolCount"
+
       - name: CLI help self-check
         shell: pwsh
         run: |
