@@ -135,7 +135,7 @@ jobs:
             throw "mortal_core_tests failed with exit code $LASTEXITCODE"
           }
 
-      # v0.10 / v0.12 / v0.13 unit steps run even when an earlier unit step failed
+      # v0.10 / v0.12 / v0.13 / v0.14 unit steps run even when an earlier unit step failed
       # (always() && !cancelled()), so one CI run reports every failing suite.
       - name: Run v0.10 foundation unit tests
         if: always() && !cancelled()
@@ -202,6 +202,37 @@ jobs:
           }
           Write-Host "v0.13 subtitle unit assertions PASSED: $v13Passed (CI lower bound 566)"
 
+      # The runner has no WebView2 SDK / runtime: the v0.14 suite then takes the same
+      # RuntimeMissing degradation path as a user machine without the runtime, so its lower
+      # bound is the assertion count of that path (locally, with the runtime, more assertions run).
+      - name: Run v0.14 HTML motion & prerender cache unit tests
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
+          $v14Exe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortal_v014_html_motion_tests.exe"
+          if (-not (Test-Path $v14Exe)) { throw "v0.14 HTML motion test binary not found: $v14Exe" }
+          $v14Out = (& $v14Exe 2>&1)
+          $v14Exit = $LASTEXITCODE
+          $v14Out | ForEach-Object { Write-Host $_ }
+          if ($v14Exit -ne 0) { throw "mortal_v014_html_motion_tests failed with exit code $v14Exit" }
+          $v14Text = ($v14Out | Out-String)
+          if ($v14Text -notmatch 'Cases:\s+(\d+),\s*Passed:\s+(\d+)\s*\|\s*Failed:\s*0') {
+            throw "Could not parse v0.14 HTML motion unit test totals or failures detected."
+          }
+          $v14Cases = [int]$Matches[1]
+          $v14Passed = [int]$Matches[2]
+          if ($v14Cases -lt 14) {
+            throw "v0.14 HTML motion unit test case count regressed: $v14Cases < 14."
+          }
+          if ($v14Passed -lt 2189) {
+            throw "v0.14 HTML motion unit assertion count regressed: $v14Passed < 2189."
+          }
+          Write-Host "v0.14 HTML motion unit assertions PASSED: $v14Passed across $v14Cases cases (CI lower bound 2189 / 14 cases)"
+
       - name: CLI help self-check
         shell: pwsh
         run: |
@@ -214,3 +245,63 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "mortalsc-cli --help failed with exit code $LASTEXITCODE"
           }
+
+      # v0.14 editor smoke: the self-contained WinUI 3 app records a 2.5 s region, inserts a
+      # chapter transition plus two overlay cards, edits params / elements, previews, removes /
+      # undoes / redoes, saves, reopens, exports a real MP4 and closes cleanly. Without the
+      # WebView2 runtime the app takes its RuntimeMissing path (HTML compositing skipped, every
+      # other step asserted). The profile root is isolated under RUNNER_TEMP and the expected
+      # schema is read from the header constant (never pinned here).
+      - name: WinUI 3 app v0.14 HTML motion editor smoke test (--smoke-v14)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $appDir = Join-Path $env:GITHUB_WORKSPACE "build\app\Release"
+          $appExe = Join-Path $appDir "MortalSC.exe"
+          if (-not (Test-Path $appExe)) { throw "MortalSC.exe not found: $appExe" }
+          $headerText = Get-Content -Path (Join-Path $env:GITHUB_WORKSPACE "src\core\include\mortalsc\edit_timeline.h") -Raw
+          if ($headerText -notmatch 'kCurrentEditTimelineSchemaVersion\s*=\s*(\d+)') {
+            throw "kCurrentEditTimelineSchemaVersion not found in edit_timeline.h"
+          }
+          $schema = $Matches[1]
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-smoke-v14-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
+          $log = Join-Path $appDir "mortalsc_smoke_v14.log"
+          if (Test-Path $log) { Remove-Item -Force $log }
+          $workDir = Join-Path $profileRoot ".mortalsc\smoke_v14_work"
+          $proc = Start-Process -FilePath $appExe -ArgumentList "--smoke-v14" -PassThru
+          if (-not $proc.WaitForExit(300000)) {
+            try { $proc.Kill() } catch {}
+            if (Test-Path $log) { Get-Content -Path $log -Encoding UTF8 | ForEach-Object { Write-Host $_ } }
+            throw "MortalSC.exe --smoke-v14 timed out after 300s"
+          }
+          $proc.WaitForExit()
+          $text = ""
+          if (Test-Path $log) {
+            $text = Get-Content -Path $log -Encoding UTF8 -Raw
+            $text -split "\r?\n" | Where-Object { $_ } | ForEach-Object { Write-Host $_ }
+          }
+          if ($text -match 'SMOKE_V14_FAILED\s+reason=([^\r\n]+)') {
+            throw "MortalSC.exe --smoke-v14 failed (exit=$($proc.ExitCode)): reason=$($Matches[1].Trim())"
+          }
+          if ($proc.ExitCode -ne 0) { throw "MortalSC.exe --smoke-v14 exited with code $($proc.ExitCode)" }
+          if (-not (Test-Path $log)) { throw "Smoke v0.14 log file was not created: $log" }
+          if (($text -notmatch "SMOKE_V14_START") -or
+              ($text -notmatch "SMOKE_V14_OPEN ok=true schema=$schema ") -or
+              ($text -notmatch "SMOKE_V14_ADD ok=true transition=true shifted=true placed=true selected_last=true counts=true unknown_template_rejected=true ") -or
+              ($text -notmatch "SMOKE_V14_EDIT ok=true select=true params=true rejected=true element=true element_rejected=true gain=true gain_value=1\.000000 lanes=true template_untouched=true overrides=true edits=true sibling=true ") -or
+              ($text -notmatch "SMOKE_V14_PREVIEW ok=true ") -or
+              ($text -notmatch "SMOKE_V14_REMOVE_UNDO ok=true removed=true undo=true redo=true undo2=true") -or
+              ($text -notmatch "SMOKE_V14_SAVE ok=true saved=true schema=$schema overlays=2 transitions=1 ") -or
+              ($text -notmatch "SMOKE_V14_SAVE_REOPEN ok=true schema=$schema ovl=2 trans=1 json_equal=true ") -or
+              ($text -notmatch "SMOKE_V14_EXPORT ok=true state=2 percent=100 valid=true size=[1-9]\d* inside_work_dir=true") -or
+              ($text -notmatch "SMOKE_V14_FINAL_CLOSE ok=true host_released=true export_thread_running=false") -or
+              ($text -notmatch "SMOKE_V14_SUMMARY open=true add=true edit=true preview=true remove_undo=true save_reopen=true export=true close=true .* all=true") -or
+              ($text -notmatch "SMOKE_V14_DONE")) {
+            throw "Smoke v0.14 log missing expected markers."
+          }
+          if (Test-Path $workDir) { throw "Smoke v0.14 left its temporary work directory behind: $workDir" }
+          $leftover = Get-Process -Name "MortalSC" -ErrorAction SilentlyContinue
+          if ($leftover) { throw "Leftover MortalSC.exe process detected after the v0.14 smoke" }
+          Write-Host "Smoke v0.14 PASSED (schema $schema)"
