@@ -68,6 +68,10 @@ add_library(mortal_core STATIC
     src/core/src/acoustic_pause.cpp
     src/core/src/subtitle_track.cpp
     src/core/src/speech_transcriber.cpp
+    src/core/src/localization.cpp
+    src/core/src/auto_start.cpp
+    src/core/src/update_check.cpp
+    src/core/src/environment_check.cpp
 )
 
 target_include_directories(mortal_core
@@ -117,6 +121,8 @@ target_link_libraries(mortal_core
         strmiids
         uiautomationcore
         winhttp
+        wintrust
+        bcrypt
         crypt32
 )
 
@@ -260,3 +266,32 @@ endif()
 target_link_libraries(mortal_v013_subtitle_tests PRIVATE mortal_core)
 
 add_test(NAME mortal_v013_subtitle_tests COMMAND mortal_v013_subtitle_tests)
+
+# ---------------------------------------------------------------------------
+# mortal_v016_resident_i18n_tests: Independent v0.16 localization dictionary,
+# autostart registry, update-check security & config compatibility unit tests
+# ---------------------------------------------------------------------------
+add_executable(mortal_v016_resident_i18n_tests
+    tests/v016_resident_i18n_tests.cpp
+)
+
+target_compile_definitions(mortal_v016_resident_i18n_tests PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(mortal_v016_resident_i18n_tests PRIVATE
+        /W3
+        /EHsc
+        /utf-8
+        /permissive-
+        /Zc:__cplusplus
+    )
+endif()
+
+target_link_libraries(mortal_v016_resident_i18n_tests PRIVATE mortal_core)
+
+add_test(NAME mortal_v016_resident_i18n_tests COMMAND mortal_v016_resident_i18n_tests)

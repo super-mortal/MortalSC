@@ -129,6 +129,16 @@ struct AppConfig {
     std::string speechApiEndpoint;
     std::string speechApiKey;
     std::string speechApiModel = "whisper-1";
+
+    // v0.16 resident / localization / update settings. Every key is optional;
+    // older config files load with these defaults and unknown values fall back.
+    std::string language = "system";          // "system" | "zh" | "en" (see localization.h)
+    std::string closeBehavior = "tray";       // "tray" (default: minimize to tray) | "exit"
+    bool onboardingCompleted = false;         // first-run onboarding shown & finished / skipped
+    std::string updateChannel = "stable";     // "stable" | "dev" (see update_check.h)
+    bool updateCheckEnabled = false;          // automatic check at startup; default OFF (manual only)
+    std::string updateManifestUrl;            // empty = DefaultUpdateManifestUrl(channel); https only
+    std::string updateLastCheckedUtc;         // ISO-8601 timestamp of the last check (informational)
 };
 
 // Encrypts / decrypts a local secret using current-user Windows DPAPI (CryptProtectData).

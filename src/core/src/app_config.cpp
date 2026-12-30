@@ -614,7 +614,15 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
         ? std::string{}
         : ProtectLocalSecretDpapi(config.speechApiKey);
     oss << "  \"speechApiKeyProtected\": \"" << EscapeJsonString(protectedKey) << "\",\n";
-    oss << "  \"speechApiModel\": \"" << EscapeJsonString(config.speechApiModel) << "\"\n";
+    oss << "  \"speechApiModel\": \"" << EscapeJsonString(config.speechApiModel) << "\",\n";
+    // v0.16 resident / localization / update settings (flat keys, all optional on load)
+    oss << "  \"language\": \"" << EscapeJsonString(config.language) << "\",\n";
+    oss << "  \"closeBehavior\": \"" << EscapeJsonString(config.closeBehavior) << "\",\n";
+    oss << "  \"onboardingCompleted\": " << (config.onboardingCompleted ? "true" : "false") << ",\n";
+    oss << "  \"updateChannel\": \"" << EscapeJsonString(config.updateChannel) << "\",\n";
+    oss << "  \"updateCheckEnabled\": " << (config.updateCheckEnabled ? "true" : "false") << ",\n";
+    oss << "  \"updateManifestUrl\": \"" << EscapeJsonString(config.updateManifestUrl) << "\",\n";
+    oss << "  \"updateLastCheckedUtc\": \"" << EscapeJsonString(config.updateLastCheckedUtc) << "\"\n";
     oss << "}\n";
     return oss.str();
 }
@@ -891,6 +899,40 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
             getStr("speechApiKey", cfg.speechApiKey, true);
         }
         getStr("speechApiModel", cfg.speechApiModel, false);
+    }
+
+    // v0.16 resident / localization / update settings: validate enumerated values,
+    // accept the URL only when it is https:// (blank means "default address").
+    {
+        std::string lang = cfg.language;
+        getStr("language", lang, false);
+        if (lang == "system" || lang == "zh" || lang == "en") cfg.language = lang;
+
+        std::string close = cfg.closeBehavior;
+        getStr("closeBehavior", close, false);
+        if (close == "tray" || close == "exit") cfg.closeBehavior = close;
+
+        getBool("onboardingCompleted", cfg.onboardingCompleted);
+
+        std::string channel = cfg.updateChannel;
+        getStr("updateChannel", channel, false);
+        if (channel == "stable" || channel == "dev") cfg.updateChannel = channel;
+
+        getBool("updateCheckEnabled", cfg.updateCheckEnabled);
+
+        std::string url;
+        getStr("updateManifestUrl", url, true);
+        std::string lowerUrl = url;
+        std::transform(lowerUrl.begin(), lowerUrl.end(), lowerUrl.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (!lowerUrl.empty() && lowerUrl.rfind("https://", 0) != 0) {
+            LogWarn("[app_config] Ignoring non-https updateManifestUrl; falling back to the default address.");
+            url.clear();
+        }
+        cfg.updateManifestUrl = url;
+
+        getStr("updateLastCheckedUtc", cfg.updateLastCheckedUtc, true);
     }
 
     // Compact HEVC only applies to HEVC; ignore stale true value saved with H.264.
