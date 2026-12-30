@@ -256,7 +256,7 @@ msbuild src\app\MortalSC.vcxproj /t:Restore /p:Configuration=Release /p:Platform
 msbuild src\app\MortalSC.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64
 ```
 
-应用输出位于 `build\app\Release\`，依赖核心库 `build\cmake\Release\mortal_core.lib`，请先完成核心库构建。
+应用输出位于 `build\app\Release\`，依赖核心库 `build\cmake\Release\mortal_core.lib`，请先完成核心库构建。CMake 配置核心库时会从本机 NuGet 缓存探测版本最新的 `microsoft.web.webview2` SDK 并生成 `build\cmake\Release\MortalSC.WebView2.props`，`MortalSC.vcxproj` 导入该文件以静态链接与 `mortal_core.lib` 完全相同版本的 `WebView2LoaderStatic.lib`（不下载、不安装）；若跳过 CMake 直接 MSBuild（props 缺失），vcxproj 会输出警告并回退链接本机缓存中版本号最新的 SDK（与 CMake 相同的自然降序规则），但该版本可能与既有的 `mortal_core.lib` 不一致——标准构建请始终使用 `scripts\build.ps1`。
 
 ### 4. 本地发布与安装包
 
