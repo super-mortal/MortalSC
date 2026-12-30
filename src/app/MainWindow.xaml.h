@@ -9,11 +9,14 @@
 #include "TrayIconManager.h"
 
 #include "mortalsc/app_config.h"
+#include "mortalsc/auto_start.h"
 #include "mortalsc/camera_tiers.h"
 #include "mortalsc/clip_exporter.h"
+#include "mortalsc/close_policy.h"
 #include "mortalsc/cursor_motion.h"
 #include "mortalsc/desktop_guard.h"
 #include "mortalsc/device_enumerator.h"
+#include "mortalsc/environment_check.h"
 #include "mortalsc/frame_compositor.h"
 #include "mortalsc/hotkeys.h"
 #include "mortalsc/markers.h"
@@ -24,9 +27,11 @@
 #include "mortalsc/project.h"
 #include "mortalsc/space_estimate.h"
 #include "mortalsc/types.h"
+#include "mortalsc/update_check.h"
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -220,6 +225,41 @@ namespace winrt::MortalSC::implementation
         void CancelClipExportButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OpenClipExportedFolderButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
 
+        // v0.16 settings center / localization / resident / update / onboarding
+        void SettingsCategoryList_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
+        void SettingsLanguageCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
+        void SettingsCloseBehaviorCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
+        void SettingsAutoStartToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsOpenEditorButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsUpdateChannelCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
+        void SettingsUpdateAutoCheckToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsUpdateUrlBox_LostFocus(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsUpdateUrlBox_KeyDown(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const&);
+        void SettingsUpdateCheckBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsEnvironmentRefreshBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsEnvOpenPrivacyBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsEnvOpenMicPrivacyBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsEnvOpenSpeechBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsCopyVersionBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsReplayOnboardingBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsOpenEnvBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnboardingPrevButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnboardingSkipButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnboardingNextButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnboardingOpenCameraPrivacyBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnboardingOpenMicPrivacyBtn_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnboardingOverlay_KeyDown(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const&);
+        // v0.16 `--minimized`: after Activate() the launcher hides the window and
+        // shows a single tray balloon instead of popping up on sign-in.
+        void StartMinimizedToTray();
+        bool StartMinimizedRequested() const noexcept { return m_startMinimized; }
+        // Starts (or re-arms) the one-shot timer that opens the first-run tour once the
+        // window is idle; waits while another dialog is on screen.
+        void ScheduleOnboardingStart();
+        // Window teardown: aborts an in-flight update transfer, stops v0.16 timers and
+        // deletes a downloaded installer that was never launched.
+        void AbortUpdateTransfersOnShutdown();
+
     private:
         enum class ActiveView { Studio, Library, Settings, Complete };
         enum class CompleteSource { Recording, Library };
@@ -258,6 +298,9 @@ namespace winrt::MortalSC::implementation
         // v0.4.0 features
         void UpdateSpaceEstimateUi();
         void RefreshCameraTiers();
+        // Label-only rebuilds from cached enumeration/probe (language hot switch).
+        void PopulateCameraDeviceCombo();
+        void PopulateCameraTierCombo();
         void UpdateCameraModeSummaryUi();
         void ApplyPreviewShapeVisuals();
         void RegisterGlobalHotkeys();
@@ -307,7 +350,7 @@ namespace winrt::MortalSC::implementation
             const std::wstring& error,
             DialogRequest request);
         void CancelActiveDialogForShutdown();
-        bool HasPendingDialog() const { return m_dialogOpen || !m_dialogQueue.empty() || m_exitConfirmPending; }
+        bool HasPendingDialog() const { return m_dialogOpen || !m_dialogQueue.empty() || m_exitConfirmPending || m_exportExitConfirmPending; }
         void ApplyClipExportBannerTheme();
         mortalsc::RecordingDeleteOutcome DeleteRecordingFilesToRecycleBin(const std::string& mp4Path);
 
@@ -355,7 +398,7 @@ namespace winrt::MortalSC::implementation
             return m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode ||
                    m_smokeOverlayMode || m_smokeV06Mode || m_smokeV07Mode || m_smokeV08Mode ||
                    m_smokeV09Mode || m_smokeV10Mode || m_smokeV11Mode ||
-                   m_smokeV12Mode || m_smokeV13Mode;
+                   m_smokeV12Mode || m_smokeV13Mode || m_smokeV16Mode;
         }
 
         // Recording lifecycle
@@ -395,6 +438,33 @@ namespace winrt::MortalSC::implementation
         void RequestApplicationExit();
         void HandleSystemEndSession();
         void RequestExitConfirmDialog();
+        void RequestExportExitConfirmDialog();
+        bool IsExportBusy() const noexcept;
+
+        // v0.16 settings center / localization
+        void ShowSettingsPage(const std::wstring& pageId);
+        void SyncSettingsCenterFromConfig();
+        void RefreshSettingsDynamicTexts();
+        void RefreshAutoStartStatusText();
+        void PopulateAssistantPage();
+        void PopulateEditorShortcutCheatsheet();
+        void RefreshEnvironmentPage();
+        void RefreshAboutPage();
+        void SetLanguagePreference(const std::string& language);
+        void ApplyLanguageToUi();
+        // v0.16 first-run onboarding
+        void StartOnboarding(bool animate);
+        void ShowOnboardingStep(int step);
+        void FinishOnboarding();
+        void PositionOnboardingRing(const winrt::Microsoft::UI::Xaml::FrameworkElement& target);
+        void AnimateOnboardingEntrance();
+        void UpdateOnboardingHaloFrame(float progress);
+        void PopulateOnboardingEnvCheck();
+        // v0.16 update check (worker thread -> UI thread)
+        void CheckForUpdatesAsync(bool automatic);
+        void DownloadAndInstallUpdateAsync(const mortalsc::UpdateManifest& manifest);
+        void SetUpdateStatusText(const std::wstring& text);
+        void BeginShutdownForUpdateInstall(const std::wstring& installerPath);
 
         // Automation smoke modes
         void StartSmokeTestMode(const std::wstring& cmdLine);
@@ -408,6 +478,7 @@ namespace winrt::MortalSC::implementation
         void StartSmokeV11Mode(const std::wstring& cmdLine);
         void StartSmokeV12Mode(const std::wstring& cmdLine);
         void StartSmokeV13Mode(const std::wstring& cmdLine);
+        void StartSmokeV16Mode(const std::wstring& cmdLine);
         void CompleteSmokeLibraryVerification();
 
         static LRESULT CALLBACK WindowSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR subclassId, DWORD_PTR refData);
@@ -429,6 +500,8 @@ namespace winrt::MortalSC::implementation
         bool m_smokeV11Mode{ false };
         bool m_smokeV12Mode{ false };
         bool m_smokeV13Mode{ false };
+        bool m_smokeV16Mode{ false };
+        bool m_startMinimized{ false };
         bool m_smokeHotkeyExitCleanupLogged{ false };
         bool m_stoppingInProgress{ false };
         ActiveView m_activeView{ ActiveView::Studio };
@@ -488,6 +561,23 @@ namespace winrt::MortalSC::implementation
         winrt::Microsoft::UI::Xaml::Controls::TextBox m_dialogTextBox{ nullptr };
         std::deque<DialogRequest> m_dialogQueue;
         bool m_exitConfirmPending{ false };
+        bool m_exportExitConfirmPending{ false };
+
+        // v0.16 settings center / onboarding / update state (UI thread only unless noted)
+        bool m_suppressSettingsEvents{ false };
+        int m_onboardingStep{ -1 };          // -1 = not running, 0..3 = steps
+        bool m_onboardingAnimate{ true };
+        winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap m_onboardingHaloBitmap{ nullptr };
+        bool m_updateCheckInProgress{ false };
+        std::wstring m_downloadedInstallerPath; // temp copy awaiting launch / cleanup
+        bool m_downloadedInstallerLaunched{ false };
+        std::shared_ptr<std::atomic<bool>> m_updateCancel;   // read on the worker thread
+        uint64_t m_updateGeneration{ 0 };        // stale worker completions are dropped
+        bool m_onboardingDeferred{ false };      // started minimized: show onboarding on first reveal
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_onboardingTimer{ nullptr };
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_onboardingAnimTimer{ nullptr };
+        std::chrono::steady_clock::time_point m_onboardingAnimStart{};
+        winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer m_updateStartupTimer{ nullptr };
 
         // v0.6 library 5s undo-delete staging state
         mortalsc::StagedLibraryDelete m_stagedLibraryDelete{};

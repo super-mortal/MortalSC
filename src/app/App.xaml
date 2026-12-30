@@ -15,6 +15,7 @@
                     <SolidColorBrush x:Key="AppCanvasBrush" Color="#0F1115" />
                     <SolidColorBrush x:Key="SurfaceElevatedBrush" Color="#151820" />
                     <SolidColorBrush x:Key="CardSurfaceBrush" Color="#1B1F28" />
+                    <SolidColorBrush x:Key="OnboardingScrimBrush" Color="#B4000000" />
                     <SolidColorBrush x:Key="CardHoverBrush" Color="#232936" />
                     <SolidColorBrush x:Key="SegmentTrackBrush" Color="#12151C" />
                     <SolidColorBrush x:Key="ControlFillBrush" Color="#242A36" />
@@ -91,6 +92,7 @@
                     <SolidColorBrush x:Key="AppCanvasBrush" Color="#F4F5F8" />
                     <SolidColorBrush x:Key="SurfaceElevatedBrush" Color="#ECEFF4" />
                     <SolidColorBrush x:Key="CardSurfaceBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="OnboardingScrimBrush" Color="#A0FFFFFF" />
                     <SolidColorBrush x:Key="CardHoverBrush" Color="#F7F8FB" />
                     <SolidColorBrush x:Key="SegmentTrackBrush" Color="#E9ECF2" />
                     <SolidColorBrush x:Key="ControlFillBrush" Color="#EEF1F6" />

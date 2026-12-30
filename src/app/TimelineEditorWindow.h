@@ -36,6 +36,7 @@
 #include "TimelineEditorScene.h"
 #include "TimelineEditorVisual.h"
 #include "TimelineEditorSubtitle.h"
+#include "EditorShortcutTable.h"
 #include "AppIcon.h"
 
 #include <mmsystem.h>
@@ -294,6 +295,9 @@ namespace mortalsc::ui
         void OpenProject(std::string packageDirUtf8);
         void Activate();
         void Close(bool force);
+        // v0.16: re-applies the current interface language to every text in this
+        // window (called by the main window after a language hot switch).
+        void RelocalizeTexts();
         bool IsClosed() const noexcept { return m_closed; }
         HWND WindowHandle() const noexcept { return m_hwnd; }
         const std::string& PackageDirUtf8() const noexcept { return m_packageDirUtf8; }
@@ -3016,47 +3020,6 @@ namespace mortalsc::ui
         header.Children().Append(hint);
         body.Children().Append(header);
 
-        struct ShortcutRow { std::wstring group; std::wstring keys; std::wstring desc; };
-        static const ShortcutRow kRows[] = {
-            { std::wstring(TrSource(L"播放").str()), std::wstring(L"Space"), std::wstring(TrSource(L"播放 / 暂停")) },
-            { {}, std::wstring(L"\u2190 / \u2192"), std::wstring(TrSource(L"上一帧 / 下一帧")) },
-            { {}, std::wstring(L"Shift+\u2190 / Shift+\u2192"), std::wstring(TrSource(L"后退 / 前进 5 帧")) },
-            { {}, std::wstring(L"Home / End"), std::wstring(TrSource(L"跳到开头 / 结尾")) },
-            { std::wstring(TrSource(L"编辑").str()), std::wstring(L"S"), std::wstring(TrSource(L"在播放头分割片段")) },
-            { {}, std::wstring(TrSource(L"Alt+\u70B9\u51FB\u7247\u6BB5").str()), std::wstring(TrSource(L"\u5728\u70B9\u51FB\u4F4D\u7F6E\u5206\u5272")) },
-            { {}, std::wstring(L"Q / W"), std::wstring(TrSource(L"\u6CE2\u7EB9\u4FEE\u526A\u64AD\u653E\u5934\u4E4B\u524D / \u4E4B\u540E")) },
-            { {}, std::wstring(L"D / Delete"), std::wstring(TrSource(L"\u5220\u9664\u6240\u9009\u7247\u6BB5\uFF08\u540E\u7EED\u524D\u79FB\uFF09\uFF1B\u9009\u4E2D\u8FD0\u955C\u7247\u6BB5\u65F6\u5220\u9664\u8BE5\u8FD0\u955C\u7247\u6BB5")) },
-            { {}, std::wstring(L"F"), std::wstring(TrSource(L"\u63D2\u5165\u51BB\u7ED3\u5E27")) },
-            { {}, std::wstring(L"B"), std::wstring(TrSource(L"\u63D2\u5165\u9ED1\u573A")) },
-            { {}, std::wstring(TrSource(L"M / \u53CC\u51FB\u6807\u5C3A").str()), std::wstring(TrSource(L"\u6DFB\u52A0 / \u79FB\u9664\u6807\u8BB0")) },
-            { {}, std::wstring(TrSource(L"\u60AC\u505C\u5207\u53E3\u5904").str()), std::wstring(TrSource(L"\u5408\u5E76\u76F8\u90BB\u540C\u6E90\u7247\u6BB5")) },
-            { std::wstring(TrSource(L"\u8FD0\u955C").str()), std::wstring(L"Ctrl+C"), std::wstring(TrSource(L"\u590D\u5236\u9009\u4E2D\u7684\u7F29\u653E / 3D \u8FD0\u955C\u7247\u6BB5")) },
-            { {}, std::wstring(L"Ctrl+V"), std::wstring(TrSource(L"\u7C98\u8D34\u8FD0\u955C\u7247\u6BB5\uFF1A\u7C98\u5230\u6240\u9009\u540C\u7C7B\u7247\u6BB5\u4E4B\u540E\uFF0C\u5426\u5219\u5230\u64AD\u653E\u5934\uFF1B\u4F4D\u7F6E\u88AB\u5360\u7528\u65F6\u987A\u5EF6\u5230\u7A7A\u4F4D")) },
-            { {}, std::wstring(L"Ctrl+Shift+V"), std::wstring(TrSource(L"\u4EC5\u7C98\u8D34\u8FD0\u955C\u5C5E\u6027\uFF08\u7F29\u653E / \u7126\u70B9 / \u7F13\u52A8\u7B49\uFF09\uFF0C\u4FDD\u7559\u76EE\u6807\u7247\u6BB5\u7684\u65F6\u673A")) },
-            { {}, std::wstring(TrSource(L"\u70B9\u51FB / \u62D6\u62FD\u7F29\u653E\u30013D \u8F68\u9053\u7A7A\u767D\u5904").str()), std::wstring(TrSource(L"\u65B0\u5EFA\u8FD0\u955C\u7247\u6BB5\uFF08\u62D6\u62FD\u5B9A\u4E49\u65F6\u673A\uFF09")) },
-            { {}, std::wstring(TrSource(L"\u62D6\u52A8\u8FD0\u955C\u7247\u6BB5\u8FB9\u7F18").str()), std::wstring(TrSource(L"\u8C03\u6574\u8FD0\u955C\u5F00\u59CB / \u7ED3\u675F\u65F6\u673A\uFF08\u53EF\u64A4\u9500\uFF09")) },
-            { {}, std::wstring(TrSource(L"\u62D6\u52A8\u76D1\u89C6\u5668\u7126\u70B9\u6807\u8BB0").str()), std::wstring(TrSource(L"\u8C03\u6574\u7F29\u653E\u7126\u70B9\uFF08\u8FB9\u754C\u5B89\u5168\u533A\u5185\uFF09")) },
-            { std::wstring(TrSource(L"\u97F3\u9891").str()), std::wstring(TrSource(L"\u70B9\u51FB\u97F3\u9891\u7247\u6BB5").str()), std::wstring(TrSource(L"\u9009\u62E9\u97F3\u4E50 / \u97F3\u6548 / \u65C1\u767D\u7247\u6BB5\uFF08Ctrl \u5207\u6362\uFF09")) },
-            { {}, std::wstring(TrSource(L"Alt+\u70B9\u51FB\u97F3\u9891\u7247\u6BB5").str()), std::wstring(TrSource(L"\u5728\u70B9\u51FB\u4F4D\u7F6E\u5206\u5272\u97F3\u9891\u7247\u6BB5")) },
-            { {}, std::wstring(L"D / Delete"), std::wstring(TrSource(L"\u9009\u4E2D\u97F3\u9891\u7247\u6BB5\u65F6\u5220\u9664\u8BE5\u7247\u6BB5")) },
-            { {}, std::wstring(TrSource(L"\u65C1\u767D\u5F55\u5236\u4E2D\uff1ASpace").str()), std::wstring(TrSource(L"\u505C\u6B62\u5E76\u628A\u65C1\u767D\u843D\u5230\u64AD\u653E\u5934\u5904\u7684\u65C1\u767D\u8F68")) },
-            { {}, std::wstring(TrSource(L"\u65C1\u767D\u5F55\u5236\u4E2D\uff1AEsc").str()), std::wstring(TrSource(L"\u653E\u5F03\u672C\u6B21\u65C1\u767D\u5F55\u5236")) },
-            { std::wstring(TrSource(L"\u89C6\u89C9\u56FE\u5C42").str()), std::wstring(TrSource(L"\u70B9\u51FB / \u62D6\u62FD\u9690\u79C1\u30FB\u89C6\u89C9\u8F68\u9053\u7A7A\u767D\u5904").str()), std::wstring(TrSource(L"\u65B0\u5EFA\u6A21\u7CCA\u906E\u7F69\uFF08\u9690\u79C1\u8F68\uFF09\u6216 B-Roll \u753B\u4E2D\u753B\uFF08\u89C6\u89C9\u8F68\uFF09")) },
-            { {}, std::wstring(TrSource(L"\u62D6\u52A8\u76D1\u89C6\u5668\u4E2D\u7684\u56FE\u5C42\u6846").str()), std::wstring(TrSource(L"\u79FB\u52A8\u9009\u4E2D\u7684\u6A21\u7CCA / \u805A\u5149 / B-Roll / \u8D34\u7EB8\uFF1B\u62D6\u8FB9\u624B\u67C4\u8C03\u6574\u5927\u5C0F\uFF0C\u81EA\u52A8\u5438\u9644\u753B\u5E03\u4E2D\u5FC3\u4E0E\u8FB9\u7F18")) },
-            { {}, std::wstring(TrSource(L"Alt+\u62D6\u52A8\u56FE\u5C42\u6846").str()), std::wstring(TrSource(L"\u8DF3\u8FC7\u753B\u5E03\u5438\u9644\uFF08\u4E0D\u5438\u9644\u4E2D\u5FC3 / \u8FB9\u7F18 / \u5176\u4ED6\u56FE\u5C42\uFF09")) },
-            { {}, std::wstring(TrSource(L"\u5C5E\u6027\u533A\u300C\u4E0A\u79FB / \u4E0B\u79FB\u300D").str()), std::wstring(TrSource(L"\u6539\u53D8\u9009\u4E2D\u56FE\u5C42\u7684\u5C42\u53F0\uFF08\u8D8A\u4E0A\u8D8A\u9760\u524D\uFF09")) },
-            { {}, std::wstring(L"D / Delete"), std::wstring(TrSource(L"\u9009\u4E2D\u89C6\u89C9\u56FE\u5C42\u65F6\u5220\u9664\u8BE5\u56FE\u5C42")) },
-            { std::wstring(TrSource(L"\u5386\u53F2").str()), std::wstring(L"Ctrl+Z"), std::wstring(TrSource(L"\u64A4\u9500")) },
-            { {}, std::wstring(L"Ctrl+Y / Ctrl+Shift+Z"), std::wstring(TrSource(L"\u91CD\u505A")) },
-            { std::wstring(TrSource(L"\u89C6\u56FE").str()), std::wstring(TrSource(L"+ / - / \u6EDA\u8F6E").str()), std::wstring(TrSource(L"\u653E\u5927 / \u7F29\u5C0F\u65F6\u95F4\u7EBF")) },
-            { {}, std::wstring(L"Ctrl+0"), std::wstring(TrSource(L"\u9002\u5E94\u6574\u4E2A\u65F6\u95F4\u7EBF")) },
-            { {}, std::wstring(TrSource(L"Shift+\u6EDA\u8F6E / \u4E2D\u952E\u62D6\u52A8").str()), std::wstring(TrSource(L"\u5E73\u79FB\u65F6\u95F4\u7EBF")) },
-            { std::wstring(TrSource(L"\u9762\u677F").str()), std::wstring(L"Ctrl+E"), std::wstring(TrSource(L"\u5BFC\u51FA\u9762\u677F")) },
-            { {}, std::wstring(L"Alt+X"), std::wstring(TrSource(L"\u5BFC\u51FA\u6240\u9009\u8303\u56F4")) },
-            { {}, std::wstring(L"Ctrl+S"), std::wstring(TrSource(L"\u4FDD\u5B58\u65F6\u95F4\u7EBF")) },
-            { {}, std::wstring(L"Ctrl+/"), std::wstring(TrSource(L"\u5FEB\u6377\u952E\u4E00\u89C8")) },
-            { {}, std::wstring(L"Esc"), std::wstring(TrSource(L"\u5173\u95ED\u6D6E\u5C42")) },
-        };
         auto columns = c::Grid{};
         columns.ColumnDefinitions().Append(te::TeColumnStar());
         columns.ColumnDefinitions().Append(te::TeColumnStar());
@@ -3066,21 +3029,21 @@ namespace mortalsc::ui
         right.Margin(x::Thickness{ 12, 0, 0, 0 });
         c::StackPanel target[2] = { left, right };
         int col = 0;
-        for (const auto& row : kRows)
+        for (const auto& row : mortalsc::ui::kEditorShortcutRows)
         {
-            if (!row.group.empty())
+            if (row.group)
             {
-                auto g = te::TeText(m_theme, row.group, 11.0, true);
+                auto g = te::TeText(m_theme, TrSource(row.group).str(), 11.0, true);
                 g.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
                 g.Margin(x::Thickness{ 0, 6, 0, 2 });
                 target[col].Children().Append(g);
-                if (row.group == TrSource(L"\u5386\u53F2").str()) col = 1;   // 历史 starts the right column
+                if (wcscmp(row.group, L"\u5386\u53F2") == 0) col = 1;   // history group starts the right column
             }
             auto line = c::Grid{};
             line.ColumnDefinitions().Append(te::TeColumn(150.0));
             line.ColumnDefinitions().Append(te::TeColumnStar());
-            auto k = te::TeText(m_theme, row.keys, 11.5, false, true);
-            auto d = te::TeText(m_theme, row.desc, 11.5, true);
+            auto k = te::TeText(m_theme, TrSource(row.keys).str(), 11.5, false, true);
+            auto d = te::TeText(m_theme, TrSource(row.desc).str(), 11.5, true);
             d.TextWrapping(x::TextWrapping::Wrap);
             c::Grid::SetColumn(d, 1);
             line.Children().Append(k);
@@ -5773,6 +5736,15 @@ namespace mortalsc::ui
             m_statsText.Text(winrt::hstring(stats));
         }
         if (m_statusText && m_statusUtf8.empty()) m_statusText.Text(winrt::hstring(TrSource(L"\u5C31\u7EEA")));
+    }
+
+    inline void TimelineEditorWindow::RelocalizeTexts()
+    {
+        if (m_closed || !m_root) return;
+        mortalsc::ui::RelocalizeXamlTree(m_root);
+        UpdateTitle();
+        UpdateToolbarState();
+        UpdateTimeDisplay();
     }
 
     inline void TimelineEditorWindow::UpdateTitle()

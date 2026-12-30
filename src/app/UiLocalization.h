@@ -232,6 +232,22 @@ inline void RelocalizeElement(const winrt::Microsoft::UI::Xaml::DependencyObject
             const winrt::hstring localized = RelocalizeOwnedText(toggle, current, lang);
             if (localized != current) toggle.Header(winrt::box_value(localized));
         }
+        // On/Off labels: explicit dictionary strings are re-translated; a toggle that
+        // relied on the template default (resolved once under the app XAML language,
+        // so it would keep showing the previous language) gets explicit labels now.
+        // "开" / "关" are dictionary rows (On / Off). Custom non-string content is left alone.
+        const auto onRef = toggle.OnContent().try_as<winrt::Windows::Foundation::IReference<winrt::hstring>>();
+        const auto offRef = toggle.OffContent().try_as<winrt::Windows::Foundation::IReference<winrt::hstring>>();
+        if (toggle.OnContent() == nullptr || onRef != nullptr) {
+            const winrt::hstring on = onRef ? onRef.Value() : winrt::hstring{};
+            const winrt::hstring onLocalized = onRef ? RelocalizeMemberText(on, lang) : LocalizedHstring("\xe5\xbc\x80", lang);
+            if (!onRef || onLocalized != on) toggle.OnContent(winrt::box_value(onLocalized));
+        }
+        if (toggle.OffContent() == nullptr || offRef != nullptr) {
+            const winrt::hstring off = offRef ? offRef.Value() : winrt::hstring{};
+            const winrt::hstring offLocalized = offRef ? RelocalizeMemberText(off, lang) : LocalizedHstring("\xe5\x85\xb3", lang);
+            if (!offRef || offLocalized != off) toggle.OffContent(winrt::box_value(offLocalized));
+        }
     }
     if (auto textBox = d.try_as<TextBox>()) {
         const winrt::hstring placeholder = textBox.PlaceholderText();
@@ -247,8 +263,26 @@ inline void RelocalizeElement(const winrt::Microsoft::UI::Xaml::DependencyObject
 }
 
 inline void RelocalizeTree(const winrt::Microsoft::UI::Xaml::DependencyObject& root, AppLanguage lang) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
     if (!root) return;
     RelocalizeElement(root, lang);
+    // Logical descendants: templated content that is not in the visual tree
+    // yet (a collapsed page whose templates have not been applied) and item
+    // containers (ComboBoxItems live in a closed Popup). Visiting an element
+    // twice through both paths is harmless: localizing is idempotent.
+    if (auto cc = root.try_as<ContentControl>()) {
+        if (auto content = cc.Content().try_as<winrt::Microsoft::UI::Xaml::DependencyObject>()) {
+            RelocalizeTree(content, lang);
+        }
+    }
+    if (auto items = root.try_as<ItemsControl>()) {
+        for (auto const& item : items.Items()) {
+            if (auto container = item.try_as<winrt::Microsoft::UI::Xaml::DependencyObject>()) {
+                RelocalizeTree(container, lang);
+            }
+        }
+    }
     const int count = winrt::Microsoft::UI::Xaml::Media::VisualTreeHelper::GetChildrenCount(root);
     for (int i = 0; i < count; ++i) {
         RelocalizeTree(winrt::Microsoft::UI::Xaml::Media::VisualTreeHelper::GetChild(root, i), lang);

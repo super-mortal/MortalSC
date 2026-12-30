@@ -2,8 +2,10 @@
 #include "AppIcon.h"
 #include "mortalsc/logger.h"
 
+#include <d2d1.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -277,6 +279,132 @@ bool MoveFileToRecycleBin(HWND ownerHwnd, const std::wstring& filePath) {
     op.pFrom = doubleNull.c_str();
     op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
     return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+}
+
+bool RenderOnboardingHaloBgra(
+    uint32_t width,
+    uint32_t height,
+    float progress,
+    bool darkTheme,
+    std::vector<uint8_t>& outBgra)
+{
+    if (width == 0 || height == 0) return false;
+    const float t = std::clamp(progress, 0.0f, 1.0f);
+    const float eased = 1.0f - std::pow(1.0f - t, 3.0f);
+
+    ComPtr<IWICImagingFactory> wicFactory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory)))) {
+        return false;
+    }
+    ComPtr<IWICBitmap> wicBitmap;
+    if (FAILED(wicFactory->CreateBitmap(width, height, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wicBitmap))) {
+        return false;
+    }
+    ComPtr<ID2D1Factory> d2dFactory;
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2dFactory.GetAddressOf()))) {
+        return false;
+    }
+    const D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    ComPtr<ID2D1RenderTarget> rt;
+    if (FAILED(d2dFactory->CreateWicBitmapRenderTarget(wicBitmap.Get(), rtProps, &rt))) {
+        return false;
+    }
+
+    const float cx = static_cast<float>(width) * 0.5f;
+    const float cy = static_cast<float>(height) * 0.5f;
+    const float radius = std::min(cx, cy) * 0.92f;
+    constexpr float kPi = 3.14159265358979323846f;
+
+    rt->BeginDraw();
+    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+    // Soft radial ambient halo (warm orange #F97316) expanding during entrance.
+    const float glowRadius = radius * (0.55f + 0.45f * eased);
+    D2D1_GRADIENT_STOP stops[3]{};
+    stops[0].position = 0.0f;
+    stops[0].color = D2D1::ColorF(0.976f, 0.451f, 0.086f, (darkTheme ? 0.34f : 0.24f) * eased);
+    stops[1].position = 0.58f;
+    stops[1].color = D2D1::ColorF(0.976f, 0.451f, 0.086f, (darkTheme ? 0.14f : 0.10f) * eased);
+    stops[2].position = 1.0f;
+    stops[2].color = D2D1::ColorF(0.976f, 0.451f, 0.086f, 0.0f);
+    ComPtr<ID2D1GradientStopCollection> stopCollection;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 3, &stopCollection))) {
+        ComPtr<ID2D1RadialGradientBrush> glowBrush;
+        if (SUCCEEDED(rt->CreateRadialGradientBrush(
+                D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0, 0), glowRadius, glowRadius),
+                stopCollection.Get(),
+                &glowBrush))) {
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), glowRadius, glowRadius), glowBrush.Get());
+        }
+    }
+
+    // Concentric geometric rings.
+    ComPtr<ID2D1SolidColorBrush> outerRingBrush;
+    ComPtr<ID2D1SolidColorBrush> arcBrush;
+    ComPtr<ID2D1SolidColorBrush> lensBrush;
+    ComPtr<ID2D1SolidColorBrush> coreBrush;
+    rt->CreateSolidColorBrush(
+        D2D1::ColorF(0.976f, 0.451f, 0.086f, (darkTheme ? 0.32f : 0.28f) * eased), &outerRingBrush);
+    rt->CreateSolidColorBrush(
+        D2D1::ColorF(0.976f, 0.451f, 0.086f, (0.50f + 0.45f * eased)), &arcBrush);
+    rt->CreateSolidColorBrush(
+        darkTheme ? D2D1::ColorF(0.95f, 0.96f, 0.98f, 0.92f * eased) : D2D1::ColorF(0.14f, 0.17f, 0.24f, 0.88f * eased),
+        &lensBrush);
+    rt->CreateSolidColorBrush(D2D1::ColorF(0.976f, 0.451f, 0.086f, 0.98f * eased), &coreBrush);
+
+    const float outerR = radius * (0.72f + 0.20f * eased);
+    if (outerRingBrush) {
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outerR, outerR), outerRingBrush.Get(), std::max(1.2f, radius * 0.032f));
+    }
+
+    // Two symmetric precision geometric halo arcs rotating gently into place.
+    const float baseAngle = (-0.35f + 0.35f * eased) * kPi;
+    const float sweep = (0.20f + 0.45f * eased) * kPi;
+    const float arcR = radius * (0.64f + 0.14f * eased);
+    if (arcBrush) {
+        for (int i = 0; i < 2; ++i) {
+            const float a0 = baseAngle + static_cast<float>(i) * kPi;
+            const float a1 = a0 + sweep;
+            const D2D1_POINT_2F p0 = D2D1::Point2F(cx + arcR * std::cos(a0), cy + arcR * std::sin(a0));
+            const D2D1_POINT_2F p1 = D2D1::Point2F(cx + arcR * std::cos(a1), cy + arcR * std::sin(a1));
+            ComPtr<ID2D1PathGeometry> arcGeo;
+            if (SUCCEEDED(d2dFactory->CreatePathGeometry(&arcGeo))) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(arcGeo->Open(&sink))) {
+                    sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink->AddArc(D2D1::ArcSegment(
+                        p1, D2D1::SizeF(arcR, arcR), 0.0f,
+                        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink->Close();
+                    rt->DrawGeometry(arcGeo.Get(), arcBrush.Get(), std::max(1.8f, radius * 0.055f));
+                }
+            }
+        }
+    }
+
+    // Inner lens ring + central warm-orange recording aperture dot.
+    const float lensR = radius * (0.40f + 0.08f * eased);
+    if (lensBrush) {
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), lensR, lensR), lensBrush.Get(), std::max(2.0f, radius * 0.075f));
+    }
+    const float dotR = radius * (0.14f + 0.10f * eased);
+    if (coreBrush) {
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), dotR, dotR), coreBrush.Get());
+    }
+
+    if (FAILED(rt->EndDraw())) {
+        return false;
+    }
+
+    const UINT stride = width * 4u;
+    outBgra.resize(static_cast<size_t>(stride) * height);
+    WICRect lockRect{ 0, 0, static_cast<INT>(width), static_cast<INT>(height) };
+    return SUCCEEDED(wicBitmap->CopyPixels(&lockRect, stride, static_cast<UINT>(outBgra.size()), outBgra.data()));
 }
 
 } // namespace mortalsc::ui

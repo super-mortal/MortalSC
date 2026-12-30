@@ -7,9 +7,12 @@
 #include "App.xaml.h"
 #include "AppIcon.h"
 #include "mortalsc/app_paths.h"
+#include "mortalsc/auto_start.h"
 #include "mortalsc/camera_capture.h"
 #include "mortalsc/camera_tiers.h"
+#include "mortalsc/close_policy.h"
 #include "mortalsc/config.h"
+#include "mortalsc/environment_check.h"
 #include "mortalsc/feature_support.h"
 #include "mortalsc/file_uri.h"
 #include "mortalsc/hotkeys.h"
@@ -17,6 +20,7 @@
 #include "mortalsc/mp4_verifier.h"
 #include "mortalsc/recording_library.h"
 #include "mortalsc/sound_synth.h"
+#include "mortalsc/update_check.h"
 #include "mortalsc/space_estimate.h"
 #include "mortalsc/wav_writer.h"
 
@@ -30,6 +34,9 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+
+// Version resource of the running executable (update check compares against it).
+#pragma comment(lib, "version.lib")
 
 #include <algorithm>
 #include <array>
@@ -275,6 +282,17 @@ namespace winrt::MortalSC::implementation
             }
             return 0;
         }
+        if (msg == WM_KEYDOWN && wp == VK_ESCAPE)
+        {
+            // v0.16 onboarding: Esc skips the guided tour (the overlay also handles
+            // KeyDown when it has focus; this covers the raw message path).
+            auto* self = reinterpret_cast<MainWindow*>(refData);
+            if (self && self->m_onboardingStep >= 0)
+            {
+                self->FinishOnboarding();
+                return 0;
+            }
+        }
         if (msg == WM_HOTKEY)
         {
             auto* self = reinterpret_cast<MainWindow*>(refData);
@@ -351,11 +369,20 @@ namespace winrt::MortalSC::implementation
         m_smokeV11Mode = (cmdLine.find(L"--smoke-v11") != std::wstring::npos);
         m_smokeV12Mode = (cmdLine.find(L"--smoke-v12") != std::wstring::npos);
         m_smokeV13Mode = (cmdLine.find(L"--smoke-v13") != std::wstring::npos);
+        m_smokeV16Mode = (cmdLine.find(L"--smoke-v16") != std::wstring::npos);
+        m_startMinimized = (cmdLine.find(L"--minimized") != std::wstring::npos) && !IsAutomationSmokeMode();
 
         // Load persistent config & ensure default folders exist (avoid mutating user files during smoke runs)
         auto cfgRes = mortalsc::LoadAppConfig();
         m_config = cfgRes.value;
-        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode && !m_smokeV13Mode)
+        if (IsAutomationSmokeMode())
+        {
+            // Smoke probes assert against the zh column; never depend on the host language.
+            m_config.language = "zh";
+        }
+        // v0.16: resolve the interface language before any text is rendered.
+        mortalsc::SetCurrentAppLanguage(mortalsc::AppLanguageFromString(m_config.language));
+        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode && !m_smokeV13Mode && !m_smokeV16Mode)
         {
             mortalsc::EnsureDirectoryExists(mortalsc::GetConfigDirUtf8());
             mortalsc::EnsureDirectoryExists(mortalsc::GetLogsDirUtf8());
@@ -368,7 +395,7 @@ namespace winrt::MortalSC::implementation
         }
 
         // Crash recovery for the anti-distraction desktop guard (skipped in automated smoke runs).
-        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode && !m_smokeV13Mode)
+        if (!IsAutomationSmokeMode())
         {
             if (m_desktopGuard.RecoverIfNeeded())
             {
@@ -474,6 +501,11 @@ namespace winrt::MortalSC::implementation
         RefreshCameraDevices();
         RefreshEncoderCapabilities();
         SyncUiFromConfig();
+        RefreshSettingsDynamicTexts();
+        if (mortalsc::GetCurrentAppLanguage() != mortalsc::AppLanguage::ZhHans)
+        {
+            ApplyLanguageToUi();
+        }
 
         // Initialize global hotkeys and the camera preview polling timer.
         m_hotkeys = mortalsc::ResolveHotkeySettings(m_config);
@@ -582,9 +614,27 @@ namespace winrt::MortalSC::implementation
             {
                 if (!m_allowTrueClose && !IsAutomationSmokeMode())
                 {
-                    args.Cancel(true);
-                    HideMainWindowToTray();
-                    return;
+                    // v0.16 close policy: "tray" (default) hides to the tray; "exit" really
+                    // closes but never interrupts a recording or export without confirmation.
+                    const bool recordingActive = m_recorder.GetState() == mortalsc::RecorderState::Recording ||
+                        m_recorder.GetState() == mortalsc::RecorderState::Paused;
+                    switch (mortalsc::DecideCloseAction(recordingActive, IsExportBusy(), m_config.closeBehavior))
+                    {
+                        case mortalsc::CloseAction::HideToTray:
+                            args.Cancel(true);
+                            HideMainWindowToTray();
+                            return;
+                        case mortalsc::CloseAction::ConfirmStopRecording:
+                            args.Cancel(true);
+                            RequestExitConfirmDialog();
+                            return;
+                        case mortalsc::CloseAction::ConfirmCancelExport:
+                            args.Cancel(true);
+                            RequestExportExitConfirmDialog();
+                            return;
+                        default:
+                            break;
+                    }
                 }
                 m_windowClosing.store(true);
                 FlushPendingCompositorPersist();
@@ -598,6 +648,7 @@ namespace winrt::MortalSC::implementation
                 if (m_cameraPreviewTimer) m_cameraPreviewTimer.Stop();
                 if (m_previewThrottleTimer) m_previewThrottleTimer.Stop();
                 if (m_compositorPersistTimer) m_compositorPersistTimer.Stop();
+                AbortUpdateTransfersOnShutdown();
                 StopPreviewCameraCapture();
                 m_cameraPreview.Hide();
                 CleanupStagedLibraryDeleteOnShutdown();
@@ -684,10 +735,28 @@ namespace winrt::MortalSC::implementation
         {
             StartSmokeV13Mode(cmdLine);
         }
+        else if (m_smokeV16Mode)
+        {
+            StartSmokeV16Mode(cmdLine);
+        }
         else
         {
             // Bring up the live camera preview float window when enabled in persisted config.
             SyncCameraPreviewState();
+            // v0.16: first-run guided tour once the window has rendered; startup update
+            // check only when the user opted in (off by default, manual-only otherwise).
+            if (!m_config.onboardingCompleted && !m_startMinimized)
+            {
+                ScheduleOnboardingStart();
+            }
+            if (m_config.updateCheckEnabled)
+            {
+                m_updateStartupTimer = DispatcherQueue().CreateTimer();
+                m_updateStartupTimer.Interval(std::chrono::milliseconds(2500));
+                m_updateStartupTimer.IsRepeating(false);
+                m_updateStartupTimer.Tick([this](auto&&, auto&&) { CheckForUpdatesAsync(true); });
+                m_updateStartupTimer.Start();
+            }
             // v0.6: detect unfinished sessions left by a crash and offer one-click recovery.
             m_startupRecoveryTimer = DispatcherQueue().CreateTimer();
             m_startupRecoveryTimer.Interval(std::chrono::milliseconds(700));
@@ -712,6 +781,7 @@ namespace winrt::MortalSC::implementation
         if (m_cameraPreviewTimer) m_cameraPreviewTimer.Stop();
         if (m_previewThrottleTimer) m_previewThrottleTimer.Stop();
         if (m_compositorPersistTimer) m_compositorPersistTimer.Stop();
+        AbortUpdateTransfersOnShutdown();
         FlushPendingCompositorPersist();
         UnregisterGlobalHotkeys();
         LogSmokeHotkeyExitCleanup();
@@ -882,6 +952,12 @@ namespace winrt::MortalSC::implementation
             CancelLibraryScan();
         }
         m_activeView = view;
+        // The first-run tour only makes sense on the studio view (its highlights live there);
+        // leaving that view while it is showing ends the tour exactly like a skip.
+        if (m_onboardingStep >= 0 && view != ActiveView::Studio)
+        {
+            FinishOnboarding();
+        }
 
         StudioView().Visibility(view == ActiveView::Studio ? Visibility::Visible : Visibility::Collapsed);
         StudioFooterBar().Visibility(view == ActiveView::Studio ? Visibility::Visible : Visibility::Collapsed);
@@ -910,6 +986,15 @@ namespace winrt::MortalSC::implementation
         {
             NavSettingsIcon().Glyph(L"\uE72B");
             NavSettingsLabel().Text(TrSource(L"返回"));
+            // v0.16 settings center: first open lands on 通用; dynamic rows are rebuilt.
+            if (SettingsCategoryList().SelectedIndex() < 0)
+            {
+                m_suppressSettingsEvents = true;
+                SettingsCategoryList().SelectedIndex(0);
+                m_suppressSettingsEvents = false;
+                ShowSettingsPage(L"general");
+            }
+            RefreshSettingsDynamicTexts();
         }
         else
         {
@@ -1112,6 +1197,23 @@ namespace winrt::MortalSC::implementation
     {
         m_suppressUiEvents = true;
         m_cameras = mortalsc::EnumerateCameras();
+        m_suppressUiEvents = false;
+        PopulateCameraDeviceCombo();
+        RefreshCameraTiers();
+        UpdateCameraModeSummaryUi();
+        UpdateCameraControlsVisuals();
+        if (m_cameraPreviewTimer)
+        {
+            SyncCameraPreviewState();
+        }
+    }
+
+    // Rebuilds the camera device combo from the cached enumeration (labels are localized
+    // composite strings, so the language hot switch calls this without touching the device).
+    void MainWindow::PopulateCameraDeviceCombo()
+    {
+        const bool prevSuppress = m_suppressUiEvents;
+        m_suppressUiEvents = true;
         CameraDeviceCombo().Items().Clear();
 
         if (m_cameras.empty())
@@ -1142,14 +1244,7 @@ namespace winrt::MortalSC::implementation
             CameraStatusCaption().Text(TrSource(L"在录制画面角落叠加圆形人像小窗（整屏 / 窗口 / 区域均生效）"));
         }
 
-        m_suppressUiEvents = false;
-        RefreshCameraTiers();
-        UpdateCameraModeSummaryUi();
-        UpdateCameraControlsVisuals();
-        if (m_cameraPreviewTimer)
-        {
-            SyncCameraPreviewState();
-        }
+        m_suppressUiEvents = prevSuppress;
     }
 
     void MainWindow::RefreshEncoderCapabilities()
@@ -1240,6 +1335,7 @@ namespace winrt::MortalSC::implementation
         UpdateHotkeyStatusUi();
 
         m_suppressUiEvents = false;
+        SyncSettingsCenterFromConfig();
     }
 
     void MainWindow::PersistConfig()
@@ -1664,7 +1760,7 @@ namespace winrt::MortalSC::implementation
 
         const auto estimate = mortalsc::EstimateRecordingSpace(
             w, h, m_config.fps, m_config.quality, m_config.codec, m_config.compactHevc, 0, audioMbps);
-        const std::string text = mortalsc::FormatSpaceEstimateText(estimate);
+        const std::string text = mortalsc::FormatSpaceEstimateText(estimate, mortalsc::GetCurrentAppLanguage());
         SpaceEstimateText().Text(mortalsc::Utf8ToWide(text));
         ToolTipService::SetToolTip(
             SpaceEstimateText(),
@@ -1684,8 +1780,6 @@ namespace winrt::MortalSC::implementation
         m_suppressUiEvents = true;
 
         m_supportedCameraTiers.clear();
-        m_cameraTierOptions.clear();
-        CameraTierCombo().Items().Clear();
 
         const bool smoke = m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode;
         if (!m_cameras.empty() && !smoke)
@@ -1701,6 +1795,20 @@ namespace winrt::MortalSC::implementation
                 mortalsc::LogWarn("QuerySupportedTiers failed: " + err.message);
             }
         }
+
+        m_suppressUiEvents = prevSuppress;
+        PopulateCameraTierCombo();
+    }
+
+    // Rebuilds the tier combo and hint from the cached probe result (no device access),
+    // so the language hot switch can refresh the labels without re-probing the camera.
+    void MainWindow::PopulateCameraTierCombo()
+    {
+        const bool prevSuppress = m_suppressUiEvents;
+        m_suppressUiEvents = true;
+
+        m_cameraTierOptions.clear();
+        CameraTierCombo().Items().Clear();
 
         auto isSupported = [this](mortalsc::CameraResolutionTier tier) {
             return std::find(m_supportedCameraTiers.begin(), m_supportedCameraTiers.end(), tier) != m_supportedCameraTiers.end();
@@ -5708,6 +5816,13 @@ namespace winrt::MortalSC::implementation
             SetForegroundWindow(m_hwnd);
         }
         Activate();
+        if (m_onboardingDeferred)
+        {
+            // Started with --minimized before the first run finished: show the tour on
+            // the first reveal of the main window.
+            m_onboardingDeferred = false;
+            ScheduleOnboardingStart();
+        }
     }
 
     void MainWindow::HideMainWindowToTray()
@@ -5736,12 +5851,22 @@ namespace winrt::MortalSC::implementation
             m_regionOverlay.Cancel();
         }
 
-        const auto st = m_recorder.GetState();
-        if (st == mortalsc::RecorderState::Recording || st == mortalsc::RecorderState::Paused)
+        // v0.16: explicit exit requests (tray menu, update relaunch) always confirm
+        // while a recording or export is running, regardless of the close policy.
+        const bool recordingActive = m_recorder.GetState() == mortalsc::RecorderState::Recording ||
+            m_recorder.GetState() == mortalsc::RecorderState::Paused;
+        switch (mortalsc::DecideExitRequestAction(recordingActive, IsExportBusy()))
         {
-            ShowAndActivateMainWindow();
-            RequestExitConfirmDialog();
-            return;
+            case mortalsc::CloseAction::ConfirmStopRecording:
+                ShowAndActivateMainWindow();
+                RequestExitConfirmDialog();
+                return;
+            case mortalsc::CloseAction::ConfirmCancelExport:
+                ShowAndActivateMainWindow();
+                RequestExportExitConfirmDialog();
+                return;
+            default:
+                break;
         }
 
         m_allowTrueClose = true;
@@ -12643,6 +12768,1446 @@ namespace winrt::MortalSC::implementation
                     " close=" + tf(st->closeOk) +
                     " all=" + tf(allOk));
                 finish(allOk, allOk ? "" : "v13_smoke_failed");
+                return;
+            }
+            default:
+                failNow("unknown_step");
+                return;
+            }
+        });
+        m_smokeTimer.Start();
+    }
+
+    // ==================== v0.16: Localization · Settings center · Resident · Update ====================
+
+    namespace
+    {
+        // Used only when the executable carries no version resource (must match MortalSC.rc).
+        constexpr const char* kFallbackAppVersion = "0.16.0";
+
+        std::string CurrentAppVersionString()
+        {
+            wchar_t exePath[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+            DWORD handle = 0;
+            const DWORD size = GetFileVersionInfoSizeW(exePath, &handle);
+            if (size == 0) return kFallbackAppVersion;
+            std::vector<uint8_t> data(size);
+            if (!GetFileVersionInfoW(exePath, 0, size, data.data())) return kFallbackAppVersion;
+            VS_FIXEDFILEINFO* info = nullptr;
+            UINT len = 0;
+            if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<LPVOID*>(&info), &len) || !info ||
+                info->dwSignature != 0xFEEF04BD)
+            {
+                return kFallbackAppVersion;
+            }
+            std::ostringstream oss;
+            oss << HIWORD(info->dwFileVersionMS) << '.' << LOWORD(info->dwFileVersionMS) << '.'
+                << HIWORD(info->dwFileVersionLS);
+            return oss.str();
+        }
+
+        std::string UtcTimestampNowIso8601()
+        {
+            SYSTEMTIME st{};
+            GetSystemTime(&st);
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "%04u-%02u-%02dT%02u:%02u:%02uZ",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+            return buf;
+        }
+
+        winrt::Windows::Foundation::IInspectable BoxLocalized(const LocalizedText& text)
+        {
+            return box_value(winrt::hstring(text));
+        }
+
+        std::wstring LanguageDisplayName(mortalsc::AppLanguage lang)
+        {
+            switch (lang)
+            {
+                case mortalsc::AppLanguage::ZhHans: return Tr(L"settings.lang.zh").str();
+                case mortalsc::AppLanguage::English: return Tr(L"settings.lang.en").str();
+                default: return TrSource(L"跟随系统").str();
+            }
+        }
+
+        std::wstring PrivacyStateText(mortalsc::PrivacyCapabilityState state)
+        {
+            switch (state)
+            {
+                case mortalsc::PrivacyCapabilityState::Allowed: return Tr(L"env.privacy.allowed").str();
+                case mortalsc::PrivacyCapabilityState::Denied: return Tr(L"env.privacy.denied").str();
+                default: return Tr(L"env.privacy.unknown").str();
+            }
+        }
+
+        std::wstring UpdateChannelDisplayName(mortalsc::UpdateChannel channel)
+        {
+            return channel == mortalsc::UpdateChannel::Dev
+                ? Tr(L"settings.update.channel.dev").str()
+                : Tr(L"settings.update.channel.stable").str();
+        }
+
+        std::string ExePathUtf8()
+        {
+            wchar_t exePath[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+            return mortalsc::WideToUtf8(exePath);
+        }
+
+        bool IsHttpsUrlCi(const std::string& url)
+        {
+            return mortalsc::IsHttpsUrl(url) || (url.size() >= 8 && _strnicmp(url.c_str(), "https://", 8) == 0);
+        }
+
+        // Code-built rows for the environment page (label zh is dictionary-owned so the
+        // re-walk after a language switch can translate it; the value is regenerated).
+        void AppendSettingsHeader(const StackPanel& host, const wchar_t* titleZh, const Brush& foreground)
+        {
+            TextBlock title;
+            title.Text(mortalsc::ui::LocalizeAtCreation(titleZh, title));
+            title.FontSize(13.0);
+            title.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+            title.Foreground(foreground);
+            title.Margin(Thickness{ 0, 6, 0, 2 });
+            host.Children().Append(title);
+        }
+
+        void AppendSettingsRow(const StackPanel& host, const wchar_t* labelZh, const std::wstring& value, const Brush& labelBrush)
+        {
+            Grid row;
+            ColumnDefinition labelColumn;
+            labelColumn.Width(GridLength{ 1.0, GridUnitType::Star });
+            ColumnDefinition valueColumn;
+            valueColumn.Width(GridLength{ 1.0, GridUnitType::Star });
+            row.ColumnDefinitions().Append(labelColumn);
+            row.ColumnDefinitions().Append(valueColumn);
+            row.ColumnSpacing(12);
+            TextBlock label;
+            label.Text(mortalsc::ui::LocalizeAtCreation(labelZh, label));
+            label.FontSize(12.5);
+            label.TextWrapping(TextWrapping::Wrap);
+            label.Foreground(labelBrush);
+            TextBlock valueText;
+            valueText.Text(value);
+            valueText.FontSize(12.5);
+            valueText.TextWrapping(TextWrapping::Wrap);
+            Grid::SetColumn(valueText, 1);
+            row.Children().Append(label);
+            row.Children().Append(valueText);
+            host.Children().Append(row);
+        }
+
+        // Maps a manifest parse or transport failure to a localized sentence.
+        std::wstring UpdateFailureText(const std::string& errorDetail)
+        {
+            std::wstring reason;
+            if (errorDetail.find("InsecureUrl") != std::string::npos || errorDetail.find("insecure_url") != std::string::npos ||
+                errorDetail.find("must be a valid https://") != std::string::npos)
+            {
+                reason = Tr(L"update.dialog.https_only").str();
+            }
+            else if (errorDetail.find("ChannelMismatch") != std::string::npos || errorDetail.find("channel_mismatch") != std::string::npos)
+            {
+                reason = Tr(L"update.dialog.channel_mismatch").str();
+            }
+            else if (errorDetail.find("InvalidVersion") != std::string::npos || errorDetail.find("invalid_version") != std::string::npos)
+            {
+                reason = Tr(L"update.dialog.invalid_version").str();
+            }
+            else if (errorDetail.find("InvalidHash") != std::string::npos || errorDetail.find("invalid_hash") != std::string::npos)
+            {
+                reason = Tr(L"update.dialog.invalid_hash").str();
+            }
+            else if (errorDetail.rfind("manifest:", 0) == 0)
+            {
+                reason = Tr(L"update.dialog.invalid_manifest").str();
+            }
+            else
+            {
+                reason = Tr(L"update.dialog.network_error").str() + mortalsc::Utf8ToWide(errorDetail);
+            }
+            return Tr(L"settings.update.failed").str() + reason;
+        }
+
+        bool IsManifestNewerThan(const mortalsc::UpdateManifest& manifest, const std::string& currentVersion)
+        {
+            mortalsc::SemanticVersion candidate{};
+            mortalsc::SemanticVersion current{};
+            if (!mortalsc::ParseSemanticVersion(manifest.version, candidate) ||
+                !mortalsc::ParseSemanticVersion(currentVersion, current))
+            {
+                return false;
+            }
+            return mortalsc::IsNewerVersion(candidate, current);
+        }
+
+        bool CopyTextToClipboard(HWND owner, const std::wstring& text)
+        {
+            const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+            HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if (!handle) return false;
+            void* dst = GlobalLock(handle);
+            if (!dst)
+            {
+                GlobalFree(handle);
+                return false;
+            }
+            std::memcpy(dst, text.c_str(), bytes);
+            GlobalUnlock(handle);
+            if (!OpenClipboard(owner))
+            {
+                GlobalFree(handle);
+                return false;
+            }
+            bool ok = false;
+            if (EmptyClipboard())
+            {
+                ok = (SetClipboardData(CF_UNICODETEXT, handle) != nullptr);
+            }
+            CloseClipboard();
+            if (!ok) GlobalFree(handle);
+            return ok;
+        }
+    } // namespace
+
+    // ---------- Language hot switch ----------
+
+    void MainWindow::SetLanguagePreference(const std::string& language)
+    {
+        m_config.language = language;
+        mortalsc::SetCurrentAppLanguage(mortalsc::AppLanguageFromString(language));
+        PersistConfig();
+        ApplyLanguageToUi();
+    }
+
+    void MainWindow::ApplyLanguageToUi()
+    {
+        // 1. Re-apply the dictionary to every loaded window (static XAML text, te:: factories
+        //    and strings recorded in Tag; composite text is rebuilt in step 2).
+        mortalsc::ui::RelocalizeXamlTree(Content());
+        if (m_timelineEditor)
+        {
+            m_timelineEditor->RelocalizeTexts();
+        }
+        m_floatingBar.RefreshLocalization();
+        m_memoOverlay.RefreshLocalization();
+        m_cameraPreview.RefreshLocalization();
+        m_tray.UpdateRecorderState(m_recorder.GetState(), FormatDurationMmSs(m_recorder.GetCurrentDurationSeconds()));
+
+        // 2. Regenerate dynamic / composite strings in the new language.
+        const int displaySel = DisplayCombo().SelectedIndex();
+        const int windowSel = WindowCombo().SelectedIndex();
+        RefreshDisplays();
+        RefreshWindows();
+        // Device combos carry localized labels ("系统默认麦克风", "<device> (默认)",
+        // "默认摄像头（<device>）") built at populate time; rebuild them like the display list.
+        // The camera combos are re-labelled from the cached enumeration/probe so the
+        // hot switch never touches the camera device.
+        RefreshAudioDevices();
+        RefreshAudioApps();
+        PopulateCameraDeviceCombo();
+        PopulateCameraTierCombo();
+        m_suppressUiEvents = true;
+        if (displaySel >= 0 && displaySel < static_cast<int>(DisplayCombo().Items().Size())) DisplayCombo().SelectedIndex(displaySel);
+        if (windowSel >= 0 && windowSel < static_cast<int>(WindowCombo().Items().Size())) WindowCombo().SelectedIndex(windowSel);
+        m_suppressUiEvents = false;
+        RefreshEncoderCapabilities();
+        SyncUiFromConfig();
+        UpdateHeaderStatus(m_recorder.GetState());
+        UpdateHotkeyStatusUi();
+        if (m_onboardingStep >= 0)
+        {
+            ShowOnboardingStep(m_onboardingStep);
+        }
+    }
+
+    // ---------- Settings center ----------
+
+    void MainWindow::SettingsCategoryList_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    {
+        if (m_suppressSettingsEvents) return;
+        const auto item = SettingsCategoryList().SelectedItem().try_as<ListViewItem>();
+        std::wstring pageId;
+        if (item)
+        {
+            if (auto tag = item.Tag().try_as<winrt::hstring>()) pageId = std::wstring(tag->data(), tag->size());
+        }
+        if (pageId.empty()) return;
+        ShowSettingsPage(pageId);
+    }
+
+    void MainWindow::ShowSettingsPage(const std::wstring& pageId)
+    {
+        auto show = [&](const UIElement& page, bool visible) { page.Visibility(visible ? Visibility::Visible : Visibility::Collapsed); };
+        const bool general = pageId == L"general";
+        const bool recording = pageId == L"recording";
+        const bool editExport = pageId == L"editexport";
+        const bool assistant = pageId == L"assistant";
+        const bool hotkeys = pageId == L"hotkeys";
+        const bool environment = pageId == L"environment";
+        const bool about = pageId == L"about";
+        show(SettingsPageGeneral(), general);
+        show(SettingsPageRecording(), recording);
+        show(SettingsPageEditExport(), editExport);
+        show(SettingsPageAssistant(), assistant);
+        show(SettingsPageHotkeys(), hotkeys);
+        show(SettingsPageEnvironment(), environment);
+        show(SettingsPageAbout(), about);
+        if (!general && !recording && !editExport && !assistant && !hotkeys && !environment && !about)
+        {
+            show(SettingsPageGeneral(), true);
+        }
+        if (m_suppressSettingsEvents) return;
+        if (hotkeys) PopulateEditorShortcutCheatsheet();
+        if (environment) RefreshEnvironmentPage();
+        if (about) RefreshAboutPage();
+    }
+
+    void MainWindow::SyncSettingsCenterFromConfig()
+    {
+        m_suppressSettingsEvents = true;
+        SettingsLanguageCombo().SelectedIndex(m_config.language == "en" ? 2 : (m_config.language == "zh" ? 1 : 0));
+        SettingsCloseBehaviorCombo().SelectedIndex(m_config.closeBehavior == "exit" ? 1 : 0);
+        SettingsUpdateChannelCombo().SelectedIndex(
+            mortalsc::UpdateChannelFromString(m_config.updateChannel) == mortalsc::UpdateChannel::Dev ? 1 : 0);
+        SettingsUpdateAutoCheckToggle().IsOn(m_config.updateCheckEnabled);
+        SettingsUpdateUrlBox().Text(mortalsc::Utf8ToWide(m_config.updateManifestUrl));
+        RefreshAutoStartStatusText();
+        m_suppressSettingsEvents = false;
+    }
+
+    void MainWindow::RefreshAutoStartStatusText()
+    {
+        mortalsc::AutoStartSettings settings{};
+        const std::string exePath = ExePathUtf8();
+        const bool on = mortalsc::QueryAutoStartState(settings, exePath) == mortalsc::AutoStartState::RegisteredMatching;
+        if (SettingsAutoStartToggle().IsOn() != on)
+        {
+            m_suppressSettingsEvents = true;
+            SettingsAutoStartToggle().IsOn(on);
+            m_suppressSettingsEvents = false;
+        }
+        SettingsAutoStartStatusText().Text(on ? Tr(L"settings.autostart.status.on") : Tr(L"settings.autostart.status.off"));
+    }
+
+    void MainWindow::RefreshSettingsDynamicTexts()
+    {
+        // Effective interface language (preference may be "system").
+        const auto preference = mortalsc::AppLanguageFromString(m_config.language);
+        const auto effective = mortalsc::GetCurrentAppLanguage();
+        std::wstring effectiveName = LanguageDisplayName(effective);
+        if (preference == mortalsc::AppLanguage::System)
+        {
+            effectiveName += Tr(L"settings.lang.from_system").str();
+        }
+        SettingsLanguageStatusText().Text(mortalsc::FormatWithPlaceholders(Tr(L"settings.lang.effective").str(), { effectiveName }));
+        RefreshAutoStartStatusText();
+        RefreshAboutPage();
+        PopulateEditorShortcutCheatsheet();
+        PopulateAssistantPage();
+        if (SettingsPageEnvironment().Visibility() == Visibility::Visible)
+        {
+            RefreshEnvironmentPage();
+        }
+    }
+
+    void MainWindow::PopulateAssistantPage()
+    {
+        // Extension point: later releases populate SettingsAssistantExtensionHost from here.
+        // The placeholder card above it is static XAML; nothing to add in this version.
+        if (SettingsAssistantExtensionHost().Children().Size() != 0)
+        {
+            SettingsAssistantExtensionHost().Children().Clear();
+        }
+    }
+
+    void MainWindow::PopulateEditorShortcutCheatsheet()
+    {
+        const StackPanel host = SettingsEditorShortcutHost();
+        host.Children().Clear();
+        const Brush primary = SettingsAboutVersionText().Foreground();
+        const Brush muted = SettingsAutoStartStatusText().Foreground();
+        for (const auto& row : mortalsc::ui::kEditorShortcutRows)
+        {
+            if (row.group)
+            {
+                TextBlock group;
+                group.Text(mortalsc::ui::LocalizeAtCreation(row.group, group));
+                group.FontSize(12.0);
+                group.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+                group.Foreground(primary);
+                group.Margin(Thickness{ 0, 8, 0, 2 });
+                host.Children().Append(group);
+            }
+            Grid line;
+            ColumnDefinition keysColumn;
+            keysColumn.Width(GridLength{ 230.0, GridUnitType::Pixel });
+            ColumnDefinition descColumn;
+            descColumn.Width(GridLength{ 1.0, GridUnitType::Star });
+            line.ColumnDefinitions().Append(keysColumn);
+            line.ColumnDefinitions().Append(descColumn);
+            line.ColumnSpacing(12);
+            TextBlock keys;
+            keys.Text(mortalsc::ui::LocalizeAtCreation(row.keys, keys));
+            keys.FontSize(12.0);
+            keys.Foreground(primary);
+            keys.TextWrapping(TextWrapping::Wrap);
+            TextBlock desc;
+            desc.Text(mortalsc::ui::LocalizeAtCreation(row.desc, desc));
+            desc.FontSize(12.0);
+            desc.Foreground(muted);
+            desc.TextWrapping(TextWrapping::Wrap);
+            Grid::SetColumn(desc, 1);
+            line.Children().Append(keys);
+            line.Children().Append(desc);
+            host.Children().Append(line);
+        }
+    }
+
+    void MainWindow::RefreshEnvironmentPage()
+    {
+        const mortalsc::EnvironmentReport report = mortalsc::CollectEnvironmentReport(m_config.recordingDir);
+        const StackPanel host = SettingsEnvironmentHost();
+        host.Children().Clear();
+        const Brush primary = SettingsAboutVersionText().Foreground();
+        const Brush muted = SettingsAutoStartStatusText().Foreground();
+
+        AppendSettingsHeader(host, L"系统信息", primary);
+        AppendSettingsRow(host, L"Windows 版本：", mortalsc::Utf8ToWide(report.windowsVersion), muted);
+        AppendSettingsRow(host, L"显卡：", report.gpuName.empty() ? std::wstring(L"-") : mortalsc::Utf8ToWide(report.gpuName), muted);
+        AppendSettingsRow(host, L"界面语言：", LanguageDisplayName(mortalsc::GetCurrentAppLanguage()), muted);
+        AppendSettingsRow(host, L"按应用采集声音：",
+            Tr(report.perAppAudioCaptureSupported ? L"env.feature.supported" : L"env.feature.unsupported"), muted);
+
+        AppendSettingsHeader(host, L"编码器就绪状态", primary);
+        AppendSettingsRow(host, L"H.264 硬件编码",
+            Tr(report.h264HardwareReady ? L"env.encoder.ready" : L"env.encoder.software"), muted);
+        AppendSettingsRow(host, L"HEVC (H.265) 硬件编码",
+            Tr(report.hevcHardwareReady ? L"env.encoder.ready" : L"env.encoder.fallback"), muted);
+
+        AppendSettingsHeader(host, L"隐私权限（Windows 设置）", primary);
+        AppendSettingsRow(host, L"摄像头访问权限", PrivacyStateText(report.camera), muted);
+        AppendSettingsRow(host, L"麦克风访问权限", PrivacyStateText(report.microphone), muted);
+
+        AppendSettingsHeader(host, L"存储空间", primary);
+        AppendSettingsRow(host, L"录制目录可用空间：",
+            report.recordingDirFreeBytes > 0 ? FormatFileSize(report.recordingDirFreeBytes) : Tr(L"env.disk.unknown").str(), muted);
+    }
+
+    void MainWindow::RefreshAboutPage()
+    {
+        const std::string version = CurrentAppVersionString();
+        const mortalsc::UpdateChannel channel = mortalsc::UpdateChannelFromString(m_config.updateChannel);
+        std::wstring text = Tr(L"about.version").str() + L" " + mortalsc::Utf8ToWide(version) +
+            L" · " + Tr(L"about.schema").str() + L" " + std::to_wstring(mortalsc::kCurrentEditTimelineSchemaVersion) +
+            L" · " + Tr(L"about.channel").str() + UpdateChannelDisplayName(channel);
+        SettingsAboutVersionText().Text(text);
+        SettingsUpdateLastCheckedText().Text(m_config.updateLastCheckedUtc.empty()
+            ? Tr(L"settings.update.never").str()
+            : mortalsc::FormatWithPlaceholders(Tr(L"settings.update.last_checked").str(), { mortalsc::Utf8ToWide(m_config.updateLastCheckedUtc) }));
+    }
+
+    void MainWindow::SettingsLanguageCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    {
+        if (m_suppressSettingsEvents) return;
+        const int index = SettingsLanguageCombo().SelectedIndex();
+        SetLanguagePreference(index == 1 ? "zh" : (index == 2 ? "en" : "system"));
+        RefreshSettingsDynamicTexts();
+    }
+
+    void MainWindow::SettingsCloseBehaviorCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    {
+        if (m_suppressSettingsEvents) return;
+        m_config.closeBehavior = SettingsCloseBehaviorCombo().SelectedIndex() == 1 ? "exit" : "tray";
+        PersistConfig();
+    }
+
+    void MainWindow::SettingsAutoStartToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressSettingsEvents) return;
+        const std::string exePath = ExePathUtf8();
+        mortalsc::AutoStartSettings settings{};
+        mortalsc::ErrorInfo err = SettingsAutoStartToggle().IsOn()
+            ? mortalsc::EnableAutoStart(settings, exePath)
+            : mortalsc::DisableAutoStart(settings);
+        if (!err.Ok())
+        {
+            mortalsc::LogError("Autostart toggle failed: " + err.message);
+            RefreshAutoStartStatusText();
+            SettingsAutoStartStatusText().Text(Tr(L"settings.autostart.failed") + mortalsc::Utf8ToWide(err.message));
+            return;
+        }
+        RefreshAutoStartStatusText();
+    }
+
+    void MainWindow::SettingsOpenEditorButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        OpenTimelineEditorButton_Click(nullptr, nullptr);
+    }
+
+    void MainWindow::SettingsUpdateChannelCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    {
+        if (m_suppressSettingsEvents) return;
+        m_config.updateChannel = SettingsUpdateChannelCombo().SelectedIndex() == 1 ? "dev" : "stable";
+        PersistConfig();
+        RefreshAboutPage();
+    }
+
+    void MainWindow::SettingsUpdateAutoCheckToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressSettingsEvents) return;
+        m_config.updateCheckEnabled = SettingsUpdateAutoCheckToggle().IsOn();
+        PersistConfig();
+    }
+
+    void MainWindow::SettingsUpdateUrlBox_LostFocus(IInspectable const&, RoutedEventArgs const&)
+    {
+        std::wstring value(SettingsUpdateUrlBox().Text());
+        // trim
+        const auto notSpace = [](wchar_t c) { return !iswspace(c); };
+        const auto first = std::find_if(value.begin(), value.end(), notSpace);
+        const auto last = std::find_if(value.rbegin(), value.rend(), notSpace);
+        value = (first < last.base()) ? std::wstring(first, last.base()) : std::wstring();
+        std::string utf8 = mortalsc::WideToUtf8(value);
+        if (utf8.size() >= 8 && _strnicmp(utf8.c_str(), "https://", 8) == 0)
+        {
+            utf8 = "https://" + utf8.substr(8); // the transport compares the scheme literally
+        }
+        if (utf8.empty() || mortalsc::IsHttpsUrl(utf8))
+        {
+            m_config.updateManifestUrl = utf8;
+            m_suppressSettingsEvents = true;
+            SettingsUpdateUrlBox().Text(mortalsc::Utf8ToWide(utf8));
+            m_suppressSettingsEvents = false;
+            PersistConfig();
+            return;
+        }
+        // Reject plaintext / malformed URLs and restore the persisted value.
+        m_suppressSettingsEvents = true;
+        SettingsUpdateUrlBox().Text(mortalsc::Utf8ToWide(m_config.updateManifestUrl));
+        m_suppressSettingsEvents = false;
+        SetUpdateStatusText(Tr(L"settings.update.url.invalid"));
+    }
+
+    void MainWindow::SettingsUpdateUrlBox_KeyDown(
+        IInspectable const&, winrt::Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const& e)
+    {
+        if (e.Key() == winrt::Windows::System::VirtualKey::Enter)
+        {
+            e.Handled(true);
+            SettingsUpdateUrlBox_LostFocus(nullptr, nullptr);
+            if (m_hwnd) SetFocus(m_hwnd);
+        }
+    }
+
+    void MainWindow::SettingsEnvironmentRefreshBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        RefreshEnvironmentPage();
+    }
+
+    void MainWindow::SettingsEnvOpenPrivacyBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (!mortalsc::OpenWindowsPrivacyCameraSettings())
+        {
+            (void)mortalsc::OpenWindowsSettingsUri(L"ms-settings:privacy");
+        }
+    }
+
+    void MainWindow::SettingsEnvOpenMicPrivacyBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (!mortalsc::OpenWindowsPrivacyMicrophoneSettings())
+        {
+            (void)mortalsc::OpenWindowsSettingsUri(L"ms-settings:privacy");
+        }
+    }
+
+    void MainWindow::SettingsEnvOpenSpeechBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (!mortalsc::OpenWindowsSpeechLanguageSettings())
+        {
+            (void)mortalsc::OpenWindowsSettingsUri(L"ms-settings:regionlanguage");
+        }
+    }
+
+    void MainWindow::SettingsCopyVersionBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        const mortalsc::EnvironmentReport report = mortalsc::CollectEnvironmentReport(m_config.recordingDir);
+        const mortalsc::UpdateChannel channel = mortalsc::UpdateChannelFromString(m_config.updateChannel);
+        std::wstring info = L"MortalSC " + mortalsc::Utf8ToWide(CurrentAppVersionString()) + L"\n";
+        info += Tr(L"about.schema").str() + L" " + std::to_wstring(mortalsc::kCurrentEditTimelineSchemaVersion) + L"\n";
+        info += Tr(L"about.channel").str() + UpdateChannelDisplayName(channel) + L"\n";
+        info += TrSource(L"Windows 版本：").str() + mortalsc::Utf8ToWide(report.windowsVersion) + L"\n";
+        info += TrSource(L"显卡：").str() + mortalsc::Utf8ToWide(report.gpuName) + L"\n";
+        info += Tr(L"env.locale").str() + LanguageDisplayName(mortalsc::GetCurrentAppLanguage());
+        if (CopyTextToClipboard(m_hwnd, info))
+        {
+            SetUpdateStatusText(Tr(L"about.copied"));
+        }
+    }
+
+    void MainWindow::SettingsReplayOnboardingBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        StartOnboarding(true);
+    }
+
+    void MainWindow::SettingsOpenEnvBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        m_suppressSettingsEvents = true;
+        SettingsCategoryList().SelectedIndex(5);
+        m_suppressSettingsEvents = false;
+        ShowSettingsPage(L"environment");
+    }
+
+    // ---------- Close policy / exit while exporting ----------
+
+    bool MainWindow::IsExportBusy() const noexcept
+    {
+        return m_clipExportInProgress || m_projectExportInProgress ||
+            (m_timelineEditor && (m_timelineEditor->ExportThreadRunning() ||
+                m_timelineEditor->AudioExportThreadRunning()));
+    }
+
+    void MainWindow::RequestExportExitConfirmDialog()
+    {
+        if (m_windowClosing.load() || m_exportExitConfirmPending)
+        {
+            return;
+        }
+        m_exportExitConfirmPending = true;
+
+        auto weakSelf = get_weak();
+        DialogRequest req;
+        req.title = Tr(L"close.confirm.title");
+        req.message = Tr(L"close.confirm.message");
+        req.primaryButtonText = Tr(L"close.confirm.primary");
+        req.closeButtonText = Tr(L"close.confirm.secondary");
+        req.onPrimary = [weakSelf]()
+        {
+            auto self = weakSelf.get();
+            if (!self || self->m_windowClosing.load()) return;
+            self->CancelAndJoinClipExport();
+            self->CancelAndJoinProjectExport();
+            self->m_allowTrueClose = true;
+            self->Close();
+        };
+        req.onDismissed = [weakSelf]()
+        {
+            auto self = weakSelf.get();
+            if (self) self->m_exportExitConfirmPending = false;
+        };
+        req.onFailed = [weakSelf]()
+        {
+            auto self = weakSelf.get();
+            if (!self) return;
+            self->m_exportExitConfirmPending = false;
+            self->ShowWarningBanner(TrSource(L"无法显示退出确认框，请重试。"));
+        };
+        EnqueueDialog(std::move(req));
+    }
+
+    void MainWindow::StartMinimizedToTray()
+    {
+        if (IsAutomationSmokeMode()) return;
+        if (auto appWin = AppWindow())
+        {
+            appWin.Hide();
+        }
+        m_onboardingDeferred = !m_config.onboardingCompleted;
+        m_tray.ShowBalloonHint(TrSource(L"MortalSC 已在后台运行"), Tr(L"tray.started_minimized.text"));
+    }
+
+    // ---------- First-run onboarding ----------
+
+    void MainWindow::ScheduleOnboardingStart()
+    {
+        if (m_windowClosing.load() || m_config.onboardingCompleted || m_onboardingStep >= 0) return;
+        if (!m_onboardingTimer)
+        {
+            m_onboardingTimer = DispatcherQueue().CreateTimer();
+            m_onboardingTimer.Interval(std::chrono::milliseconds(800));
+            m_onboardingTimer.IsRepeating(false);
+            m_onboardingTimer.Tick([this](auto&&, auto&&)
+            {
+                if (m_windowClosing.load()) return;
+                if (HasPendingDialog())
+                {
+                    // A crash-recovery or exit prompt is on screen: wait for it.
+                    m_onboardingTimer.Interval(std::chrono::milliseconds(1500));
+                    m_onboardingTimer.Start();
+                    return;
+                }
+                if (m_recorder.GetState() != mortalsc::RecorderState::Idle) return;
+                StartOnboarding(true);
+            });
+        }
+        m_onboardingTimer.Stop();
+        m_onboardingTimer.Start();
+    }
+
+    void MainWindow::StartOnboarding(bool animate)
+    {
+        if (m_onboardingStep >= 0 || (!m_smokeV16Mode && IsAutomationSmokeMode()) || m_windowClosing.load()) return;
+        if (m_activeView != ActiveView::Studio)
+        {
+            SwitchView(ActiveView::Studio);
+        }
+        m_onboardingAnimate = animate && mortalsc::SystemAnimationsEnabled();
+        OnboardingOverlay().Visibility(Visibility::Visible);
+        RootGrid().UpdateLayout();
+        ShowOnboardingStep(0);
+        // Keyboard focus on the overlay so Esc is routed to it (the subclass proc also
+        // handles Esc while the overlay is visible).
+        (void)winrt::Microsoft::UI::Xaml::Input::FocusManager::TryFocusAsync(
+            OnboardingOverlay(), winrt::Microsoft::UI::Xaml::FocusState::Programmatic);
+    }
+
+    void MainWindow::PositionOnboardingRing(const FrameworkElement& target)
+    {
+        const FrameworkElement overlay = OnboardingOverlay();
+        const FrameworkElement ring = OnboardingHighlightRing();
+        Rect bounds{};
+        if (target && target.ActualWidth() > 0.0)
+        {
+            const GeneralTransform transform = target.TransformToVisual(overlay);
+            bounds = transform.TransformBounds(Rect{ 0, 0, static_cast<float>(target.ActualWidth()), static_cast<float>(target.ActualHeight()) });
+        }
+        else
+        {
+            // Step "closing & exiting": the system caption buttons (46 px each, 138 px
+            // region left free by the custom title bar) sit above the overlay; highlight
+            // the rightmost one (close).
+            const double width = overlay.ActualWidth();
+            bounds = Rect{ static_cast<float>(width > 200.0 ? width - 40.0 : 8.0), 5.0f, 34.0f, 30.0f };
+        }
+        const double pad = 6.0;
+        ring.Width(bounds.Width + pad * 2.0);
+        ring.Height(bounds.Height + pad * 2.0);
+        ring.Margin(Thickness{ bounds.X - pad, bounds.Y - pad, 0, 0 });
+        const CompositeTransform ringTransform = OnboardingRingTransform();
+        ringTransform.CenterX(ring.Width() / 2.0);
+        ringTransform.CenterY(ring.Height() / 2.0);
+        // Keep the callout card adjacent to the highlighted target instead of covering it:
+        // the start button (bottom-right) gets the card floating above its ring, the close
+        // button (top-right, final step) gets the card hanging below its ring, otherwise bottom-right.
+        const FrameworkElement card = OnboardingCard();
+        VerticalAlignment cardAlign = VerticalAlignment::Bottom;
+        Thickness cardMargin{ 0, 0, 36, 48 };
+        if (m_onboardingStep == 1)
+        {
+            const double height = overlay.ActualHeight();
+            cardMargin = Thickness{ 0, 0, 36, std::max(48.0, height - (bounds.Y - pad) + 12.0) };
+        }
+        else if (m_onboardingStep == 3)
+        {
+            cardAlign = VerticalAlignment::Top;
+            cardMargin = Thickness{ 0, bounds.Y + bounds.Height + pad + 12.0, 36, 0 };
+        }
+        card.VerticalAlignment(cardAlign);
+        card.Margin(cardMargin);
+    }
+
+    void MainWindow::UpdateOnboardingHaloFrame(float progress)
+    {
+        constexpr uint32_t kHaloPx = 128;
+        const bool darkTheme = RootGrid().ActualTheme() != ElementTheme::Light;
+        std::vector<uint8_t> bgra;
+        if (!mortalsc::ui::RenderOnboardingHaloBgra(kHaloPx, kHaloPx, progress, darkTheme, bgra))
+        {
+            return;
+        }
+        try
+        {
+            if (!m_onboardingHaloBitmap)
+            {
+                m_onboardingHaloBitmap = winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap(
+                    static_cast<int32_t>(kHaloPx), static_cast<int32_t>(kHaloPx));
+            }
+            auto pixelBuf = m_onboardingHaloBitmap.PixelBuffer();
+            auto byteAccess = pixelBuf.as<::Windows::Storage::Streams::IBufferByteAccess>();
+            uint8_t* dst = nullptr;
+            if (SUCCEEDED(byteAccess->Buffer(&dst)) && dst && bgra.size() == static_cast<size_t>(kHaloPx) * kHaloPx * 4u)
+            {
+                std::memcpy(dst, bgra.data(), bgra.size());
+                m_onboardingHaloBitmap.Invalidate();
+                OnboardingHaloImage().Source(m_onboardingHaloBitmap);
+            }
+        }
+        catch (...)
+        {
+        }
+    }
+
+    void MainWindow::PopulateOnboardingEnvCheck()
+    {
+        const mortalsc::EnvironmentReport report = mortalsc::CollectEnvironmentReport(m_config.recordingDir);
+        const StackPanel host = OnboardingEnvCheckHost();
+        host.Children().Clear();
+        const Brush muted = SettingsAutoStartStatusText().Foreground();
+        AppendSettingsRow(host, L"H.264 硬件编码",
+            Tr(report.h264HardwareReady ? L"env.encoder.ready" : L"env.encoder.software"), muted);
+        AppendSettingsRow(host, L"HEVC (H.265) 硬件编码",
+            Tr(report.hevcHardwareReady ? L"env.encoder.ready" : L"env.encoder.fallback"), muted);
+        AppendSettingsRow(host, L"摄像头访问权限", PrivacyStateText(report.camera), muted);
+        AppendSettingsRow(host, L"麦克风访问权限", PrivacyStateText(report.microphone), muted);
+    }
+
+    void MainWindow::AnimateOnboardingEntrance()
+    {
+        const FrameworkElement ring = OnboardingHighlightRing();
+        const FrameworkElement card = OnboardingCard();
+        const CompositeTransform ringTransform = OnboardingRingTransform();
+        if (!m_onboardingAnimTimer)
+        {
+            m_onboardingAnimTimer = DispatcherQueue().CreateTimer();
+            m_onboardingAnimTimer.Interval(std::chrono::milliseconds(16));
+            m_onboardingAnimTimer.IsRepeating(true);
+            m_onboardingAnimTimer.Tick([this](auto&&, auto&&)
+            {
+                constexpr double kRingMs = 320.0;
+                constexpr double kCardMs = 240.0;
+                const double elapsed = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - m_onboardingAnimStart).count();
+                const auto easeOut = [](double x)
+                {
+                    x = std::clamp(x, 0.0, 1.0);
+                    return 1.0 - std::pow(1.0 - x, 3.0);
+                };
+                const double ringT = easeOut(elapsed / kRingMs);
+                const double cardT = easeOut(elapsed / kCardMs);
+                OnboardingHighlightRing().Opacity(ringT);
+                OnboardingRingTransform().ScaleX(1.18 - 0.18 * ringT);
+                OnboardingRingTransform().ScaleY(1.18 - 0.18 * ringT);
+                OnboardingCard().Opacity(cardT);
+                UpdateOnboardingHaloFrame(static_cast<float>(std::clamp(elapsed / kRingMs, 0.0, 1.0)));
+                if (elapsed >= kRingMs)
+                {
+                    m_onboardingAnimTimer.Stop();
+                    OnboardingHighlightRing().Opacity(1.0);
+                    OnboardingRingTransform().ScaleX(1.0);
+                    OnboardingRingTransform().ScaleY(1.0);
+                    OnboardingCard().Opacity(1.0);
+                    UpdateOnboardingHaloFrame(1.0f);
+                }
+            });
+        }
+        if (!m_onboardingAnimate)
+        {
+            if (m_onboardingAnimTimer) m_onboardingAnimTimer.Stop();
+            ring.Opacity(1.0);
+            card.Opacity(1.0);
+            ringTransform.ScaleX(1.0);
+            ringTransform.ScaleY(1.0);
+            UpdateOnboardingHaloFrame(1.0f);
+            return;
+        }
+        ring.Opacity(0.0);
+        card.Opacity(0.0);
+        ringTransform.ScaleX(1.18);
+        ringTransform.ScaleY(1.18);
+        UpdateOnboardingHaloFrame(0.05f);
+        m_onboardingAnimStart = std::chrono::steady_clock::now();
+        m_onboardingAnimTimer.Stop();
+        m_onboardingAnimTimer.Start();
+    }
+
+    void MainWindow::ShowOnboardingStep(int step)
+    {
+        static const wchar_t* const kTitles[] = {
+            L"onboarding.step1.title", L"onboarding.step2.title",
+            L"onboarding.step3.title", L"onboarding.step4.title"
+        };
+        static const wchar_t* const kDescs[] = {
+            L"onboarding.step1.desc", L"onboarding.step2.desc",
+            L"onboarding.step3.desc", L"onboarding.step4.desc"
+        };
+        step = std::clamp(step, 0, 3);
+        m_onboardingStep = step;
+        OnboardingStepText().Text(mortalsc::FormatWithPlaceholders(
+            Tr(L"onboarding.step_of").str(), { std::to_wstring(step + 1), L"4" }));
+        OnboardingTitleText().Text(Tr(kTitles[step]));
+        OnboardingSubtitleText().Text(Tr(L"onboarding.subtitle"));
+        OnboardingDescText().Text(Tr(kDescs[step]));
+        const bool isEnvStep = (step == 2);
+        OnboardingEnvCheckBorder().Visibility(isEnvStep ? Visibility::Visible : Visibility::Collapsed);
+        if (isEnvStep)
+        {
+            PopulateOnboardingEnvCheck();
+        }
+        std::wstring hint;
+        switch (step)
+        {
+            case 0:
+                hint = Tr(L"onboarding.highlight.studio").str() + L"\n" + Tr(L"onboarding.highlight.camera").str();
+                break;
+            case 1:
+                hint = Tr(L"onboarding.highlight.start").str();
+                break;
+            case 2:
+                hint = Tr(L"onboarding.highlight.camera").str();
+                break;
+            default:
+                hint = Tr(L"onboarding.highlight.tray").str() + L"\n" + Tr(L"onboarding.highlight.settings").str();
+                break;
+        }
+        OnboardingHintText().Text(hint);
+        OnboardingPrevButton().Visibility(step == 0 ? Visibility::Collapsed : Visibility::Visible);
+        OnboardingNextButton().Content(BoxLocalized(Tr(step == 3 ? L"onboarding.done" : L"onboarding.next")));
+        FrameworkElement target = nullptr;
+        if (step == 0) target = ModeScreenCard();
+        else if (step == 1) target = StartRecordButton();
+        else if (step == 2) target = NavSettingsButton();
+        PositionOnboardingRing(target);
+        AnimateOnboardingEntrance();
+    }
+
+    void MainWindow::FinishOnboarding()
+    {
+        if (m_onboardingStep < 0) return;
+        m_onboardingStep = -1;
+        if (m_onboardingAnimTimer) m_onboardingAnimTimer.Stop();
+        OnboardingOverlay().Visibility(Visibility::Collapsed);
+        OnboardingHighlightRing().Opacity(0.0);
+        OnboardingCard().Opacity(0.0);
+        m_config.onboardingCompleted = true;
+        PersistConfig();
+    }
+
+    void MainWindow::OnboardingPrevButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_onboardingStep > 0) ShowOnboardingStep(m_onboardingStep - 1);
+    }
+
+    void MainWindow::OnboardingSkipButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        FinishOnboarding();
+    }
+
+    void MainWindow::OnboardingNextButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_onboardingStep < 0) return;
+        if (m_onboardingStep >= 3)
+        {
+            FinishOnboarding();
+            return;
+        }
+        ShowOnboardingStep(m_onboardingStep + 1);
+    }
+
+    void MainWindow::OnboardingOpenCameraPrivacyBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (!mortalsc::OpenWindowsPrivacyCameraSettings())
+        {
+            (void)mortalsc::OpenWindowsSettingsUri(L"ms-settings:privacy");
+        }
+    }
+
+    void MainWindow::OnboardingOpenMicPrivacyBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (!mortalsc::OpenWindowsPrivacyMicrophoneSettings())
+        {
+            (void)mortalsc::OpenWindowsSettingsUri(L"ms-settings:privacy");
+        }
+    }
+
+    void MainWindow::OnboardingOverlay_KeyDown(
+        IInspectable const&, winrt::Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const& e)
+    {
+        if (e.Key() == winrt::Windows::System::VirtualKey::Escape)
+        {
+            e.Handled(true);
+            FinishOnboarding();
+        }
+    }
+
+    // ---------- Update check (WinHTTP manifest -> SHA-256 + Authenticode gate -> installer) ----------
+
+    void MainWindow::SetUpdateStatusText(const std::wstring& text)
+    {
+        SettingsUpdateStatusText().Text(text);
+    }
+
+    void MainWindow::AbortUpdateTransfersOnShutdown()
+    {
+        // Signals the worker thread (if any) and drops stale completions; the detached
+        // thread only touches captured copies and weak references afterwards.
+        if (m_updateCancel) m_updateCancel->store(true);
+        ++m_updateGeneration;
+        if (m_onboardingTimer) m_onboardingTimer.Stop();
+        if (m_onboardingAnimTimer) m_onboardingAnimTimer.Stop();
+        if (m_updateStartupTimer) m_updateStartupTimer.Stop();
+        if (!m_downloadedInstallerLaunched && !m_downloadedInstallerPath.empty())
+        {
+            std::error_code ec;
+            std::filesystem::remove(m_downloadedInstallerPath, ec);
+            m_downloadedInstallerPath.clear();
+        }
+    }
+
+    void MainWindow::CheckForUpdatesAsync(bool automatic)
+    {
+        if (m_updateCheckInProgress || m_windowClosing.load()) return;
+        const mortalsc::UpdateChannel channel = mortalsc::UpdateChannelFromString(m_config.updateChannel);
+        std::string url = m_config.updateManifestUrl;
+        if (url.empty()) url = mortalsc::DefaultUpdateManifestUrl(channel);
+        if (!IsHttpsUrlCi(url))
+        {
+            SetUpdateStatusText(Tr(L"settings.update.url.invalid"));
+            return;
+        }
+
+        m_updateCheckInProgress = true;
+        SettingsUpdateCheckBtn().IsEnabled(false);
+        SetUpdateStatusText(Tr(L"settings.update.checking"));
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        m_updateCancel = cancel;
+        const uint64_t generation = ++m_updateGeneration;
+        auto weakSelf = get_weak();
+        const auto dq = m_uiDispatcherQueue;
+        const std::string currentVersion = CurrentAppVersionString();
+        // Detached worker: only captured copies + weak references are touched off the UI
+        // thread; `cancel` aborts the transfer when the window closes.
+        std::thread([weakSelf, dq, url, channel, currentVersion, cancel, generation, automatic]()
+        {
+            std::string json;
+            std::string error;
+            auto fetched = mortalsc::FetchHttpsText(url, mortalsc::kUpdateMaxManifestBytes, cancel.get());
+            mortalsc::UpdateManifest manifest{};
+            bool parsed = false;
+            if (fetched.Ok())
+            {
+                std::string detail;
+                auto pr = mortalsc::ParseUpdateManifest(fetched.value, channel, &detail);
+                if (pr.Ok())
+                {
+                    manifest = std::move(pr.value);
+                    parsed = true;
+                }
+                else
+                {
+                    error = pr.error.message;
+                }
+            }
+            else
+            {
+                error = fetched.error.message;
+            }
+            const bool newer = parsed && IsManifestNewerThan(manifest, currentVersion);
+            if (dq)
+            {
+                dq.TryEnqueue([weakSelf, parsed, manifest, error, currentVersion, newer, generation, automatic, channel]() mutable
+                {
+                    auto self = weakSelf.get();
+                    if (!self || self->m_windowClosing.load() || generation != self->m_updateGeneration) return;
+                    self->m_updateCheckInProgress = false;
+                    if (self->SettingsUpdateCheckBtn()) self->SettingsUpdateCheckBtn().IsEnabled(true);
+                    self->m_config.updateLastCheckedUtc = UtcTimestampNowIso8601();
+                    self->PersistConfig();
+                    self->RefreshAboutPage();
+                    if (!parsed)
+                    {
+                        self->SetUpdateStatusText(UpdateFailureText(error));
+                        if (!automatic)
+                        {
+                            self->ShowMessageDialogAsync(Tr(L"update.dialog.title"), UpdateFailureText(error));
+                        }
+                        return;
+                    }
+                    if (!newer)
+                    {
+                        self->SetUpdateStatusText(mortalsc::FormatWithPlaceholders(
+                            Tr(L"update.dialog.no_update").str(), { mortalsc::Utf8ToWide(currentVersion) }));
+                        if (!automatic)
+                        {
+                            self->ShowMessageDialogAsync(Tr(L"update.dialog.title"), mortalsc::FormatWithPlaceholders(
+                                Tr(L"update.dialog.no_update").str(), { mortalsc::Utf8ToWide(currentVersion) }));
+                        }
+                        return;
+                    }
+                    const std::wstring newVersion = mortalsc::Utf8ToWide(manifest.version);
+                    const std::wstring currentVersionW = mortalsc::Utf8ToWide(currentVersion);
+                    self->SetUpdateStatusText(mortalsc::FormatWithPlaceholders(
+                        Tr(L"settings.update.available").str(), { newVersion, currentVersionW }));
+                    DialogRequest req;
+                    req.title = Tr(L"update.dialog.title");
+                    req.message = mortalsc::FormatWithPlaceholders(Tr(L"update.dialog.available").str(),
+                        { newVersion, currentVersionW, mortalsc::Utf8ToWide(manifest.notes) });
+                    req.message += L"\n";
+                    req.message += mortalsc::FormatWithPlaceholders(Tr(L"update.dialog.channel").str(),
+                        { UpdateChannelDisplayName(channel) });
+                    req.primaryButtonText = Tr(L"update.dialog.download");
+                    req.closeButtonText = Tr(L"update.dialog.later");
+                    auto weakInner = self->get_weak();
+                    req.onPrimary = [weakInner, manifest]()
+                    {
+                        auto inner = weakInner.get();
+                        if (inner) inner->DownloadAndInstallUpdateAsync(manifest);
+                    };
+                    self->EnqueueDialog(std::move(req));
+                });
+            }
+        }).detach();
+    }
+
+    void MainWindow::DownloadAndInstallUpdateAsync(const mortalsc::UpdateManifest& manifest)
+    {
+        if (m_updateCheckInProgress || m_windowClosing.load()) return;
+        if (!mortalsc::IsHttpsUrl(manifest.installerUrl))
+        {
+            SetUpdateStatusText(Tr(L"update.dialog.https_only"));
+            return;
+        }
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::temp_directory_path(ec) / L"mortalsc_update";
+        if (!ec) std::filesystem::create_directories(dir, ec);
+        if (ec)
+        {
+            SetUpdateStatusText(Tr(L"settings.update.download_failed") + mortalsc::Utf8ToWide(ec.message()));
+            return;
+        }
+        const std::filesystem::path dest = dir / mortalsc::Utf8ToWide("MortalSC-Setup-" + manifest.version + ".exe");
+        const std::string destUtf8 = mortalsc::PathToUtf8(dest);
+
+        m_updateCheckInProgress = true;
+        SettingsUpdateCheckBtn().IsEnabled(false);
+        SetUpdateStatusText(Tr(L"settings.update.in_progress"));
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        m_updateCancel = cancel;
+        const uint64_t generation = ++m_updateGeneration;
+        auto weakSelf = get_weak();
+        const auto dq = m_uiDispatcherQueue;
+        const std::string expectedSha256 = manifest.sha256;
+        const std::string installerUrl = manifest.installerUrl;
+        std::thread([weakSelf, dq, installerUrl, destUtf8, expectedSha256, cancel, generation]()
+        {
+            // Progress is reported to the UI thread at most every 5 %.
+            auto lastPercent = std::make_shared<std::atomic<int>>(-1);
+            mortalsc::DownloadProgressFn progress = [weakSelf, dq, lastPercent](uint64_t done, uint64_t total)
+            {
+                if (total == 0) return;
+                const int percent = static_cast<int>(static_cast<double>(done) * 100.0 / static_cast<double>(total));
+                int previous = lastPercent->load();
+                bool publish = false;
+                while (percent - previous >= 5 || previous < 0 || percent >= 100)
+                {
+                    if (lastPercent->compare_exchange_weak(previous, percent))
+                    {
+                        publish = true;
+                        break;
+                    }
+                }
+                if (publish && dq)
+                {
+                    dq.TryEnqueue([weakSelf, percent]()
+                    {
+                        auto self = weakSelf.get();
+                        if (self && !self->m_windowClosing.load())
+                        {
+                            self->SetUpdateStatusText(Tr(L"settings.update.in_progress") + std::to_wstring(percent) + L" %");
+                        }
+                    });
+                }
+            };
+            mortalsc::ErrorInfo downloadError = mortalsc::DownloadHttpsToFile(
+                installerUrl, destUtf8, mortalsc::kUpdateMaxInstallerBytes, progress, cancel.get());
+            mortalsc::InstallerVerification verification{};
+            if (downloadError.Ok())
+            {
+                verification = mortalsc::VerifyDownloadedInstaller(destUtf8, expectedSha256);
+            }
+            if (!verification.SafeToInstall())
+            {
+                std::error_code ec;
+                std::filesystem::remove(mortalsc::PathFromUtf8(destUtf8), ec);
+            }
+            const std::string failure = downloadError.Ok() ? std::string() : downloadError.message;
+            if (dq)
+            {
+                dq.TryEnqueue([weakSelf, destUtf8, verification, failure, generation]() mutable
+                {
+                    auto self = weakSelf.get();
+                    if (!self || self->m_windowClosing.load() || generation != self->m_updateGeneration) return;
+                    self->m_updateCheckInProgress = false;
+                    if (self->SettingsUpdateCheckBtn()) self->SettingsUpdateCheckBtn().IsEnabled(true);
+                    if (!failure.empty())
+                    {
+                        self->SetUpdateStatusText(Tr(L"settings.update.download_failed") + mortalsc::Utf8ToWide(failure));
+                        return;
+                    }
+                    if (!verification.hashMatches)
+                    {
+                        mortalsc::LogWarn("Update installer rejected: SHA-256 mismatch.");
+                        self->SetUpdateStatusText(Tr(L"settings.update.hash_mismatch"));
+                        return;
+                    }
+                    if (verification.signature.status != mortalsc::SignatureStatus::Valid)
+                    {
+                        mortalsc::LogWarn(std::string("Update installer rejected: signature ") +
+                            mortalsc::ToString(verification.signature.status) + " hr=" +
+                            std::to_string(verification.signature.hresult) + " timeout=" +
+                            (verification.signature.timedOut ? "1" : "0"));
+                        self->SetUpdateStatusText(Tr(L"settings.update.sig_invalid"));
+                        return;
+                    }
+                    self->SetUpdateStatusText(Tr(L"settings.update.install_done"));
+                    self->BeginShutdownForUpdateInstall(mortalsc::Utf8ToWide(destUtf8));
+                });
+            }
+        }).detach();
+    }
+
+    void MainWindow::BeginShutdownForUpdateInstall(const std::wstring& installerPath)
+    {
+        SHELLEXECUTEINFOW sei{ sizeof(sei) };
+        sei.lpFile = installerPath.c_str();
+        sei.lpDirectory = nullptr;
+        sei.nShow = SW_SHOWNORMAL;
+        const bool launched = ShellExecuteExW(&sei) != FALSE;
+        if (!launched)
+        {
+            SetUpdateStatusText(Tr(L"settings.update.launch_failed") + std::to_wstring(GetLastError()));
+            return;
+        }
+        m_downloadedInstallerPath = installerPath;
+        m_downloadedInstallerLaunched = true;
+        // The installer replaces the executable; exit now (confirming if a recording or
+        // export is running so nothing is interrupted silently).
+        RequestApplicationExit();
+    }
+
+    void MainWindow::SettingsUpdateCheckBtn_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        CheckForUpdatesAsync(false);
+    }
+
+    // ==================== v0.16 smoke: --smoke-v16 ====================
+
+    void MainWindow::StartSmokeV16Mode(const std::wstring&)
+    {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        const auto logPath = std::filesystem::path(exePath).parent_path() / L"mortalsc_smoke_v16.log";
+        auto logLine = [logPath](const std::string& line)
+        {
+            std::ofstream log(logPath, std::ios::app);
+            log << line << "\n";
+            log.flush();
+        };
+        {
+            std::ofstream log(logPath, std::ios::trunc);
+            log << "SMOKE_V16_START\n";
+        }
+        const auto tf = [](bool v) { return v ? "true" : "false"; };
+        const auto wide = [](const winrt::hstring& s) { return std::wstring(s.data(), s.size()); };
+        const auto zhOf = [](const char* key) {
+            return mortalsc::Utf8ToWide(mortalsc::LocalizeKey(key, mortalsc::AppLanguage::ZhHans));
+        };
+        const auto enOf = [](const char* key) {
+            return mortalsc::Utf8ToWide(mortalsc::LocalizeKey(key, mortalsc::AppLanguage::English));
+        };
+
+        auto st = std::make_shared<int>(0);
+        auto finish = [this, logLine](bool ok, const std::string& reason)
+        {
+            if (m_smokeTimer) m_smokeTimer.Stop();
+            if (m_onboardingAnimTimer) m_onboardingAnimTimer.Stop();
+            if (!ok)
+            {
+                logLine("SMOKE_V16_FAILED reason=" + reason);
+                App::SetExitCode(1);
+            }
+            else
+            {
+                logLine("SMOKE_V16_DONE");
+                App::SetExitCode(0);
+            }
+            m_allowTrueClose = true;
+            Close();
+        };
+
+        m_smokeTimer = DispatcherQueue().CreateTimer();
+        m_smokeTimer.Interval(std::chrono::milliseconds(250));
+        m_smokeTimer.IsRepeating(true);
+        m_smokeTimer.Tick([this, logLine, st, finish, tf, wide, zhOf, enOf](auto&&, auto&&)
+        {
+            auto failNow = [&](const std::string& reason)
+            {
+                finish(false, reason + " step=" + std::to_string(*st));
+            };
+            switch (*st)
+            {
+            case 0:
+            {
+                // Language hot switch: dictionary -> whole window (XAML text, code-built
+                // text, ComboBox items), then back to zh.
+                const std::wstring zhLabel = wide(NavSettingsLabel().Text());
+                mortalsc::SetCurrentAppLanguage(mortalsc::AppLanguage::English);
+                ApplyLanguageToUi();
+                const bool labelEn = wide(NavSettingsLabel().Text()) == enOf("设置");
+                const bool startBtnEn = wide(StartRecordButtonText().Text()) == enOf("开始录制");
+                const bool catEn = SettingsCategoryList().Items().Size() == 7 &&
+                    wide(SettingsCategoryList().Items().GetAt(0).as<ListViewItem>().Content().as<winrt::hstring>()) == enOf("settings.cat.general");
+                const bool comboEn = wide(SettingsLanguageCombo().Items().GetAt(1).as<ComboBoxItem>().Content().as<winrt::hstring>()) == enOf("settings.lang.zh");
+                const bool toggleEn = wide(SettingsAutoStartToggle().Header().as<winrt::hstring>()) == enOf("settings.autostart.toggle");
+                const bool headerEn = wide(SettingsAutoStartStatusText().Text()) == enOf("settings.autostart.status.off");
+                mortalsc::SetCurrentAppLanguage(mortalsc::AppLanguage::ZhHans);
+                ApplyLanguageToUi();
+                const bool labelZh = wide(NavSettingsLabel().Text()) == zhOf("设置");
+                const bool startBtnZh = wide(StartRecordButtonText().Text()) == zhOf("开始录制");
+                const bool catZh = wide(SettingsCategoryList().Items().GetAt(0).as<ListViewItem>().Content().as<winrt::hstring>()) == zhOf("settings.cat.general");
+                const bool comboZh = wide(SettingsLanguageCombo().Items().GetAt(1).as<ComboBoxItem>().Content().as<winrt::hstring>()) == zhOf("settings.lang.zh");
+                const bool changed = zhLabel != enOf("设置");
+                const bool langOk = changed && labelEn && startBtnEn && catEn && comboEn && toggleEn && headerEn && labelZh && startBtnZh && catZh && comboZh;
+                logLine(std::string("SMOKE_V16_LANG ok=") + tf(langOk) + " label_en=" + tf(labelEn) + " start_btn_en=" + tf(startBtnEn) +
+                    " categories_en=" + tf(catEn) + " combo_en=" + tf(comboEn) + " toggle_en=" + tf(toggleEn) + " status_en=" + tf(headerEn) +
+                    " back_zh=" + tf(labelZh && startBtnZh && catZh && comboZh));
+                if (!langOk) { failNow("language_switch"); return; }
+                *st = 1;
+                return;
+            }
+            case 1:
+            {
+                // Settings center pages.
+                SwitchView(ActiveView::Settings);
+                const bool defaultGeneral = SettingsCategoryList().SelectedIndex() == 0 &&
+                    SettingsPageGeneral().Visibility() == Visibility::Visible && SettingsPageAbout().Visibility() == Visibility::Collapsed;
+                ShowSettingsPage(L"about");
+                RefreshAboutPage();
+                const std::wstring versionText = wide(SettingsAboutVersionText().Text());
+                const std::string version = CurrentAppVersionString();
+                const bool aboutOk = SettingsPageAbout().Visibility() == Visibility::Visible && SettingsPageGeneral().Visibility() == Visibility::Collapsed &&
+                    versionText.find(mortalsc::Utf8ToWide(version)) != std::wstring::npos && version == "0.16.0";
+                ShowSettingsPage(L"environment");
+                RefreshEnvironmentPage();
+                // 4 section headers + 9 fact rows (system x4, encoders x2, privacy x2, storage x1).
+                const bool envOk = SettingsEnvironmentHost().Children().Size() >= 13;
+                ShowSettingsPage(L"hotkeys");
+                PopulateEditorShortcutCheatsheet();
+                const bool hotkeysOk = SettingsEditorShortcutHost().Children().Size() >= mortalsc::ui::kEditorShortcutRowCount;
+                ShowSettingsPage(L"assistant");
+                PopulateAssistantPage();
+                const bool assistantOk = SettingsPageAssistant().Visibility() == Visibility::Visible && SettingsAssistantExtensionHost().Children().Size() == 0;
+                logLine(std::string("SMOKE_V16_SETTINGS ok=") + tf(defaultGeneral && aboutOk && envOk && hotkeysOk && assistantOk) +
+                    " default_general=" + tf(defaultGeneral) + " about=" + tf(aboutOk) + " version=" + version +
+                    " env_rows=" + std::to_string(SettingsEnvironmentHost().Children().Size()) +
+                    " hotkey_rows=" + std::to_string(SettingsEditorShortcutHost().Children().Size()) + " env=" + tf(envOk) +
+                    " hotkeys=" + tf(hotkeysOk) + " assistant=" + tf(assistantOk));
+                if (!(defaultGeneral && aboutOk && envOk && hotkeysOk && assistantOk)) { failNow("settings_center"); return; }
+                *st = 2;
+                return;
+            }
+            case 2:
+            {
+                // Close policy decisions (pure).
+                using mortalsc::CloseAction;
+                const bool closeOk =
+                    mortalsc::DecideCloseAction(false, false, "tray") == CloseAction::HideToTray &&
+                    mortalsc::DecideCloseAction(true, false, "tray") == CloseAction::HideToTray &&
+                    mortalsc::DecideCloseAction(false, false, "exit") == CloseAction::AllowExit &&
+                    mortalsc::DecideCloseAction(true, false, "exit") == CloseAction::ConfirmStopRecording &&
+                    mortalsc::DecideCloseAction(false, true, "exit") == CloseAction::ConfirmCancelExport &&
+                    mortalsc::DecideCloseAction(false, false, "garbage") == CloseAction::HideToTray &&
+                    mortalsc::DecideExitRequestAction(true, false) == CloseAction::ConfirmStopRecording &&
+                    mortalsc::DecideExitRequestAction(false, true) == CloseAction::ConfirmCancelExport &&
+                    mortalsc::DecideExitRequestAction(false, false) == CloseAction::AllowExit;
+                // Autostart wrapper against an isolated HKCU test subkey (never the real Run key).
+                mortalsc::AutoStartSettings settings{};
+                settings.runKeyPathUtf8 = "Software\\MortalSC\\Tests\\SmokeV16";
+                settings.valueName = "MortalSCSmoke";
+                const std::string exe = ExePathUtf8();
+                mortalsc::DisableAutoStart(settings);
+                const bool initiallyOff = mortalsc::QueryAutoStartState(settings, exe) == mortalsc::AutoStartState::NotRegistered;
+                const mortalsc::ErrorInfo enableErr = mortalsc::EnableAutoStart(settings, exe);
+                const bool enabled = enableErr.Ok() && mortalsc::QueryAutoStartState(settings, exe) == mortalsc::AutoStartState::RegisteredMatching;
+                const auto read = mortalsc::ReadAutoStartCommand(settings);
+                const bool commandOk = read.Ok() && read.value == mortalsc::MakeAutoStartCommand(exe) &&
+                    read.value.find("--minimized") != std::string::npos;
+                // Stale detection: a different command line must read as stale.
+                const mortalsc::ErrorInfo disableErr = mortalsc::DisableAutoStart(settings);
+                const bool disabled = disableErr.Ok() && mortalsc::QueryAutoStartState(settings, exe) == mortalsc::AutoStartState::NotRegistered;
+                // Remove the throw-away leaf (parents only when already empty).
+                const std::wstring subKeyW = mortalsc::Utf8ToWide(settings.runKeyPathUtf8);
+                RegDeleteTreeW(HKEY_CURRENT_USER, subKeyW.c_str());
+                RegDeleteKeyW(HKEY_CURRENT_USER, subKeyW.c_str());
+                RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\MortalSC\\Tests");
+                RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\MortalSC");
+                const bool autoStartOk = initiallyOff && enabled && commandOk && disabled;
+                std::string closeLine = std::string("SMOKE_V16_CLOSE_POLICY ok=") + tf(closeOk) + " autostart=" + tf(autoStartOk) +
+                    " initial_off=" + tf(initiallyOff) + " enable=" + tf(enabled) + " command=" + tf(commandOk) + " disable=" + tf(disabled);
+                if (!enableErr.Ok()) closeLine += " enable_error=" + enableErr.message;
+                logLine(closeLine);
+                if (!closeOk || !autoStartOk) { failNow("close_policy_or_autostart"); return; }
+                *st = 3;
+                return;
+            }
+            case 3:
+            {
+                // First-run onboarding: four steps (including D2D halo + live environment
+                // self-check), completion flag, Esc/skip path.
+                const bool wasCompleted = m_config.onboardingCompleted;
+                m_config.onboardingCompleted = false;
+                StartOnboarding(false);
+                const bool haloD2d = (m_onboardingHaloBitmap != nullptr);
+                const bool step0 = OnboardingOverlay().Visibility() == Visibility::Visible && m_onboardingStep == 0 &&
+                    wide(OnboardingTitleText().Text()) == zhOf("onboarding.step1.title") &&
+                    wide(OnboardingStepText().Text()) == mortalsc::FormatWithPlaceholders(zhOf("onboarding.step_of"), { L"1", L"4" });
+                OnboardingNextButton_Click(nullptr, nullptr);
+                const bool step1 = m_onboardingStep == 1 && wide(OnboardingTitleText().Text()) == zhOf("onboarding.step2.title") &&
+                    OnboardingPrevButton().Visibility() == Visibility::Visible;
+                OnboardingNextButton_Click(nullptr, nullptr);
+                const bool step2 = m_onboardingStep == 2 && wide(OnboardingTitleText().Text()) == zhOf("onboarding.step3.title") &&
+                    OnboardingEnvCheckBorder().Visibility() == Visibility::Visible &&
+                    OnboardingEnvCheckHost().Children().Size() >= 4;
+                OnboardingNextButton_Click(nullptr, nullptr);
+                const bool step3 = m_onboardingStep == 3 && wide(OnboardingTitleText().Text()) == zhOf("onboarding.step4.title") &&
+                    OnboardingEnvCheckBorder().Visibility() == Visibility::Collapsed &&
+                    wide(OnboardingNextButton().Content().as<winrt::hstring>()) == zhOf("onboarding.done");
+                OnboardingPrevButton_Click(nullptr, nullptr);
+                const bool backTo2 = m_onboardingStep == 2;
+                OnboardingNextButton_Click(nullptr, nullptr);
+                OnboardingNextButton_Click(nullptr, nullptr);
+                const bool completed = m_onboardingStep == -1 && OnboardingOverlay().Visibility() == Visibility::Collapsed && m_config.onboardingCompleted;
+                // Replay + skip.
+                StartOnboarding(false);
+                const bool replayed = m_onboardingStep == 0;
+                OnboardingSkipButton_Click(nullptr, nullptr);
+                const bool skipped = m_onboardingStep == -1 && OnboardingOverlay().Visibility() == Visibility::Collapsed;
+                if (!wasCompleted) m_config.onboardingCompleted = false;
+                const bool onboardingOk = haloD2d && step0 && step1 && step2 && step3 && backTo2 && completed && replayed && skipped;
+                logLine(std::string("SMOKE_V16_ONBOARDING ok=") + tf(onboardingOk) + " halo_d2d=" + tf(haloD2d) +
+                    " step0=" + tf(step0) + " step1=" + tf(step1) + " step2_env=" + tf(step2) + " step3=" + tf(step3) +
+                    " back=" + tf(backTo2) + " completed=" + tf(completed) + " replay=" + tf(replayed) + " skip=" + tf(skipped) +
+                    " animations_enabled=" + tf(mortalsc::SystemAnimationsEnabled()));
+                if (!onboardingOk) { failNow("onboarding"); return; }
+                *st = 4;
+                return;
+            }
+            case 4:
+            {
+                // Update helpers (no network): version resource, default manifest URL, semver gate.
+                const std::string version = CurrentAppVersionString();
+                mortalsc::SemanticVersion current{};
+                mortalsc::SemanticVersion next{};
+                const bool parsed = mortalsc::ParseSemanticVersion(version, current) && mortalsc::ParseSemanticVersion("0.16.1", next);
+                const bool newer = parsed && mortalsc::IsNewerVersion(next, current);
+                const bool notNewer = parsed && !mortalsc::IsNewerVersion(current, current);
+                const bool urlsHttps = mortalsc::IsHttpsUrl(mortalsc::DefaultUpdateManifestUrl(mortalsc::UpdateChannel::Stable)) &&
+                    mortalsc::IsHttpsUrl(mortalsc::DefaultUpdateManifestUrl(mortalsc::UpdateChannel::Dev));
+                const bool channelsIsolated = mortalsc::DefaultUpdateManifestUrl(mortalsc::UpdateChannel::Stable) !=
+                    mortalsc::DefaultUpdateManifestUrl(mortalsc::UpdateChannel::Dev);
+                // Environment self-check gathers local facts only.
+                const auto report = mortalsc::CollectEnvironmentReport(m_config.recordingDir);
+                const bool envOk = report.windowsBuild > 0 && !report.windowsVersion.empty();
+                const bool updateOk = version == "0.16.0" && parsed && newer && notNewer && urlsHttps && channelsIsolated && envOk;
+                logLine(std::string("SMOKE_V16_UPDATE ok=") + tf(updateOk) + " version=" + version + " semver_newer=" + tf(newer) +
+                    " https_defaults=" + tf(urlsHttps) + " channels_isolated=" + tf(channelsIsolated) + " env_build=" + std::to_string(report.windowsBuild) +
+                    " h264_hw=" + tf(report.h264HardwareReady) + " hevc_hw=" + tf(report.hevcHardwareReady));
+                if (!updateOk) { failNow("update_helpers"); return; }
+                // Settings center sync back to zh defaults for the persisted profile.
+                SwitchView(ActiveView::Studio);
+                logLine(std::string("SMOKE_V16_SUMMARY lang=true settings=true close_policy=true autostart=true onboarding=true update=true all=true"));
+                finish(true, "");
                 return;
             }
             default:

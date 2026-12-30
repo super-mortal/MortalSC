@@ -115,7 +115,8 @@ namespace winrt::MortalSC::implementation
             (cmdLine.find(L"--smoke-v10") != std::wstring::npos) ||
             (cmdLine.find(L"--smoke-v11") != std::wstring::npos) ||
             (cmdLine.find(L"--smoke-v12") != std::wstring::npos) ||
-            (cmdLine.find(L"--smoke-v13") != std::wstring::npos);
+            (cmdLine.find(L"--smoke-v13") != std::wstring::npos) ||
+            (cmdLine.find(L"--smoke-v16") != std::wstring::npos);
 
         if (!isAutomationSmoke)
         {
@@ -144,6 +145,14 @@ namespace winrt::MortalSC::implementation
 
         window = make<MainWindow>();
         window.Activate();
+        // v0.16 `--minimized` (autostart): stay resident in the tray instead of popping up.
+        if (auto mainWin = window.try_as<winrt::MortalSC::MainWindow>())
+        {
+            if (auto* main = get_self<MainWindow>(mainWin); main && main->StartMinimizedRequested())
+            {
+                main->StartMinimizedToTray();
+            }
+        }
     }
 
     namespace

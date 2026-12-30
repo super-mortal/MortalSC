@@ -51,6 +51,7 @@ public:
     void Hide();
     bool IsVisible() const noexcept { return hwnd_ != nullptr; }
     void UpdateOptions(const MemoOverlayOptions& options);
+    void RefreshLocalization();
 
     // Toolbar / hotkey / automation controls.
     void SelectTab(int tab); // 0 = memo, 1 = prompter

@@ -42,6 +42,7 @@ public:
         size_t markerCount);
 
     void TriggerMarkerFeedback();
+    void RefreshLocalization();
     HWND Hwnd() const noexcept { return hwnd_; }
 
 private:

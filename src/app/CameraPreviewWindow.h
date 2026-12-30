@@ -39,6 +39,7 @@ public:
     void SetFrame(const mortalsc::CameraFrameSnapshot& frame);
     void ClearFrame();
     void SetStatusText(const std::wstring& status);
+    void RefreshLocalization();
 
     mortalsc::CameraPreviewShape Shape() const noexcept { return shape_; }
     int32_t X() const noexcept { return winX_; }

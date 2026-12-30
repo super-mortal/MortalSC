@@ -1,9 +1,11 @@
 #include "mortalsc/space_estimate.h"
 #include "mortalsc/config.h"
+#include "mortalsc/localization.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <string_view>
 
 namespace mortalsc {
 
@@ -35,6 +37,22 @@ std::string FormatSpaceEstimateText(const SpaceEstimate& estimate) {
     char buf[96];
     std::snprintf(buf, sizeof(buf), "预计每分钟约占 %lld MB", mb);
     return std::string(buf);
+}
+
+std::string FormatSpaceEstimateText(const SpaceEstimate& estimate, AppLanguage lang) {
+    const long long mb = std::max<long long>(1, std::llround(estimate.megabytesPerMinute));
+    std::string fmt(LocalizeKey("space.estimate.per_minute", lang));
+    if (fmt.empty()) {
+        return FormatSpaceEstimateText(estimate);
+    }
+    static constexpr std::string_view kPlaceholder = "{0}";
+    const std::string number = std::to_string(mb);
+    size_t pos = 0;
+    while ((pos = fmt.find(kPlaceholder, pos)) != std::string::npos) {
+        fmt.replace(pos, kPlaceholder.size(), number);
+        pos += number.size();
+    }
+    return fmt;
 }
 
 } // namespace mortalsc

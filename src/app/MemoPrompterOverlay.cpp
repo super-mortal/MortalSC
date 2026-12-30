@@ -510,6 +510,19 @@ void MemoPrompterOverlay::UpdateOptions(const MemoOverlayOptions& options) {
     }
 }
 
+void MemoPrompterOverlay::RefreshLocalization() {
+    if (editHwnd_) {
+        SetWindowTextW(editHwnd_,
+            (activeTab_ == 0 ? TrSource(L"MortalSC 备忘记事编辑") : TrSource(L"MortalSC 提词稿编辑")).c_str());
+        if (editDoneButton_) {
+            SetWindowTextW(editDoneButton_, TrSource(L"完成 (Esc)").c_str());
+        }
+    }
+    if (hwnd_) {
+        Render();
+    }
+}
+
 void MemoPrompterOverlay::SelectTab(int tab) {
     activeTab_ = std::clamp(tab, 0, 1);
     if (activeTab_ == 1) {

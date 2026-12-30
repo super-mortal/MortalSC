@@ -2,10 +2,11 @@
 //
 // Covers the localization dictionary (integrity, source-scan completeness,
 // fallback chain, placeholders, error-code names), language resolution,
-// HKCU Run autostart (against a throw-away test subkey), the update-check
-// security gate (semver, manifest validation, SHA-256 vectors, Authenticode
-// status classification, https-only transport refusal) and config
-// round-trip / legacy compatibility. No network access is performed.
+// HKCU Run autostart (against a throw-away test subkey), the close-behaviour
+// decision table, the update-check security gate (semver, manifest validation,
+// SHA-256 vectors, Authenticode status classification, https-only transport
+// refusal) and config round-trip / legacy compatibility. No network access is
+// performed.
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -13,8 +14,11 @@
 
 #include "mortalsc/app_config.h"
 #include "mortalsc/auto_start.h"
+#include "mortalsc/close_policy.h"
+#include "mortalsc/config.h"
 #include "mortalsc/environment_check.h"
 #include "mortalsc/localization.h"
+#include "mortalsc/space_estimate.h"
 #include "mortalsc/update_check.h"
 
 #include <algorithm>
@@ -224,6 +228,7 @@ void TestDictionarySourceScanCompleteness() {
 
     size_t xamlStrings = 0;
     size_t trStrings = 0;
+    size_t tableStrings = 0;
     std::set<std::string> missing;
     for (const auto& entry : fs::directory_iterator(appDir)) {
         const fs::path p = entry.path();
@@ -255,14 +260,29 @@ void TestDictionarySourceScanCompleteness() {
                     }
                 }
             }
+            if (p.filename() == "EditorShortcutTable.h") {
+                // Shared cheatsheet table: raw zh wide literals localized through
+                // LocalizeAtCreation() at use time; key names without CJK stay as-is.
+                static const std::regex wideLiteral(R"rex(\bL"((?:[^"\\]|\\.)*)")rex");
+                for (auto it = std::sregex_iterator(text.begin(), text.end(), wideLiteral); it != std::sregex_iterator(); ++it) {
+                    const std::string body = (*it)[1].str();
+                    if (!HasCjk(body)) continue;
+                    ++tableStrings;
+                    if (!FindLocalizationEntryByZh(WideToUtf8(CUnescapeWide(body)))) {
+                        missing.insert(p.filename().string() + ": table " + body);
+                    }
+                }
+            }
         }
     }
     for (const auto& m : missing) std::cerr << "   missing dictionary row: " << m << "\n";
     EXPECT_TRUE(xamlStrings >= 250);
+    EXPECT_TRUE(tableStrings >= 60);
     EXPECT_TRUE(missing.empty());
     std::cout << "   dictionary rows: " << GetLocalizationEntryCount()
               << " | xaml literals scanned: " << xamlStrings
-              << " | Tr/TrSource literals scanned: " << trStrings << "\n";
+              << " | Tr/TrSource literals scanned: " << trStrings
+              << " | cheatsheet table literals scanned: " << tableStrings << "\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +341,25 @@ void TestLookupFallbackAndPlaceholders() {
     EXPECT_EQ(FormatWithPlaceholders(L"{9} {x} {}", {L"a"}), std::wstring(L"{9} {x} {}"));
     EXPECT_EQ(FormatWithPlaceholders(L"no args", {}), std::wstring(L"no args"));
     EXPECT_EQ(FormatWithPlaceholders(L"{0}{0}", {L"z"}), std::wstring(L"zz"));
+
+    // Dynamic composite text produced by the core follows the app language: the recording
+    // space estimate picks its format from the dictionary, deterministic for both languages
+    // regardless of the system UI language ("System" tracks the current app language).
+    {
+        const SpaceEstimate est = EstimateRecordingSpace(1920, 1080, 60, QualityPreset::High, VideoCodec::H264);
+        EXPECT_EQ(FormatSpaceEstimateText(est, AppLanguage::English), std::string("Estimated about 114 MB per minute"));
+        EXPECT_EQ(FormatSpaceEstimateText(est, AppLanguage::ZhHans), std::string("预计每分钟约占 114 MB"));
+        EXPECT_EQ(FormatSpaceEstimateText(est), std::string("预计每分钟约占 114 MB"));
+        SetCurrentAppLanguage(AppLanguage::ZhHans);
+        EXPECT_EQ(FormatSpaceEstimateText(est, AppLanguage::System), std::string("预计每分钟约占 114 MB"));
+        SetCurrentAppLanguage(AppLanguage::English);
+        EXPECT_EQ(FormatSpaceEstimateText(est, AppLanguage::System), std::string("Estimated about 114 MB per minute"));
+        SetCurrentAppLanguage(AppLanguage::ZhHans);
+        SpaceEstimate tiny{};
+        tiny.megabytesPerMinute = 0.01;
+        EXPECT_EQ(FormatSpaceEstimateText(tiny, AppLanguage::English), std::string("Estimated about 1 MB per minute"));
+        EXPECT_EQ(FormatSpaceEstimateText(tiny, AppLanguage::ZhHans), std::string("预计每分钟约占 1 MB"));
+    }
 
     // Every ErrorCode has a localized name distinct from its snake_case id.
     for (int c = 0; c <= static_cast<int>(ErrorCode::SchemaUnsupported); ++c) {
@@ -392,6 +431,16 @@ void TestAutoStartRegistryRoundTrip() {
     EXPECT_EQ(MakeAutoStartCommand("C:\\Apps\\A B\\x.exe"), std::string("\"C:\\Apps\\A B\\x.exe\" --minimized"));
     EXPECT_EQ(MakeAutoStartCommand("\"C:\\Apps\\A B\\x.exe\""), std::string("\"C:\\Apps\\A B\\x.exe\" --minimized"));
     EXPECT_EQ(MakeAutoStartCommand("C:\\Apps\\x.exe  "), std::string("\"C:\\Apps\\x.exe\" --minimized"));
+
+    // Installer uninstall script cleans up the HKCU Run value on uninstall.
+    const std::filesystem::path root = FindRepoRoot();
+    EXPECT_FALSE(root.empty());
+    if (!root.empty()) {
+        const std::string iss = ReadFileBytes(root / "installer" / "MortalSC.iss");
+        EXPECT_TRUE(iss.find("CurUninstallStepChanged") != std::string::npos);
+        EXPECT_TRUE(iss.find("Software\\Microsoft\\Windows\\CurrentVersion\\Run") != std::string::npos);
+        EXPECT_TRUE(iss.find("RegDeleteValue(HKEY_CURRENT_USER") != std::string::npos);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -701,6 +750,46 @@ void TestEnvironmentReportShape() {
     EXPECT_TRUE(SystemAnimationsEnabled() || !SystemAnimationsEnabled()); // readable without error
 }
 
+// ---------------------------------------------------------------------------
+// Close behaviour policy (pure decision table)
+// ---------------------------------------------------------------------------
+
+void TestClosePolicyDecisions() {
+    ++g_cases;
+    // "tray" (default) always hides, even while recording or exporting.
+    EXPECT_EQ(DecideCloseAction(false, false, "tray"), CloseAction::HideToTray);
+    EXPECT_EQ(DecideCloseAction(true, false, "tray"), CloseAction::HideToTray);
+    EXPECT_EQ(DecideCloseAction(false, true, "tray"), CloseAction::HideToTray);
+    EXPECT_EQ(DecideCloseAction(true, true, "tray"), CloseAction::HideToTray);
+    // Unknown / legacy values fall back to the default (hide), never to a silent exit.
+    EXPECT_EQ(DecideCloseAction(false, false, ""), CloseAction::HideToTray);
+    EXPECT_EQ(DecideCloseAction(false, false, "Exit"), CloseAction::HideToTray);
+    EXPECT_EQ(DecideCloseAction(false, false, "garbage"), CloseAction::HideToTray);
+    EXPECT_EQ(DecideCloseAction(true, true, "minimize"), CloseAction::HideToTray);
+    // "exit": nothing running -> real exit; a recording or export is never interrupted silently.
+    EXPECT_EQ(DecideCloseAction(false, false, "exit"), CloseAction::AllowExit);
+    EXPECT_EQ(DecideCloseAction(true, false, "exit"), CloseAction::ConfirmStopRecording);
+    EXPECT_EQ(DecideCloseAction(false, true, "exit"), CloseAction::ConfirmCancelExport);
+    EXPECT_EQ(DecideCloseAction(true, true, "exit"), CloseAction::ConfirmStopRecording);
+    // Explicit exit requests (tray menu, update relaunch) confirm regardless of the policy.
+    EXPECT_EQ(DecideExitRequestAction(false, false), CloseAction::AllowExit);
+    EXPECT_EQ(DecideExitRequestAction(true, false), CloseAction::ConfirmStopRecording);
+    EXPECT_EQ(DecideExitRequestAction(false, true), CloseAction::ConfirmCancelExport);
+    EXPECT_EQ(DecideExitRequestAction(true, true), CloseAction::ConfirmStopRecording);
+    // Stable names for logs / smoke markers.
+    EXPECT_EQ(ToString(CloseAction::HideToTray), std::string("hide-to-tray"));
+    EXPECT_EQ(ToString(CloseAction::AllowExit), std::string("allow-exit"));
+    EXPECT_EQ(ToString(CloseAction::ConfirmStopRecording), std::string("confirm-stop-recording"));
+    EXPECT_EQ(ToString(CloseAction::ConfirmCancelExport), std::string("confirm-cancel-export"));
+    // Config defaults: hide to tray, onboarding pending, update check off, stable channel.
+    AppConfig defaults;
+    EXPECT_EQ(defaults.closeBehavior, std::string("tray"));
+    EXPECT_FALSE(defaults.onboardingCompleted);
+    EXPECT_FALSE(defaults.updateCheckEnabled);
+    EXPECT_EQ(defaults.updateChannel, std::string("stable"));
+    EXPECT_EQ(defaults.language, std::string("system"));
+}
+
 } // namespace
 
 int main() {
@@ -711,6 +800,7 @@ int main() {
         {"language resolution", TestLanguageResolution},
         {"lookup fallback & placeholders", TestLookupFallbackAndPlaceholders},
         {"autostart registry round-trip", TestAutoStartRegistryRoundTrip},
+        {"close policy decisions", TestClosePolicyDecisions},
         {"semantic version", TestSemanticVersion},
         {"update manifest parsing", TestUpdateManifestParsing},
         {"sha256 & signature gate", TestSha256AndSignatureGate},

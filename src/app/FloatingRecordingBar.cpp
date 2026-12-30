@@ -331,6 +331,12 @@ void FloatingRecordingBar::TriggerMarkerFeedback() {
     }
 }
 
+void FloatingRecordingBar::RefreshLocalization() {
+    if (!hwnd_) return;
+    UpdateTooltipText(hoveredBtn_);
+    Render();
+}
+
 void FloatingRecordingBar::UpdateTooltipText(int hoveredButton) {
     if (!tooltipHwnd_ || !hwnd_) return;
     std::wstring text;
@@ -573,7 +579,7 @@ void FloatingRecordingBar::Render() {
         const std::wstring stopLabel = TrSource(L"结束");
         if (labelFormat_) {
             renderTarget_->DrawTextW(
-                stopLabel.c_str(), 2, labelFormat_.Get(),
+                stopLabel.c_str(), static_cast<UINT32>(stopLabel.size()), labelFormat_.Get(),
                 D2D1::RectF(static_cast<float>(rcStopBtn_.left) + 24.0f * s, static_cast<float>(rcStopBtn_.top),
                             static_cast<float>(rcStopBtn_.right) - 6.0f * s, static_cast<float>(rcStopBtn_.bottom)),
                 textPrimary.Get());

@@ -365,6 +365,10 @@ void CameraPreviewWindow::SetStatusText(const std::wstring& status) {
     if (hwnd_) Render();
 }
 
+void CameraPreviewWindow::RefreshLocalization() {
+    if (hwnd_) Render();
+}
+
 RECT CameraPreviewWindow::CloseButtonRect() const {
     const int size = static_cast<int>(std::lround(24.0f * dpiScale_));
     const int pad = static_cast<int>(std::lround(8.0f * dpiScale_));
