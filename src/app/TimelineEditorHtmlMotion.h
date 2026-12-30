@@ -106,7 +106,8 @@ namespace mortalsc::ui
             std::vector<std::wstring> out;
             for (const HtmlMotionTemplateInfo& t : HtmlMotionTemplates())
             {
-                out.push_back(mortalsc::Utf8ToWide(t.name) + L" \u00B7 " + mortalsc::Utf8ToWide(ToString(t.id)));
+                // Display name is localized at render time; the stored clip label keeps the zh source.
+                out.push_back(TrSource(mortalsc::Utf8ToWide(t.name)) + L" \u00B7 " + mortalsc::Utf8ToWide(ToString(t.id)));
             }
             return out;
         }
@@ -115,7 +116,7 @@ namespace mortalsc::ui
         {
             if (const MotionElementDecl* decl = FindMotionElementDecl(tpl, elementId))
             {
-                return mortalsc::Utf8ToWide(decl->label) + L" (" + mortalsc::Utf8ToWide(decl->id) + L")";
+                return TrSource(mortalsc::Utf8ToWide(decl->label)) + L" (" + mortalsc::Utf8ToWide(decl->id) + L")";
             }
             return mortalsc::Utf8ToWide(elementId);
         }
@@ -124,10 +125,10 @@ namespace mortalsc::ui
         {
             switch (type)
             {
-            case MotionElementType::Shape: return L"\u5F62\u72B6";            // 形状
-            case MotionElementType::Image: return L"\u56FE\u7247\u4F4D";     // 图片位
-            case MotionElementType::CameraSlot: return L"\u6444\u50CF\u5934\u753B\u9762\u4F4D"; // 摄像头画面位
-            default: return L"\u6587\u5B57";                                 // 文字
+            case MotionElementType::Shape: return TrSource(L"\u5F62\u72B6");            // 形状
+            case MotionElementType::Image: return TrSource(L"\u56FE\u7247\u4F4D");     // 图片位
+            case MotionElementType::CameraSlot: return TrSource(L"\u6444\u50CF\u5934\u753B\u9762\u4F4D"); // 摄像头画面位
+            default: return TrSource(L"\u6587\u5B57");                                 // 文字
             }
         }
 
@@ -135,10 +136,10 @@ namespace mortalsc::ui
         {
             switch (type)
             {
-            case MotionParamType::Color: return L"\u989C\u8272";            // 颜色
-            case MotionParamType::Lines: return L"\u591A\u884C\u5217\u8868"; // 多行列表
-            case MotionParamType::Code: return L"\u4EE3\u7801/\u5FEB\u6377\u952E"; // 代码/快捷键
-            default: return L"\u6587\u5B57";                                 // 文字
+            case MotionParamType::Color: return TrSource(L"\u989C\u8272");            // 颜色
+            case MotionParamType::Lines: return TrSource(L"\u591A\u884C\u5217\u8868"); // 多行列表
+            case MotionParamType::Code: return TrSource(L"\u4EE3\u7801/\u5FEB\u6377\u952E"); // 代码/快捷键
+            default: return TrSource(L"\u6587\u5B57");                                 // 文字
             }
         }
 
@@ -153,7 +154,7 @@ namespace mortalsc::ui
             const HtmlMotionClip* clip = tl.htmlMotion.Find(id);
             if (!clip)
             {
-                return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "HTML \u52A8\u6548\u8F68\u9053\u4E2D\u4E0D\u5B58\u5728 ID \u4E3A \"" + id + "\" \u7684\u53E0\u52A0\u7247\u6BB5\u3002");
+                return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("HTML \u52A8\u6548\u8F68\u9053\u4E2D\u4E0D\u5B58\u5728 ID \u4E3A \"") + id + TrS("\" \u7684\u53E0\u52A0\u7247\u6BB5\u3002"));
             }
             HtmlMotionClip next = *clip;
             edit(next);
@@ -205,7 +206,7 @@ namespace mortalsc::ui
                 // Main-track transitions carry their label on the clip.
                 return SetClipLabel(tl, id, trimmed);
             }
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "HTML \u52A8\u6548\u8F68\u9053\u4E2D\u4E0D\u5B58\u5728 ID \u4E3A \"" + id + "\" \u7684\u7247\u6BB5\u3002");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("HTML \u52A8\u6548\u8F68\u9053\u4E2D\u4E0D\u5B58\u5728 ID \u4E3A \"") + id + TrS("\" \u7684\u7247\u6BB5\u3002"));
         }
 
         // Switches the template of a clip: parameters and element edits of the
@@ -213,7 +214,7 @@ namespace mortalsc::ui
         inline Result<EditTimeline> WithTemplate(const EditTimeline& tl, const std::string& id, HtmlMotionTemplateId tpl)
         {
             const HtmlMotionClipData* cur = DataOf(tl, id);
-            if (!cur) return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "HTML \u52A8\u6548\u8F68\u9053\u4E2D\u4E0D\u5B58\u5728 ID \u4E3A \"" + id + "\" \u7684\u7247\u6BB5\u3002");
+            if (!cur) return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("HTML \u52A8\u6548\u8F68\u9053\u4E2D\u4E0D\u5B58\u5728 ID \u4E3A \"") + id + TrS("\" \u7684\u7247\u6BB5\u3002"));
             HtmlMotionClipData data = MakeHtmlMotionClipData(tpl);
             data.showCameraSlot = cur->showCameraSlot;
             data.cameraSlotRect = cur->cameraSlotRect;
@@ -240,7 +241,7 @@ namespace mortalsc::ui
         inline Result<EditTimeline> WithElementHidden(const EditTimeline& tl, const std::string& id, const std::string& elementId, bool hidden)
         {
             const HtmlMotionClipData* data = DataOf(tl, id);
-            if (!data) return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "HTML \u52A8\u6548\u8F68\u9053\u4E2D\u4E0D\u5B58\u5728 ID \u4E3A \"" + id + "\" \u7684\u7247\u6BB5\u3002");
+            if (!data) return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("HTML \u52A8\u6548\u8F68\u9053\u4E2D\u4E0D\u5B58\u5728 ID \u4E3A \"") + id + TrS("\" \u7684\u7247\u6BB5\u3002"));
             MotionElementEdit e = data->FindEdit(elementId) ? *data->FindEdit(elementId) : MotionElementEdit{};
             e.elementId = elementId;
             e.hidden = hidden;
@@ -260,7 +261,7 @@ namespace mortalsc::ui
         inline Result<EditTimeline> WithSlotRadius(const EditTimeline& tl, const std::string& id, double radius)
         {
             const HtmlMotionClipData* cur = DataOf(tl, id);
-            if (!cur) return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "HTML \u52A8\u6548\u8F68\u9053\u4E2D\u4E0D\u5B58\u5728 ID \u4E3A \"" + id + "\" \u7684\u7247\u6BB5\u3002");
+            if (!cur) return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("HTML \u52A8\u6548\u8F68\u9053\u4E2D\u4E0D\u5B58\u5728 ID \u4E3A \"") + id + TrS("\" \u7684\u7247\u6BB5\u3002"));
             HtmlMotionClipData data = *cur;
             data.slotCornerRadius = te::TeClamp(radius, 0.0, 1.0);
             return SetHtmlMotionClipData(tl, id, std::move(data));
@@ -270,7 +271,7 @@ namespace mortalsc::ui
         inline Result<EditTimeline> WithResetEdits(const EditTimeline& tl, const std::string& id)
         {
             const HtmlMotionClipData* cur = DataOf(tl, id);
-            if (!cur) return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "HTML \u52A8\u6548\u8F68\u9053\u4E2D\u4E0D\u5B58\u5728 ID \u4E3A \"" + id + "\" \u7684\u7247\u6BB5\u3002");
+            if (!cur) return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("HTML \u52A8\u6548\u8F68\u9053\u4E2D\u4E0D\u5B58\u5728 ID \u4E3A \"") + id + TrS("\" \u7684\u7247\u6BB5\u3002"));
             HtmlMotionClipData data = *cur;
             data.edits.clear();
             return SetHtmlMotionClipData(tl, id, std::move(data));
@@ -370,7 +371,7 @@ namespace mortalsc::ui
         // Font weight combo: index 0 = template default, then 100..900.
         inline std::vector<std::wstring> FontWeightNames()
         {
-            std::vector<std::wstring> out{ L"\u9ED8\u8BA4" };   // 默认
+            std::vector<std::wstring> out{ std::wstring(TrSource(L"\u9ED8\u8BA4")) };   // 默认
             for (int w = kHtmlMotionEditMinFontWeight; w <= kHtmlMotionEditMaxFontWeight; w += 100) out.push_back(std::to_wstring(w));
             return out;
         }

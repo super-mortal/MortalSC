@@ -56,6 +56,8 @@ namespace mortalsc::ui
         { nullptr, L"Alt+X", L"导出所选范围" },
         { nullptr, L"Ctrl+S", L"保存时间线" },
         { nullptr, L"Ctrl+/", L"快捷键一览" },
+        { L"智能助手", L"Ctrl+K", L"快捷指令栏：输入一句话，助手在后台逐步执行工具并记录步骤（v0.15）" },
+        { nullptr, L"本轮记录·撤销本轮", L"一次助手回合 = 一个历史快照，一键还原（Ctrl+Z 也只需一次）" },
         { nullptr, L"Esc", L"关闭浮层" },
     };
     inline constexpr size_t kEditorShortcutRowCount = std::size(kEditorShortcutRows);

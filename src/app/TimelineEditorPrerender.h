@@ -153,12 +153,12 @@ namespace mortalsc::ui
             catch (const std::exception& ex)
             {
                 result = PrerenderJobResult{};
-                result.error = ErrorInfo::Make(ErrorCode::RuntimeError, std::string("\u9884\u6E32\u67D3\u7EBF\u7A0B\u5F02\u5E38\uFF1A") + ex.what());
+                result.error = ErrorInfo::Make(ErrorCode::RuntimeError, std::string(TrS("\u9884\u6E32\u67D3\u7EBF\u7A0B\u5F02\u5E38\uFF1A")) + ex.what());
             }
             catch (...)
             {
                 result = PrerenderJobResult{};
-                result.error = ErrorInfo::Make(ErrorCode::RuntimeError, "\u9884\u6E32\u67D3\u7EBF\u7A0B\u5F02\u5E38");
+                result.error = ErrorInfo::Make(ErrorCode::RuntimeError, TrS("\u9884\u6E32\u67D3\u7EBF\u7A0B\u5F02\u5E38"));
             }
             if (job->cancel.load()) result.cancelled = true;
             job->result = std::move(result);
@@ -183,7 +183,7 @@ namespace mortalsc::ui
         if (ok)
         {
             if (m_prerenderCachedCount < m_prerenderPlannedCount) ++m_prerenderCachedCount;
-            m_prerenderLastStatus = "\u5DF2\u7F13\u5B58\u9884\u6E32\u67D3\u7247\u6BB5 " + std::to_string(m_prerenderCachedCount) + "/" +
+            m_prerenderLastStatus = TrS("\u5DF2\u7F13\u5B58\u9884\u6E32\u67D3\u7247\u6BB5 ") + std::to_string(m_prerenderCachedCount) + "/" +
                 std::to_string(m_prerenderPlannedCount) + " (" + FormatPrerenderBytes(bytes) + ")";   // 已缓存预渲染片段 n/m (x MB)
             LogInfo("[timeline-editor] prerender cached: " + std::to_string(m_prerenderCachedCount) + "/" +
                 std::to_string(m_prerenderPlannedCount) + " bytes=" + std::to_string(bytes));

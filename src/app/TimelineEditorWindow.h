@@ -403,6 +403,11 @@ namespace mortalsc::ui
         // Exercises the provider combo box -> cliBox/apiBox visibility and UI
         // validation/save flow (in automation mode; config.json untouched).
         bool VerifyAssistantProviderUiForTest(std::string& detailOut);
+        // v0.16 integration: the main-window settings center ("智能助手" page)
+        // writes the same config.json fields through its own load-modify-save.
+        // Re-read them, mirror them into the config card and apply the
+        // environment / bridge decision again (an open editor follows the save).
+        void ReloadAssistantConfigFromDisk();
 
         // ---- transport -----------------------------------------------------
         int64_t Playhead100ns() const noexcept { return m_playhead100ns; }
@@ -1389,9 +1394,9 @@ namespace mortalsc::ui
         void SelectHtmlElement(const std::string& elementId);
         void BeginHtmlElementDrag(CropDragHandle handle, const std::string& elementId, const HtmlMotionClipData& data,
             const te_scene::OverlayRectDip& box, double px, double py) noexcept;
-        void ApplyHtmlLive(Result<EditTimeline> next, const char* status);
+        void ApplyHtmlLive(Result<EditTimeline> next, const std::string& status);
         void CommitHtmlLive();
-        void SetHtmlElementEditLive(const std::string& elementId, const MotionElementEdit& edit, const char* status);
+        void SetHtmlElementEditLive(const std::string& elementId, const MotionElementEdit& edit, const std::string& status);
         void OnHtmlClipClicked(const std::string& id, bool ctrl);
         void OnHtmlLaneCreate(int track, int64_t start100ns, int64_t duration100ns);
         void OnHtmlClipDrag(const std::string& id, int64_t start100ns, int64_t duration100ns, bool final);
@@ -1484,6 +1489,11 @@ namespace mortalsc::ui
             te::ctl::ComboBox timeoutCombo{ nullptr };
             te::ctl::Button saveConfigBtn{ nullptr };
             te::ctl::TextBlock saveStatusText{ nullptr };
+            // v0.16: the save-status sentence is rebuilt from this state on a language
+            // switch; validation / save errors are one-shot overlays that fall back to
+            // the unsaved-changes hint (the card is still dirty).
+            enum class SaveStatus : uint8_t { Clean, Dirty, SavedEnabled, SavedDisabled };
+            SaveStatus saveStatus{ SaveStatus::Clean };
             te::ctl::TextBox promptBox{ nullptr };
             te::ctl::Button runBtn{ nullptr };
             te::ctl::Button cancelBtn{ nullptr };
@@ -1517,6 +1527,9 @@ namespace mortalsc::ui
         void SetAssistantQuickBarVisible(bool visible);
         void SaveAssistantConfigFromUi();
         void LoadAssistantConfigIntoUi();
+        // v0.16: rebuilds the config card's save-status sentence from m_ai.saveStatus
+        // in the current language (hot switch); see AssistantPaneUi::SaveStatus.
+        void UpdateAssistantSaveStatusText();
         void StartAssistantRound(const std::string& promptUtf8);
         // inlineOnUiThread: the smoke runs the worker on the UI thread so the
         // result is deterministic (the apply step then skips the queue hop).
@@ -6324,6 +6337,20 @@ namespace mortalsc::ui
         UpdateTitle();
         UpdateToolbarState();
         UpdateTimeDisplay();
+        // v0.16 integration: composite / dynamic text of every inspector section
+        // (v0.9 .. v0.14 HTML motion) and the v0.15 assistant pane is rebuilt from
+        // the dictionary so a hot switch also covers text that the XAML re-walk
+        // cannot resolve (numbers / names interleaved with dictionary fragments).
+        UpdateStatusBar();
+        UpdateMonitorHint();
+        UpdateInspector();
+        // The config card's save-status sentence is a one-shot / state text the
+        // XAML re-walk cannot resolve: rebuild it from the card state.
+        UpdateAssistantSaveStatusText();
+        // The step log is guarded by a change-detection key; force a rebuild so its
+        // localized tag fragments ("· 已写入历史", "· 版本冲突（未写入）" ...) switch too.
+        m_aiStepsKey.clear();
+        UpdateAssistantPane();
     }
 
     inline void TimelineEditorWindow::UpdateTitle()

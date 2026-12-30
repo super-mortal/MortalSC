@@ -58,6 +58,11 @@ private:
 inline LocalizedText Tr(const wchar_t* key) { return LocalizedText::FromKey(WideToUtf8(std::wstring_view(key))); }
 // zh source lookup: TrSource(L"设置") -> "Settings" when the UI is English.
 inline LocalizedText TrSource(const wchar_t* zh) { return LocalizedText(zh); }
+// Same lookup for runtime zh text (template / element names coming from the core library).
+inline LocalizedText TrSource(const std::wstring& zh)
+{
+    return LocalizedText::FromTranslated(Utf8ToWide(LocalizeSourceText(WideToUtf8(zh), GetCurrentAppLanguage())));
+}
 // Narrow UTF-8 zh source lookup for status / history labels: TrS("已保存") -> "Saved".
 inline std::string TrS(const char* zh) { return std::string(LocalizeSourceText(zh, GetCurrentAppLanguage())); }
 
@@ -258,6 +263,13 @@ inline void RelocalizeElement(const winrt::Microsoft::UI::Xaml::DependencyObject
         const winrt::hstring placeholder = suggest.PlaceholderText();
         const winrt::hstring localized = RelocalizeMemberText(placeholder, lang);
         if (localized != placeholder) suggest.PlaceholderText(localized);
+    }
+    // v0.15 API key boxes (editing assistant / speech API) are PasswordBoxes.
+    if (auto password = d.try_as<PasswordBox>())
+    {
+        const winrt::hstring placeholder = password.PlaceholderText();
+        const winrt::hstring localized = RelocalizeMemberText(placeholder, lang);
+        if (localized != placeholder) password.PlaceholderText(localized);
     }
     // ToolTip is a ContentControl and is handled by the ContentControl branch above.
 }

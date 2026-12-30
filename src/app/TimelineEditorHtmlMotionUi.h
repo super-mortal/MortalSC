@@ -253,7 +253,7 @@ namespace mortalsc::ui
                 break;
             }
             }
-            self->SetHtmlElementEditLive(self->m_htmlSelElementId, edit, "\u5DF2\u8C03\u6574\u52A8\u6548\u5143\u7D20");   // 已调整动效元素
+            self->SetHtmlElementEditLive(self->m_htmlSelElementId, edit, TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u5143\u7D20"));   // 已调整动效元素
             e.Handled(true);
         });
 
@@ -446,11 +446,11 @@ namespace mortalsc::ui
     // Live edits (debounced through the same timer as the v0.10 scene edits)
     // -----------------------------------------------------------------------
 
-    inline void TimelineEditorWindow::ApplyHtmlLive(Result<EditTimeline> next, const char* status)
+    inline void TimelineEditorWindow::ApplyHtmlLive(Result<EditTimeline> next, const std::string& status)
     {
         if (!next.Ok())
         {
-            if (status && !next.error.message.empty()) SetStatus(std::string(status) + "\u5931\u8D25\uFF1A" + next.error.message);   // 失败：
+            if (!status.empty() && !next.error.message.empty()) SetStatus(status + TrS("\u5931\u8D25\uFF1A") + next.error.message);   // 失败：
             return;
         }
         ApplySceneLive(std::move(next.value), status);
@@ -463,7 +463,7 @@ namespace mortalsc::ui
         UpdateHtmlInspector();
     }
 
-    inline void TimelineEditorWindow::SetHtmlElementEditLive(const std::string& elementId, const MotionElementEdit& edit, const char* status)
+    inline void TimelineEditorWindow::SetHtmlElementEditLive(const std::string& elementId, const MotionElementEdit& edit, const std::string& status)
     {
         if (!m_timeline || m_htmlSelId.empty()) return;
         ApplyHtmlLive(te_html_ui::WithElementEdit(*m_timeline, m_htmlSelId, elementId, edit), status);
@@ -502,12 +502,12 @@ namespace mortalsc::ui
         if (!r.Ok()) return;
         if (final)
         {
-            ApplyHtmlLive(std::move(r), "\u5DF2\u8C03\u6574\u52A8\u6548\u65F6\u673A");   // 已调整动效时机
+            ApplyHtmlLive(std::move(r), TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u65F6\u673A"));   // 已调整动效时机
             CommitHtmlLive();
         }
         else
         {
-            ApplyHtmlLive(std::move(r), "\u5DF2\u8C03\u6574\u52A8\u6548\u65F6\u673A");
+            ApplyHtmlLive(std::move(r), TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u65F6\u673A"));
         }
     }
 
@@ -621,14 +621,14 @@ namespace mortalsc::ui
         const HtmlMotionTemplateInfo* info = FindHtmlMotionTemplate(templateId);
         if (!info)
         {
-            SetStatus("\u672A\u77E5\u7684 HTML \u52A8\u6548\u6A21\u677F\uFF1A" + templateId);   // 未知的 HTML 动效模板：
+            SetStatus(TrS("\u672A\u77E5\u7684 HTML \u52A8\u6548\u6A21\u677F\uFF1A") + templateId);   // 未知的 HTML 动效模板：
             return false;
         }
         int64_t start = 0;
         int64_t dur = 0;
         if (!AddHtmlOverlayTiming(start100ns, durationSec, info->maxDurationSec, &start, &dur))
         {
-            SetStatus("\u65F6\u95F4\u7EBF\u592A\u77ED\uFF0C\u65E0\u6CD5\u65B0\u5EFA HTML \u52A8\u6548\u53E0\u52A0");   // 时间线太短，无法新建 HTML 动效叠加
+            SetStatus(TrS("\u65F6\u95F4\u7EBF\u592A\u77ED\uFF0C\u65E0\u6CD5\u65B0\u5EFA HTML \u52A8\u6548\u53E0\u52A0"));   // 时间线太短，无法新建 HTML 动效叠加
             return false;
         }
         HtmlMotionClip c{};
@@ -642,11 +642,11 @@ namespace mortalsc::ui
         auto r = AddHtmlMotionOverlay(*m_timeline, std::move(c));
         if (!r.Ok())
         {
-            SetStatus("\u65B0\u5EFA HTML \u52A8\u6548\u53E0\u52A0\u5931\u8D25\uFF1A" + r.error.message);   // 新建 HTML 动效叠加失败：
+            SetStatus(TrS("\u65B0\u5EFA HTML \u52A8\u6548\u53E0\u52A0\u5931\u8D25\uFF1A") + r.error.message);   // 新建 HTML 动效叠加失败：
             return false;
         }
         m_pendingHtmlSelId = id;
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "\u5DF2\u65B0\u5EFA HTML \u52A8\u6548\u53E0\u52A0");   // 已新建 HTML 动效叠加
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("\u5DF2\u65B0\u5EFA HTML \u52A8\u6548\u53E0\u52A0"));   // 已新建 HTML 动效叠加
         if (outId) *outId = id;
         return true;
     }
@@ -657,7 +657,7 @@ namespace mortalsc::ui
         const HtmlMotionTemplateInfo* info = FindHtmlMotionTemplate(templateId);
         if (!info)
         {
-            SetStatus("\u672A\u77E5\u7684 HTML \u52A8\u6548\u6A21\u677F\uFF1A" + templateId);
+            SetStatus(TrS("\u672A\u77E5\u7684 HTML \u52A8\u6548\u6A21\u677F\uFF1A") + templateId);
             return false;
         }
         const int64_t total = Duration100ns();
@@ -675,13 +675,13 @@ namespace mortalsc::ui
         auto r = InsertHtmlMotionTransition(*m_timeline, info->id, at, dur, data);
         if (!r.Ok())
         {
-            SetStatus("\u63D2\u5165\u7AE0\u8282\u8F6C\u573A\u5931\u8D25\uFF1A" + r.error.message);   // 插入章节转场失败：
+            SetStatus(TrS("\u63D2\u5165\u7AE0\u8282\u8F6C\u573A\u5931\u8D25\uFF1A") + r.error.message);   // 插入章节转场失败：
             return false;
         }
         const EditClip* inserted = te_html_ui::FindTransitionAt(r.value, at);
         const std::string id = inserted ? inserted->id : std::string();
         m_pendingHtmlSelId = id;
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "\u5DF2\u63D2\u5165\u7AE0\u8282\u8F6C\u573A\uFF08\u540E\u7EED\u7247\u6BB5\u5DF2\u987A\u5EF6\uFF09");   // 已插入章节转场（后续片段已顺延）
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("\u5DF2\u63D2\u5165\u7AE0\u8282\u8F6C\u573A\uFF08\u540E\u7EED\u7247\u6BB5\u5DF2\u987A\u5EF6\uFF09"));   // 已插入章节转场（后续片段已顺延）
         if (outId) *outId = id;
         return !id.empty();
     }
@@ -695,7 +695,7 @@ namespace mortalsc::ui
             : RemoveHtmlMotionOverlay(*m_timeline, id);
         if (!r.Ok())
         {
-            SetStatus("\u5220\u9664 HTML \u52A8\u6548\u5931\u8D25\uFF1A" + r.error.message);   // 删除 HTML 动效失败：
+            SetStatus(TrS("\u5220\u9664 HTML \u52A8\u6548\u5931\u8D25\uFF1A") + r.error.message);   // 删除 HTML 动效失败：
             return false;
         }
         m_htmlSelId.clear();
@@ -703,7 +703,7 @@ namespace mortalsc::ui
         m_htmlDragging = false;
         m_htmlDragHandle = CropDragHandle::None;
         m_timelineCtl.SetHtmlSelection(std::string());
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "\u5DF2\u5220\u9664 HTML \u52A8\u6548\u7247\u6BB5");   // 已删除 HTML 动效片段
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("\u5DF2\u5220\u9664 HTML \u52A8\u6548\u7247\u6BB5"));   // 已删除 HTML 动效片段
         return true;
     }
 
@@ -713,10 +713,10 @@ namespace mortalsc::ui
         Result<EditTimeline> r = te_html_ui::WithTrack(*m_timeline, id, track);
         if (!r.Ok())
         {
-            SetStatus("\u52A8\u6548\u56FE\u5C42\u65E0\u6548\uFF1A" + r.error.message);   // 动效图层无效：
+            SetStatus(TrS("\u52A8\u6548\u56FE\u5C42\u65E0\u6548\uFF1A") + r.error.message);   // 动效图层无效：
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "\u5DF2\u8C03\u6574\u52A8\u6548\u56FE\u5C42");   // 已调整动效图层
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u56FE\u5C42"));   // 已调整动效图层
         UpdateHtmlInspector();
         return true;
     }
@@ -727,7 +727,7 @@ namespace mortalsc::ui
         const int track = std::clamp(newTrack, 0, kHtmlMotionMaxOverlayTracks - 1);
         auto r = te_html_ui::WithTrack(*m_timeline, m_htmlSelId, track);
         if (!r.Ok()) return false;
-        ApplyHtmlLive(std::move(r), "\u5DF2\u8C03\u6574\u52A8\u6548\u56FE\u5C42");
+        ApplyHtmlLive(std::move(r), TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u56FE\u5C42"));
         CommitHtmlLive();
         return true;
     }
@@ -739,10 +739,10 @@ namespace mortalsc::ui
         auto r = te_html_ui::WithParam(*m_timeline, m_htmlSelId, name, value);
         if (!r.Ok())
         {
-            SetStatus("\u52A8\u6548\u53C2\u6570\u65E0\u6548\uFF1A" + r.error.message);   // 动效参数无效：
+            SetStatus(TrS("\u52A8\u6548\u53C2\u6570\u65E0\u6548\uFF1A") + r.error.message);   // 动效参数无效：
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "\u5DF2\u66F4\u65B0\u52A8\u6548\u53C2\u6570");   // 已更新动效参数
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("\u5DF2\u66F4\u65B0\u52A8\u6548\u53C2\u6570"));   // 已更新动效参数
         return true;
     }
 
@@ -752,10 +752,10 @@ namespace mortalsc::ui
         auto r = te_html_ui::WithElementEdit(*m_timeline, m_htmlSelId, elementId, edit);
         if (!r.Ok())
         {
-            SetStatus("\u52A8\u6548\u5143\u7D20\u7F16\u8F91\u65E0\u6548\uFF1A" + r.error.message);   // 动效元素编辑无效：
+            SetStatus(TrS("\u52A8\u6548\u5143\u7D20\u7F16\u8F91\u65E0\u6548\uFF1A") + r.error.message);   // 动效元素编辑无效：
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "\u5DF2\u66F4\u65B0\u52A8\u6548\u5143\u7D20");   // 已更新动效元素
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("\u5DF2\u66F4\u65B0\u52A8\u6548\u5143\u7D20"));   // 已更新动效元素
         return true;
     }
 
@@ -765,10 +765,10 @@ namespace mortalsc::ui
         auto r = te_html_ui::WithElementHidden(*m_timeline, m_htmlSelId, elementId, hidden);
         if (!r.Ok())
         {
-            SetStatus("\u52A8\u6548\u5143\u7D20\u9690\u85CF\u5931\u8D25\uFF1A" + r.error.message);   // 动效元素隐藏失败：
+            SetStatus(TrS("\u52A8\u6548\u5143\u7D20\u9690\u85CF\u5931\u8D25\uFF1A") + r.error.message);   // 动效元素隐藏失败：
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, hidden ? "\u5DF2\u9690\u85CF\u52A8\u6548\u5143\u7D20\uFF08Delete \u6062\u590D\uFF09" : "\u5DF2\u663E\u793A\u52A8\u6548\u5143\u7D20");   // 已隐藏动效元素（Delete 恢复） / 已显示动效元素
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, hidden ? TrS("\u5DF2\u9690\u85CF\u52A8\u6548\u5143\u7D20\uFF08Delete \u6062\u590D\uFF09") : TrS("\u5DF2\u663E\u793A\u52A8\u6548\u5143\u7D20"));   // 已隐藏动效元素（Delete 恢复） / 已显示动效元素
         return true;
     }
 
@@ -949,26 +949,26 @@ namespace mortalsc::ui
         };
 
         ui.section = te::TeStack(c::Orientation::Vertical, 6);
-        ui.section.Children().Append(MakeSectionTitle(L"HTML \u52A8\u6548 (v0.14)"));   // HTML 动效 (v0.14)
+        ui.section.Children().Append(MakeSectionTitle(TrSource(L"HTML \u52A8\u6548 (v0.14)")));   // HTML 动效 (v0.14)
 
         // ---- 1. Add card ----
         ui.addCard = te::TeCard(m_theme, 8.0, x::Thickness{ 8, 8, 8, 8 });
         {
             auto addBody = te::TeStack(c::Orientation::Vertical, 6);
-            addBody.Children().Append(te::TeText(m_theme, L"\u79BB\u7EBF HTML \u52A8\u6548\u6A21\u677F\uFF08\u9884\u89C8\u4E0E\u5BFC\u51FA\u9010\u5E27\u4E00\u81F4\uFF09", 11.5, false));   // 离线 HTML 动效模板（预览与导出逐帧一致）
+            addBody.Children().Append(te::TeText(m_theme, TrSource(L"\u79BB\u7EBF HTML \u52A8\u6548\u6A21\u677F\uFF08\u9884\u89C8\u4E0E\u5BFC\u51FA\u9010\u5E27\u4E00\u81F4\uFF09"), 11.5, false));   // 离线 HTML 动效模板（预览与导出逐帧一致）
             auto intro = te::TeText(m_theme,
-                L"\u52A8\u6548\u53E0\u52A0\u653E\u5728\u300C\u52A8\u6548\u300D\u8F68\u9053\u4E0A\uFF0C\u7AE0\u8282\u8F6C\u573A\u63D2\u5165\u4E3B\u8F68\u9053\u5E76\u81EA\u52A8\u987A\u5EF6\u540E\u7EED\u7247\u6BB5\u3002\u5728\u9884\u89C8\u533A\u70B9\u51FB\u6A21\u677F\u5143\u7D20\u53EF\u9009\u4E2D\uFF0C\u62D6\u62FD\u79FB\u52A8 / \u7F29\u653E / \u65CB\u8F6C\uFF0C\u989C\u8272\u4E0E\u5B57\u91CD\u5728\u4E0B\u65B9\u4FEE\u6539\uFF0CDelete \u9690\u85CF\u3002",
+                TrSource(L"\u52A8\u6548\u53E0\u52A0\u653E\u5728\u300C\u52A8\u6548\u300D\u8F68\u9053\u4E0A\uFF0C\u7AE0\u8282\u8F6C\u573A\u63D2\u5165\u4E3B\u8F68\u9053\u5E76\u81EA\u52A8\u987A\u5EF6\u540E\u7EED\u7247\u6BB5\u3002\u5728\u9884\u89C8\u533A\u70B9\u51FB\u6A21\u677F\u5143\u7D20\u53EF\u9009\u4E2D\uFF0C\u62D6\u62FD\u79FB\u52A8 / \u7F29\u653E / \u65CB\u8F6C\uFF0C\u989C\u8272\u4E0E\u5B57\u91CD\u5728\u4E0B\u65B9\u4FEE\u6539\uFF0CDelete \u9690\u85CF\u3002"),
                 10.5, true);   // 动效叠加放在「动效」轨道上，章节转场插入主轨道并自动顺延后续片段。在预览区点击模板元素可选中，拖拽移动 / 缩放 / 旋转，颜色与字重在下方修改，Delete 隐藏。
             intro.TextWrapping(x::TextWrapping::Wrap);
             addBody.Children().Append(intro);
 
             makeCombo(te_html_ui::TemplateNames(), ui.templateCombo);
-            addBody.Children().Append(comboRow(L"\u6A21\u677F", ui.templateCombo));   // 模板
+            addBody.Children().Append(comboRow(TrSource(L"\u6A21\u677F"), ui.templateCombo));   // 模板
 
             auto row1 = te::TeStack(c::Orientation::Horizontal, 6);
-            ui.addOverlayBtn = te::TeButton(m_theme, L"\u65B0\u5EFA\u52A8\u6548\u53E0\u52A0", m_theme.secondaryStyle, 11.0);   // 新建动效叠加
+            ui.addOverlayBtn = te::TeButton(m_theme, TrSource(L"\u65B0\u5EFA\u52A8\u6548\u53E0\u52A0"), m_theme.secondaryStyle, 11.0);   // 新建动效叠加
             ui.addOverlayBtn.Padding(x::Thickness{ 8, 3, 8, 3 });
-            ui.insertTransitionBtn = te::TeButton(m_theme, L"\u5728\u64AD\u653E\u5934\u63D2\u5165\u8F6C\u573A", m_theme.secondaryStyle, 11.0);   // 在播放头插入转场
+            ui.insertTransitionBtn = te::TeButton(m_theme, TrSource(L"\u5728\u64AD\u653E\u5934\u63D2\u5165\u8F6C\u573A"), m_theme.secondaryStyle, 11.0);   // 在播放头插入转场
             ui.insertTransitionBtn.Padding(x::Thickness{ 8, 3, 8, 3 });
             row1.Children().Append(ui.addOverlayBtn);
             row1.Children().Append(ui.insertTransitionBtn);
@@ -1006,22 +1006,22 @@ namespace mortalsc::ui
             ui.clipTitle = te::TeText(m_theme, L"", 11.5, false);
             ui.clipTitle.VerticalAlignment(x::VerticalAlignment::Center);
             header.Children().Append(ui.clipTitle);
-            ui.deleteBtn = te::TeButton(m_theme, L"\u5220\u9664", m_theme.dangerStyle, 11.0);   // 删除
+            ui.deleteBtn = te::TeButton(m_theme, TrSource(L"\u5220\u9664"), m_theme.dangerStyle, 11.0);   // 删除
             ui.deleteBtn.Padding(x::Thickness{ 8, 3, 8, 3 });
             c::Grid::SetColumn(ui.deleteBtn, 1);
             header.Children().Append(ui.deleteBtn);
             clipBody.Children().Append(header);
 
             makeCombo(te_html_ui::TemplateNames(), ui.clipTemplateCombo);
-            clipBody.Children().Append(comboRow(L"\u6A21\u677F", ui.clipTemplateCombo));
+            clipBody.Children().Append(comboRow(TrSource(L"\u6A21\u677F"), ui.clipTemplateCombo));
             ui.timingText = te::TeText(m_theme, L"", 10.5, true, true);
             clipBody.Children().Append(ui.timingText);
 
             // Overlay-only rows: layer + opacity / fades.
             ui.trackRow = te::TeStack(c::Orientation::Horizontal, 6);
-            ui.trackUpBtn = te::TeButton(m_theme, L"\u4E0A\u79FB\u56FE\u5C42", m_theme.ghostStyle, 11.0);   // 上移图层
+            ui.trackUpBtn = te::TeButton(m_theme, TrSource(L"\u4E0A\u79FB\u56FE\u5C42"), m_theme.ghostStyle, 11.0);   // 上移图层
             ui.trackUpBtn.Padding(x::Thickness{ 8, 3, 8, 3 });
-            ui.trackDownBtn = te::TeButton(m_theme, L"\u4E0B\u79FB\u56FE\u5C42", m_theme.ghostStyle, 11.0);   // 下移图层
+            ui.trackDownBtn = te::TeButton(m_theme, TrSource(L"\u4E0B\u79FB\u56FE\u5C42"), m_theme.ghostStyle, 11.0);   // 下移图层
             ui.trackDownBtn.Padding(x::Thickness{ 8, 3, 8, 3 });
             ui.trackText = te::TeText(m_theme, L"", 10.5, true);
             ui.trackText.VerticalAlignment(x::VerticalAlignment::Center);
@@ -1031,80 +1031,80 @@ namespace mortalsc::ui
             clipBody.Children().Append(ui.trackRow);
 
             ui.overlayRows = te::TeStack(c::Orientation::Vertical, 6);
-            ui.overlayRows.Children().Append(sliderRow(L"\u4E0D\u900F\u660E\u5EA6", ui.opacitySlider, 0.0, 1.0, 0.01, 2, [this](double v)   // 不透明度
+            ui.overlayRows.Children().Append(sliderRow(TrSource(L"\u4E0D\u900F\u660E\u5EA6"), ui.opacitySlider, 0.0, 1.0, 0.01, 2, [this](double v)   // 不透明度
             {
                 if (m_updatingUi || !m_timeline || m_htmlSelId.empty()) return;
-                ApplyHtmlLive(te_html_ui::WithOpacity(*m_timeline, m_htmlSelId, v), "\u5DF2\u8C03\u6574\u52A8\u6548\u4E0D\u900F\u660E\u5EA6");
+                ApplyHtmlLive(te_html_ui::WithOpacity(*m_timeline, m_htmlSelId, v), TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u4E0D\u900F\u660E\u5EA6"));
             }));
-            ui.overlayRows.Children().Append(sliderRow(L"\u6DE1\u5165", ui.fadeInSlider, 0.0, 5.0, 0.05, 2, [this](double v)   // 淡入
+            ui.overlayRows.Children().Append(sliderRow(TrSource(L"\u6DE1\u5165"), ui.fadeInSlider, 0.0, 5.0, 0.05, 2, [this](double v)   // 淡入
             {
                 if (m_updatingUi || !m_timeline || m_htmlSelId.empty()) return;
-                ApplyHtmlLive(te_html_ui::WithFade(*m_timeline, m_htmlSelId, te_motion::SecTo100(v), -1), "\u5DF2\u8C03\u6574\u52A8\u6548\u6DE1\u5165");
+                ApplyHtmlLive(te_html_ui::WithFade(*m_timeline, m_htmlSelId, te_motion::SecTo100(v), -1), TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u6DE1\u5165"));
             }));
-            ui.overlayRows.Children().Append(sliderRow(L"\u6DE1\u51FA", ui.fadeOutSlider, 0.0, 5.0, 0.05, 2, [this](double v)   // 淡出
+            ui.overlayRows.Children().Append(sliderRow(TrSource(L"\u6DE1\u51FA"), ui.fadeOutSlider, 0.0, 5.0, 0.05, 2, [this](double v)   // 淡出
             {
                 if (m_updatingUi || !m_timeline || m_htmlSelId.empty()) return;
-                ApplyHtmlLive(te_html_ui::WithFade(*m_timeline, m_htmlSelId, -1, te_motion::SecTo100(v)), "\u5DF2\u8C03\u6574\u52A8\u6548\u6DE1\u51FA");
+                ApplyHtmlLive(te_html_ui::WithFade(*m_timeline, m_htmlSelId, -1, te_motion::SecTo100(v)), TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u6DE1\u51FA"));
             }));
             clipBody.Children().Append(ui.overlayRows);
 
             // Declared template parameters (rows rebuilt per template).
-            clipBody.Children().Append(te::TeText(m_theme, L"\u6A21\u677F\u53C2\u6570\uFF08\u56DE\u8F66\u63D0\u4EA4\uFF09", 11.0, true));   // 模板参数（回车提交）
+            clipBody.Children().Append(te::TeText(m_theme, TrSource(L"\u6A21\u677F\u53C2\u6570\uFF08\u56DE\u8F66\u63D0\u4EA4\uFF09"), 11.0, true));   // 模板参数（回车提交）
             ui.paramsHost = te::TeStack(c::Orientation::Vertical, 4);
             clipBody.Children().Append(ui.paramsHost);
 
             // Element editing.
             makeCombo({}, ui.elementCombo);
-            clipBody.Children().Append(comboRow(L"\u5143\u7D20", ui.elementCombo));   // 元素
+            clipBody.Children().Append(comboRow(TrSource(L"\u5143\u7D20"), ui.elementCombo));   // 元素
             ui.elementRows = te::TeStack(c::Orientation::Vertical, 6);
             ui.hiddenCheck = c::CheckBox{};
-            ui.hiddenCheck.Content(winrt::box_value(winrt::hstring(L"\u9690\u85CF\u8BE5\u5143\u7D20\uFF08Delete \u5207\u6362\uFF09")));   // 隐藏该元素（Delete 切换）
+            ui.hiddenCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"\u9690\u85CF\u8BE5\u5143\u7D20\uFF08Delete \u5207\u6362\uFF09"))));   // 隐藏该元素（Delete 切换）
             ui.hiddenCheck.FontSize(11.0);
             ui.elementRows.Children().Append(ui.hiddenCheck);
             ui.transformRows = te::TeStack(c::Orientation::Vertical, 6);
-            ui.transformRows.Children().Append(sliderRow(L"\u6C34\u5E73\u4F4D\u79FB", ui.offXSlider, -kHtmlMotionEditMaxOffset, kHtmlMotionEditMaxOffset, 0.005, 3, [this](double v)   // 水平位移
+            ui.transformRows.Children().Append(sliderRow(TrSource(L"\u6C34\u5E73\u4F4D\u79FB"), ui.offXSlider, -kHtmlMotionEditMaxOffset, kHtmlMotionEditMaxOffset, 0.005, 3, [this](double v)   // 水平位移
             {
                 if (m_updatingUi || !m_timeline || m_htmlSelId.empty() || m_htmlSelElementId.empty()) return;
                 MotionElementEdit e = CurrentHtmlElementEdit();
                 e.offsetX = v;
-                SetHtmlElementEditLive(m_htmlSelElementId, e, "\u5DF2\u8C03\u6574\u52A8\u6548\u5143\u7D20");
+                SetHtmlElementEditLive(m_htmlSelElementId, e, TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u5143\u7D20"));
             }));
-            ui.transformRows.Children().Append(sliderRow(L"\u5782\u76F4\u4F4D\u79FB", ui.offYSlider, -kHtmlMotionEditMaxOffset, kHtmlMotionEditMaxOffset, 0.005, 3, [this](double v)   // 垂直位移
+            ui.transformRows.Children().Append(sliderRow(TrSource(L"\u5782\u76F4\u4F4D\u79FB"), ui.offYSlider, -kHtmlMotionEditMaxOffset, kHtmlMotionEditMaxOffset, 0.005, 3, [this](double v)   // 垂直位移
             {
                 if (m_updatingUi || !m_timeline || m_htmlSelId.empty() || m_htmlSelElementId.empty()) return;
                 MotionElementEdit e = CurrentHtmlElementEdit();
                 e.offsetY = v;
-                SetHtmlElementEditLive(m_htmlSelElementId, e, "\u5DF2\u8C03\u6574\u52A8\u6548\u5143\u7D20");
+                SetHtmlElementEditLive(m_htmlSelElementId, e, TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u5143\u7D20"));
             }));
-            ui.transformRows.Children().Append(sliderRow(L"\u7F29\u653E", ui.scaleSlider, kHtmlMotionEditMinScale, kHtmlMotionEditMaxScale, 0.01, 2, [this](double v)   // 缩放
+            ui.transformRows.Children().Append(sliderRow(TrSource(L"\u7F29\u653E"), ui.scaleSlider, kHtmlMotionEditMinScale, kHtmlMotionEditMaxScale, 0.01, 2, [this](double v)   // 缩放
             {
                 if (m_updatingUi || !m_timeline || m_htmlSelId.empty() || m_htmlSelElementId.empty()) return;
                 MotionElementEdit e = CurrentHtmlElementEdit();
                 e.scale = v;
-                SetHtmlElementEditLive(m_htmlSelElementId, e, "\u5DF2\u8C03\u6574\u52A8\u6548\u5143\u7D20");
+                SetHtmlElementEditLive(m_htmlSelElementId, e, TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u5143\u7D20"));
             }));
-            ui.transformRows.Children().Append(sliderRow(L"\u65CB\u8F6C", ui.rotSlider, -kHtmlMotionEditMaxRotation, kHtmlMotionEditMaxRotation, 1.0, 0, [this](double v)   // 旋转
+            ui.transformRows.Children().Append(sliderRow(TrSource(L"\u65CB\u8F6C"), ui.rotSlider, -kHtmlMotionEditMaxRotation, kHtmlMotionEditMaxRotation, 1.0, 0, [this](double v)   // 旋转
             {
                 if (m_updatingUi || !m_timeline || m_htmlSelId.empty() || m_htmlSelElementId.empty()) return;
                 MotionElementEdit e = CurrentHtmlElementEdit();
                 e.rotationDeg = v;
-                SetHtmlElementEditLive(m_htmlSelElementId, e, "\u5DF2\u8C03\u6574\u52A8\u6548\u5143\u7D20");
+                SetHtmlElementEditLive(m_htmlSelElementId, e, TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u5143\u7D20"));
             }));
             ui.elementRows.Children().Append(ui.transformRows);
-            ui.colorRow = textRow(L"\u989C\u8272 #RRGGBB", ui.colorBox, false);   // 颜色 #RRGGBB
+            ui.colorRow = textRow(TrSource(L"\u989C\u8272 #RRGGBB"), ui.colorBox, false);   // 颜色 #RRGGBB
             ui.elementRows.Children().Append(ui.colorRow);
             makeCombo(te_html_ui::FontWeightNames(), ui.weightCombo);
-            ui.weightRow = comboRow(L"\u5B57\u91CD", ui.weightCombo);   // 字重
+            ui.weightRow = comboRow(TrSource(L"\u5B57\u91CD"), ui.weightCombo);   // 字重
             ui.elementRows.Children().Append(ui.weightRow);
             ui.imageRow = te::TeStack(c::Orientation::Horizontal, 6);
-            ui.imageBtn = te::TeButton(m_theme, L"\u66FF\u6362\u56FE\u7247\u2026", m_theme.ghostStyle, 11.0);   // 替换图片…
+            ui.imageBtn = te::TeButton(m_theme, TrSource(L"\u66FF\u6362\u56FE\u7247\u2026"), m_theme.ghostStyle, 11.0);   // 替换图片…
             ui.imageBtn.Padding(x::Thickness{ 8, 3, 8, 3 });
             ui.imageText = te::TeText(m_theme, L"", 10.5, true);
             ui.imageText.VerticalAlignment(x::VerticalAlignment::Center);
             ui.imageRow.Children().Append(ui.imageBtn);
             ui.imageRow.Children().Append(ui.imageText);
             ui.elementRows.Children().Append(ui.imageRow);
-            ui.resetElementBtn = te::TeButton(m_theme, L"\u91CD\u7F6E\u8BE5\u5143\u7D20", m_theme.ghostStyle, 11.0);   // 重置该元素
+            ui.resetElementBtn = te::TeButton(m_theme, TrSource(L"\u91CD\u7F6E\u8BE5\u5143\u7D20"), m_theme.ghostStyle, 11.0);   // 重置该元素
             ui.resetElementBtn.Padding(x::Thickness{ 8, 3, 8, 3 });
             ui.elementRows.Children().Append(ui.resetElementBtn);
             ui.elementRows.Visibility(x::Visibility::Collapsed);
@@ -1113,36 +1113,36 @@ namespace mortalsc::ui
             // Camera slot.
             ui.cameraRows = te::TeStack(c::Orientation::Vertical, 6);
             ui.cameraCheck = c::CheckBox{};
-            ui.cameraCheck.Content(winrt::box_value(winrt::hstring(L"\u663E\u793A\u6444\u50CF\u5934\u753B\u9762\u4F4D\uFF08\u753B\u4E2D\u753B\uFF09")));   // 显示摄像头画面位（画中画）
+            ui.cameraCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"\u663E\u793A\u6444\u50CF\u5934\u753B\u9762\u4F4D\uFF08\u753B\u4E2D\u753B\uFF09"))));   // 显示摄像头画面位（画中画）
             ui.cameraCheck.FontSize(11.0);
             ui.cameraRows.Children().Append(ui.cameraCheck);
-            ui.cameraRows.Children().Append(sliderRow(L"\u753B\u9762\u4F4D X", ui.camXSlider, 0.0, 1.0, 0.005, 3, [this](double v) { ApplyHtmlCameraRectLive(0, v); }));   // 画面位 X
-            ui.cameraRows.Children().Append(sliderRow(L"\u753B\u9762\u4F4D Y", ui.camYSlider, 0.0, 1.0, 0.005, 3, [this](double v) { ApplyHtmlCameraRectLive(1, v); }));   // 画面位 Y
-            ui.cameraRows.Children().Append(sliderRow(L"\u753B\u9762\u4F4D W", ui.camWSlider, 0.02, 1.0, 0.005, 3, [this](double v) { ApplyHtmlCameraRectLive(2, v); }));   // 画面位 W
-            ui.cameraRows.Children().Append(sliderRow(L"\u753B\u9762\u4F4D H", ui.camHSlider, 0.02, 1.0, 0.005, 3, [this](double v) { ApplyHtmlCameraRectLive(3, v); }));   // 画面位 H
-            ui.cameraRows.Children().Append(sliderRow(L"\u5706\u89D2", ui.camRadiusSlider, 0.0, 1.0, 0.01, 2, [this](double v)   // 圆角
+            ui.cameraRows.Children().Append(sliderRow(TrSource(L"\u753B\u9762\u4F4D X"), ui.camXSlider, 0.0, 1.0, 0.005, 3, [this](double v) { ApplyHtmlCameraRectLive(0, v); }));   // 画面位 X
+            ui.cameraRows.Children().Append(sliderRow(TrSource(L"\u753B\u9762\u4F4D Y"), ui.camYSlider, 0.0, 1.0, 0.005, 3, [this](double v) { ApplyHtmlCameraRectLive(1, v); }));   // 画面位 Y
+            ui.cameraRows.Children().Append(sliderRow(TrSource(L"\u753B\u9762\u4F4D W"), ui.camWSlider, 0.02, 1.0, 0.005, 3, [this](double v) { ApplyHtmlCameraRectLive(2, v); }));   // 画面位 W
+            ui.cameraRows.Children().Append(sliderRow(TrSource(L"\u753B\u9762\u4F4D H"), ui.camHSlider, 0.02, 1.0, 0.005, 3, [this](double v) { ApplyHtmlCameraRectLive(3, v); }));   // 画面位 H
+            ui.cameraRows.Children().Append(sliderRow(TrSource(L"\u5706\u89D2"), ui.camRadiusSlider, 0.0, 1.0, 0.01, 2, [this](double v)   // 圆角
             {
                 if (m_updatingUi || !m_timeline || m_htmlSelId.empty()) return;
-                ApplyHtmlLive(te_html_ui::WithSlotRadius(*m_timeline, m_htmlSelId, v), "\u5DF2\u8C03\u6574\u753B\u9762\u4F4D\u5706\u89D2");
+                ApplyHtmlLive(te_html_ui::WithSlotRadius(*m_timeline, m_htmlSelId, v), TrS("\u5DF2\u8C03\u6574\u753B\u9762\u4F4D\u5706\u89D2"));
             }));
             clipBody.Children().Append(ui.cameraRows);
 
             // Audio.
             ui.audioRows = te::TeStack(c::Orientation::Vertical, 6);
             ui.audioMuteCheck = c::CheckBox{};
-            ui.audioMuteCheck.Content(winrt::box_value(winrt::hstring(L"\u9759\u97F3\u52A8\u6548\u97F3\u9891\uFF08\u6A21\u677F\u5185\u7F6E\u8282\u62CD / \u97F3\u6548\uFF09")));   // 静音动效音频（模板内置节拍 / 音效）
+            ui.audioMuteCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"\u9759\u97F3\u52A8\u6548\u97F3\u9891\uFF08\u6A21\u677F\u5185\u7F6E\u8282\u62CD / \u97F3\u6548\uFF09"))));   // 静音动效音频（模板内置节拍 / 音效）
             ui.audioMuteCheck.FontSize(11.0);
             ui.audioRows.Children().Append(ui.audioMuteCheck);
-            ui.audioRows.Children().Append(sliderRow(L"\u97F3\u9891\u589E\u76CA", ui.gainSlider, 0.0, kHtmlMotionMaxAudioGain, 0.01, 2, [this](double v)   // 音频增益
+            ui.audioRows.Children().Append(sliderRow(TrSource(L"\u97F3\u9891\u589E\u76CA"), ui.gainSlider, 0.0, kHtmlMotionMaxAudioGain, 0.01, 2, [this](double v)   // 音频增益
             {
                 if (m_updatingUi || !m_timeline || m_htmlSelId.empty()) return;
                 const HtmlMotionClipData* data = te_html_ui::DataOf(*m_timeline, m_htmlSelId);
                 if (!data) return;
-                ApplyHtmlLive(te_html_ui::WithAudio(*m_timeline, m_htmlSelId, data->audioMuted, v), "\u5DF2\u8C03\u6574\u52A8\u6548\u97F3\u9891\u589E\u76CA");
+                ApplyHtmlLive(te_html_ui::WithAudio(*m_timeline, m_htmlSelId, data->audioMuted, v), TrS("\u5DF2\u8C03\u6574\u52A8\u6548\u97F3\u9891\u589E\u76CA"));
             }));
             clipBody.Children().Append(ui.audioRows);
 
-            ui.labelRow = textRow(L"\u7247\u6BB5\u540D\u79F0", ui.labelBox, false);   // 片段名称
+            ui.labelRow = textRow(TrSource(L"\u7247\u6BB5\u540D\u79F0"), ui.labelBox, false);   // 片段名称
             clipBody.Children().Append(ui.labelRow);
             ui.clipCard.Child(clipBody);
         }
@@ -1176,11 +1176,11 @@ namespace mortalsc::ui
             auto r = te_html_ui::WithTemplate(*m_timeline, m_htmlSelId, list[static_cast<size_t>(index)].id);
             if (!r.Ok())
             {
-                SetStatus("\u5207\u6362\u52A8\u6548\u6A21\u677F\u5931\u8D25\uFF1A" + r.error.message);   // 切换动效模板失败：
+                SetStatus(TrS("\u5207\u6362\u52A8\u6548\u6A21\u677F\u5931\u8D25\uFF1A") + r.error.message);   // 切换动效模板失败：
                 return;
             }
             m_htmlSelElementId.clear();
-            ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "\u5DF2\u5207\u6362\u52A8\u6548\u6A21\u677F");   // 已切换动效模板
+            ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("\u5DF2\u5207\u6362\u52A8\u6548\u6A21\u677F"));   // 已切换动效模板
         });
         hookCombo(ui.elementCombo, [this](int index)
         {
@@ -1207,7 +1207,7 @@ namespace mortalsc::ui
             const HtmlMotionClipData* data = te_html_ui::DataOf(*m_timeline, m_htmlSelId);
             if (!data) return;
             auto r = te_html_ui::WithCameraSlot(*m_timeline, m_htmlSelId, on, data->cameraSlotRect);
-            if (r.Ok()) ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, on ? "\u5DF2\u663E\u793A\u6444\u50CF\u5934\u753B\u9762\u4F4D" : "\u5DF2\u9690\u85CF\u6444\u50CF\u5934\u753B\u9762\u4F4D");   // 已显示/隐藏摄像头画面位
+            if (r.Ok()) ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, on ? TrS("\u5DF2\u663E\u793A\u6444\u50CF\u5934\u753B\u9762\u4F4D") : TrS("\u5DF2\u9690\u85CF\u6444\u50CF\u5934\u753B\u9762\u4F4D"));   // 已显示/隐藏摄像头画面位
         });
         hookCheck(ui.audioMuteCheck, [this](bool on)
         {
@@ -1215,7 +1215,7 @@ namespace mortalsc::ui
             const HtmlMotionClipData* data = te_html_ui::DataOf(*m_timeline, m_htmlSelId);
             if (!data) return;
             auto r = te_html_ui::WithAudio(*m_timeline, m_htmlSelId, on, data->audioGain);
-            if (r.Ok()) ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, on ? "\u5DF2\u9759\u97F3\u52A8\u6548\u97F3\u9891" : "\u5DF2\u6062\u590D\u52A8\u6548\u97F3\u9891");   // 已静音/恢复动效音频
+            if (r.Ok()) ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, on ? TrS("\u5DF2\u9759\u97F3\u52A8\u6548\u97F3\u9891") : TrS("\u5DF2\u6062\u590D\u52A8\u6548\u97F3\u9891"));   // 已静音/恢复动效音频
         });
         hookText(ui.colorBox, false, [this](const std::wstring& text) -> bool
         {
@@ -1227,7 +1227,7 @@ namespace mortalsc::ui
             if (!color.empty() && color.size() == 4) color = {color[0], color[1], color[1], color[2], color[2], color[3], color[3]};
             if (!color.empty() && !te_html_ui::LooksLikeHexColor(color))
             {
-                SetStatus("\u989C\u8272\u5FC5\u987B\u4E3A #RRGGBB \u683C\u5F0F\uFF0C\u7559\u7A7A\u6062\u590D\u6A21\u677F\u9ED8\u8BA4");   // 颜色必须为 #RRGGBB 格式，留空恢复模板默认
+                SetStatus(TrS("\u989C\u8272\u5FC5\u987B\u4E3A #RRGGBB \u683C\u5F0F\uFF0C\u7559\u7A7A\u6062\u590D\u6A21\u677F\u9ED8\u8BA4"));   // 颜色必须为 #RRGGBB 格式，留空恢复模板默认
                 return false;
             }
             if (color == e.color) return true;
@@ -1241,10 +1241,10 @@ namespace mortalsc::ui
             auto r = te_html_ui::WithLabel(*m_timeline, m_htmlSelId, label);
             if (!r.Ok())
             {
-                SetStatus("\u7247\u6BB5\u540D\u79F0\u65E0\u6548\uFF1A" + r.error.message);   // 片段名称无效：
+                SetStatus(TrS("\u7247\u6BB5\u540D\u79F0\u65E0\u6548\uFF1A") + r.error.message);   // 片段名称无效：
                 return false;
             }
-            ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "\u5DF2\u91CD\u547D\u540D\u52A8\u6548\u7247\u6BB5");   // 已重命名动效片段
+            ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("\u5DF2\u91CD\u547D\u540D\u52A8\u6548\u7247\u6BB5"));   // 已重命名动效片段
             return true;
         });
     }
@@ -1271,7 +1271,7 @@ namespace mortalsc::ui
         }
         r.left = std::min(r.left, 1.0 - r.width);
         r.top = std::min(r.top, 1.0 - r.height);
-        ApplyHtmlLive(te_html_ui::WithCameraSlot(*m_timeline, m_htmlSelId, data->showCameraSlot, r), "\u5DF2\u8C03\u6574\u6444\u50CF\u5934\u753B\u9762\u4F4D");   // 已调整摄像头画面位
+        ApplyHtmlLive(te_html_ui::WithCameraSlot(*m_timeline, m_htmlSelId, data->showCameraSlot, r), TrS("\u5DF2\u8C03\u6574\u6444\u50CF\u5934\u753B\u9762\u4F4D"));   // 已调整摄像头画面位
     }
 
     inline bool TimelineEditorWindow::ReplaceHtmlImageSlotSelected()
@@ -1281,7 +1281,7 @@ namespace mortalsc::ui
         const MotionElementDecl* decl = tpl ? FindMotionElementDecl(*tpl, m_htmlSelElementId) : nullptr;
         if (!decl || decl->type != MotionElementType::Image)
         {
-            SetStatus("\u8BE5\u5143\u7D20\u4E0D\u662F\u53EF\u66FF\u6362\u7684\u56FE\u7247\u4F4D");   // 该元素不是可替换的图片位
+            SetStatus(TrS("\u8BE5\u5143\u7D20\u4E0D\u662F\u53EF\u66FF\u6362\u7684\u56FE\u7247\u4F4D"));   // 该元素不是可替换的图片位
             return false;
         }
         if (m_host.automation) return false;
@@ -1291,7 +1291,7 @@ namespace mortalsc::ui
         auto copy = CopyHtmlMotionImageIntoPackage(m_packageDirUtf8, image, &createdNew);
         if (!copy.Ok())
         {
-            SetStatus("\u56FE\u7247\u5BFC\u5165\u5931\u8D25\uFF1A" + copy.error.message);   // 图片导入失败：
+            SetStatus(TrS("\u56FE\u7247\u5BFC\u5165\u5931\u8D25\uFF1A") + copy.error.message);   // 图片导入失败：
             return false;
         }
         MotionElementEdit e = CurrentHtmlElementEdit();
@@ -1318,7 +1318,7 @@ namespace mortalsc::ui
         {
             c::TextBox box{};
             const bool multiLine = decl.type == MotionParamType::Lines || decl.type == MotionParamType::Code;
-            std::wstring label = mortalsc::Utf8ToWide(decl.label);
+            std::wstring label = TrSource(mortalsc::Utf8ToWide(decl.label));
             auto row = c::Grid{};
             row.ColumnDefinitions().Append(te::TeColumn(96.0));
             row.ColumnDefinitions().Append(te::TeColumnStar());
@@ -1429,20 +1429,20 @@ namespace mortalsc::ui
         switch (engine.Probe())
         {
         case HtmlMotionEngine::Availability::Available:
-            if (ui.runtimeText) ui.runtimeText.Text(winrt::hstring(L"WebView2 \u8FD0\u884C\u65F6 " + mortalsc::Utf8ToWide(engine.runtimeVersion()) + L"\uFF1A\u52A8\u6548\u5C42\u5B9E\u65F6\u6E32\u67D3\u3002"));   // WebView2 运行时 …：动效层实时渲染。
+            if (ui.runtimeText) ui.runtimeText.Text(winrt::hstring(TrSource(L"WebView2 \u8FD0\u884C\u65F6 ") + mortalsc::Utf8ToWide(engine.runtimeVersion()) + TrSource(L"\uFF1A\u52A8\u6548\u5C42\u5B9E\u65F6\u6E32\u67D3\u3002")));   // WebView2 运行时 …：动效层实时渲染。
             break;
         case HtmlMotionEngine::Availability::RuntimeMissing:
             if (ui.runtimeText) ui.runtimeText.Text(winrt::hstring(mortalsc::Utf8ToWide(HtmlMotionEngine::MissingRuntimeGuidance())));
             break;
         default:
-            if (ui.runtimeText) ui.runtimeText.Text(winrt::hstring(L"HTML \u52A8\u6548\u5F15\u64CE\u672A\u80FD\u542F\u52A8\uFF0C\u52A8\u6548\u5C42\u4E0D\u6E32\u67D3\uFF08\u5176\u4F59\u529F\u80FD\u4E0D\u53D7\u5F71\u54CD\uFF09\u3002"));   // HTML 动效引擎未能启动，动效层不渲染（其余功能不受影响）。
+            if (ui.runtimeText) ui.runtimeText.Text(winrt::hstring(TrSource(L"HTML \u52A8\u6548\u5F15\u64CE\u672A\u80FD\u542F\u52A8\uFF0C\u52A8\u6548\u5C42\u4E0D\u6E32\u67D3\uFF08\u5176\u4F59\u529F\u80FD\u4E0D\u53D7\u5F71\u54CD\uFF09\u3002")));   // HTML 动效引擎未能启动，动效层不渲染（其余功能不受影响）。
             break;
         }
         if (ui.infoText)
         {
             const size_t ovl = tl ? tl->htmlMotion.overlays.size() : 0;
             const size_t trans = tl ? HtmlMotionTransitionCount(*tl) : 0;
-            ui.infoText.Text(winrt::hstring(L"\u52A8\u6548\u53E0\u52A0 " + std::to_wstring(ovl) + L" \u00B7 \u7AE0\u8282\u8F6C\u573A " + std::to_wstring(trans)));   // 动效叠加 N · 章节转场 M
+            ui.infoText.Text(winrt::hstring(TrSource(L"\u52A8\u6548\u53E0\u52A0 ") + std::to_wstring(ovl) + TrSource(L" \u00B7 \u7AE0\u8282\u8F6C\u573A ") + std::to_wstring(trans)));   // 动效叠加 N · 章节转场 M
         }
         if (ui.addOverlayBtn) ui.addOverlayBtn.IsEnabled(!busy && tl != nullptr);
         if (ui.insertTransitionBtn) ui.insertTransitionBtn.IsEnabled(!busy && tl != nullptr);
@@ -1495,12 +1495,12 @@ namespace mortalsc::ui
         const HtmlMotionTemplateInfo* tpl = data ? FindHtmlMotionTemplate(data->templateId) : nullptr;
         if (!data || !tpl) return;
         const bool isTransition = te_html_ui::IsTransition(*tl, m_htmlSelId);
-        const std::wstring name = mortalsc::Utf8ToWide(tpl->name);
-        if (ui.clipTitle) ui.clipTitle.Text(winrt::hstring((isTransition ? L"\u7AE0\u8282\u8F6C\u573A \u00B7 " : L"\u52A8\u6548\u53E0\u52A0 \u00B7 ") + name));   // 章节转场 · / 动效叠加 ·
+        const std::wstring name = TrSource(mortalsc::Utf8ToWide(tpl->name));   // localized display name (label in data stays zh)
+        if (ui.clipTitle) ui.clipTitle.Text(winrt::hstring((isTransition ? TrSource(L"\u7AE0\u8282\u8F6C\u573A \u00B7 ") : TrSource(L"\u52A8\u6548\u53E0\u52A0 \u00B7 ")) + name));   // 章节转场 · / 动效叠加 ·
         if (ui.timingText)
         {
             wchar_t buf[96]{};
-            swprintf_s(buf, L"\u8D77\u70B9 %.2f s \u00B7 \u65F6\u957F %.2f s",   // 起点 … s · 时长 … s
+            swprintf_s(buf, TrSource(L"\u8D77\u70B9 %.2f s \u00B7 \u65F6\u957F %.2f s").c_str(),   // 起点 … s · 时长 … s
                 te::Te100ToSec(te_html_ui::StartOf(*tl, m_htmlSelId)), te::Te100ToSec(te_html_ui::DurationOf(*tl, m_htmlSelId)));
             ui.timingText.Text(winrt::hstring(buf));
         }
@@ -1516,7 +1516,7 @@ namespace mortalsc::ui
             if (const HtmlMotionClip* o = tl->htmlMotion.Find(m_htmlSelId))
             {
                 const int track = o->track;
-                if (ui.trackText) ui.trackText.Text(winrt::hstring(L"\u56FE\u5C42 " + std::to_wstring(track + 1) + L" / " + std::to_wstring(kHtmlMotionMaxOverlayTracks)));   // 图层 N / 2
+                if (ui.trackText) ui.trackText.Text(winrt::hstring(TrSource(L"\u56FE\u5C42 ") + std::to_wstring(track + 1) + L" / " + std::to_wstring(kHtmlMotionMaxOverlayTracks)));   // 图层 N / 2
                 setEnabled(ui.trackUpBtn, !busy && track < kHtmlMotionMaxOverlayTracks - 1);
                 setEnabled(ui.trackDownBtn, !busy && track > 0);
                 setSl(ui.opacitySlider, o->opacity);
@@ -1592,8 +1592,8 @@ namespace mortalsc::ui
             if (isImage && ui.imageText)
             {
                 std::wstring status = edit.imagePath.empty()
-                    ? L"\u6A21\u677F\u9ED8\u8BA4\u56FE\u7247"   // 模板默认图片
-                    : L"\u5DF2\u66FF\u6362 \u00B7 " + mortalsc::Utf8ToWide(edit.imagePath);   // 已替换 ·
+                    ? std::wstring(TrSource(L"\u6A21\u677F\u9ED8\u8BA4\u56FE\u7247"))   // 模板默认图片
+                    : TrSource(L"\u5DF2\u66FF\u6362 \u00B7 ") + mortalsc::Utf8ToWide(edit.imagePath);   // 已替换 ·
                 ui.imageText.Text(winrt::hstring(status));
             }
             setEnabled(ui.hiddenCheck, !busy);
