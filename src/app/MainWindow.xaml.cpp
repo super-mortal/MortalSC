@@ -14657,6 +14657,16 @@ namespace winrt::MortalSC::implementation
         RefreshAssistantPageStatus();
     }
 
+    void MainWindow::SettingsAssistantTimeoutCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    {
+        if (m_suppressSettingsEvents) return;
+        // Without this the timeout was the only assistant control that left
+        // the page Clean, so a language switch or page change reloaded the
+        // old value before "保存本机配置" was pressed.
+        m_assistantPageStatus = AssistantPageStatus::Dirty;
+        RefreshAssistantPageStatus();
+    }
+
     void MainWindow::SettingsAssistant_Field_TextChanged(IInspectable const&, TextChangedEventArgs const&)
     {
         if (m_suppressSettingsEvents) return;

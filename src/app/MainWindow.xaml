@@ -1796,7 +1796,7 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Text="单轮超时" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
-                                    <ComboBox x:Name="SettingsAssistantTimeoutCombo" Grid.Column="1" MinWidth="160" VerticalAlignment="Center">
+                                    <ComboBox x:Name="SettingsAssistantTimeoutCombo" Grid.Column="1" MinWidth="160" VerticalAlignment="Center" SelectionChanged="SettingsAssistantTimeoutCombo_SelectionChanged">
                                         <ComboBoxItem Content="30 秒" />
                                         <ComboBoxItem Content="60 秒" />
                                         <ComboBoxItem Content="2 分钟" />
