@@ -25,7 +25,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -2419,6 +2421,241 @@ void TestCliArgsAndUnicodePackagePath() {
     std::filesystem::remove_all(root, ec);
 }
 
+// ---------------------------------------------------------------------------
+// 15. Bridge incremental review regressions:
+//     (a) Oversized handshake payload (no newline, client never reads) is
+//         rejected without blocking in FlushFileBuffers; server stays
+//         responsive and Stop() returns promptly.
+//     (b) Stopping a queued async bridge handler while the server has
+//         pipelined requests queued drains via synchronous re-entrant
+//         reply("") outside queue->mutex with zero self-deadlock.
+//     (c) Concurrent SendCancel() + Connected() vs Close() on McpBridgeClient
+//         completes cleanly under writeMutex synchronization.
+// ---------------------------------------------------------------------------
+void TestBridgeHandshakeOversizedAndQueuedStop() {
+    ++g_cases;
+    auto echoHandler = [](const JsonValue& msg, const std::shared_ptr<std::atomic<bool>>&, const McpBridgeServer::Reply& reply) {
+        const JsonValue* id = msg.Find("id");
+        reply(McpSerializeRpcMessage(BridgeTextReply(msg, "OK-" + std::to_string(id && id->IsNumber() ? static_cast<int>(id->numberVal) : 0))));
+    };
+
+    // (a) Oversized handshake from a raw pipe client that never reads.
+    {
+        McpBridgeServer server;
+        EXPECT_TRUE(server.Start(echoHandler, "demo").Ok());
+        Result<McpBridgeEndpoint> ep = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep.Ok());
+
+        auto sendOversizedHandshake = [&](size_t bytesToWrite) {
+            const std::wstring wpipe = Utf8ToWide(ep.value.pipeName);
+            HANDLE h = CreateFileW(wpipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+            std::string chunk(8192, 'A'); // no newline
+            size_t total = 0;
+            while (total < bytesToWrite) {
+                DWORD written = 0;
+                const DWORD toWrite = static_cast<DWORD>(std::min(chunk.size(), bytesToWrite - total));
+                if (!WriteFile(h, chunk.data(), toWrite, &written, nullptr) || written == 0) break;
+                total += written;
+            }
+            // Deliberately keep handle open briefly without reading to prove
+            // the server never hangs in FlushFileBuffers waiting on us.
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            CloseHandle(h);
+            return total > 0;
+        };
+
+        std::atomic<bool> attackerWrote{false};
+        const auto t0 = std::chrono::steady_clock::now();
+        std::thread attacker([&]() { attackerWrote.store(sendOversizedHandshake(256u * 1024u)); });
+        attacker.join();
+        for (int i = 0; i < 100 && server.RejectedConnections() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(attackerWrote.load());
+        EXPECT_TRUE(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+        EXPECT_EQ(server.ConnectionsServed(), 0u);
+        EXPECT_TRUE(server.RejectedConnections() >= 1u);
+
+        // A legitimate client connects right after and completes a round trip.
+        McpBridgeClient good;
+        Result<bool> conn = good.Connect(ep.value, 3000);
+        EXPECT_TRUE(conn.Ok());
+        if (conn.Ok()) {
+            Result<std::string> r = good.Call(BridgeCallLine(7), 3000);
+            EXPECT_TRUE(r.Ok() && r.value.find("OK-7") != std::string::npos);
+            good.Close();
+        }
+
+        // Stop() also returns promptly even while a second oversized handshake
+        // client is actively streaming without reading.
+        std::atomic<bool> secondConnected{false};
+        std::thread attacker2([&]() {
+            const std::wstring wpipe = Utf8ToWide(ep.value.pipeName);
+            HANDLE h = CreateFileW(wpipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return;
+            secondConnected.store(true);
+            std::string chunk(8192, 'B');
+            for (int i = 0; i < 128; ++i) {
+                DWORD written = 0;
+                if (!WriteFile(h, chunk.data(), static_cast<DWORD>(chunk.size()), &written, nullptr) || written == 0) break;
+            }
+            CloseHandle(h);
+        });
+        for (int i = 0; i < 200 && !secondConnected.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto stopStart = std::chrono::steady_clock::now();
+        server.Stop();
+        const auto stopElapsed = std::chrono::steady_clock::now() - stopStart;
+        if (attacker2.joinable()) attacker2.join();
+        EXPECT_FALSE(server.Running());
+        EXPECT_TRUE(stopElapsed < std::chrono::seconds(3));
+    }
+
+    // (b) Queued requests during stop: mirrors TimelineEditorAssistant's
+    //     AssistantBridgeQueue + bridgeHandler (reply("") outside queue->mutex).
+    {
+        struct TestBridgeQueue {
+            struct Item {
+                JsonValue message;
+                std::shared_ptr<std::atomic<bool>> cancel;
+                McpBridgeServer::Reply reply;
+            };
+            std::mutex mutex;
+            std::condition_variable cv;
+            std::deque<Item> items;
+            bool stop = false;
+            std::atomic<bool> done{false};
+            std::atomic<int> firstStarted{0};
+            std::atomic<int> reentrantDropped{0};
+            std::shared_ptr<std::atomic<bool>> current;
+        };
+        auto queue = std::make_shared<TestBridgeQueue>();
+        auto bridgeHandler = [queue](const JsonValue& msg, const std::shared_ptr<std::atomic<bool>>& cancel,
+                                     const McpBridgeServer::Reply& reply) {
+            bool stopped = false;
+            {
+                std::lock_guard<std::mutex> lk(queue->mutex);
+                if (queue->stop) {
+                    stopped = true;
+                } else {
+                    queue->items.push_back(TestBridgeQueue::Item{msg, cancel, reply});
+                }
+            }
+            if (stopped) {
+                queue->reentrantDropped.fetch_add(1);
+                reply(""); // outside queue->mutex: re-enters bridgeHandler for subsequent queued items
+                return;
+            }
+            queue->cv.notify_one();
+        };
+
+        McpBridgeServer server;
+        EXPECT_TRUE(server.Start(bridgeHandler, "demo").Ok());
+        Result<McpBridgeEndpoint> ep = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep.Ok());
+
+        std::thread worker([queue]() {
+            struct Done { std::shared_ptr<TestBridgeQueue> q; ~Done() { q->done.store(true); } } guard{queue};
+            for (;;) {
+                TestBridgeQueue::Item item;
+                bool stopping = false;
+                {
+                    std::unique_lock<std::mutex> lk(queue->mutex);
+                    queue->cv.wait(lk, [&] { return queue->stop || !queue->items.empty(); });
+                    stopping = queue->stop;
+                    if (!stopping) {
+                        item = std::move(queue->items.front());
+                        queue->items.pop_front();
+                        queue->current = item.cancel;
+                    }
+                }
+                if (stopping) {
+                    std::deque<TestBridgeQueue::Item> dropped;
+                    {
+                        std::lock_guard<std::mutex> lk(queue->mutex);
+                        dropped.swap(queue->items);
+                        queue->current.reset();
+                    }
+                    for (auto& d : dropped) d.reply("");
+                    return;
+                }
+                queue->firstStarted.fetch_add(1);
+                // Hold the first request until cancelled by stop.
+                for (int i = 0; i < 600 && !(item.cancel && item.cancel->load()); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                {
+                    std::lock_guard<std::mutex> lk(queue->mutex);
+                    queue->current.reset();
+                }
+                // Replying triggers McpBridgeServer::Impl::DispatchNext(), which
+                // synchronously re-enters bridgeHandler for every queued item.
+                item.reply("");
+            }
+        });
+
+        McpBridgeClient client;
+        EXPECT_TRUE(client.Connect(ep.value, 3000).Ok());
+        // Pipeline 5 requests: #1 enters worker, #2..#5 wait in McpBridgeServer::Impl::queue.
+        for (int id = 1; id <= 5; ++id) {
+            client.SendNotification(J(BridgeCallLine(id).c_str()));
+        }
+        for (int i = 0; i < 200 && queue->firstStarted.load() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        // Give ServeConnection a brief window to enqueue #2..#5 on the server side.
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        EXPECT_EQ(queue->firstStarted.load(), 1);
+
+        // Now stop the queue BEFORE stopping the server (exact StopAssistantBridge order).
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(queue->mutex);
+            queue->stop = true;
+            if (queue->current) queue->current->store(true);
+        }
+        queue->cv.notify_all();
+        for (int i = 0; i < 300 && !queue->done.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const auto drainElapsed = std::chrono::steady_clock::now() - t0;
+        EXPECT_TRUE(queue->done.load());
+        EXPECT_TRUE(drainElapsed < std::chrono::seconds(3));
+        EXPECT_EQ(queue->reentrantDropped.load(), 4);
+        if (worker.joinable()) worker.join();
+        client.Close();
+        server.Stop();
+        EXPECT_FALSE(server.Running());
+    }
+
+    // (c) Concurrent SendCancel / Connected vs Close on McpBridgeClient.
+    {
+        McpBridgeServer server;
+        EXPECT_TRUE(server.Start(echoHandler, "demo").Ok());
+        Result<McpBridgeEndpoint> ep = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep.Ok());
+        for (int iter = 0; iter < 12; ++iter) {
+            McpBridgeClient client;
+            EXPECT_TRUE(client.Connect(ep.value, 3000).Ok());
+            std::atomic<bool> go{false};
+            std::thread canceler([&]() {
+                while (!go.load()) std::this_thread::yield();
+                for (int k = 0; k < 20; ++k) {
+                    (void)client.Connected();
+                    client.SendCancel(JsonValue::MakeNumber(k + 1));
+                }
+            });
+            go.store(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            client.Close();
+            canceler.join();
+            EXPECT_FALSE(client.Connected());
+        }
+        server.Stop();
+        EXPECT_FALSE(server.Running());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2445,6 +2682,7 @@ int main() {
     TestAssistantConfigValidation();
     TestBridgeHardening();
     TestCliArgsAndUnicodePackagePath();
+    TestBridgeHandshakeOversizedAndQueuedStop();
 
     std::filesystem::remove_all(root, ec);
     SetEnvironmentVariableW(L"MORTALSC_MCP_BRIDGE_FILE", nullptr);

@@ -229,13 +229,13 @@ jobs:
           }
           $v15Cases = [int]$Matches[1]
           $v15Passed = [int]$Matches[2]
-          if ($v15Cases -lt 14) {
-            throw "v0.15 MCP unit test case count regressed: $v15Cases < 14."
+          if ($v15Cases -lt 15) {
+            throw "v0.15 MCP unit test case count regressed: $v15Cases < 15."
           }
-          if ($v15Passed -lt 1190) {
-            throw "v0.15 MCP unit assertion count regressed: $v15Passed < 1190."
+          if ($v15Passed -lt 1235) {
+            throw "v0.15 MCP unit assertion count regressed: $v15Passed < 1235."
           }
-          Write-Host "v0.15 MCP unit assertions PASSED: $v15Passed across $v15Cases cases (CI lower bound 1190 / 14 cases)"
+          Write-Host "v0.15 MCP unit assertions PASSED: $v15Passed across $v15Cases cases (CI lower bound 1235 / 15 cases)"
 
       - name: Local MCP server self-check (mortalsc-mcp.exe)
         if: always() && !cancelled()

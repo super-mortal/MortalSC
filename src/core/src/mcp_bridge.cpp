@@ -106,12 +106,14 @@ bool BuildCurrentUserOnlySecurity(SECURITY_DESCRIPTOR& sd, SECURITY_ATTRIBUTES& 
 
 constexpr DWORD kPipeRejectRemoteClients = 0x00000008; // PIPE_REJECT_REMOTE_CLIENTS
 constexpr size_t kMaxLineBytes = McpBridgeServer::kMaxLineBytes; // one bridge line at most 8 MB
+constexpr size_t kMaxHandshakeLineBytes = 16u * 1024u;           // handshake JSON is ~100 bytes; cap tightly before auth
 
 // Overlapped line reader for byte-type pipes with a residual buffer and a
 // read that may stay pending across a timeout.
 class LineReader {
 public:
-    explicit LineReader(HANDLE pipe) : pipe_(pipe) {
+    explicit LineReader(HANDLE pipe, size_t maxLineBytes = kMaxLineBytes)
+        : pipe_(pipe), maxLineBytes_(maxLineBytes) {
         event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         buf_.resize(64 * 1024);
     }
@@ -140,10 +142,14 @@ public:
         eof = false;
         stopped = false;
         oversized_ = false;
+        const bool hasDeadline = (timeoutMs != INFINITE);
+        const auto deadline = hasDeadline
+            ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs))
+            : std::chrono::steady_clock::time_point::max();
         for (;;) {
             const size_t nl = pending_.find('\n');
             if (nl != std::string::npos) {
-                if (nl > kMaxLineBytes) {
+                if (nl > maxLineBytes_) {
                     pending_.clear();
                     oversized_ = true;
                     return false;
@@ -153,7 +159,7 @@ public:
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 return true;
             }
-            if (pending_.size() > kMaxLineBytes) {
+            if (pending_.size() > maxLineBytes_) {
                 // Drop the garbage so the next connection starts clean.
                 pending_.clear();
                 oversized_ = true;
@@ -185,9 +191,19 @@ public:
                     continue;
                 }
             }
+            DWORD waitMs = INFINITE;
+            if (hasDeadline) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    timedOut = true;
+                    return false;
+                }
+                waitMs = static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+                if (waitMs == 0) waitMs = 1;
+            }
             HANDLE waits[2] = { event_, stopEvent };
             const DWORD count = stopEvent ? 2 : 1;
-            DWORD w = WaitForMultipleObjects(count, waits, FALSE, timeoutMs == INFINITE ? INFINITE : timeoutMs);
+            DWORD w = WaitForMultipleObjects(count, waits, FALSE, waitMs);
             if (w == WAIT_OBJECT_0) {
                 DWORD got = 0;
                 if (!GetOverlappedResult(pipe_, &ov_, &got, FALSE)) {
@@ -219,6 +235,7 @@ public:
 
 private:
     HANDLE pipe_;
+    size_t maxLineBytes_ = kMaxLineBytes;
     HANDLE event_ = nullptr;
     OVERLAPPED ov_{};
     bool readPending_ = false;
@@ -520,6 +537,7 @@ struct McpBridgeServer::Impl : public std::enable_shared_from_this<McpBridgeServ
     // FlushFileBuffers would then block until it reads, i.e. forever.
     bool Authenticate(HANDLE h, bool& flush) {
         bool ok = false;
+        bool skipReplyWrite = false;
         do {
             ULONG clientPid = 0;
             if (!GetNamedPipeClientProcessId(h, &clientPid)) break;
@@ -530,15 +548,26 @@ struct McpBridgeServer::Impl : public std::enable_shared_from_this<McpBridgeServ
                 LogWarn("[mcp-bridge] rejected a client with a different user SID (pid " + std::to_string(clientPid) + ")");
                 break;
             }
-            LineReader reader(h);
+            LineReader reader(h, kMaxHandshakeLineBytes);
             std::string line;
             bool timedOut = false, eof = false, stoppedFlag = false;
-            if (!reader.ReadLine(line, kMcpBridgeHandshakeTimeoutMs, stopEvent, timedOut, eof, stoppedFlag) || line.empty()) break;
+            const bool gotLine = reader.ReadLine(line, kMcpBridgeHandshakeTimeoutMs, stopEvent, timedOut, eof, stoppedFlag);
             if (reader.Oversized()) {
+                // Check Oversized() BEFORE breaking on !gotLine: ReadLine
+                // returns false on oversized input. Never call FlushFileBuffers
+                // (or block writing) on a client streaming endless bytes.
                 LogWarn("[mcp-bridge] rejected a client whose handshake exceeded the line limit");
                 flush = false;
+                skipReplyWrite = true;
                 break;
             }
+            if (!gotLine) {
+                // Timeout, EOF, or server stop: do not block in FlushFileBuffers.
+                flush = false;
+                if (stoppedFlag || eof || timedOut) skipReplyWrite = true;
+                break;
+            }
+            if (line.empty()) break;
             JsonValue hello;
             std::string err;
             if (!ParseJson(line, hello, &err) || !hello.IsObject()) break;
@@ -548,13 +577,15 @@ struct McpBridgeServer::Impl : public std::enable_shared_from_this<McpBridgeServ
             ok = type == "hello" && proto >= 1 && proto <= kMcpBridgeProtocol && token.size() == endpoint.token.size() && token == endpoint.token;
         } while (false);
         if (!ok) rejected.fetch_add(1);
-        JsonValue reply = JsonValue::MakeObject();
-        reply["type"] = JsonValue::MakeString(ok ? "ok" : "error");
-        reply["protocol"] = JsonValue::MakeNumber(kMcpBridgeProtocol);
-        reply["server"] = JsonValue::MakeString("mortalsc-editor");
-        reply["pid"] = JsonValue::MakeNumber(GetCurrentProcessId());
-        if (!ok) reply["code"] = JsonValue::MakeString("AUTH_FAILED");
-        WriteLineBlocking(h, SerializeJson(reply, 0));
+        if (!skipReplyWrite) {
+            JsonValue reply = JsonValue::MakeObject();
+            reply["type"] = JsonValue::MakeString(ok ? "ok" : "error");
+            reply["protocol"] = JsonValue::MakeNumber(kMcpBridgeProtocol);
+            reply["server"] = JsonValue::MakeString("mortalsc-editor");
+            reply["pid"] = JsonValue::MakeNumber(GetCurrentProcessId());
+            if (!ok) reply["code"] = JsonValue::MakeString("AUTH_FAILED");
+            WriteLineBlocking(h, SerializeJson(reply, 0));
+        }
         return ok;
     }
 
@@ -933,8 +964,9 @@ Result<std::string> McpBridgeClient::Call(const std::string& requestLine, uint32
 }
 
 void McpBridgeClient::SendCancel(const JsonValue& requestId) {
-    Impl& im = *impl_;
-    if (im.pipe == INVALID_HANDLE_VALUE) return;
+    // Never read im.pipe outside writeMutex: Connected() takes writeMutex, and
+    // SendNotification() serializes before taking writeMutex to check and write.
+    if (!Connected()) return;
     JsonValue n = JsonValue::MakeObject();
     n["jsonrpc"] = JsonValue::MakeString("2.0");
     n["method"] = JsonValue::MakeString("notifications/cancelled");
@@ -946,9 +978,10 @@ void McpBridgeClient::SendCancel(const JsonValue& requestId) {
 
 void McpBridgeClient::SendNotification(const JsonValue& notification) {
     Impl& im = *impl_;
+    const std::string wire = SerializeJson(notification, 0);
     std::lock_guard<std::mutex> lock(im.writeMutex);
     if (im.pipe == INVALID_HANDLE_VALUE) return;
-    WriteLineBlocking(im.pipe, SerializeJson(notification, 0));
+    WriteLineBlocking(im.pipe, wire);
 }
 
 void McpBridgeClient::Close() {

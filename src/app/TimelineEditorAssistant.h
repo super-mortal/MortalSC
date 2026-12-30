@@ -1406,14 +1406,25 @@ namespace mortalsc::ui
         auto bridgeHandler = [queue](const JsonValue& message, const std::shared_ptr<std::atomic<bool>>& cancel,
             const McpBridgeServer::Reply& reply)
         {
+            bool stopped = false;
             {
                 std::lock_guard<std::mutex> lk(queue->mutex);
                 if (queue->stop)
                 {
-                    reply("");   // stopping: release the request without an answer
-                    return;
+                    stopped = true;
                 }
-                queue->items.push_back(AssistantBridgeQueue::Item{ message, cancel, reply });
+                else
+                {
+                    queue->items.push_back(AssistantBridgeQueue::Item{ message, cancel, reply });
+                }
+            }
+            if (stopped)
+            {
+                // Always call reply("") OUTSIDE queue->mutex: reply("") calls
+                // McpBridgeServer::Impl::DispatchNext(), which can synchronously
+                // re-enter bridgeHandler when additional requests are queued.
+                reply("");
+                return;
             }
             queue->cv.notify_one();
         };
