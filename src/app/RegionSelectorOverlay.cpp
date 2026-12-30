@@ -32,7 +32,8 @@ inline bool RectEmpty(const RECT& r) {
     return r.right <= r.left || r.bottom <= r.top;
 }
 
-const wchar_t* const kRatioLabels[5] = {L"自由", L"16:9", L"9:16", L"4:3", L"1:1"};
+const wchar_t* const kRatioLabels[5] = {L"\u81EA\u7531", L"16:9", L"9:16", L"4:3", L"1:1"};
+std::wstring RatioLabel(int i) { return i == 0 ? TrSource(L"自由") : std::wstring(kRatioLabels[i]); }
 const int kRatioWidthsDip[5] = {46, 52, 52, 44, 42};
 
 struct MonitorWorkAreaEnumContext {
@@ -589,9 +590,10 @@ void RegionSelectorOverlay::Render() {
                     renderTarget_->FillRoundedRectangle(rr, btnHoverBrush.Get());
                 }
                 if (textFormatSmall_) {
+                    const std::wstring ratioLabel = RatioLabel(i);
                     renderTarget_->DrawTextW(
-                        kRatioLabels[i],
-                        static_cast<UINT32>(wcslen(kRatioLabels[i])),
+                        ratioLabel.c_str(),
+                        static_cast<UINT32>(ratioLabel.size()),
                         textFormatSmall_.Get(),
                         ToRectF(seg),
                         whiteBrush.Get());
@@ -601,7 +603,7 @@ void RegionSelectorOverlay::Render() {
 
         // Inline confirm/reselect/cancel buttons
         const float rad = 8.0f * dpiScale_;
-        auto drawButton = [&](const RECT& rc, const wchar_t* label, bool primary, bool hovered) {
+        auto drawButton = [&](const RECT& rc, const std::wstring& label, bool primary, bool hovered) {
             D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(ToRectF(rc), rad, rad);
             ID2D1SolidColorBrush* bg = primary
                 ? (hovered ? accentHoverBrush.Get() : accentBrush.Get())
@@ -611,12 +613,12 @@ void RegionSelectorOverlay::Render() {
                 renderTarget_->DrawRoundedRectangle(rr, pillBorderBrush.Get(), 1.0f);
             }
             if (textFormatBold_) {
-                renderTarget_->DrawTextW(label, static_cast<UINT32>(wcslen(label)), textFormatBold_.Get(), rr.rect, whiteBrush.Get());
+                renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), textFormatBold_.Get(), rr.rect, whiteBrush.Get());
             }
         };
-        drawButton(btnConfirm_, L"确认区域", true, hoveredButton_ == 1);
-        drawButton(btnReselect_, L"重选", false, hoveredButton_ == 2);
-        drawButton(btnCancel_, L"取消", false, hoveredButton_ == 3);
+        drawButton(btnConfirm_, TrSource(L"确认区域"), true, hoveredButton_ == 1);
+        drawButton(btnReselect_, TrSource(L"重选"), false, hoveredButton_ == 2);
+        drawButton(btnCancel_, TrSource(L"取消"), false, hoveredButton_ == 3);
     }
 
     // Top-center instruction banner on primary monitor
@@ -630,10 +632,10 @@ void RegionSelectorOverlay::Render() {
         bannerTop = static_cast<float>(mi.rcMonitor.top - virtTop_) + 28.0f * dpiScale_;
     }
     const std::wstring hint = (HasValidSelection() && !busy)
-        ? L"拖拽八向手柄微调 · 拖动选区平移 · 方向键 1px（Shift 10px）· 顶/底比例胶囊锁定 · Enter 确认 · Esc 取消"
+        ? TrSource(L"拖拽八向手柄微调 · 拖动选区平移 · 方向键 1px（Shift 10px）· 顶/底比例胶囊锁定 · Enter 确认 · Esc 取消")
         : (draggingNew_
-            ? L"松开鼠标完成框选 · Esc 取消"
-            : L"按住鼠标左键拖拽框选录制区域 · 按 Esc 退出");
+            ? TrSource(L"松开鼠标完成框选 · Esc 取消")
+            : TrSource(L"按住鼠标左键拖拽框选录制区域 · 按 Esc 退出"));
     const float bannerW = (HasValidSelection() && !busy ? 760.0f : 470.0f) * dpiScale_;
     const float bannerH = 38.0f * dpiScale_;
     D2D1_ROUNDED_RECT bannerRect = D2D1::RoundedRect(

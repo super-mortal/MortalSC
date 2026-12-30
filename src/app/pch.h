@@ -43,3 +43,6 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+// v0.16 UI localization: LocalizedText / TrSource / Tr and the XAML re-walk helpers.
+#include "UiLocalization.h"

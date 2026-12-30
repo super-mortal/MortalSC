@@ -41,7 +41,7 @@ public:
         return t;
     }
 
-    operator winrt::hstring() const { return winrt::hstring(m_text.c_str(), m_text.size()); }
+    operator winrt::hstring() const { return winrt::hstring(m_text.c_str(), static_cast<uint32_t>(m_text.size())); }
     operator winrt::param::hstring() const noexcept { return winrt::param::hstring(m_text); }
     operator std::wstring() const { return m_text; }
 
@@ -58,6 +58,8 @@ private:
 inline LocalizedText Tr(const wchar_t* key) { return LocalizedText::FromKey(WideToUtf8(std::wstring_view(key))); }
 // zh source lookup: TrSource(L"设置") -> "Settings" when the UI is English.
 inline LocalizedText TrSource(const wchar_t* zh) { return LocalizedText(zh); }
+// Narrow UTF-8 zh source lookup for status / history labels: TrS("已保存") -> "Saved".
+inline std::string TrS(const char* zh) { return std::string(LocalizeSourceText(zh, GetCurrentAppLanguage())); }
 
 template <typename T>
 struct IsLocalizedText : std::false_type {};
@@ -83,6 +85,18 @@ auto operator+(A&& a, B&& b) {
     }
 }
 
+// Non-template overloads with exact parameter matches win over the winrt hstring
+// concatenation operators (which would otherwise be picked through the hstring conversion).
+[[nodiscard]] inline std::wstring operator+(const LocalizedText& a, const std::wstring& b) { return a.str() + b; }
+[[nodiscard]] inline std::wstring operator+(const std::wstring& a, const LocalizedText& b) { return a + b.str(); }
+[[nodiscard]] inline std::wstring operator+(const LocalizedText& a, const wchar_t* b) { return a.str() + b; }
+[[nodiscard]] inline std::wstring operator+(const wchar_t* a, const LocalizedText& b) { return a + b.str(); }
+[[nodiscard]] inline std::wstring operator+(const LocalizedText& a, std::wstring_view b) { return a.str() + std::wstring(b); }
+[[nodiscard]] inline std::wstring operator+(std::wstring_view a, const LocalizedText& b) { return std::wstring(a) + b.str(); }
+[[nodiscard]] inline LocalizedText operator+(const LocalizedText& a, const LocalizedText& b) { return LocalizedText::FromTranslated(a.str() + b.str()); }
+[[nodiscard]] inline winrt::hstring operator+(const winrt::hstring& a, const LocalizedText& b) { return a + b.str(); }
+[[nodiscard]] inline winrt::hstring operator+(const LocalizedText& a, const winrt::hstring& b) { return a.str() + b; }
+
 inline std::wostream& operator<<(std::wostream& os, const LocalizedText& v) { return os << v.str(); }
 
 // ---------------------------------------------------------------------------
@@ -103,7 +117,7 @@ inline std::string DictionarySourceOf(const winrt::hstring& text) {
 
 inline winrt::hstring LocalizedHstring(const std::string& sourceUtf8, AppLanguage lang) {
     const std::wstring w = Utf8ToWide(LocalizeSourceText(sourceUtf8, lang));
-    return winrt::hstring(w.c_str(), w.size());
+    return winrt::hstring(w.c_str(), static_cast<uint32_t>(w.size()));
 }
 
 inline winrt::Windows::Foundation::IInspectable BoxedHstring(const std::string& utf8) {
@@ -229,19 +243,15 @@ inline void RelocalizeElement(const winrt::Microsoft::UI::Xaml::DependencyObject
         const winrt::hstring localized = RelocalizeMemberText(placeholder, lang);
         if (localized != placeholder) suggest.PlaceholderText(localized);
     }
-    if (auto tip = d.try_as<ToolTip>()) {
-        const winrt::hstring current = tip.Text();
-        const winrt::hstring localized = RelocalizeMemberText(current, lang);
-        if (localized != current) tip.Text(localized);
-    }
+    // ToolTip is a ContentControl and is handled by the ContentControl branch above.
 }
 
 inline void RelocalizeTree(const winrt::Microsoft::UI::Xaml::DependencyObject& root, AppLanguage lang) {
     if (!root) return;
     RelocalizeElement(root, lang);
-    const int count = Microsoft::UI::Xaml::Media::VisualTreeHelper::GetChildrenCount(root);
+    const int count = winrt::Microsoft::UI::Xaml::Media::VisualTreeHelper::GetChildrenCount(root);
     for (int i = 0; i < count; ++i) {
-        RelocalizeTree(Microsoft::UI::Xaml::Media::VisualTreeHelper::GetChild(root, i), lang);
+        RelocalizeTree(winrt::Microsoft::UI::Xaml::Media::VisualTreeHelper::GetChild(root, i), lang);
     }
 }
 

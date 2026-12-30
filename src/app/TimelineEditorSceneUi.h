@@ -26,21 +26,25 @@ namespace mortalsc::ui
             }
             if (isVideo)
             {
+                const std::wstring specLabel0 = TrSource(L"视频文件 (*.mp4;*.mov;*.mkv)");
+                const std::wstring specLabel1 = TrSource(L"所有文件 (*.*)");
                 const COMDLG_FILTERSPEC spec[] = {
-                    { L"视频文件 (*.mp4;*.mov;*.mkv)", L"*.mp4;*.mov;*.mkv" },
-                    { L"所有文件 (*.*)", L"*.*" }
+                    { specLabel0.c_str(), L"*.mp4;*.mov;*.mkv" },
+                    { specLabel1.c_str(), L"*.*" },
                 };
                 dlg->SetFileTypes(2, spec);
-                dlg->SetTitle(L"选择循环视频壁纸");
+                dlg->SetTitle(TrSource(L"选择循环视频壁纸").c_str());
             }
             else
             {
+                const std::wstring specLabel0 = TrSource(L"图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp)");
+                const std::wstring specLabel1 = TrSource(L"所有文件 (*.*)");
                 const COMDLG_FILTERSPEC spec[] = {
-                    { L"图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp)", L"*.png;*.jpg;*.jpeg;*.bmp;*.webp" },
-                    { L"所有文件 (*.*)", L"*.*" }
+                    { specLabel0.c_str(), L"*.png;*.jpg;*.jpeg;*.bmp;*.webp" },
+                    { specLabel1.c_str(), L"*.*" },
                 };
                 dlg->SetFileTypes(2, spec);
-                dlg->SetTitle(L"选择图片壁纸");
+                dlg->SetTitle(TrSource(L"选择图片壁纸").c_str());
             }
             if (SUCCEEDED(dlg->Show(owner)))
             {
@@ -74,7 +78,7 @@ namespace mortalsc::ui
     // Debounced live scene editing (one undo entry per drag / slider gesture)
     // -----------------------------------------------------------------------
 
-    inline void TimelineEditorWindow::ApplySceneLive(EditTimeline next, const char* status)
+    inline void TimelineEditorWindow::ApplySceneLive(EditTimeline next, const std::string& status)
     {
         auto shared = std::make_shared<EditTimeline>(std::move(next));
         if (!m_sceneLive)
@@ -82,7 +86,7 @@ namespace mortalsc::ui
             m_sceneLive = true;
             m_sceneLiveBase = m_timeline;
         }
-        if (status) m_sceneLiveStatus = status;
+        if (!status.empty()) m_sceneLiveStatus = status;
         m_timeline = shared;
         m_dirty = true;
         ComputePreviewSize();
@@ -110,7 +114,7 @@ namespace mortalsc::ui
             m_history.Push(m_timeline);
             m_dirty = true;
             ScheduleSave();
-            SetStatus(status.empty() ? std::string("已更新画布场景") : status);
+            SetStatus(status.empty() ? std::string(TrS("已更新画布场景")) : status);
         }
         m_sceneLiveBase.reset();
         // v0.11: a committed audio slider gesture is bound by the preview
@@ -261,7 +265,7 @@ namespace mortalsc::ui
                 : SetTimelineSourceCrop(*self->m_timeline, nextRect);
             if (r.Ok())
             {
-                self->ApplySceneLive(std::move(r.value), self->m_cropScopeClip ? "已调整片段裁切" : "已调整源裁切");
+                self->ApplySceneLive(std::move(r.value), self->m_cropScopeClip ? TrS("已调整片段裁切") : TrS("已调整源裁切"));
             }
             e.Handled(true);
         });
@@ -377,7 +381,7 @@ namespace mortalsc::ui
             auto r = SetTimelineCameraPost(*self->m_timeline, nextCam, true);
             if (r.Ok())
             {
-                self->ApplySceneLive(std::move(r.value), self->m_cameraResizing ? "已调整摄像头大小" : "已拖动摄像头位置");
+                self->ApplySceneLive(std::move(r.value), self->m_cameraResizing ? TrS("已调整摄像头大小") : TrS("已拖动摄像头位置"));
             }
             e.Handled(true);
         });
@@ -575,7 +579,7 @@ namespace mortalsc::ui
         auto& ui = m_sceneUi;
 
         ui.section = te::TeStack(c::Orientation::Vertical, 6);
-        ui.section.Children().Append(MakeSectionTitle(L"画布与视觉场景 (v0.10)"));
+        ui.section.Children().Append(MakeSectionTitle(TrSource(L"画布与视觉场景 (v0.10)")));
 
         auto makeCombo = [&](const std::wstring& label, const std::vector<std::wstring>& items, c::ComboBox& out) -> c::Grid
         {
@@ -604,9 +608,9 @@ namespace mortalsc::ui
         auto canvasCard = te::TeCard(m_theme, 8.0, x::Thickness{ 8, 8, 8, 8 });
         auto canvasBody = te::TeStack(c::Orientation::Vertical, 6);
         canvasBody.Children().Append(te::TeText(m_theme, L"画布比例与无损裁切", 11.5, false));
-        canvasBody.Children().Append(makeCombo(L"画布比例", {
-            L"自适应源比例", L"16:9 横屏", L"9:16 竖屏", L"4:3 传统", L"3:4 竖版",
-            L"1:1 方形", L"2.39:1 宽银幕", L"1:2.39 竖银幕", L"自定义宽高"
+        canvasBody.Children().Append(makeCombo(TrSource(L"画布比例"), {
+            TrSource(L"自适应源比例"), TrSource(L"16:9 横屏"), TrSource(L"9:16 竖屏"), TrSource(L"4:3 传统"), TrSource(L"3:4 竖版"),
+            TrSource(L"1:1 方形"), TrSource(L"2.39:1 宽银幕"), TrSource(L"1:2.39 竖银幕"), TrSource(L"自定义宽高")
         }, ui.aspectCombo));
 
         auto customRow = c::Grid{};
@@ -620,7 +624,7 @@ namespace mortalsc::ui
         customRow.Children().Append(customCap);
         ui.customWidthBox = c::TextBox{};
         ui.customWidthBox.FontSize(11.5);
-        ui.customWidthBox.PlaceholderText(L"宽");
+        ui.customWidthBox.PlaceholderText(TrSource(L"宽"));
         c::Grid::SetColumn(ui.customWidthBox, 1);
         customRow.Children().Append(ui.customWidthBox);
         auto xLbl = te::TeText(m_theme, L"×", 11.0, true);
@@ -630,7 +634,7 @@ namespace mortalsc::ui
         customRow.Children().Append(xLbl);
         ui.customHeightBox = c::TextBox{};
         ui.customHeightBox.FontSize(11.5);
-        ui.customHeightBox.PlaceholderText(L"高");
+        ui.customHeightBox.PlaceholderText(TrSource(L"高"));
         c::Grid::SetColumn(ui.customHeightBox, 3);
         customRow.Children().Append(ui.customHeightBox);
         ui.applyCustomBtn = te::TeButton(m_theme, L"应用", m_theme.secondaryStyle, 11.0);
@@ -643,10 +647,10 @@ namespace mortalsc::ui
 
         auto cropBtns = te::TeStack(c::Orientation::Horizontal, 6);
         ui.cropOverlayCheck = c::CheckBox{};
-        ui.cropOverlayCheck.Content(winrt::box_value(winrt::hstring(L"裁切叠加层")));
+        ui.cropOverlayCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"裁切叠加层"))));
         ui.cropOverlayCheck.FontSize(11.5);
         ui.cropClipScopeCheck = c::CheckBox{};
-        ui.cropClipScopeCheck.Content(winrt::box_value(winrt::hstring(L"仅当前片段")));
+        ui.cropClipScopeCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"仅当前片段"))));
         ui.cropClipScopeCheck.FontSize(11.5);
         ui.cropResetBtn = te::TeButton(m_theme, L"重置裁切", m_theme.ghostStyle, 11.0);
         ui.cropResetBtn.Padding(x::Thickness{ 6, 3, 6, 3 });
@@ -664,46 +668,46 @@ namespace mortalsc::ui
         auto bgCard = te::TeCard(m_theme, 8.0, x::Thickness{ 8, 8, 8, 8 });
         auto bgBody = te::TeStack(c::Orientation::Vertical, 6);
         bgBody.Children().Append(te::TeText(m_theme, L"画布背景与卡片布局", 11.5, false));
-        bgBody.Children().Append(makeCombo(L"背景样式", {
-            L"关闭（纯黑画布）",
-            L"纯色背景",
-            L"线性渐变",
-            L"几何 · 浅色网格",
-            L"几何 · 深色网格",
-            L"几何 · 浅色点阵",
-            L"几何 · 深色点阵",
-            L"几何 · 等角网格",
-            L"动态流光 · 流动网格",
-            L"动态流光 · 流动点阵",
-            L"动态流光 · 流体渐变",
-            L"本地图片壁纸",
-            L"循环视频壁纸",
-            L"Windows 系统壁纸（只读）"
+        bgBody.Children().Append(makeCombo(TrSource(L"背景样式"), {
+            TrSource(L"关闭（纯黑画布）"),
+            TrSource(L"纯色背景"),
+            TrSource(L"线性渐变"),
+            TrSource(L"几何 · 浅色网格"),
+            TrSource(L"几何 · 深色网格"),
+            TrSource(L"几何 · 浅色点阵"),
+            TrSource(L"几何 · 深色点阵"),
+            TrSource(L"几何 · 等角网格"),
+            TrSource(L"动态流光 · 流动网格"),
+            TrSource(L"动态流光 · 流动点阵"),
+            TrSource(L"动态流光 · 流体渐变"),
+            TrSource(L"本地图片壁纸"),
+            TrSource(L"循环视频壁纸"),
+            TrSource(L"Windows 系统壁纸（只读）")
         }, ui.bgModeCombo));
 
-        bgBody.Children().Append(MakeSceneSliderRow(L"图案密度", ui.bgDensitySlider, 0.25, 3.0, 0.05, 2, [this](double v)
+        bgBody.Children().Append(MakeSceneSliderRow(TrSource(L"图案密度"), ui.bgDensitySlider, 0.25, 3.0, 0.05, 2, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CanvasBackgroundConfig bg = m_timeline->scene.background;
             bg.pattern.density = static_cast<float>(v);
             auto r = SetTimelineBackground(*m_timeline, bg, m_timeline->scene.backgroundEnabled);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整背景密度");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整背景密度"));
         }));
-        bgBody.Children().Append(MakeSceneSliderRow(L"图案透明", ui.bgOpacitySlider, 0.05, 1.0, 0.05, 2, [this](double v)
+        bgBody.Children().Append(MakeSceneSliderRow(TrSource(L"图案透明"), ui.bgOpacitySlider, 0.05, 1.0, 0.05, 2, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CanvasBackgroundConfig bg = m_timeline->scene.background;
             bg.pattern.opacity = static_cast<float>(v);
             auto r = SetTimelineBackground(*m_timeline, bg, m_timeline->scene.backgroundEnabled);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整背景透明度");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整背景透明度"));
         }));
-        bgBody.Children().Append(MakeSceneSliderRow(L"流光速度", ui.bgSpeedSlider, 0.1, 4.0, 0.1, 1, [this](double v)
+        bgBody.Children().Append(MakeSceneSliderRow(TrSource(L"流光速度"), ui.bgSpeedSlider, 0.1, 4.0, 0.1, 1, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CanvasBackgroundConfig bg = m_timeline->scene.background;
             bg.dynamic.speed = static_cast<float>(v);
             auto r = SetTimelineBackground(*m_timeline, bg, m_timeline->scene.backgroundEnabled);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整流光速度");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整流光速度"));
         }));
 
         auto mediaRow = te::TeStack(c::Orientation::Horizontal, 6);
@@ -717,57 +721,57 @@ namespace mortalsc::ui
         mediaRow.Children().Append(ui.bgFileText);
         bgBody.Children().Append(mediaRow);
 
-        bgBody.Children().Append(makeCombo(L"系统壁纸", {}, ui.winWallpaperCombo));
+        bgBody.Children().Append(makeCombo(TrSource(L"系统壁纸"), {}, ui.winWallpaperCombo));
 
-        bgBody.Children().Append(MakeSceneSliderRow(L"内边距", ui.cardPaddingSlider, 0.0, 0.30, 0.01, 2, [this](double v)
+        bgBody.Children().Append(MakeSceneSliderRow(TrSource(L"内边距"), ui.cardPaddingSlider, 0.0, 0.30, 0.01, 2, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CardLayoutSettings c = m_timeline->scene.card;
             c.paddingRatio = v;
             auto r = SetTimelineCardLayout(*m_timeline, c);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整卡片内边距");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整卡片内边距"));
         }));
-        bgBody.Children().Append(MakeSceneSliderRow(L"缩放", ui.cardScaleSlider, 0.5, 1.5, 0.02, 2, [this](double v)
+        bgBody.Children().Append(MakeSceneSliderRow(TrSource(L"缩放"), ui.cardScaleSlider, 0.5, 1.5, 0.02, 2, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CardLayoutSettings c = m_timeline->scene.card;
             c.scale = v;
             auto r = SetTimelineCardLayout(*m_timeline, c);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整卡片缩放");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整卡片缩放"));
         }));
-        bgBody.Children().Append(MakeSceneSliderRow(L"圆角", ui.cardRadiusSlider, 0.0, 64.0, 1.0, 0, [this](double v)
+        bgBody.Children().Append(MakeSceneSliderRow(TrSource(L"圆角"), ui.cardRadiusSlider, 0.0, 64.0, 1.0, 0, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CardLayoutSettings c = m_timeline->scene.card;
             c.cornerRadiusPx = v;
             auto r = SetTimelineCardLayout(*m_timeline, c);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整卡片圆角");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整卡片圆角"));
         }));
-        bgBody.Children().Append(MakeSceneSliderRow(L"描边", ui.cardBorderSlider, 0.0, 8.0, 0.5, 1, [this](double v)
+        bgBody.Children().Append(MakeSceneSliderRow(TrSource(L"描边"), ui.cardBorderSlider, 0.0, 8.0, 0.5, 1, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CardLayoutSettings c = m_timeline->scene.card;
             c.borderWidthPx = v;
             if (v > 0.0 && (c.borderColorRgba & 0xFFu) == 0u) c.borderColorRgba = 0xFFFFFF55u;
             auto r = SetTimelineCardLayout(*m_timeline, c);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整卡片描边");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整卡片描边"));
         }));
-        bgBody.Children().Append(MakeSceneSliderRow(L"阴影", ui.cardShadowSlider, 0.0, 1.0, 0.05, 2, [this](double v)
+        bgBody.Children().Append(MakeSceneSliderRow(TrSource(L"阴影"), ui.cardShadowSlider, 0.0, 1.0, 0.05, 2, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CardLayoutSettings c = m_timeline->scene.card;
             c.shadowIntensity = v;
             if (v > 0.0 && c.shadowBlurRadiusPx <= 0.0) c.shadowBlurRadiusPx = 28.0;
             auto r = SetTimelineCardLayout(*m_timeline, c);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整卡片阴影");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整卡片阴影"));
         }));
-        bgBody.Children().Append(MakeSceneSliderRow(L"背景模糊", ui.cardBlurSlider, 0.0, 40.0, 1.0, 0, [this](double v)
+        bgBody.Children().Append(MakeSceneSliderRow(TrSource(L"背景模糊"), ui.cardBlurSlider, 0.0, 40.0, 1.0, 0, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CardLayoutSettings c = m_timeline->scene.card;
             c.backgroundBlurRadiusPx = v;
             auto r = SetTimelineCardLayout(*m_timeline, c);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整背景模糊");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整背景模糊"));
         }));
         bgCard.Child(bgBody);
         ui.section.Children().Append(bgCard);
@@ -776,9 +780,9 @@ namespace mortalsc::ui
         auto mkCard = te::TeCard(m_theme, 8.0, x::Thickness{ 8, 8, 8, 8 });
         auto mkBody = te::TeStack(c::Orientation::Vertical, 6);
         mkBody.Children().Append(te::TeText(m_theme, L"矢量样机外框", 11.5, false));
-        mkBody.Children().Append(makeCombo(L"外框预设", {
-            L"无边框", L"现代桌面窗口（浅色）", L"现代桌面窗口（深色）",
-            L"现代浏览器（浅色）", L"现代浏览器（深色）", L"自适应手机外框", L"自适应平板外框"
+        mkBody.Children().Append(makeCombo(TrSource(L"外框预设"), {
+            TrSource(L"无边框"), TrSource(L"现代桌面窗口（浅色）"), TrSource(L"现代桌面窗口（深色）"),
+            TrSource(L"现代浏览器（浅色）"), TrSource(L"现代浏览器（深色）"), TrSource(L"自适应手机外框"), TrSource(L"自适应平板外框")
         }, ui.mockupCombo));
 
         auto titleRow = c::Grid{};
@@ -787,7 +791,7 @@ namespace mortalsc::ui
         titleRow.Children().Append(te::TeText(m_theme, L"窗口标题", 11.0, true));
         ui.mockupTitleBox = c::TextBox{};
         ui.mockupTitleBox.FontSize(11.5);
-        ui.mockupTitleBox.PlaceholderText(L"可选自定义窗口标题");
+        ui.mockupTitleBox.PlaceholderText(TrSource(L"可选自定义窗口标题"));
         c::Grid::SetColumn(ui.mockupTitleBox, 1);
         titleRow.Children().Append(ui.mockupTitleBox);
         mkBody.Children().Append(titleRow);
@@ -804,7 +808,7 @@ namespace mortalsc::ui
         mkBody.Children().Append(urlRow);
 
         ui.mockupFollow3dCheck = c::CheckBox{};
-        ui.mockupFollow3dCheck.Content(winrt::box_value(winrt::hstring(L"随 3D 运镜一起透视变形")));
+        ui.mockupFollow3dCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"随 3D 运镜一起透视变形"))));
         ui.mockupFollow3dCheck.FontSize(11.5);
         mkBody.Children().Append(ui.mockupFollow3dCheck);
         mkCard.Child(mkBody);
@@ -814,70 +818,70 @@ namespace mortalsc::ui
         auto camCard = te::TeCard(m_theme, 8.0, x::Thickness{ 8, 8, 8, 8 });
         auto camBody = te::TeStack(c::Orientation::Vertical, 6);
         camBody.Children().Append(te::TeText(m_theme, L"摄像头后期、美颜与运动轨", 11.5, false));
-        camBody.Children().Append(makeCombo(L"形状预设", {
-            L"圆角方形", L"横向 16:9", L"纵向 9:16", L"原始比例", L"圆形", L"全屏口播"
+        camBody.Children().Append(makeCombo(TrSource(L"形状预设"), {
+            TrSource(L"圆角方形"), TrSource(L"横向 16:9"), TrSource(L"纵向 9:16"), TrSource(L"原始比例"), TrSource(L"圆形"), TrSource(L"全屏口播")
         }, ui.camShapeCombo));
 
         auto camOverlayRow = te::TeStack(c::Orientation::Horizontal, 6);
         ui.camOverlayCheck = c::CheckBox{};
-        ui.camOverlayCheck.Content(winrt::box_value(winrt::hstring(L"画布拖拽定位框")));
+        ui.camOverlayCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"画布拖拽定位框"))));
         ui.camOverlayCheck.FontSize(11.5);
         ui.camAvoidCheck = c::CheckBox{};
-        ui.camAvoidCheck.Content(winrt::box_value(winrt::hstring(L"放大自动缩小避让")));
+        ui.camAvoidCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"放大自动缩小避让"))));
         ui.camAvoidCheck.FontSize(11.5);
         camOverlayRow.Children().Append(ui.camOverlayCheck);
         camOverlayRow.Children().Append(ui.camAvoidCheck);
         camBody.Children().Append(camOverlayRow);
 
-        camBody.Children().Append(MakeSceneSliderRow(L"连续圆角", ui.camRadiusSlider, 0.0, 0.5, 0.02, 2, [this](double v)
+        camBody.Children().Append(MakeSceneSliderRow(TrSource(L"连续圆角"), ui.camRadiusSlider, 0.0, 0.5, 0.02, 2, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CameraPostLayout cam = m_timeline->scene.cameraPost;
             cam.cornerRadiusRatio = v;
             auto r = SetTimelineCameraPost(*m_timeline, cam, true);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整摄像头圆角");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整摄像头圆角"));
         }));
-        camBody.Children().Append(MakeSceneSliderRow(L"大小比例", ui.camSizeSlider, 0.08, 0.85, 0.02, 2, [this](double v)
+        camBody.Children().Append(MakeSceneSliderRow(TrSource(L"大小比例"), ui.camSizeSlider, 0.08, 0.85, 0.02, 2, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CameraPostLayout cam = m_timeline->scene.cameraPost;
             cam.sizeRatio = v;
             auto r = SetTimelineCameraPost(*m_timeline, cam, true);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整摄像头大小");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整摄像头大小"));
         }));
-        camBody.Children().Append(MakeSceneSliderRow(L"蒙版缩放", ui.camZoomSlider, 1.0, 3.0, 0.05, 2, [this](double v)
+        camBody.Children().Append(MakeSceneSliderRow(TrSource(L"蒙版缩放"), ui.camZoomSlider, 1.0, 3.0, 0.05, 2, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CameraPostLayout cam = m_timeline->scene.cameraPost;
             cam.framing.zoom = v;
             auto r = SetTimelineCameraPost(*m_timeline, cam, true);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整蒙版内缩放");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整蒙版内缩放"));
         }));
 
         // Beauty controls
         ui.beautyEnableCheck = c::CheckBox{};
-        ui.beautyEnableCheck.Content(winrt::box_value(winrt::hstring(L"启用 HLSL 轻量保边磨皮与亮肤")));
+        ui.beautyEnableCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"启用 HLSL 轻量保边磨皮与亮肤"))));
         ui.beautyEnableCheck.FontSize(11.5);
         camBody.Children().Append(ui.beautyEnableCheck);
-        camBody.Children().Append(MakeSceneSliderRow(L"磨皮强度", ui.beautySmoothSlider, 0.0, 1.0, 0.05, 2, [this](double v)
+        camBody.Children().Append(MakeSceneSliderRow(TrSource(L"磨皮强度"), ui.beautySmoothSlider, 0.0, 1.0, 0.05, 2, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CameraBeautySettings bt = m_timeline->scene.beauty;
             bt.smoothStrength = static_cast<float>(v);
             auto r = SetTimelineCameraBeauty(*m_timeline, bt);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整磨皮强度");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整磨皮强度"));
         }));
-        camBody.Children().Append(MakeSceneSliderRow(L"柔和亮肤", ui.beautyBrightenSlider, 0.0, 1.0, 0.05, 2, [this](double v)
+        camBody.Children().Append(MakeSceneSliderRow(TrSource(L"柔和亮肤"), ui.beautyBrightenSlider, 0.0, 1.0, 0.05, 2, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             CameraBeautySettings bt = m_timeline->scene.beauty;
             bt.brightenStrength = static_cast<float>(v);
             auto r = SetTimelineCameraBeauty(*m_timeline, bt);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整亮肤强度");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整亮肤强度"));
         }));
 
         // ±10s multi-anchor audio/video sync
-        camBody.Children().Append(MakeSceneSliderRow(L"音画偏移", ui.camSyncSlider, -10.0, 10.0, 0.05, 2, [this](double) {}));
+        camBody.Children().Append(MakeSceneSliderRow(TrSource(L"音画偏移"), ui.camSyncSlider, -10.0, 10.0, 0.05, 2, [this](double) {}));
         auto syncRow = te::TeStack(c::Orientation::Horizontal, 6);
         ui.camSyncAddBtn = te::TeButton(m_theme, L"添加当前时间锚点", m_theme.secondaryStyle, 11.0);
         ui.camSyncAddBtn.Padding(x::Thickness{ 8, 3, 8, 3 });
@@ -898,8 +902,8 @@ namespace mortalsc::ui
         cmRow.Children().Append(ui.camMotionAddBtn);
         cmRow.Children().Append(ui.camMotionDelBtn);
         camBody.Children().Append(cmRow);
-        camBody.Children().Append(makeCombo(L"段目标形态", {
-            L"圆角方形", L"横向 16:9", L"纵向 9:16", L"原始比例", L"圆形", L"全屏口播"
+        camBody.Children().Append(makeCombo(TrSource(L"段目标形态"), {
+            TrSource(L"圆角方形"), TrSource(L"横向 16:9"), TrSource(L"纵向 9:16"), TrSource(L"原始比例"), TrSource(L"圆形"), TrSource(L"全屏口播")
         }, ui.camMotionShapeCombo));
         ui.camMotionInfoText = te::TeText(m_theme, L"在时间线「摄像头」轨道点击或拖拽新建姿态过渡段", 10.5, true);
         ui.camMotionInfoText.TextWrapping(x::TextWrapping::Wrap);
@@ -917,7 +921,7 @@ namespace mortalsc::ui
         saveRow.ColumnDefinitions().Append(te::TeColumnAuto());
         ui.presetNameBox = c::TextBox{};
         ui.presetNameBox.FontSize(11.5);
-        ui.presetNameBox.PlaceholderText(L"新预设名称");
+        ui.presetNameBox.PlaceholderText(TrSource(L"新预设名称"));
         saveRow.Children().Append(ui.presetNameBox);
         ui.presetSaveBtn = te::TeButton(m_theme, L"保存预设", m_theme.secondaryStyle, 11.0);
         ui.presetSaveBtn.Margin(x::Thickness{ 4, 0, 0, 0 });
@@ -926,7 +930,7 @@ namespace mortalsc::ui
         saveRow.Children().Append(ui.presetSaveBtn);
         prBody.Children().Append(saveRow);
 
-        prBody.Children().Append(makeCombo(L"已存预设", {}, ui.presetCombo));
+        prBody.Children().Append(makeCombo(TrSource(L"已存预设"), {}, ui.presetCombo));
 
         auto prBtns1 = te::TeStack(c::Orientation::Horizontal, 4);
         ui.presetApplyAllBtn = te::TeButton(m_theme, L"套用全片", m_theme.secondaryStyle, 10.5);
@@ -949,15 +953,15 @@ namespace mortalsc::ui
         }
         prBody.Children().Append(prBtns2);
 
-        prBody.Children().Append(MakeSceneSliderRow(L"切点过渡", ui.cutDurationSlider, 0.0, 2.0, 0.05, 2, [this](double v)
+        prBody.Children().Append(MakeSceneSliderRow(TrSource(L"切点过渡"), ui.cutDurationSlider, 0.0, 2.0, 0.05, 2, [this](double v)
         {
             if (m_updatingUi || !m_timeline) return;
             PresetTransitionConfig cfg = m_timeline->scene.cutTransition;
             cfg.durationSec = v;
             auto r = SetTimelineCutTransition(*m_timeline, cfg);
-            if (r.Ok()) ApplySceneLive(std::move(r.value), "已调整切点过渡时长");
+            if (r.Ok()) ApplySceneLive(std::move(r.value), TrS("已调整切点过渡时长"));
         }));
-        prBody.Children().Append(makeCombo(L"过渡缓动", { L"线性", L"平滑 S 曲线", L"三次缓动" }, ui.cutEasingCombo));
+        prBody.Children().Append(makeCombo(TrSource(L"过渡缓动"), { TrSource(L"线性"), TrSource(L"平滑 S 曲线"), TrSource(L"三次缓动") }, ui.cutEasingCombo));
         prCard.Child(prBody);
         ui.section.Children().Append(prCard);
 
@@ -1143,7 +1147,7 @@ namespace mortalsc::ui
             CameraMotionClip next = *cm;
             next.targetLayout.shape = static_cast<CameraShapePreset>(idx);
             auto r = te_scene::UpdateCameraMotionClip(*self->m_timeline, next);
-            if (r.Ok()) self->ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已更新摄像头段形态");
+            if (r.Ok()) self->ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已更新摄像头段形态"));
         });
 
         ui.presetSaveBtn.Click([guard](auto&&, auto&&)
@@ -1151,7 +1155,7 @@ namespace mortalsc::ui
             auto self = guard();
             if (!self || !self->m_timeline) return;
             std::string name = mortalsc::WideToUtf8(self->m_sceneUi.presetNameBox.Text().c_str());
-            if (name.empty()) name = "自定义场景预设";
+            if (name.empty()) name = TrS("自定义场景预设");
             std::string id = "preset_" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count());
             self->SaveCurrentScenePreset(id, name, false, {});
@@ -1183,7 +1187,7 @@ namespace mortalsc::ui
             const std::string cid = te_scene_ui::ActiveClipIdForScope(self->m_selection, self->m_timeline.get(), self->m_playhead100ns);
             if (cid.empty()) return;
             auto r = ClearClipScenePreset(*self->m_timeline, cid);
-            if (r.Ok()) self->ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已清除片段场景样式");
+            if (r.Ok()) self->ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已清除片段场景样式"));
         });
         ui.presetSetDefaultBtn.Click([guard](auto&&, auto&&)
         {
@@ -1195,7 +1199,7 @@ namespace mortalsc::ui
             if (te_scene::SetDefaultScenePresetInDir(self->m_cachedScenePresets[static_cast<size_t>(idx)].id, dir).Ok())
             {
                 self->RefreshScenePresetsList({});
-                self->SetStatus("已设为新录制默认场景预设");
+                self->SetStatus(TrS("已设为新录制默认场景预设"));
             }
         });
         ui.presetDeleteBtn.Click([guard](auto&&, auto&&)
@@ -1208,7 +1212,7 @@ namespace mortalsc::ui
             if (DeleteScenePresetInDirectory(self->m_cachedScenePresets[static_cast<size_t>(idx)].id, dir).Ok())
             {
                 self->RefreshScenePresetsList({});
-                self->SetStatus("已删除场景预设");
+                self->SetStatus(TrS("已删除场景预设"));
             }
         });
         ui.cutEasingCombo.SelectionChanged([guard](auto&&, auto&&)
@@ -1237,7 +1241,7 @@ namespace mortalsc::ui
         {
             c::ComboBoxItem ci;
             std::wstring lbl = mortalsc::Utf8ToWide(w.displayName.empty() ? w.pathUtf8 : w.displayName);
-            if (w.isCurrentDesktop) lbl = L"★ 当前桌面 · " + lbl;
+            if (w.isCurrentDesktop) lbl = TrSource(L"★ 当前桌面 · ") + lbl;
             ci.Content(winrt::box_value(winrt::hstring(lbl)));
             ci.FontSize(11.5);
             m_sceneUi.winWallpaperCombo.Items().Append(ci);
@@ -1259,7 +1263,7 @@ namespace mortalsc::ui
         {
             c::ComboBoxItem ci;
             std::wstring lbl = mortalsc::Utf8ToWide(p.name.empty() ? p.id : p.name);
-            if (p.isDefaultForNewRecordings) lbl += L"（默认）";
+            if (p.isDefaultForNewRecordings) lbl += TrSource(L"（默认）");
             ci.Content(winrt::box_value(winrt::hstring(lbl)));
             ci.FontSize(11.5);
             m_sceneUi.presetCombo.Items().Append(ci);
@@ -1309,8 +1313,8 @@ namespace mortalsc::ui
             const NormalizedRect2D cr = (!cid.empty() && m_cropScopeClip)
                 ? sc.EffectiveCropForClip(cid) : sc.canvas.crop.rect;
             wchar_t buf[128]{};
-            swprintf_s(buf, L"裁切(%ls)：%.0f%%×%.0f%% @ (%.0f%%, %.0f%%)",
-                m_cropScopeClip ? L"当前片段" : L"整段源",
+            swprintf_s(buf, TrSource(L"裁切(%ls)：%.0f%%×%.0f%% @ (%.0f%%, %.0f%%)").c_str(),
+                (m_cropScopeClip ? TrSource(L"当前片段") : TrSource(L"整段源")).c_str(),
                 cr.width * 100.0, cr.height * 100.0, cr.left * 100.0, cr.top * 100.0);
             ui.cropReadoutText.Text(winrt::hstring(buf));
         }
@@ -1347,7 +1351,7 @@ namespace mortalsc::ui
         {
             const double curOff = EvaluateCameraSyncOffsetSec(sc.cameraPost.syncCurve, te::Te100ToSec(m_playhead100ns));
             wchar_t buf[96]{};
-            swprintf_s(buf, L"音画同步锚点：%zu 个 · 当前偏移 %+.2fs", sc.cameraPost.syncCurve.anchors.size(), curOff);
+            swprintf_s(buf, TrSource(L"音画同步锚点：%zu 个 · 当前偏移 %+.2fs").c_str(), sc.cameraPost.syncCurve.anchors.size(), curOff);
             ui.camSyncInfoText.Text(winrt::hstring(buf));
         }
 
@@ -1363,13 +1367,13 @@ namespace mortalsc::ui
             if (selCm)
             {
                 ui.camMotionInfoText.Text(winrt::hstring(
-                    L"已选摄像头段：" + te_scene::CameraMotionClipLabel(*selCm) + L" (" +
+                    TrSource(L"已选摄像头段：") + te_scene::CameraMotionClipLabel(*selCm) + L" (" +
                     te_detail::SpanText(selCm->start100ns, selCm->End100ns()) + L")"));
             }
             else
             {
                 ui.camMotionInfoText.Text(winrt::hstring(
-                    L"摄像头运镜段：" + std::to_wstring(sc.cameraMotions.size()) + L" 个（点击轨道新建或选中编辑）"));
+                    TrSource(L"摄像头运镜段：") + std::to_wstring(sc.cameraMotions.size()) + TrSource(L" 个（点击轨道新建或选中编辑）")));
             }
         }
 
@@ -1406,12 +1410,12 @@ namespace mortalsc::ui
         if (!r.Ok()) return;
         if (final)
         {
-            ApplySceneLive(std::move(r.value), "已调整摄像头运镜段时机");
+            ApplySceneLive(std::move(r.value), TrS("已调整摄像头运镜段时机"));
             CommitSceneLive();
         }
         else
         {
-            ApplySceneLive(std::move(r.value), "已调整摄像头运镜段时机");
+            ApplySceneLive(std::move(r.value), TrS("已调整摄像头运镜段时机"));
         }
     }
 
@@ -1465,11 +1469,11 @@ namespace mortalsc::ui
             *m_timeline, start100ns, te_motion::SecTo100(durationSec), targetShape, &newId);
         if (!r.Ok())
         {
-            SetStatus("新建摄像头段失败：" + r.error.message);
+            SetStatus(TrS("新建摄像头段失败：") + r.error.message);
             return false;
         }
         m_pendingCamMotionSelId = newId;
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已新建摄像头运镜段");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已新建摄像头运镜段"));
         if (outId) *outId = newId;
         return true;
     }
@@ -1480,12 +1484,12 @@ namespace mortalsc::ui
         auto r = RemoveCameraMotionClip(*m_timeline, m_camMotionSelId);
         if (!r.Ok())
         {
-            SetStatus("删除摄像头段失败：" + r.error.message);
+            SetStatus(TrS("删除摄像头段失败：") + r.error.message);
             return false;
         }
         m_camMotionSelId.clear();
         m_timelineCtl.SetCameraMotionSelection({});
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已删除摄像头运镜段");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已删除摄像头运镜段"));
         return true;
     }
 
@@ -1507,10 +1511,10 @@ namespace mortalsc::ui
         auto r = SetTimelineCanvasLayout(*m_timeline, cfg);
         if (!r.Ok())
         {
-            SetStatus("画布比例无效：" + r.error.message);
+            SetStatus(TrS("画布比例无效：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已更新画布比例");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已更新画布比例"));
         ComputePreviewSize();
         UpdateMonitorOverlaySize();
         return true;
@@ -1524,10 +1528,10 @@ namespace mortalsc::ui
             : SetTimelineSourceCrop(*m_timeline, rect);
         if (!r.Ok())
         {
-            SetStatus("裁切参数无效：" + r.error.message);
+            SetStatus(TrS("裁切参数无效：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, clipOverride ? "已更新片段裁切" : "已更新源裁切");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, clipOverride ? TrS("已更新片段裁切") : TrS("已更新源裁切"));
         return true;
     }
 
@@ -1538,7 +1542,7 @@ namespace mortalsc::ui
             ? ClearTimelineClipCrop(*m_timeline, te_scene_ui::ActiveClipIdForScope(m_selection, m_timeline.get(), m_playhead100ns))
             : SetTimelineSourceCrop(*m_timeline, NormalizedRect2D{ 0.0, 0.0, 1.0, 1.0 });
         if (!r.Ok()) return false;
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已重置裁切");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已重置裁切"));
         return true;
     }
 
@@ -1566,10 +1570,10 @@ namespace mortalsc::ui
         auto r = SetTimelineBackground(*m_timeline, bg, enabled);
         if (!r.Ok())
         {
-            SetStatus("背景设置无效：" + r.error.message);
+            SetStatus(TrS("背景设置无效：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已更新画布背景");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已更新画布背景"));
         return true;
     }
 
@@ -1579,10 +1583,10 @@ namespace mortalsc::ui
         auto r = SetTimelineCardLayout(*m_timeline, card);
         if (!r.Ok())
         {
-            SetStatus("卡片布局无效：" + r.error.message);
+            SetStatus(TrS("卡片布局无效：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已更新卡片布局");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已更新卡片布局"));
         ComputePreviewSize();
         UpdateMonitorOverlaySize();
         return true;
@@ -1594,10 +1598,10 @@ namespace mortalsc::ui
         auto r = SetTimelineMockup(*m_timeline, mockup, follow3dMotion);
         if (!r.Ok())
         {
-            SetStatus("样机外框设置无效：" + r.error.message);
+            SetStatus(TrS("样机外框设置无效：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已更新矢量样机外框");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已更新矢量样机外框"));
         return true;
     }
 
@@ -1607,10 +1611,10 @@ namespace mortalsc::ui
         auto r = SetTimelineCameraPost(*m_timeline, cam, customized);
         if (!r.Ok())
         {
-            SetStatus("摄像头布局无效：" + r.error.message);
+            SetStatus(TrS("摄像头布局无效：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已更新摄像头后期布局");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已更新摄像头后期布局"));
         return true;
     }
 
@@ -1620,10 +1624,10 @@ namespace mortalsc::ui
         auto r = SetTimelineCameraBeauty(*m_timeline, beauty);
         if (!r.Ok())
         {
-            SetStatus("美颜参数无效：" + r.error.message);
+            SetStatus(TrS("美颜参数无效：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已更新摄像头轻量美颜");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已更新摄像头轻量美颜"));
         return true;
     }
 
@@ -1637,12 +1641,12 @@ namespace mortalsc::ui
         ErrorInfo err = SaveScenePresetToDirectory(p, dir);
         if (!err.Ok())
         {
-            SetStatus("保存场景预设失败：" + err.message);
+            SetStatus(TrS("保存场景预设失败：") + err.message);
             return false;
         }
         if (isDefault) te_scene::SetDefaultScenePresetInDir(p.id, dir);
         RefreshScenePresetsList(presetsDirOverride);
-        SetStatus("已保存场景预设：" + p.name);
+        SetStatus(TrS("已保存场景预设：") + p.name);
         return true;
     }
 
@@ -1654,10 +1658,10 @@ namespace mortalsc::ui
             : ApplyScenePresetToTimeline(*m_timeline, preset);
         if (!r.Ok())
         {
-            SetStatus("套用场景预设失败：" + r.error.message);
+            SetStatus(TrS("套用场景预设失败：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, clipOnly ? "已套用片段场景预设" : "已套用全片场景预设");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, clipOnly ? TrS("已套用片段场景预设") : TrS("已套用全片场景预设"));
         ComputePreviewSize();
         UpdateMonitorOverlaySize();
         return true;
@@ -1669,10 +1673,10 @@ namespace mortalsc::ui
         auto r = SetTimelineCutTransition(*m_timeline, PresetTransitionConfig{ durationSec, easing });
         if (!r.Ok())
         {
-            SetStatus("切点过渡设置无效：" + r.error.message);
+            SetStatus(TrS("切点过渡设置无效：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已更新切点过渡");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已更新切点过渡"));
         return true;
     }
 

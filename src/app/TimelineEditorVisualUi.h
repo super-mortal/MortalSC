@@ -31,12 +31,14 @@ namespace mortalsc::ui
             {
                 dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
             }
+            const std::wstring specLabel0 = TrSource(L"图片 (PNG / JPG / WebP / GIF)");
+            const std::wstring specLabel1 = TrSource(L"所有文件 (*.*)");
             const COMDLG_FILTERSPEC spec[] = {
-                { L"图片 (PNG / JPG / WebP / GIF)", L"*.png;*.jpg;*.jpeg;*.webp;*.gif" },
-                { L"所有文件 (*.*)", L"*.*" }
+                { specLabel0.c_str(), L"*.png;*.jpg;*.jpeg;*.webp;*.gif" },
+                { specLabel1.c_str(), L"*.*" },
             };
             dlg->SetFileTypes(2, spec);
-            dlg->SetTitle(L"选择贴纸图片（将复制到工程包内）");
+            dlg->SetTitle(TrSource(L"选择贴纸图片（将复制到工程包内）").c_str());
             if (owner) dlg->Show(owner);
             else dlg->Show(nullptr);
             PWSTR path = nullptr;
@@ -216,7 +218,7 @@ namespace mortalsc::ui
                 *self->m_timeline, family, self->m_visualSelId, self->m_visualDragStartRect, self->m_visualDragHandle,
                 dxN, dyN, sourceSpace, snap);
             self->m_visualSnap = res.snap;
-            self->SetVisualRectLive(self->m_visualSelId, res.rect, "已调整视觉图层位置");
+            self->SetVisualRectLive(self->m_visualSelId, res.rect, TrS("已调整视觉图层位置"));
             e.Handled(true);
         });
 
@@ -348,8 +350,8 @@ namespace mortalsc::ui
         if (vo.tag)
         {
             const int track = te_visual_ui::TrackOf(*m_timeline, m_visualSelId);
-            std::wstring text = te_visual_ui::FamilyLabel(family) + L" \u00B7 \u56FE\u5C42 " + std::to_wstring(track + 1);
-            if (sourceSpace) text += L" \u00B7 \u6E90\u5750\u6807";
+            std::wstring text = te_visual_ui::FamilyLabel(family) + TrSource(L" \u00B7 \u56FE\u5C42 ") + std::to_wstring(track + 1);
+            if (sourceSpace) text += TrSource(L" \u00B7 \u6E90\u5750\u6807");
             vo.tag.Text(winrt::hstring(text));
             // Above the box when there is room, else inside at the top.
             const double tagH = 20.0;
@@ -365,11 +367,11 @@ namespace mortalsc::ui
     // Live edits (debounced through the same timer as the v0.10 scene edits)
     // -----------------------------------------------------------------------
 
-    inline void TimelineEditorWindow::ApplyVisualLive(Result<EditTimeline> next, const char* status)
+    inline void TimelineEditorWindow::ApplyVisualLive(Result<EditTimeline> next, const std::string& status)
     {
         if (!next.Ok())
         {
-            if (status && !next.error.message.empty()) SetStatus(std::string(status) + "失败：" + next.error.message);
+            if (!status.empty() && !next.error.message.empty()) SetStatus(status + TrS("失败：") + next.error.message);
             return;
         }
         ApplySceneLive(std::move(next.value), status);
@@ -392,15 +394,15 @@ namespace mortalsc::ui
         Result<EditTimeline> r = te_visual_ui::WithRect(*m_timeline, id, rect);
         if (!r.Ok())
         {
-            SetStatus("视觉图层位置无效：" + r.error.message);
+            SetStatus(TrS("视觉图层位置无效：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已调整视觉图层位置");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已调整视觉图层位置"));
         UpdateVisualInspector();
         return true;
     }
 
-    inline void TimelineEditorWindow::SetVisualRectLive(const std::string& id, const NormalizedRect2D& rect, const char* status)
+    inline void TimelineEditorWindow::SetVisualRectLive(const std::string& id, const NormalizedRect2D& rect, const std::string& status)
     {
         if (!m_timeline || !te_visual_ui::ClipExists(*m_timeline, id)) return;
         ApplyVisualLive(te_visual_ui::WithRect(*m_timeline, id, rect), status);
@@ -441,7 +443,7 @@ namespace mortalsc::ui
         const std::string image = te_visual_ui::PickImageFileUtf8(m_hwnd);
         if (image.empty())
         {
-            SetStatus("请先在媒体区导入视频源，或选择一张贴纸图片");
+            SetStatus(TrS("请先在媒体区导入视频源，或选择一张贴纸图片"));
             return;
         }
         AddStickerFromImage(image, start100ns, durSec, nullptr);
@@ -454,12 +456,12 @@ namespace mortalsc::ui
         if (!r.Ok()) return;
         if (final)
         {
-            ApplyVisualLive(std::move(r), "已调整视觉图层时机");
+            ApplyVisualLive(std::move(r), TrS("已调整视觉图层时机"));
             CommitVisualLive();
         }
         else
         {
-            ApplyVisualLive(std::move(r), "已调整视觉图层时机");
+            ApplyVisualLive(std::move(r), TrS("已调整视觉图层时机"));
         }
     }
 
@@ -562,7 +564,7 @@ namespace mortalsc::ui
         int64_t dur = 0;
         if (!AddVisualClipTiming(start100ns, durationSec, &start, &dur))
         {
-            SetStatus("时间线太短，无法新建模糊遮罩");
+            SetStatus(TrS("时间线太短，无法新建模糊遮罩"));
             return false;
         }
         BlurRegionClip c{};
@@ -574,11 +576,11 @@ namespace mortalsc::ui
         auto r = AddBlurRegionClip(*m_timeline, std::move(c));
         if (!r.Ok())
         {
-            SetStatus("新建模糊遮罩失败：" + r.error.message);
+            SetStatus(TrS("新建模糊遮罩失败：") + r.error.message);
             return false;
         }
         m_pendingVisualSelId = id;
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已新建模糊遮罩");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已新建模糊遮罩"));
         if (outId) *outId = id;
         return true;
     }
@@ -590,7 +592,7 @@ namespace mortalsc::ui
         int64_t dur = 0;
         if (!AddVisualClipTiming(start100ns, durationSec, &start, &dur))
         {
-            SetStatus("时间线太短，无法新建聚光");
+            SetStatus(TrS("时间线太短，无法新建聚光"));
             return false;
         }
         SpotlightClip c{};
@@ -602,11 +604,11 @@ namespace mortalsc::ui
         auto r = AddSpotlightClip(*m_timeline, std::move(c));
         if (!r.Ok())
         {
-            SetStatus("新建聚光失败：" + r.error.message);
+            SetStatus(TrS("新建聚光失败：") + r.error.message);
             return false;
         }
         m_pendingVisualSelId = id;
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已新建聚光");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已新建聚光"));
         if (outId) *outId = id;
         return true;
     }
@@ -618,14 +620,14 @@ namespace mortalsc::ui
         if (sid.empty() && !m_timeline->sources.empty()) sid = m_timeline->sources.front().id;
         if (sid.empty() || !m_timeline->FindSource(sid))
         {
-            SetStatus("请先在媒体区导入一个视频源");
+            SetStatus(TrS("请先在媒体区导入一个视频源"));
             return false;
         }
         int64_t start = 0;
         int64_t dur = 0;
         if (!AddVisualClipTiming(start100ns, durationSec, &start, &dur))
         {
-            SetStatus("时间线太短，无法添加 B-Roll 视频");
+            SetStatus(TrS("时间线太短，无法添加 B-Roll 视频"));
             return false;
         }
         OverlayVideoClip c{};
@@ -638,11 +640,11 @@ namespace mortalsc::ui
         auto r = AddOverlayVideoClip(*m_timeline, std::move(c));
         if (!r.Ok())
         {
-            SetStatus("添加 B-Roll 视频失败：" + r.error.message);
+            SetStatus(TrS("添加 B-Roll 视频失败：") + r.error.message);
             return false;
         }
         m_pendingVisualSelId = id;
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已添加 B-Roll 画中画视频");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已添加 B-Roll 画中画视频"));
         if (outId) *outId = id;
         return true;
     }
@@ -652,7 +654,7 @@ namespace mortalsc::ui
         if (!m_timeline) return false;
         if (imagePathUtf8.empty())
         {
-            SetStatus("贴纸图片路径为空");
+            SetStatus(TrS("贴纸图片路径为空"));
             return false;
         }
         // Validate the timing before touching the package so a rejected add
@@ -661,7 +663,7 @@ namespace mortalsc::ui
         int64_t dur = 0;
         if (!AddVisualClipTiming(start100ns, durationSec, &start, &dur))
         {
-            SetStatus("时间线太短，无法添加贴纸");
+            SetStatus(TrS("时间线太短，无法添加贴纸"));
             return false;
         }
         // Local project reference only: the image is copied into <pkg>/stickers.
@@ -669,7 +671,7 @@ namespace mortalsc::ui
         auto copy = CopyStickerIntoPackage(m_packageDirUtf8, imagePathUtf8, &createdNew);
         if (!copy.Ok())
         {
-            SetStatus("贴纸导入失败：" + copy.error.message);
+            SetStatus(TrS("贴纸导入失败：") + copy.error.message);
             return false;
         }
         // If the clip is rejected below, remove the copy made just now (an
@@ -694,11 +696,11 @@ namespace mortalsc::ui
         if (!r.Ok())
         {
             removeFreshCopy();
-            SetStatus("添加贴纸失败：" + r.error.message);
+            SetStatus(TrS("添加贴纸失败：") + r.error.message);
             return false;
         }
         m_pendingVisualSelId = id;
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已添加贴纸");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已添加贴纸"));
         if (outId) *outId = id;
         return true;
     }
@@ -708,7 +710,7 @@ namespace mortalsc::ui
         if (!m_timeline || m_visualSelId.empty()) return false;
         const std::string id = m_visualSelId;
         const VisualClipFamily f = te_visual_ui::FamilyOf(*m_timeline, id);
-        Result<EditTimeline> r = Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "视觉图层中不存在 ID 为 \"" + id + "\" 的片段。");
+        Result<EditTimeline> r = Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("视觉图层中不存在 ID 为 \"") + id + TrS("\" 的片段。"));
         switch (f)
         {
         case VisualClipFamily::Blur: r = RemoveBlurRegionClip(*m_timeline, id); break;
@@ -718,14 +720,14 @@ namespace mortalsc::ui
         }
         if (!r.Ok())
         {
-            SetStatus("删除视觉图层失败：" + r.error.message);
+            SetStatus(TrS("删除视觉图层失败：") + r.error.message);
             return false;
         }
         m_visualSelId.clear();
         m_visualDragging = false;
         m_visualDragHandle = CropDragHandle::None;
         m_timelineCtl.SetVisualSelection(std::string());
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已删除视觉图层");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已删除视觉图层"));
         return true;
     }
 
@@ -736,11 +738,11 @@ namespace mortalsc::ui
         auto r = OrganizeVisualLayers(*m_timeline, &changed);
         if (!r.Ok())
         {
-            SetStatus("整理图层失败：" + r.error.message);
+            SetStatus(TrS("整理图层失败：") + r.error.message);
             return false;
         }
         ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
-            changed == 0 ? "图层已是整理后的顺序" : "已整理视觉图层顺序");
+            changed == 0 ? TrS("图层已是整理后的顺序") : TrS("已整理视觉图层顺序"));
         return true;
     }
 
@@ -750,10 +752,10 @@ namespace mortalsc::ui
         Result<EditTimeline> r = te_visual_ui::WithTrack(*m_timeline, id, track);
         if (!r.Ok())
         {
-            SetStatus("视觉图层轨道无效：" + r.error.message);
+            SetStatus(TrS("视觉图层轨道无效：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已调整图层顺序");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已调整图层顺序"));
         UpdateVisualInspector();
         return true;
     }
@@ -764,7 +766,7 @@ namespace mortalsc::ui
         const int track = std::clamp(newTrack, 0, kVisualMaxTracks - 1);
         auto r = te_visual_ui::WithTrack(*m_timeline, m_visualSelId, track);
         if (!r.Ok()) return false;
-        ApplyVisualLive(std::move(r), "已调整图层顺序");
+        ApplyVisualLive(std::move(r), TrS("已调整图层顺序"));
         CommitVisualLive();
         return true;
     }
@@ -880,7 +882,7 @@ namespace mortalsc::ui
         };
 
         ui.section = te::TeStack(c::Orientation::Vertical, 6);
-        ui.section.Children().Append(MakeSectionTitle(L"视觉图层 (v0.12)"));
+        ui.section.Children().Append(MakeSectionTitle(TrSource(L"视觉图层 (v0.12)")));
 
         // ---- 1. Add / organize card ----
         ui.addCard = te::TeCard(m_theme, 8.0, x::Thickness{ 8, 8, 8, 8 });
@@ -888,7 +890,7 @@ namespace mortalsc::ui
             auto addBody = te::TeStack(c::Orientation::Vertical, 6);
             addBody.Children().Append(te::TeText(m_theme, L"隐私遮罩与视觉叠加", 11.5, false));
             auto intro = te::TeText(m_theme,
-                L"模糊 / 聚光在时间范围内遮住画面（源坐标，跟随自动缩放与 3D 运镜）；B-Roll 视频与图片贴纸作为独立图层叠加，预览与导出逐帧一致。",
+                TrSource(L"模糊 / 聚光在时间范围内遮住画面（源坐标，跟随自动缩放与 3D 运镜）；B-Roll 视频与图片贴纸作为独立图层叠加，预览与导出逐帧一致。"),
                 10.5, true);
             intro.TextWrapping(x::TextWrapping::Wrap);
             addBody.Children().Append(intro);
@@ -921,7 +923,7 @@ namespace mortalsc::ui
             addBody.Children().Append(row3);
 
             ui.aboveCameraCheck = c::CheckBox{};
-            ui.aboveCameraCheck.Content(winrt::box_value(winrt::hstring(L"B-Roll / 贴纸显示在摄像头画面之上")));
+            ui.aboveCameraCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"B-Roll / 贴纸显示在摄像头画面之上"))));
             ui.aboveCameraCheck.FontSize(11.0);
             addBody.Children().Append(ui.aboveCameraCheck);
 
@@ -956,7 +958,7 @@ namespace mortalsc::ui
         {
             if (!m_timeline) return;
             auto r = SetVisualOverlaysAboveCamera(*m_timeline, on);
-            if (r.Ok()) ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, on ? "叠加图层已置于摄像头之上" : "叠加图层已置于摄像头之下");
+            if (r.Ok()) ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, on ? TrS("叠加图层已置于摄像头之上") : TrS("叠加图层已置于摄像头之下"));
         });
 
         // ---- 2. Selected clip card ----
@@ -1004,18 +1006,18 @@ namespace mortalsc::ui
                 r.height = te::TeClamp(m_visualUi.hSlider.slider ? m_visualUi.hSlider.slider.Value() : r.height, te_visual_ui::kVisualMinNormalizedSize, 1.0);
                 r.left = std::min(r.left, 1.0 - r.width);
                 r.top = std::min(r.top, 1.0 - r.height);
-                SetVisualRectLive(m_visualSelId, r, "已调整视觉图层位置");
+                SetVisualRectLive(m_visualSelId, r, TrS("已调整视觉图层位置"));
             };
-            clipBody.Children().Append(sliderRow(L"左 X", ui.xSlider, 0.0, 1.0, 0.005, 2, [rectChanged](double) { rectChanged(); }));
-            clipBody.Children().Append(sliderRow(L"上 Y", ui.ySlider, 0.0, 1.0, 0.005, 2, [rectChanged](double) { rectChanged(); }));
-            clipBody.Children().Append(sliderRow(L"宽 W", ui.wSlider, 0.02, 1.0, 0.005, 2, [rectChanged](double) { rectChanged(); }));
-            clipBody.Children().Append(sliderRow(L"高 H", ui.hSlider, 0.02, 1.0, 0.005, 2, [rectChanged](double) { rectChanged(); }));
+            clipBody.Children().Append(sliderRow(TrSource(L"左 X"), ui.xSlider, 0.0, 1.0, 0.005, 2, [rectChanged](double) { rectChanged(); }));
+            clipBody.Children().Append(sliderRow(TrSource(L"上 Y"), ui.ySlider, 0.0, 1.0, 0.005, 2, [rectChanged](double) { rectChanged(); }));
+            clipBody.Children().Append(sliderRow(TrSource(L"宽 W"), ui.wSlider, 0.02, 1.0, 0.005, 2, [rectChanged](double) { rectChanged(); }));
+            clipBody.Children().Append(sliderRow(TrSource(L"高 H"), ui.hSlider, 0.02, 1.0, 0.005, 2, [rectChanged](double) { rectChanged(); }));
 
             // Shared radius row: ONE slider for all four families (blur /
             // spotlight / sticker cornerRadius, overlay maskCornerRadius), so
             // the value the user sees is always the one UpdateVisualInspector
             // refreshes. Placed above the family-specific rows.
-            ui.radiusRow = sliderRow(L"圆角", ui.radiusSlider, 0.0, 1.0, 0.01, 2, [this](double v)
+            ui.radiusRow = sliderRow(TrSource(L"圆角"), ui.radiusSlider, 0.0, 1.0, 0.01, 2, [this](double v)
             {
                 if (m_updatingUi || !m_timeline || m_visualSelId.empty()) return;
                 const VisualClipFamily f = te_visual_ui::FamilyOf(*m_timeline, m_visualSelId);
@@ -1025,28 +1027,28 @@ namespace mortalsc::ui
                 {
                     BlurRegionClip next = *m_timeline->visual.FindBlurRegion(m_visualSelId);
                     next.cornerRadius = v;
-                    ApplyVisualLive(UpdateBlurRegionClip(*m_timeline, next), "已调整圆角");
+                    ApplyVisualLive(UpdateBlurRegionClip(*m_timeline, next), TrS("已调整圆角"));
                     break;
                 }
                 case VisualClipFamily::Spotlight:
                 {
                     SpotlightClip next = *m_timeline->visual.FindSpotlight(m_visualSelId);
                     next.cornerRadius = v;
-                    ApplyVisualLive(UpdateSpotlightClip(*m_timeline, next), "已调整圆角");
+                    ApplyVisualLive(UpdateSpotlightClip(*m_timeline, next), TrS("已调整圆角"));
                     break;
                 }
                 case VisualClipFamily::Overlay:
                 {
                     OverlayVideoClip next = *m_timeline->visual.FindOverlay(m_visualSelId);
                     next.maskCornerRadius = v;
-                    ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), "已调整圆角");
+                    ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), TrS("已调整圆角"));
                     break;
                 }
                 case VisualClipFamily::Sticker:
                 {
                     StickerClip next = *m_timeline->visual.FindSticker(m_visualSelId);
                     next.cornerRadius = v;
-                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), "已调整圆角");
+                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), TrS("已调整圆角"));
                     break;
                 }
                 }
@@ -1055,38 +1057,38 @@ namespace mortalsc::ui
 
             // Blur rows
             ui.blurRows = te::TeStack(c::Orientation::Vertical, 6);
-            ui.blurRows.Children().Append(sliderRow(L"模糊强度", ui.strengthSlider, 0.0, 1.0, 0.01, 2, [this](double v)
+            ui.blurRows.Children().Append(sliderRow(TrSource(L"模糊强度"), ui.strengthSlider, 0.0, 1.0, 0.01, 2, [this](double v)
             {
                 if (m_updatingUi || !m_timeline || m_visualSelId.empty()) return;
                 if (const BlurRegionClip* b = m_timeline->visual.FindBlurRegion(m_visualSelId))
                 {
                     BlurRegionClip next = *b;
                     next.blurStrength = v;
-                    ApplyVisualLive(UpdateBlurRegionClip(*m_timeline, next), "已调整模糊强度");
+                    ApplyVisualLive(UpdateBlurRegionClip(*m_timeline, next), TrS("已调整模糊强度"));
                 }
             }));
             clipBody.Children().Append(ui.blurRows);
 
             // Spotlight rows
             ui.spotRows = te::TeStack(c::Orientation::Vertical, 6);
-            ui.spotRows.Children().Append(sliderRow(L"暗化", ui.dimmingSlider, 0.0, 1.0, 0.01, 2, [this](double v)
+            ui.spotRows.Children().Append(sliderRow(TrSource(L"暗化"), ui.dimmingSlider, 0.0, 1.0, 0.01, 2, [this](double v)
             {
                 if (m_updatingUi || !m_timeline || m_visualSelId.empty()) return;
                 if (const SpotlightClip* s = m_timeline->visual.FindSpotlight(m_visualSelId))
                 {
                     SpotlightClip next = *s;
                     next.dimming = v;
-                    ApplyVisualLive(UpdateSpotlightClip(*m_timeline, next), "已调整聚光暗化");
+                    ApplyVisualLive(UpdateSpotlightClip(*m_timeline, next), TrS("已调整聚光暗化"));
                 }
             }));
-            ui.spotRows.Children().Append(sliderRow(L"集中度", ui.concentrationSlider, 0.0, 1.0, 0.01, 2, [this](double v)
+            ui.spotRows.Children().Append(sliderRow(TrSource(L"集中度"), ui.concentrationSlider, 0.0, 1.0, 0.01, 2, [this](double v)
             {
                 if (m_updatingUi || !m_timeline || m_visualSelId.empty()) return;
                 if (const SpotlightClip* s = m_timeline->visual.FindSpotlight(m_visualSelId))
                 {
                     SpotlightClip next = *s;
                     next.concentration = v;
-                    ApplyVisualLive(UpdateSpotlightClip(*m_timeline, next), "已调整聚光集中度");
+                    ApplyVisualLive(UpdateSpotlightClip(*m_timeline, next), TrS("已调整聚光集中度"));
                 }
             }));
             clipBody.Children().Append(ui.spotRows);
@@ -1097,115 +1099,115 @@ namespace mortalsc::ui
                 if (m_updatingUi || !m_timeline || m_visualSelId.empty()) return;
                 const int64_t v = te_motion::SecTo100(fadeIn ? (m_visualUi.fadeInSlider.slider ? m_visualUi.fadeInSlider.slider.Value() : 0.0)
                     : (m_visualUi.fadeOutSlider.slider ? m_visualUi.fadeOutSlider.slider.Value() : 0.0));
-                ApplyVisualLive(te_visual_ui::WithFade(*m_timeline, m_visualSelId, fadeIn ? v : -1, fadeIn ? -1 : v), fadeIn ? "已调整淡入" : "已调整淡出");
+                ApplyVisualLive(te_visual_ui::WithFade(*m_timeline, m_visualSelId, fadeIn ? v : -1, fadeIn ? -1 : v), fadeIn ? TrS("已调整淡入") : TrS("已调整淡出"));
             };
-            clipBody.Children().Append(sliderRow(L"淡入", ui.fadeInSlider, 0.0, 5.0, 0.05, 2, [fadeChanged](double) { fadeChanged(true); }));
-            clipBody.Children().Append(sliderRow(L"淡出", ui.fadeOutSlider, 0.0, 5.0, 0.05, 2, [fadeChanged](double) { fadeChanged(false); }));
+            clipBody.Children().Append(sliderRow(TrSource(L"淡入"), ui.fadeInSlider, 0.0, 5.0, 0.05, 2, [fadeChanged](double) { fadeChanged(true); }));
+            clipBody.Children().Append(sliderRow(TrSource(L"淡出"), ui.fadeOutSlider, 0.0, 5.0, 0.05, 2, [fadeChanged](double) { fadeChanged(false); }));
 
             // Overlay (B-Roll) rows
             ui.overlayRows = te::TeStack(c::Orientation::Vertical, 6);
             makeCombo({}, ui.sourceCombo);
-            ui.overlayRows.Children().Append(comboRow(L"视频源", ui.sourceCombo));
+            ui.overlayRows.Children().Append(comboRow(TrSource(L"视频源"), ui.sourceCombo));
             makeCombo(te_visual_ui::MaskShapeNames(), ui.maskCombo);
-            ui.overlayRows.Children().Append(comboRow(L"遮罩", ui.maskCombo));
-            ui.overlayRows.Children().Append(sliderRow(L"不透明度", ui.opacitySlider, 0.0, 1.0, 0.01, 2, [this](double v)
+            ui.overlayRows.Children().Append(comboRow(TrSource(L"遮罩"), ui.maskCombo));
+            ui.overlayRows.Children().Append(sliderRow(TrSource(L"不透明度"), ui.opacitySlider, 0.0, 1.0, 0.01, 2, [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 if (const OverlayVideoClip* o = m_timeline->visual.FindOverlay(m_visualSelId))
                 {
                     OverlayVideoClip next = *o;
                     next.opacity = v;
-                    ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), "已调整 B-Roll 不透明度");
+                    ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), TrS("已调整 B-Roll 不透明度"));
                 }
             }));
-            ui.overlayRows.Children().Append(sliderRow(L"音量", ui.volumeSlider, 0.0, 1.0, 0.01, 2, [this](double v)
+            ui.overlayRows.Children().Append(sliderRow(TrSource(L"音量"), ui.volumeSlider, 0.0, 1.0, 0.01, 2, [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 if (const OverlayVideoClip* o = m_timeline->visual.FindOverlay(m_visualSelId))
                 {
                     OverlayVideoClip next = *o;
                     next.volume = v;
-                    ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), "已调整 B-Roll 音量");
+                    ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), TrS("已调整 B-Roll 音量"));
                 }
             }));
-            ui.overlayRows.Children().Append(sliderRow(L"速度", ui.speedSlider, kVisualMinOverlaySpeed, kVisualMaxOverlaySpeed, 0.05, 2, [this](double v)
+            ui.overlayRows.Children().Append(sliderRow(TrSource(L"速度"), ui.speedSlider, kVisualMinOverlaySpeed, kVisualMaxOverlaySpeed, 0.05, 2, [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 if (const OverlayVideoClip* o = m_timeline->visual.FindOverlay(m_visualSelId))
                 {
                     OverlayVideoClip next = *o;
                     next.speed = v;
-                    ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), "已调整 B-Roll 速度");
+                    ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), TrS("已调整 B-Roll 速度"));
                 }
             }));
             ui.followMotionCheck = c::CheckBox{};
-            ui.followMotionCheck.Content(winrt::box_value(winrt::hstring(L"跟随画面运动（源坐标，随自动缩放 / 3D 运镜）")));
+            ui.followMotionCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"跟随画面运动（源坐标，随自动缩放 / 3D 运镜）"))));
             ui.followMotionCheck.FontSize(11.0);
             ui.overlayRows.Children().Append(ui.followMotionCheck);
             clipBody.Children().Append(ui.overlayRows);
 
             // Sticker rows
             ui.stickerRows = te::TeStack(c::Orientation::Vertical, 6);
-            ui.stickerRows.Children().Append(sliderRow(L"不透明度", ui.stkOpacitySlider, 0.0, 1.0, 0.01, 2, [this](double v)
+            ui.stickerRows.Children().Append(sliderRow(TrSource(L"不透明度"), ui.stkOpacitySlider, 0.0, 1.0, 0.01, 2, [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 if (const StickerClip* s = m_timeline->visual.FindSticker(m_visualSelId))
                 {
                     StickerClip next = *s;
                     next.opacity = v;
-                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), "已调整贴纸不透明度");
+                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), TrS("已调整贴纸不透明度"));
                 }
             }));
-            ui.stickerRows.Children().Append(sliderRow(L"旋转", ui.rotationSlider, -360.0, 360.0, 1.0, 0, [this](double v)
+            ui.stickerRows.Children().Append(sliderRow(TrSource(L"旋转"), ui.rotationSlider, -360.0, 360.0, 1.0, 0, [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 if (const StickerClip* s = m_timeline->visual.FindSticker(m_visualSelId))
                 {
                     StickerClip next = *s;
                     next.rotationDeg = v;
-                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), "已调整贴纸旋转");
+                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), TrS("已调整贴纸旋转"));
                 }
             }));
-            ui.stickerRows.Children().Append(sliderRow(L"描边", ui.strokeSlider, 0.0, kVisualMaxStickerStrokePx, 1.0, 0, [this](double v)
+            ui.stickerRows.Children().Append(sliderRow(TrSource(L"描边"), ui.strokeSlider, 0.0, kVisualMaxStickerStrokePx, 1.0, 0, [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 if (const StickerClip* s = m_timeline->visual.FindSticker(m_visualSelId))
                 {
                     StickerClip next = *s;
                     next.strokeWidth = v;
-                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), "已调整贴纸描边");
+                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), TrS("已调整贴纸描边"));
                 }
             }));
-            ui.stickerRows.Children().Append(sliderRow(L"阴影", ui.shadowSlider, 0.0, 1.0, 0.01, 2, [this](double v)
+            ui.stickerRows.Children().Append(sliderRow(TrSource(L"阴影"), ui.shadowSlider, 0.0, 1.0, 0.01, 2, [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 if (const StickerClip* s = m_timeline->visual.FindSticker(m_visualSelId))
                 {
                     StickerClip next = *s;
                     next.shadow = v;
-                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), "已调整贴纸阴影");
+                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), TrS("已调整贴纸阴影"));
                 }
             }));
-            ui.stickerRows.Children().Append(sliderRow(L"背景模糊", ui.backdropBlurSlider, 0.0, 1.0, 0.01, 2, [this](double v)
+            ui.stickerRows.Children().Append(sliderRow(TrSource(L"背景模糊"), ui.backdropBlurSlider, 0.0, 1.0, 0.01, 2, [this](double v)
             {
                 if (m_updatingUi || !m_timeline) return;
                 if (const StickerClip* s = m_timeline->visual.FindSticker(m_visualSelId))
                 {
                     StickerClip next = *s;
                     next.backdropBlur = v;
-                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), "已调整贴纸背景模糊");
+                    ApplyVisualLive(UpdateStickerClip(*m_timeline, next), TrS("已调整贴纸背景模糊"));
                 }
             }));
             makeCombo(te_visual_ui::AnimationNames(), ui.enterAnimCombo);
-            ui.stickerRows.Children().Append(comboRow(L"入场动画", ui.enterAnimCombo));
+            ui.stickerRows.Children().Append(comboRow(TrSource(L"入场动画"), ui.enterAnimCombo));
             makeCombo(te_visual_ui::AnimationNames(), ui.exitAnimCombo);
-            ui.stickerRows.Children().Append(comboRow(L"退场动画", ui.exitAnimCombo));
+            ui.stickerRows.Children().Append(comboRow(TrSource(L"退场动画"), ui.exitAnimCombo));
             ui.stkFollowMotionCheck = c::CheckBox{};
-            ui.stkFollowMotionCheck.Content(winrt::box_value(winrt::hstring(L"跟随画面运动（源坐标）")));
+            ui.stkFollowMotionCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"跟随画面运动（源坐标）"))));
             ui.stkFollowMotionCheck.FontSize(11.0);
             ui.stickerRows.Children().Append(ui.stkFollowMotionCheck);
             ui.hideBelowCheck = c::CheckBox{};
-            ui.hideBelowCheck.Content(winrt::box_value(winrt::hstring(L"显示期间遮住下方图层（含屏幕卡片）")));
+            ui.hideBelowCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"显示期间遮住下方图层（含屏幕卡片）"))));
             ui.hideBelowCheck.FontSize(11.0);
             ui.stickerRows.Children().Append(ui.hideBelowCheck);
             clipBody.Children().Append(ui.stickerRows);
@@ -1234,7 +1236,7 @@ namespace mortalsc::ui
                 OverlayVideoClip next = *o;
                 next.sourceId = m_timeline->sources[static_cast<size_t>(index)].id;
                 next.sourceIn100ns = 0;
-                ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), "已更换 B-Roll 视频源");
+                ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), TrS("已更换 B-Roll 视频源"));
                 CommitVisualLive();
             }
         });
@@ -1245,7 +1247,7 @@ namespace mortalsc::ui
             {
                 OverlayVideoClip next = *o;
                 next.mask = te_visual_ui::MaskShapeFromIndex(index);
-                ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), "已调整 B-Roll 遮罩");
+                ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), TrS("已调整 B-Roll 遮罩"));
                 CommitVisualLive();
             }
         });
@@ -1267,7 +1269,7 @@ namespace mortalsc::ui
                     next.rect = on ? te_visual_ui::ClampUnit(te_visual_ui::FromCanvasNorm(o->rect, true, map))
                                    : te_visual_ui::ClampUnit(te_visual_ui::ToCanvasNorm(o->rect, true, map));
                 }
-                ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), "已切换 B-Roll 坐标空间");
+                ApplyVisualLive(UpdateOverlayVideoClip(*m_timeline, next), TrS("已切换 B-Roll 坐标空间"));
                 CommitVisualLive();
             }
         });
@@ -1289,7 +1291,7 @@ namespace mortalsc::ui
                     next.rect = on ? te_visual_ui::ClampUnit(te_visual_ui::FromCanvasNorm(s->rect, true, map))
                                    : te_visual_ui::ClampUnit(te_visual_ui::ToCanvasNorm(s->rect, true, map));
                 }
-                ApplyVisualLive(UpdateStickerClip(*m_timeline, next), "已切换贴纸坐标空间");
+                ApplyVisualLive(UpdateStickerClip(*m_timeline, next), TrS("已切换贴纸坐标空间"));
                 CommitVisualLive();
             }
         });
@@ -1303,7 +1305,7 @@ namespace mortalsc::ui
                 // Remember the preference for new stickers.
                 m_layout.stickerHideBelow = next.hideLayersBelow;
                 SchedulePersistLayout();
-                ApplyVisualLive(UpdateStickerClip(*m_timeline, next), on ? "贴纸将遮住下方图层" : "贴纸不再遮住下方图层");
+                ApplyVisualLive(UpdateStickerClip(*m_timeline, next), on ? TrS("贴纸将遮住下方图层") : TrS("贴纸不再遮住下方图层"));
                 CommitVisualLive();
             }
         });
@@ -1319,7 +1321,7 @@ namespace mortalsc::ui
                 if (enter) m_layout.stickerEnterAnimation = index;
                 else m_layout.stickerExitAnimation = index;
                 SchedulePersistLayout();
-                ApplyVisualLive(UpdateStickerClip(*m_timeline, next), enter ? "已调整入场动画" : "已调整退场动画");
+                ApplyVisualLive(UpdateStickerClip(*m_timeline, next), enter ? TrS("已调整入场动画") : TrS("已调整退场动画"));
                 CommitVisualLive();
             }
         };
@@ -1347,11 +1349,11 @@ namespace mortalsc::ui
         const VisualTrack& v = tl ? tl->visual : kEmpty;
         if (ui.infoText)
         {
-            std::wstring info = L"模糊 " + std::to_wstring(v.blurRegions.size()) +
-                L" \u00B7 聚光 " + std::to_wstring(v.spotlights.size()) +
+            std::wstring info = TrSource(L"模糊 ") + std::to_wstring(v.blurRegions.size()) +
+                TrSource(L" \u00B7 聚光 ") + std::to_wstring(v.spotlights.size()) +
                 L" \u00B7 B-Roll " + std::to_wstring(v.overlays.size()) +
-                L" \u00B7 贴纸 " + std::to_wstring(v.stickers.size());
-            if (v.overlaysAboveCamera) info += L"\n叠加图层位于摄像头画面之上";
+                TrSource(L" \u00B7 贴纸 ") + std::to_wstring(v.stickers.size());
+            if (v.overlaysAboveCamera) info += TrSource(L"\n叠加图层位于摄像头画面之上");
             ui.infoText.Text(winrt::hstring(info));
         }
         if (ui.addBlurBtn) ui.addBlurBtn.IsEnabled(!busy && tl != nullptr);
@@ -1362,7 +1364,7 @@ namespace mortalsc::ui
         if (ui.pinLanesBtn)
         {
             ui.pinLanesBtn.Content(winrt::box_value(winrt::hstring(m_timelineCtl.VisualLanesPinned()
-                ? L"自动隐藏空轨道" : L"固定显示图层轨道")));
+                ? TrSource(L"自动隐藏空轨道") : TrSource(L"固定显示图层轨道"))));
         }
         if (ui.aboveCameraCheck)
         {
@@ -1416,11 +1418,11 @@ namespace mortalsc::ui
         {
             ui.clipTitle.Text(winrt::hstring(te_visual_ui::FamilyLabel(family)));
         }
-        if (ui.layerText) ui.layerText.Text(winrt::hstring(L"图层 " + std::to_wstring(track + 1) + L" / " + std::to_wstring(kVisualMaxTracks)));
+        if (ui.layerText) ui.layerText.Text(winrt::hstring(TrSource(L"图层 ") + std::to_wstring(track + 1) + L" / " + std::to_wstring(kVisualMaxTracks)));
         if (ui.rectText)
         {
             const bool srcSpace = family == VisualClipFamily::Blur || family == VisualClipFamily::Spotlight || te_visual_ui::FollowMotionOf(*tl, m_visualSelId);
-            ui.rectText.Text(winrt::hstring(te_visual_ui::RectText(rect) + (srcSpace ? L" \u00B7 源坐标" : L" \u00B7 画布坐标")));
+            ui.rectText.Text(winrt::hstring(te_visual_ui::RectText(rect) + (srcSpace ? TrSource(L" \u00B7 源坐标") : TrSource(L" \u00B7 画布坐标"))));
         }
         setEnabled(ui.deleteBtn, !busy);
         setEnabled(ui.layerUpBtn, !busy && track < kVisualMaxTracks - 1);

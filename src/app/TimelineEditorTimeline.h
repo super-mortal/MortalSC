@@ -443,7 +443,7 @@ namespace mortalsc::ui
         m_mergeBadge.Child(m_mergeBadgeText);
         m_mergeBadge.Visibility(x::Visibility::Collapsed);
         m_mergeBadge.IsHitTestVisible(true);
-        c::ToolTipService::SetToolTip(m_mergeBadge, winrt::box_value(std::wstring(L"\u5408\u5E76\u6B64\u5904\u76F8\u90BB\u7684\u540C\u6E90\u7247\u6BB5")));
+        c::ToolTipService::SetToolTip(m_mergeBadge, winrt::box_value(std::wstring(TrSource(L"\u5408\u5E76\u6B64\u5904\u76F8\u90BB\u7684\u540C\u6E90\u7247\u6BB5"))));
         te::ctl::Canvas::SetZIndex(m_mergeBadge, 50);
 
         m_scroll = c::Primitives::ScrollBar{};
@@ -1522,11 +1522,11 @@ namespace mortalsc::ui
             }
             if (!drewThumb && innerW > 70.0 && thumbH > 14.0)
             {
-                std::wstring stateText = L"\u7F29\u7565\u56FE\u52A0\u8F7D\u4E2D\u2026";  // 缩略图加载中…
+                std::wstring stateText = TrSource(L"\u7F29\u7565\u56FE\u52A0\u8F7D\u4E2D\u2026");  // 缩略图加载中…
                 if (vis && *vis)
                 {
-                    if ((*vis)->thumbState == te::TeCacheState::Failed) stateText = L"\u7F29\u7565\u56FE\u4E0D\u53EF\u7528";
-                    else if ((*vis)->thumbState == te::TeCacheState::Cancelled) stateText = L"\u7F29\u7565\u56FE\u5DF2\u53D6\u6D88";
+                    if ((*vis)->thumbState == te::TeCacheState::Failed) stateText = TrSource(L"\u7F29\u7565\u56FE\u4E0D\u53EF\u7528");
+                    else if ((*vis)->thumbState == te::TeCacheState::Cancelled) stateText = TrSource(L"\u7F29\u7565\u56FE\u5DF2\u53D6\u6D88");
                 }
                 auto st = te::TeText(m_theme, stateText, 10, true, false);
                 st.IsHitTestVisible(false);
@@ -1577,8 +1577,8 @@ namespace mortalsc::ui
             }
             else if (innerW > 90.0 && vis && *vis && source && source->hasAudio)
             {
-                std::wstring ws = (*vis)->waveState == te::TeCacheState::Failed ? L"\u97F3\u9891\u6CE2\u5F62\u4E0D\u53EF\u7528" : L"\u6CE2\u5F62\u52A0\u8F7D\u4E2D\u2026";
-                if ((*vis)->waveState == te::TeCacheState::Cancelled) ws = L"\u6CE2\u5F62\u5DF2\u53D6\u6D88";
+                std::wstring ws = (*vis)->waveState == te::TeCacheState::Failed ? TrSource(L"\u97F3\u9891\u6CE2\u5F62\u4E0D\u53EF\u7528") : TrSource(L"\u6CE2\u5F62\u52A0\u8F7D\u4E2D\u2026");
+                if ((*vis)->waveState == te::TeCacheState::Cancelled) ws = TrSource(L"\u6CE2\u5F62\u5DF2\u53D6\u6D88");
                 auto wt = te::TeText(m_theme, ws, 9.5, true, false);
                 wt.IsHitTestVisible(false);
                 te::ctl::Canvas::SetLeft(wt, pad + 6);
@@ -1589,8 +1589,8 @@ namespace mortalsc::ui
 
         // Label row.
         std::wstring label;
-        if (clip.kind == EditClipKind::Black) label = clip.label.empty() ? std::wstring(L"\u9ED1\u573A") : Utf8ToWide(clip.label);
-        else if (clip.kind == EditClipKind::Freeze) label = clip.label.empty() ? std::wstring(L"\u5B9A\u683C") : Utf8ToWide(clip.label);
+        if (clip.kind == EditClipKind::Black) label = clip.label.empty() ? std::wstring(TrSource(L"\u9ED1\u573A")) : Utf8ToWide(clip.label);
+        else if (clip.kind == EditClipKind::Freeze) label = clip.label.empty() ? std::wstring(TrSource(L"\u5B9A\u683C")) : Utf8ToWide(clip.label);
         else if (!clip.label.empty()) label = Utf8ToWide(clip.label);
         else if (source) label = Utf8ToWide(source->displayName.empty() ? source->path : source->displayName);
         else label = Utf8ToWide(clip.sourceId);
@@ -1851,7 +1851,7 @@ namespace mortalsc::ui
             ++subDrawn;
         }
 
-        const auto chip = [&](const wchar_t* text, double top, const te::med::Brush& accent)
+        const auto chip = [&](const std::wstring& text, double top, const te::med::Brush& accent)
         {
             c::Border b{};
             b.Background(m_theme.card);
@@ -1868,10 +1868,10 @@ namespace mortalsc::ui
             te::ctl::Canvas::SetZIndex(b, 30);
             m_canvas.Children().Append(b);
         };
-        chip(L"\u7F29\u653E", zoomTop, m_theme.cyan);        // 缩放
+        chip(TrSource(L"\u7F29\u653E"), zoomTop, m_theme.cyan);        // 缩放
         chip(L"3D", d3Top, m_theme.amber);
-        chip(L"\u6444\u50CF\u5934", camTop, m_theme.emerald); // 摄像头
-        chip(L"\u5B57\u5E55", subTop, te::TeBrush(te::TeArgb(255, 59, 130, 246))); // 字幕 (蓝)
+        chip(TrSource(L"\u6444\u50CF\u5934"), camTop, m_theme.emerald); // 摄像头
+        chip(TrSource(L"\u5B57\u5E55"), subTop, te::TeBrush(te::TeArgb(255, 59, 130, 246))); // 字幕 (蓝)
         if (zoomDrawn == 0 && width > 220)
         {
             auto hint = te::TeText(m_theme, L"\u70B9\u51FB\u6216\u62D6\u62FD\u7A7A\u767D\u5904\u65B0\u5EFA\u7F29\u653E\u7247\u6BB5\uFF0C\u6216\u7528\u300C\u81EA\u52A8\u7F29\u653E\u300D", 10, false, false);
@@ -1971,15 +1971,15 @@ namespace mortalsc::ui
         };
         for (const BlurRegionClip& b : v.blurRegions)
             drawClip(VisualLaneFamily::Privacy, b.track, b.id, b.start100ns, b.duration100ns,
-                L"\u6A21\u7CCA " + (b.label.empty() ? std::to_wstring(static_cast<int>(b.blurStrength * 100.0 + 0.5)) + L"%" : mortalsc::Utf8ToWide(b.label)), false);
+                TrSource(L"\u6A21\u7CCA ") + (b.label.empty() ? std::to_wstring(static_cast<int>(b.blurStrength * 100.0 + 0.5)) + L"%" : mortalsc::Utf8ToWide(b.label)), false);
         for (const SpotlightClip& sp : v.spotlights)
             drawClip(VisualLaneFamily::Privacy, sp.track, sp.id, sp.start100ns, sp.duration100ns,
-                L"\u805A\u5149 " + (sp.label.empty() ? std::to_wstring(static_cast<int>(sp.dimming * 100.0 + 0.5)) + L"%" : mortalsc::Utf8ToWide(sp.label)), false);
+                TrSource(L"\u805A\u5149 ") + (sp.label.empty() ? std::to_wstring(static_cast<int>(sp.dimming * 100.0 + 0.5)) + L"%" : mortalsc::Utf8ToWide(sp.label)), false);
         for (const OverlayVideoClip& ov : v.overlays)
         {
             const EditMediaSource* src = tl.FindSource(ov.sourceId);
             std::wstring name = src && !src->displayName.empty() ? mortalsc::Utf8ToWide(src->displayName)
-                : (!ov.label.empty() ? mortalsc::Utf8ToWide(ov.label) : L"\u753B\u4E2D\u753B");
+                : (!ov.label.empty() ? mortalsc::Utf8ToWide(ov.label) : TrSource(L"\u753B\u4E2D\u753B"));
             drawClip(VisualLaneFamily::Visual, ov.track, ov.id, ov.start100ns, ov.duration100ns, L"B-Roll " + name, false);
         }
         for (const StickerClip& st : v.stickers)
@@ -1987,10 +1987,10 @@ namespace mortalsc::ui
             std::wstring name = st.label.empty() ? mortalsc::Utf8ToWide(st.imagePath) : mortalsc::Utf8ToWide(st.label);
             const size_t slash = name.find_last_of(L"/\\");
             if (slash != std::wstring::npos) name = name.substr(slash + 1);
-            drawClip(VisualLaneFamily::Visual, st.track, st.id, st.start100ns, st.duration100ns, L"\u8D34\u7EB8 " + name, false);
+            drawClip(VisualLaneFamily::Visual, st.track, st.id, st.start100ns, st.duration100ns, TrSource(L"\u8D34\u7EB8 ") + name, false);
         }
 
-        const auto chip = [&](const wchar_t* text, double top, const te::med::Brush& accent)
+        const auto chip = [&](const std::wstring& text, double top, const te::med::Brush& accent)
         {
             c::Border b{};
             b.Background(m_theme.card);
@@ -2007,7 +2007,7 @@ namespace mortalsc::ui
             te::ctl::Canvas::SetZIndex(b, 30);
             m_canvas.Children().Append(b);
         };
-        const auto hint = [&](const wchar_t* text, double top, double left)
+        const auto hint = [&](const std::wstring& text, double top, double left)
         {
             if (width <= 220.0) return;
             auto t = te::TeText(m_theme, text, 10, false, false);
@@ -2020,14 +2020,14 @@ namespace mortalsc::ui
         if (privacyRows > 0)
         {
             const double top = PrivacyLaneTop();
-            chip(L"\u9690\u79C1", top, te::TeBrush(privacyAccent));   // privacy (blur / spotlight)
-            if (privacyDrawn == 0) hint(L"\u70B9\u51FB\u6216\u62D6\u62FD\u7A7A\u767D\u5904\u65B0\u5EFA\u6A21\u7CCA\u906E\u7F69\uFF08\u5C5E\u6027\u533A\u53EF\u5207\u6362\u4E3A\u805A\u5149\uFF09", top, 58);
+            chip(TrSource(L"\u9690\u79C1"), top, te::TeBrush(privacyAccent));   // privacy (blur / spotlight)
+            if (privacyDrawn == 0) hint(TrSource(L"\u70B9\u51FB\u6216\u62D6\u62FD\u7A7A\u767D\u5904\u65B0\u5EFA\u6A21\u7CCA\u906E\u7F69\uFF08\u5C5E\u6027\u533A\u53EF\u5207\u6362\u4E3A\u805A\u5149\uFF09"), top, 58);
         }
         if (visualRows > 0)
         {
             const double top = VisualLaneTop();
-            chip(L"\u89C6\u89C9", top, te::TeBrush(visualAccent));   // visual (B-Roll / sticker)
-            if (visualDrawn == 0) hint(L"\u5728\u5C5E\u6027\u533A\u300C\u89C6\u89C9\u56FE\u5C42\u300D\u6DFB\u52A0 B-Roll \u89C6\u9891\u6216\u8D34\u7EB8\uFF1B\u62D6\u62FD\u7247\u6BB5\u53EF\u79FB\u52A8 / \u4FEE\u526A", top, 58);
+            chip(TrSource(L"\u89C6\u89C9"), top, te::TeBrush(visualAccent));   // visual (B-Roll / sticker)
+            if (visualDrawn == 0) hint(TrSource(L"\u5728\u5C5E\u6027\u533A\u300C\u89C6\u89C9\u56FE\u5C42\u300D\u6DFB\u52A0 B-Roll \u89C6\u9891\u6216\u8D34\u7EB8\uFF1B\u62D6\u62FD\u7247\u6BB5\u53EF\u79FB\u52A8 / \u4FEE\u526A"), top, 58);
         }
     }
 
@@ -2107,13 +2107,13 @@ namespace mortalsc::ui
             }
             label = mortalsc::Utf8ToWide(name);
             if (label.size() > 4 && label.substr(label.size() - 4) == L".wav") label.resize(label.size() - 4);
-            if (cl.muted) label += L" (静音)";
-            if (cl.locked) label += L" [锁]";
+            if (cl.muted) label += TrSource(L" (静音)");
+            if (cl.locked) label += TrSource(L" [锁]");
             const te::wui::Color accentColor = voice ? m_theme.emeraldColor : (cl.kind == AudioClipKind::Sfx ? m_theme.amberColor : m_theme.cyanColor);
             m_canvas.Children().Append(BuildAudioClipVisual(cl, label, IsAudioSelected(cl.id), x0, x1, y0, h, accentColor));
         }
 
-        const auto chip = [&](const wchar_t* text, double top, const te::med::Brush& accent, double left)
+        const auto chip = [&](const std::wstring& text, double top, const te::med::Brush& accent, double left)
         {
             c::Border b{};
             b.Background(m_theme.card);
@@ -2130,11 +2130,11 @@ namespace mortalsc::ui
             te::ctl::Canvas::SetZIndex(b, 30);
             m_canvas.Children().Append(b);
         };
-        chip(L"音乐/音效", musicTop, m_theme.cyan, 6);
-        chip(L"旁白", voiceTop, m_theme.emerald, 6);
+        chip(TrSource(L"音乐/音效"), musicTop, m_theme.cyan, 6);
+        chip(TrSource(L"旁白"), voiceTop, m_theme.emerald, 6);
         if (audio.synth.enabled)
         {
-            chip(L"合成音效 开", voiceTop, m_theme.amber, 58);
+            chip(TrSource(L"合成音效 开"), voiceTop, m_theme.amber, 58);
         }
         if (musicCount == 0 && width > 260)
         {

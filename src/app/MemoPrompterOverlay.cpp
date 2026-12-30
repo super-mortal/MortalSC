@@ -89,7 +89,7 @@ SpeechAvailability ProbeSpeechAvailability() {
 }
 
 std::wstring ButtonLabelForTab(int tab) {
-    return tab == 0 ? L"备忘" : L"提词";
+    return tab == 0 ? TrSource(L"备忘") : TrSource(L"提词");
 }
 
 // Thread-safe bridge between WinRT recognition event threads and the overlay
@@ -716,10 +716,10 @@ void MemoPrompterOverlay::BeginStartSpeechSession() {
         char buf[64]{};
         std::snprintf(buf, sizeof(buf), "hr=0x%08X", static_cast<unsigned>(e.code().value));
         mortalsc::LogWarn(std::string("Speech follow failed to initialize (") + buf + ").");
-        DegradeSpeechFollow(L"离线语音识别初始化失败，已自动降级为快捷键/匀速滚动提词。");
+        DegradeSpeechFollow(TrSource(L"离线语音识别初始化失败，已自动降级为快捷键/匀速滚动提词。"));
     } catch (...) {
         mortalsc::LogWarn("Speech follow failed to initialize (unknown_error).");
-        DegradeSpeechFollow(L"离线语音识别初始化失败，已自动降级为快捷键/匀速滚动提词。");
+        DegradeSpeechFollow(TrSource(L"离线语音识别初始化失败，已自动降级为快捷键/匀速滚动提词。"));
     }
 }
 
@@ -732,7 +732,7 @@ void MemoPrompterOverlay::HandleSpeechCompileDoneMessage(int result) {
 
     if (result != 1) {
         mortalsc::LogWarn("Speech follow constraint compilation failed.");
-        DegradeSpeechFollow(L"离线语音识别初始化失败，已自动降级为快捷键/匀速滚动提词。");
+        DegradeSpeechFollow(TrSource(L"离线语音识别初始化失败，已自动降级为快捷键/匀速滚动提词。"));
         return;
     }
 
@@ -809,10 +809,10 @@ void MemoPrompterOverlay::HandleSpeechCompileDoneMessage(int result) {
         char buf[64]{};
         std::snprintf(buf, sizeof(buf), "hr=0x%08X", static_cast<unsigned>(e.code().value));
         mortalsc::LogWarn(std::string("Speech follow session failed to start (") + buf + ").");
-        DegradeSpeechFollow(L"离线语音识别会话启动失败，已自动降级为快捷键/匀速滚动提词。");
+        DegradeSpeechFollow(TrSource(L"离线语音识别会话启动失败，已自动降级为快捷键/匀速滚动提词。"));
     } catch (...) {
         mortalsc::LogWarn("Speech follow session failed to start (unknown_error).");
-        DegradeSpeechFollow(L"离线语音识别会话启动失败，已自动降级为快捷键/匀速滚动提词。");
+        DegradeSpeechFollow(TrSource(L"离线语音识别会话启动失败，已自动降级为快捷键/匀速滚动提词。"));
     }
 }
 
@@ -822,7 +822,7 @@ void MemoPrompterOverlay::HandleSpeechStartDoneMessage(int result) {
     }
     if (result != 1) {
         mortalsc::LogWarn("Speech follow session could not start on this device.");
-        DegradeSpeechFollow(L"离线语音识别会话启动失败，已自动降级为快捷键/匀速滚动提词。");
+        DegradeSpeechFollow(TrSource(L"离线语音识别会话启动失败，已自动降级为快捷键/匀速滚动提词。"));
         return;
     }
     speechStarting_ = false;
@@ -836,7 +836,7 @@ void MemoPrompterOverlay::HandleSpeechStartDoneMessage(int result) {
         PauseSpeechSession();
     }
     if (callbacks_.onStatusMessage) {
-        callbacks_.onStatusMessage(L"语音跟随已启用（本机离线识别）");
+        callbacks_.onStatusMessage(TrSource(L"语音跟随已启用（本机离线识别）"));
     }
     lastFlash_ = std::chrono::steady_clock::now();
     if (hwnd_) Render();
@@ -961,9 +961,9 @@ void MemoPrompterOverlay::HandleSpeechCompletedMessage(int status) {
     }
     if (status == static_cast<int>(
             winrt::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus::MicrophoneUnavailable)) {
-        DegradeSpeechFollow(L"未检测到可用麦克风，语音跟随已降级为快捷键/匀速滚动提词。");
+        DegradeSpeechFollow(TrSource(L"未检测到可用麦克风，语音跟随已降级为快捷键/匀速滚动提词。"));
     } else {
-        DegradeSpeechFollow(L"离线语音识别会话已结束，已自动切换为快捷键/匀速滚动提词。");
+        DegradeSpeechFollow(TrSource(L"离线语音识别会话已结束，已自动切换为快捷键/匀速滚动提词。"));
     }
 }
 
@@ -993,10 +993,10 @@ std::wstring MemoPrompterOverlay::SpeechHint() const {
         return {};
     }
     if (speechSessionActive_) {
-        return L"语音跟随已启用（本机离线识别）";
+        return TrSource(L"语音跟随已启用（本机离线识别）");
     }
     if (speechStarting_) {
-        return L"正在启动本机离线语音识别…";
+        return TrSource(L"正在启动本机离线语音识别…");
     }
     if (speechDecision_.availability != mortalsc::SpeechFollowAvailability::Available) {
         return mortalsc::Utf8ToWide(speechDecision_.hint);
@@ -1005,9 +1005,9 @@ std::wstring MemoPrompterOverlay::SpeechHint() const {
         return speechFailureHint_;
     }
     if (hwnd_ && activeTab_ != 1) {
-        return L"语音跟随已开启（切换至提词页后生效）";
+        return TrSource(L"语音跟随已开启（切换至提词页后生效）");
     }
-    return L"语音跟随未启用";
+    return TrSource(L"语音跟随未启用");
 }
 
 bool MemoPrompterOverlay::BeginEditMode() {
@@ -1028,7 +1028,7 @@ bool MemoPrompterOverlay::BeginEditMode() {
     editHwnd_ = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kEditClassName,
-        activeTab_ == 0 ? L"MortalSC 备忘记事编辑" : L"MortalSC 提词稿编辑",
+        (activeTab_ == 0 ? TrSource(L"MortalSC 备忘记事编辑") : TrSource(L"MortalSC 提词稿编辑")).c_str(),
         WS_POPUP,
         winX_, winY_, winW_, winH_,
         nullptr, nullptr, hInst, this);
@@ -1044,8 +1044,8 @@ bool MemoPrompterOverlay::BeginEditMode() {
     editDirty_ = false;
 
     const std::wstring labelText = activeTab_ == 0
-        ? L"备忘记事 · 本地自动保存 · 点击窗口外 / Esc 返回"
-        : L"提词稿（每行一句）· 本地自动保存 · 点击窗口外 / Esc 返回";
+        ? TrSource(L"备忘记事 · 本地自动保存 · 点击窗口外 / Esc 返回")
+        : TrSource(L"提词稿（每行一句）· 本地自动保存 · 点击窗口外 / Esc 返回");
     HWND label = CreateWindowExW(
         0, L"STATIC", labelText.c_str(),
         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
@@ -1056,7 +1056,7 @@ bool MemoPrompterOverlay::BeginEditMode() {
     }
 
     editDoneButton_ = CreateWindowExW(
-        0, L"BUTTON", L"完成 (Esc)",
+        0, L"BUTTON", TrSource(L"完成 (Esc)").c_str(),
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         winW_ - 96, 5, 84, 28,
         editHwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditDoneButtonId)), hInst, nullptr);
@@ -1275,9 +1275,9 @@ void MemoPrompterOverlay::RenderMemoBody(const D2D1_RECT_F& body, float s) {
     renderTarget_->PushAxisAlignedClip(body, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     if (memoText_.empty()) {
-        const wchar_t* hint = L"点击「编辑」记录备忘内容\n内容仅保存在本机，不会写入日志或上传。";
+        const std::wstring hint = TrSource(L"点击「编辑」记录备忘内容\n内容仅保存在本机，不会写入日志或上传。");
         ComPtr<IDWriteTextLayout> hintLayout;
-        if (SUCCEEDED(dwriteFactory_->CreateTextLayout(hint, static_cast<UINT32>(wcslen(hint)), memoFormat_.Get(), maxW, viewH, &hintLayout))) {
+        if (SUCCEEDED(dwriteFactory_->CreateTextLayout(hint.c_str(), static_cast<UINT32>(hint.size()), memoFormat_.Get(), maxW, viewH, &hintLayout))) {
             D2D1_POINT_2F origin = D2D1::Point2F(body.left + padX, body.top + padY);
             renderTarget_->DrawTextLayout(origin, hintLayout.Get(), hintBrush.Get());
         }
@@ -1336,9 +1336,9 @@ void MemoPrompterOverlay::RenderPrompterBody(const D2D1_RECT_F& body, float s) {
     renderTarget_->PushAxisAlignedClip(body, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     if (prompterLines_.empty()) {
-        const wchar_t* hint = L"点击「编辑」输入提词稿（每行一句）\n可使用上下行 / 光标起点 / 自动滚动 / 语音跟随辅助录制。";
+        const std::wstring hint = TrSource(L"点击「编辑」输入提词稿（每行一句）\n可使用上下行 / 光标起点 / 自动滚动 / 语音跟随辅助录制。");
         ComPtr<IDWriteTextLayout> hintLayout;
-        if (SUCCEEDED(dwriteFactory_->CreateTextLayout(hint, static_cast<UINT32>(wcslen(hint)), memoFormat_.Get(), maxW, body.bottom - body.top, &hintLayout))) {
+        if (SUCCEEDED(dwriteFactory_->CreateTextLayout(hint.c_str(), static_cast<UINT32>(hint.size()), memoFormat_.Get(), maxW, body.bottom - body.top, &hintLayout))) {
             renderTarget_->DrawTextLayout(D2D1::Point2F(body.left + padX, body.top + 12.0f * s), hintLayout.Get(), hintBrush.Get());
         }
         renderTarget_->PopAxisAlignedClip();
@@ -1456,7 +1456,7 @@ void MemoPrompterOverlay::RenderStatusBar(float s) {
     ID2D1SolidColorBrush* brush = textBrush.Get();
     if (speechRequested_) {
         if (speechSessionActive_) {
-            leftText = L"语音跟随：已启用（本机离线识别，文本仅内存匹配）";
+            leftText = TrSource(L"语音跟随：已启用（本机离线识别，文本仅内存匹配）");
             brush = okBrush.Get();
         } else {
             leftText = SpeechHint();
@@ -1465,15 +1465,15 @@ void MemoPrompterOverlay::RenderStatusBar(float s) {
     } else if (activeTab_ == 1) {
         wchar_t buf[160];
         swprintf_s(
-            buf, L"第 %d/%d 行 · %s · 速度 %d 行/分 · 快捷键 Ctrl+Alt+Shift+↑↓ / Enter / P / R",
+            buf, TrSource(L"第 %d/%d 行 · %s · 速度 %d 行/分 · 快捷键 Ctrl+Alt+Shift+↑↓ / Enter / P / R").c_str(),
             scroll_.activeLine + 1, std::max(1, static_cast<int>(prompterLines_.size())),
-            autoScrollEnabled_ ? (paused_ ? L"已暂停" : L"自动滚动") : L"手动滚动",
+            autoScrollEnabled_ ? (paused_ ? TrSource(L"已暂停") : TrSource(L"自动滚动")) : TrSource(L"手动滚动"),
             settings_.scrollSpeed);
         leftText = buf;
     } else {
-        const wchar_t* hint = speechSessionActive_
-            ? L"备忘记事 · 仅本机保存 · 滚轮浏览 · 快捷键 Ctrl+Alt+Shift+↑↓ 切换提词行"
-            : L"备忘记事 · 仅本机保存 · 滚轮浏览 · Ctrl+Alt+Shift+↑↓/Enter/P/R 控制提词";
+        const std::wstring hint = speechSessionActive_
+            ? TrSource(L"备忘记事 · 仅本机保存 · 滚轮浏览 · 快捷键 Ctrl+Alt+Shift+↑↓ 切换提词行")
+            : TrSource(L"备忘记事 · 仅本机保存 · 滚轮浏览 · Ctrl+Alt+Shift+↑↓/Enter/P/R 控制提词");
         leftText = hint;
     }
 
@@ -1523,25 +1523,25 @@ void MemoPrompterOverlay::Render() {
     renderTarget_->DrawLine(D2D1::Point2F(2.0f * s, 61.0f * s), D2D1::Point2F(W - 2.0f * s, 61.0f * s), divider.Get(), 1.0f * s);
 
     // Toolbar row 1
-    DrawButton(BtnTabMemo, rcTabMemo_, L"备忘", activeTab_ == 0, false);
-    DrawButton(BtnTabPrompter, rcTabPrompter_, L"提词", activeTab_ == 1, false);
-    DrawButton(BtnEdit, rcEdit_, L"编辑", false, false);
+    DrawButton(BtnTabMemo, rcTabMemo_, TrSource(L"备忘"), activeTab_ == 0, false);
+    DrawButton(BtnTabPrompter, rcTabPrompter_, TrSource(L"提词"), activeTab_ == 1, false);
+    DrawButton(BtnEdit, rcEdit_, TrSource(L"编辑"), false, false);
     const bool speechOn = speechRequested_ && speechSessionActive_;
-    const wchar_t* speechLabel = speechOn
-        ? L"语音:开"
+    const std::wstring speechLabel = speechOn
+        ? TrSource(L"语音:开")
         : (speechRequested_
             ? (speechSessionFailed_ || speechDecision_.availability != mortalsc::SpeechFollowAvailability::Available
-                ? L"语音:降级" : L"语音:待命")
-            : L"语音:关");
+                ? TrSource(L"语音:降级") : TrSource(L"语音:待命"))
+            : TrSource(L"语音:关"));
     DrawButton(BtnSpeech, rcSpeech_, speechLabel, speechOn, false);
     DrawButton(BtnClose, rcClose_, L"×", false, false);
 
     // Toolbar row 2
     DrawButton(BtnPrev, rcPrev_, L"▲", false, false);
     DrawButton(BtnNext, rcNext_, L"▼", false, false);
-    DrawButton(BtnCursor, rcCursor_, L"光标起点", false, false);
-    DrawButton(BtnPause, rcPause_, paused_ ? L"继续" : L"暂停", paused_, false);
-    DrawButton(BtnAuto, rcAuto_, autoScrollEnabled_ ? L"自动" : L"手动", autoScrollEnabled_, false);
+    DrawButton(BtnCursor, rcCursor_, TrSource(L"光标起点"), false, false);
+    DrawButton(BtnPause, rcPause_, paused_ ? TrSource(L"继续") : TrSource(L"暂停"), paused_, false);
+    DrawButton(BtnAuto, rcAuto_, autoScrollEnabled_ ? TrSource(L"自动") : TrSource(L"手动"), autoScrollEnabled_, false);
 
     const D2D1_RECT_F bodyRect = D2D1::RectF(
         static_cast<float>(rcBody_.left), static_cast<float>(rcBody_.top),
@@ -1742,12 +1742,12 @@ LRESULT MemoPrompterOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
 
                 if (speechStarting_ && now >= speechStartDeadline_) {
                     mortalsc::LogWarn("Speech follow start timed out; degrading to timed scrolling.");
-                    DegradeSpeechFollow(L"离线语音识别启动超时，已自动降级为快捷键/匀速滚动提词。");
+                    DegradeSpeechFollow(TrSource(L"离线语音识别启动超时，已自动降级为快捷键/匀速滚动提词。"));
                 } else if (speechSessionActive_ && !paused_ && !speechPaused_) {
                     const double sinceMatch = std::chrono::duration<double>(now - speechLastMatchTime_).count();
                     if (mortalsc::ShouldDegradeSpeechFollowByNoMatch(true, false, sinceMatch, 8.0)) {
                         mortalsc::LogWarn("Speech follow produced no matching utterance; degrading to timed scrolling.");
-                        DegradeSpeechFollow(L"未识别到与提词稿匹配的语音内容，已自动降级为按速度匀速滚动提词。");
+                        DegradeSpeechFollow(TrSource(L"未识别到与提词稿匹配的语音内容，已自动降级为按速度匀速滚动提词。"));
                     }
                 }
 

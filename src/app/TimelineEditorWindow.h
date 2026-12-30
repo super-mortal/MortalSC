@@ -92,19 +92,19 @@ namespace mortalsc::ui
             return buf;
         }
 
-        inline const wchar_t* ClipKindLabel(EditClipKind kind) noexcept
+        inline std::wstring ClipKindLabel(EditClipKind kind)
         {
             switch (kind)
             {
-            case EditClipKind::Freeze: return L"冻结帧";
-            case EditClipKind::Black: return L"黑场";
-            default: return L"媒体";
+            case EditClipKind::Freeze: return TrSource(L"冻结帧");
+            case EditClipKind::Black: return TrSource(L"黑场");
+            default: return TrSource(L"媒体");
             }
         }
 
         inline std::wstring SourceKindLabel(EditSourceKind kind) noexcept
         {
-            return kind == EditSourceKind::Screen ? L"屏幕轨" : L"外部媒体";
+            return kind == EditSourceKind::Screen ? TrSource(L"屏幕轨") : TrSource(L"外部媒体");
         }
 
         // Mergeable cuts: adjacent Media clips of the same source, same speed and
@@ -310,12 +310,12 @@ namespace mortalsc::ui
         size_t SubtitleCueCount() const noexcept { return m_timeline ? m_timeline->subtitles.cues.size() : 0; }
         int LeftPaneTab() const noexcept { return m_leftPaneTab; }
         size_t DetectedPauseCount() const noexcept { return m_lastPauseReport.pauses.size(); }
-        bool ApplySubtitleEditForTest(EditTimeline next, const char* status)
+        bool ApplySubtitleEditForTest(EditTimeline next, const std::string& status)
         {
             CommitTimelineEdit(std::move(next), status);
             return true;
         }
-        void ApplySubtitleLiveForTest(EditTimeline next, const char* status)
+        void ApplySubtitleLiveForTest(EditTimeline next, const std::string& status)
         {
             ApplySubtitleLive(std::move(next), status);
         }
@@ -721,8 +721,8 @@ namespace mortalsc::ui
         void BuildStatusBar();
         void BuildExportPanel();
         void BuildShortcutSheet();
-        te::ctl::Button MakeToolButton(const wchar_t* glyph, const std::wstring& text, const wchar_t* tooltip, te::ctl::Button* out = nullptr);
-        te::prim::ToggleButton MakeToolToggle(const wchar_t* glyph, const std::wstring& text, const wchar_t* tooltip, te::prim::ToggleButton* out = nullptr);
+        te::ctl::Button MakeToolButton(const wchar_t* glyph, const std::wstring& text, const std::wstring& tooltip, te::ctl::Button* out = nullptr);
+        te::prim::ToggleButton MakeToolToggle(const wchar_t* glyph, const std::wstring& text, const std::wstring& tooltip, te::prim::ToggleButton* out = nullptr);
         te::ctl::TextBlock MakeSectionTitle(const std::wstring& text);
         te::ctl::Border MakeSplitter(bool horizontal);
         void HookSplitter(const te::ctl::Border& splitter, int id, bool horizontal);
@@ -742,7 +742,7 @@ namespace mortalsc::ui
 
         // ---- model / edits -------------------------------------------------
         void LoadTimelineFromDisk(bool keepPlayhead);
-        void ApplyTimeline(std::shared_ptr<const EditTimeline> next, bool record, const char* status);
+        void ApplyTimeline(std::shared_ptr<const EditTimeline> next, bool record, const std::string& status);
         void AfterTimelineChanged(bool structureChanged);
         // The window-level lane selections (main track / motion / camera motion /
         // audio / visual / subtitle) are mutually exclusive: one inspector card and
@@ -761,7 +761,7 @@ namespace mortalsc::ui
         const EditClip* ClipForEdit() const noexcept;
         std::vector<std::string> SortedSelectionByStart() const;
         bool ApplyToEachSelected(const std::function<Result<EditTimeline>(const EditTimeline&, const std::string&)>& op,
-            std::shared_ptr<const EditTimeline>& out, const char* failureStatus);
+            std::shared_ptr<const EditTimeline>& out, const std::string& failureStatus);
         void RunBackgroundEdit(std::shared_ptr<BgEditJob> job);
         void OnBgEditFinished(uint64_t generation);
         void StartImportDialog(ImportMediaMode mode);
@@ -777,7 +777,7 @@ namespace mortalsc::ui
         void UpdateInspector();
         void UpdateMarkerList();
         void UpdateToolbarState();
-        void SetPlayButtonGlyph(const wchar_t* glyph, const wchar_t* tooltip);
+        void SetPlayButtonGlyph(const wchar_t* glyph, const std::wstring& tooltip);
         void UpdateStatusBar();
         void UpdateTitle();
         void UpdateTimeDisplay();
@@ -945,8 +945,8 @@ namespace mortalsc::ui
         void FocusDragEnd();
         bool ZoomClipDraggable() const noexcept;
         // Live edits (one history entry per gesture, like the speed slider).
-        bool ApplyMotionLive(Result<EditTimeline> next, const char* failureStatus);
-        void SetMotionLiveStatus(const char* status);
+        bool ApplyMotionLive(Result<EditTimeline> next, const std::string& failureStatus);
+        void SetMotionLiveStatus(const std::string& status);
         void CommitMotionLive();
         void OnMotionClipClicked(MotionClipKind kind, const std::string& id, bool ctrl);
         void OnMotionLaneCreate(MotionClipKind kind, int64_t start100ns, int64_t duration100ns);
@@ -1087,7 +1087,7 @@ namespace mortalsc::ui
         // Same row layout with a value suffix ("dB", " ms", "×", " LUFS").
         te::xaml::UIElement MakeAudioSliderRow(const std::wstring& caption, MotionSlider& out, double min, double max, double step,
             int decimals, const std::wstring& suffix, std::function<void(double)> onChanged);
-        void ApplySceneLive(EditTimeline next, const char* status);
+        void ApplySceneLive(EditTimeline next, const std::string& status);
         void CommitSceneLive();
         void OnCameraMotionClicked(const std::string& id, bool ctrl);
         void OnCameraMotionLaneCreate(int64_t start100ns, int64_t duration100ns);
@@ -1100,7 +1100,7 @@ namespace mortalsc::ui
         void UpdateAudioInspector();
         // Slider gestures share the debounced commit funnel of the scene
         // sliders (one history entry per gesture, committed by CommitSceneLive).
-        void ApplyAudioLive(EditTimeline next, const char* status);
+        void ApplyAudioLive(EditTimeline next, const std::string& status);
         void OnAudioClipClicked(const std::string& id, bool ctrl);
         void OnAudioSplitAt(int64_t time100ns, const std::string& clipId);
         void ClearAudioSelection();
@@ -1200,11 +1200,11 @@ namespace mortalsc::ui
         void OnVisualClipClicked(VisualLaneFamily family, const std::string& id, bool ctrl);
         void OnVisualLaneCreate(VisualLaneFamily family, int64_t start100ns, int64_t duration100ns);
         void OnVisualClipDrag(VisualLaneFamily family, const std::string& id, int64_t start100ns, int64_t duration100ns, bool final);
-        void ApplyVisualLive(Result<EditTimeline> next, const char* status);
+        void ApplyVisualLive(Result<EditTimeline> next, const std::string& status);
         void CommitVisualLive();
         int FreeTrackFor(VisualClipFamily family, int64_t start100ns, int64_t end100ns, const std::string& excludeId) const noexcept;
         bool AddVisualClipTiming(int64_t start100ns, double durationSec, int64_t* outStart, int64_t* outDur) const noexcept;
-        void SetVisualRectLive(const std::string& id, const NormalizedRect2D& rect, const char* status);
+        void SetVisualRectLive(const std::string& id, const NormalizedRect2D& rect, const std::string& status);
         bool SetVisualTrackSelected(int newTrack);
 
         // ---- v0.13 subtitle workbench & acoustic pause helpers (defined in TimelineEditorSubtitleUi.h)
@@ -1215,13 +1215,13 @@ namespace mortalsc::ui
         void SelectSubtitleCue(const std::string& id, bool seekPlayhead = true);
         void ClearSubtitleSelection();
         bool RemoveSubtitleCueSelected();
-        void ApplySubtitleLive(EditTimeline next, const char* status);
+        void ApplySubtitleLive(EditTimeline next, const std::string& status);
         void CommitSubtitleLive();
-        void CommitTimelineEdit(EditTimeline next, const char* status)
+        void CommitTimelineEdit(EditTimeline next, const std::string& status)
         {
             ApplyTimeline(std::make_shared<EditTimeline>(std::move(next)), true, status);
         }
-        void SetSubtitleJobBusy(bool busy, const wchar_t* label = nullptr);
+        void SetSubtitleJobBusy(bool busy, const std::wstring& label = {});
         void CancelSubtitleBackgroundJob(bool waitBounded);
         void StartSpeechTranscribeWorker(SpeechTranscribeOptions opts, bool appendMode);
         AudioExtractTrackScope SelectedSubtitleAudioScope() const;
@@ -2017,23 +2017,23 @@ namespace mortalsc::ui
             return line;
         };
 
-        m_undoBtn = MakeToolButton(L"\uE7A7", L"撤销", L"撤销 (Ctrl+Z)");
+        m_undoBtn = MakeToolButton(L"\uE7A7", TrSource(L"撤销"), TrSource(L"撤销 (Ctrl+Z)"));
         hook(m_undoBtn, [this]() { Undo(); });
-        m_redoBtn = MakeToolButton(L"\uE7A6", L"重做", L"重做 (Ctrl+Y)");
+        m_redoBtn = MakeToolButton(L"\uE7A6", TrSource(L"重做"), TrSource(L"重做 (Ctrl+Y)"));
         hook(m_redoBtn, [this]() { Redo(); });
         bar.Children().Append(m_undoBtn);
         bar.Children().Append(m_redoBtn);
         bar.Children().Append(separator());
 
-        m_splitBtn = MakeToolButton(L"\uE8C6", L"分割", L"在播放头分割 (S)");
+        m_splitBtn = MakeToolButton(L"\uE8C6", TrSource(L"分割"), TrSource(L"在播放头分割 (S)"));
         hook(m_splitBtn, [this]() { SplitAtPlayhead(); });
-        m_deleteBtn = MakeToolButton(L"\uE74D", L"删除", L"删除所选片段，后续前移 (D / Delete)");
+        m_deleteBtn = MakeToolButton(L"\uE74D", TrSource(L"删除"), TrSource(L"删除所选片段，后续前移 (D / Delete)"));
         hook(m_deleteBtn, [this]() { DeleteSelected(); });
-        m_freezeBtn = MakeToolButton(L"\uE769", L"冻结帧", L"在播放头插入冻结帧 (F)");
+        m_freezeBtn = MakeToolButton(L"\uE769", TrSource(L"冻结帧"), TrSource(L"在播放头插入冻结帧 (F)"));
         hook(m_freezeBtn, [this]() { InsertFreezeAtPlayhead(te::kTeDefaultFreezeSec); });
-        m_blackBtn = MakeToolButton(L"\uE790", L"黑场", L"在播放头插入黑场 (B)");
+        m_blackBtn = MakeToolButton(L"\uE790", TrSource(L"黑场"), TrSource(L"在播放头插入黑场 (B)"));
         hook(m_blackBtn, [this]() { InsertBlackAtPlayhead(te::kTeDefaultBlackSec); });
-        m_markerBtn = MakeToolButton(L"\uE7A1", L"标记", L"在播放头添加 / 移除标记 (M)");
+        m_markerBtn = MakeToolButton(L"\uE7A1", TrSource(L"标记"), TrSource(L"在播放头添加 / 移除标记 (M)"));
         hook(m_markerBtn, [this]() { ToggleMarkerAtPlayhead(); });
         bar.Children().Append(m_splitBtn);
         bar.Children().Append(m_deleteBtn);
@@ -2044,16 +2044,16 @@ namespace mortalsc::ui
 
         // v0.9 camera motion: one-click Auto-Zoom from the recorded clicks, new
         // manual zoom / 3D clips at the playhead, and the motion inspector.
-        m_autoZoomBtn = MakeToolButton(L"\uE8A3", L"自动缩放", L"按录制的鼠标点击一键生成自动缩放（替换现有自动片段，可撤销）");
+        m_autoZoomBtn = MakeToolButton(L"\uE8A3", TrSource(L"自动缩放"), TrSource(L"按录制的鼠标点击一键生成自动缩放（替换现有自动片段，可撤销）"));
         hook(m_autoZoomBtn, [this]() { GenerateAutoZoom(); });
         bar.Children().Append(m_autoZoomBtn);
-        m_addZoomBtn = MakeToolButton(L"\uE710", L"新建缩放", L"在播放头新建缩放片段（也可在缩放轨道空白处点击 / 拖拽新建）");
+        m_addZoomBtn = MakeToolButton(L"\uE710", TrSource(L"新建缩放"), TrSource(L"在播放头新建缩放片段（也可在缩放轨道空白处点击 / 拖拽新建）"));
         hook(m_addZoomBtn, [this]() { AddZoomClipAt(m_playhead100ns, te_motion::kDefaultZoomDurationSec); });
         bar.Children().Append(m_addZoomBtn);
-        m_add3dBtn = MakeToolButton(L"\uE710", L"新建 3D", L"在播放头新建 3D 运镜片段（也可在 3D 轨道空白处点击 / 拖拽新建）");
+        m_add3dBtn = MakeToolButton(L"\uE710", TrSource(L"新建 3D"), TrSource(L"在播放头新建 3D 运镜片段（也可在 3D 轨道空白处点击 / 拖拽新建）"));
         hook(m_add3dBtn, [this]() { Add3dClipAt(m_playhead100ns, te_motion::kDefault3dDurationSec); });
         bar.Children().Append(m_add3dBtn);
-        m_motionSettingsBtn = MakeToolButton(L"\uE713", L"运镜", L"运镜属性：缩放 / 3D 片段、全局视差 / 模糊 / 景深、开场");
+        m_motionSettingsBtn = MakeToolButton(L"\uE713", TrSource(L"运镜"), TrSource(L"运镜属性：缩放 / 3D 片段、全局视差 / 模糊 / 景深、开场"));
         hook(m_motionSettingsBtn, [this]()
         {
             SetInspectorVisible(true);
@@ -2063,7 +2063,7 @@ namespace mortalsc::ui
         {
             auto weak = weak_from_this();
             auto alive = m_alive;
-            m_cropToggleBtn = MakeToolToggle(L"\uE7A8", L"裁切", L"切换无损裁切叠加层（九宫格与 8 向手柄）");
+            m_cropToggleBtn = MakeToolToggle(L"\uE7A8", TrSource(L"裁切"), TrSource(L"切换无损裁切叠加层（九宫格与 8 向手柄）"));
             m_cropToggleBtn.Checked([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&)
             {
                 auto self = weak.lock();
@@ -2079,7 +2079,7 @@ namespace mortalsc::ui
                 self->FocusRoot();
             });
             bar.Children().Append(m_cropToggleBtn);
-            m_addCamMotionBtn = MakeToolButton(L"\uE714", L"摄像头段", L"在播放头新建摄像头姿态 / 全屏口播过渡段");
+            m_addCamMotionBtn = MakeToolButton(L"\uE714", TrSource(L"摄像头段"), TrSource(L"在播放头新建摄像头姿态 / 全屏口播过渡段"));
             hook(m_addCamMotionBtn, [weak, alive]()
             {
                 auto self = weak.lock();
@@ -2087,7 +2087,7 @@ namespace mortalsc::ui
                 self->AddCameraMotionClipAt(self->m_playhead100ns, te_scene::kDefaultCameraMotionDurationSec, CameraShapePreset::FullScreen, nullptr);
             });
             bar.Children().Append(m_addCamMotionBtn);
-            m_sceneSettingsBtn = MakeToolButton(L"\uE790", L"场景", L"画布比例、无损裁切、背景卡片、样机外框、摄像头美颜与预设");
+            m_sceneSettingsBtn = MakeToolButton(L"\uE790", TrSource(L"场景"), TrSource(L"画布比例、无损裁切、背景卡片、样机外框、摄像头美颜与预设"));
             hook(m_sceneSettingsBtn, [weak, alive]()
             {
                 auto self = weak.lock();
@@ -2096,7 +2096,7 @@ namespace mortalsc::ui
                 if (self->m_sceneUi.section) self->m_sceneUi.section.StartBringIntoView();
             });
             bar.Children().Append(m_sceneSettingsBtn);
-            m_subtitleToolBtn = MakeToolButton(L"\uE8C1", L"字幕", L"打开左侧双语字幕校对与声学停顿工作台 (v0.13)");
+            m_subtitleToolBtn = MakeToolButton(L"\uE8C1", TrSource(L"字幕"), TrSource(L"打开左侧双语字幕校对与声学停顿工作台 (v0.13)"));
             hook(m_subtitleToolBtn, [weak, alive]()
             {
                 auto self = weak.lock();
@@ -2109,7 +2109,7 @@ namespace mortalsc::ui
             bar.Children().Append(m_subtitleToolBtn);
         }
         // v0.11 audio mix: inspector section + voice-over recording toggle.
-        m_audioSettingsBtn = MakeToolButton(L"\uE76F", L"音频", L"音频混音：系统声 / 麦克风、闪避、响度、限幅、合成音效、音频轨道与 .m4a 导出");
+        m_audioSettingsBtn = MakeToolButton(L"\uE76F", TrSource(L"音频"), TrSource(L"音频混音：系统声 / 麦克风、闪避、响度、限幅、合成音效、音频轨道与 .m4a 导出"));
         hook(m_audioSettingsBtn, [this]()
         {
             SetInspectorVisible(true);
@@ -2119,7 +2119,7 @@ namespace mortalsc::ui
         {
             auto weak = weak_from_this();
             auto alive = m_alive;
-            m_voiceoverBtn = MakeToolButton(L"\uE767", L"旁白", L"在播放头录制旁白（原片静音播放；空格落轨，Esc 放弃）");
+            m_voiceoverBtn = MakeToolButton(L"\uE767", TrSource(L"旁白"), TrSource(L"在播放头录制旁白（原片静音播放；空格落轨，Esc 放弃）"));
             m_voiceoverBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&)
             {
                 auto self = weak.lock();
@@ -2132,31 +2132,31 @@ namespace mortalsc::ui
         }
         bar.Children().Append(separator());
 
-        m_fitBtn = MakeToolButton(L"\uE9A6", L"适应", L"适应整个时间线 (Ctrl+0)");
+        m_fitBtn = MakeToolButton(L"\uE9A6", TrSource(L"适应"), TrSource(L"适应整个时间线 (Ctrl+0)"));
         hook(m_fitBtn, [this]() { ZoomToFit(); });
         bar.Children().Append(m_fitBtn);
 
-        m_snapBtn = MakeToolToggle(L"\uE718", L"吸附", L"吸附到片段边界 / 标记 / 播放头");
+        m_snapBtn = MakeToolToggle(L"\uE718", TrSource(L"吸附"), TrSource(L"吸附到片段边界 / 标记 / 播放头"));
         m_snapBtn.Checked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetSnapEnabled(true); FocusRoot(); });
         m_snapBtn.Unchecked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetSnapEnabled(false); FocusRoot(); });
         bar.Children().Append(m_snapBtn);
-        m_lowResBtn = MakeToolToggle(L"\uE9D2", L"流畅", L"低分辨率流畅预览（关闭为原画预览）");
+        m_lowResBtn = MakeToolToggle(L"\uE9D2", TrSource(L"流畅"), TrSource(L"低分辨率流畅预览（关闭为原画预览）"));
         m_lowResBtn.Checked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetLowResPreview(true); FocusRoot(); });
         m_lowResBtn.Unchecked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetLowResPreview(false); FocusRoot(); });
         bar.Children().Append(m_lowResBtn);
-        m_binToggleBtn = MakeToolToggle(L"\uE8B7", L"媒体区", L"显示 / 隐藏左侧媒体区");
+        m_binToggleBtn = MakeToolToggle(L"\uE8B7", TrSource(L"媒体区"), TrSource(L"显示 / 隐藏左侧媒体区"));
         m_binToggleBtn.Checked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetMediaBinVisible(true); FocusRoot(); });
         m_binToggleBtn.Unchecked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetMediaBinVisible(false); FocusRoot(); });
         bar.Children().Append(m_binToggleBtn);
-        m_inspectorToggleBtn = MakeToolToggle(L"\uE70F", L"属性", L"显示 / 隐藏右侧属性区");
+        m_inspectorToggleBtn = MakeToolToggle(L"\uE70F", TrSource(L"属性"), TrSource(L"显示 / 隐藏右侧属性区"));
         m_inspectorToggleBtn.Checked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetInspectorVisible(true); FocusRoot(); });
         m_inspectorToggleBtn.Unchecked([this](te::wf::IInspectable const&, x::RoutedEventArgs const&) { SetInspectorVisible(false); FocusRoot(); });
         bar.Children().Append(m_inspectorToggleBtn);
         bar.Children().Append(separator());
 
-        m_helpBtn = MakeToolButton(L"\uE897", L"快捷键", L"快捷键一览 (Ctrl+/)");
+        m_helpBtn = MakeToolButton(L"\uE897", TrSource(L"快捷键"), TrSource(L"快捷键一览 (Ctrl+/)"));
         hook(m_helpBtn, [this]() { SetShortcutSheetVisible(!m_shortcutSheetVisible); });
-        m_exportBtn = MakeToolButton(L"\uE72E", L"导出", L"导出 (Ctrl+E)");
+        m_exportBtn = MakeToolButton(L"\uE72E", TrSource(L"导出"), TrSource(L"导出 (Ctrl+E)"));
         if (m_theme.primaryStyle) m_exportBtn.Style(m_theme.primaryStyle);
         hook(m_exportBtn, [this]() { SetExportPanelVisible(true, false); });
         bar.Children().Append(m_helpBtn);
@@ -2166,7 +2166,7 @@ namespace mortalsc::ui
     }
 
     inline te::ctl::Button TimelineEditorWindow::MakeToolButton(
-        const wchar_t* glyph, const std::wstring& text, const wchar_t* tooltip, te::ctl::Button* out)
+        const wchar_t* glyph, const std::wstring& text, const std::wstring& tooltip, te::ctl::Button* out)
     {
         te::ctl::Button b = te::TeGlyphButton(m_theme, glyph, text, m_theme.ghostStyle);
         b.Padding(te::xaml::Thickness{ 8, 4, 8, 4 });
@@ -2176,7 +2176,7 @@ namespace mortalsc::ui
     }
 
     inline te::prim::ToggleButton TimelineEditorWindow::MakeToolToggle(
-        const wchar_t* glyph, const std::wstring& text, const wchar_t* tooltip, te::prim::ToggleButton* out)
+        const wchar_t* glyph, const std::wstring& text, const std::wstring& tooltip, te::prim::ToggleButton* out)
     {
         namespace x = te::xaml;
         namespace c = te::ctl;
@@ -2329,8 +2329,8 @@ namespace mortalsc::ui
         importRow.VerticalAlignment(x::VerticalAlignment::Top);
         m_importCopyBtn = te::TeButton(m_theme, L"复制导入", m_theme.secondaryStyle, 11.5);
         m_importRefBtn = te::TeButton(m_theme, L"引用导入", m_theme.ghostStyle, 11.5);
-        c::ToolTipService::SetToolTip(m_importCopyBtn, winrt::box_value(winrt::hstring(L"复制 MP4 / 其他项目到本项目的 media 目录后插入时间线")));
-        c::ToolTipService::SetToolTip(m_importRefBtn, winrt::box_value(winrt::hstring(L"原地引用外部媒体（不复制文件）并插入时间线")));
+        c::ToolTipService::SetToolTip(m_importCopyBtn, winrt::box_value(winrt::hstring(TrSource(L"复制 MP4 / 其他项目到本项目的 media 目录后插入时间线"))));
+        c::ToolTipService::SetToolTip(m_importRefBtn, winrt::box_value(winrt::hstring(TrSource(L"原地引用外部媒体（不复制文件）并插入时间线"))));
         importRow.Children().Append(m_importCopyBtn);
         importRow.Children().Append(m_importRefBtn);
         c::Grid::SetColumn(importRow, 1);
@@ -2476,7 +2476,7 @@ namespace mortalsc::ui
         {
             auto weak = weak_from_this();
             auto alive = m_alive;
-            m_monitorCropToggleBtn = MakeToolToggle(L"\uE7A8", L"裁切", L"交互式无损裁切");
+            m_monitorCropToggleBtn = MakeToolToggle(L"\uE7A8", TrSource(L"裁切"), TrSource(L"交互式无损裁切"));
             m_monitorCropToggleBtn.Margin(x::Thickness{ 6, 0, 0, 0 });
             m_monitorCropToggleBtn.Checked([weak, alive](auto&&, auto&&)
             {
@@ -2492,7 +2492,7 @@ namespace mortalsc::ui
                 if (!self->m_updatingUi) self->SetCropOverlayActive(false);
                 self->FocusRoot();
             });
-            m_monitorCamToggleBtn = MakeToolToggle(L"\uE714", L"摄像头框", L"画布拖动与缩放摄像头");
+            m_monitorCamToggleBtn = MakeToolToggle(L"\uE714", TrSource(L"摄像头框"), TrSource(L"画布拖动与缩放摄像头"));
             m_monitorCamToggleBtn.Margin(x::Thickness{ 4, 0, 0, 0 });
             m_monitorCamToggleBtn.Checked([weak, alive](auto&&, auto&&)
             {
@@ -2543,7 +2543,7 @@ namespace mortalsc::ui
         auto body = te::TeStack(c::Orientation::Vertical, 10);
         body.Margin(x::Thickness{ 12, 10, 12, 12 });
 
-        body.Children().Append(MakeSectionTitle(L"片段"));
+        body.Children().Append(MakeSectionTitle(TrSource(L"片段")));
         m_clipInfoText = te::TeText(m_theme, L"未选择片段", 11.0, true);
         m_clipInfoText.TextWrapping(x::TextWrapping::Wrap);
         body.Children().Append(m_clipInfoText);
@@ -2554,7 +2554,7 @@ namespace mortalsc::ui
         auto labelCaption = te::TeText(m_theme, L"标签", 11.5, true);
         m_labelBox = c::TextBox{};
         m_labelBox.FontSize(12.5);
-        m_labelBox.PlaceholderText(winrt::hstring(L"片段标签（可选）"));
+        m_labelBox.PlaceholderText(winrt::hstring(TrSource(L"片段标签（可选）")));
         m_labelBox.MaxLength(120);
         m_labelBox.IsEnabled(false);
         c::Grid::SetColumn(labelCaption, 0);
@@ -2604,14 +2604,14 @@ namespace mortalsc::ui
         // v0.13 bilingual subtitle style inspector & cue actions.
         BuildSubtitleInspector(body);
 
-        body.Children().Append(MakeSectionTitle(L"标记"));
+        body.Children().Append(MakeSectionTitle(TrSource(L"标记")));
         m_markerEmpty = te::TeText(m_theme, L"没有标记。双击标尺或在播放头按 M 添加。", 11.0, true);
         m_markerEmpty.TextWrapping(x::TextWrapping::Wrap);
         body.Children().Append(m_markerEmpty);
         m_markerList = te::TeStack(c::Orientation::Vertical, 4);
         body.Children().Append(m_markerList);
 
-        body.Children().Append(MakeSectionTitle(L"项目"));
+        body.Children().Append(MakeSectionTitle(TrSource(L"项目")));
         m_projectInfoText = te::TeText(m_theme, L"", 11.0, true);
         m_projectInfoText.TextWrapping(x::TextWrapping::Wrap);
         body.Children().Append(m_projectInfoText);
@@ -2642,10 +2642,10 @@ namespace mortalsc::ui
             auto result = mortalsc::SetClipLabel(*m_timeline, clip->id, label);
             if (!result.Ok())
             {
-                SetStatus("设置标签失败：" + result.error.message);
+                SetStatus(TrS("设置标签失败：") + result.error.message);
                 return;
             }
-            ApplyTimeline(std::make_shared<EditTimeline>(std::move(result.value)), true, "已更新片段标签");
+            ApplyTimeline(std::make_shared<EditTimeline>(std::move(result.value)), true, TrS("已更新片段标签"));
         };
         m_labelBox.LostFocus([applyLabel](te::wf::IInspectable const&, x::RoutedEventArgs const&) { applyLabel(); });
         m_labelBox.KeyDown([this, applyLabel](te::wf::IInspectable const&, inp::KeyRoutedEventArgs const& e)
@@ -2669,7 +2669,7 @@ namespace mortalsc::ui
             m_speedValueText.Text(winrt::hstring(te_detail::SpeedText(speed)));
             std::shared_ptr<const EditTimeline> next;
             if (ApplyToEachSelected([speed](const EditTimeline& tl, const std::string& id) { return mortalsc::SetClipSpeed(tl, id, speed); },
-                next, "设置速度失败：") && next && next != m_timeline)
+                next, TrS("设置速度失败：")) && next && next != m_timeline)
             {
                 m_timeline = next;
                 m_dirty = true;
@@ -2717,10 +2717,10 @@ namespace mortalsc::ui
         m_zoomSlider.StepFrequency(0.002);
         m_zoomSlider.Width(150);
         m_zoomSlider.VerticalAlignment(x::VerticalAlignment::Center);
-        c::ToolTipService::SetToolTip(m_zoomSlider, winrt::box_value(winrt::hstring(L"时间线缩放：滚轮缩放，Shift+滚轮 / 中键拖动平移")));
+        c::ToolTipService::SetToolTip(m_zoomSlider, winrt::box_value(winrt::hstring(TrSource(L"时间线缩放：滚轮缩放，Shift+滚轮 / 中键拖动平移"))));
         m_zoomInBtn = te::TeIconButton(L"\uE8A3", L"放大 (+)", m_theme, 28.0);
         m_zoomFitBtn = te::TeIconButton(L"\uE9A6", L"适应整条时间线 (Ctrl+0)", m_theme, 28.0);
-        m_snapToggleBtn = MakeToolToggle(L"\uE718", L"吸附", L"吸附到片段边界 / 标记 / 播放头");
+        m_snapToggleBtn = MakeToolToggle(L"\uE718", TrSource(L"吸附"), TrSource(L"吸附到片段边界 / 标记 / 播放头"));
         right.Children().Append(m_zoomOutBtn);
         right.Children().Append(m_zoomSlider);
         right.Children().Append(m_zoomInBtn);
@@ -2893,11 +2893,11 @@ namespace mortalsc::ui
 
         body.Children().Append(te::TeText(m_theme, L"范围", 11.5, true));
         m_expRangeWholeRadio = c::RadioButton{};
-        m_expRangeWholeRadio.Content(winrt::box_value(winrt::hstring(L"整个时间线")));
+        m_expRangeWholeRadio.Content(winrt::box_value(winrt::hstring(TrSource(L"整个时间线"))));
         m_expRangeWholeRadio.GroupName(L"te_export_range");
         m_expRangeWholeRadio.IsChecked(true);
         m_expRangeSelectedRadio = c::RadioButton{};
-        m_expRangeSelectedRadio.Content(winrt::box_value(winrt::hstring(L"所选连续片段范围 (Alt+X)")));
+        m_expRangeSelectedRadio.Content(winrt::box_value(winrt::hstring(TrSource(L"所选连续片段范围 (Alt+X)"))));
         m_expRangeSelectedRadio.GroupName(L"te_export_range");
         auto rangeRow = te::TeStack(c::Orientation::Horizontal, 18);
         rangeRow.Children().Append(m_expRangeWholeRadio);
@@ -2927,10 +2927,10 @@ namespace mortalsc::ui
             row.Children().Append(out);
             return row;
         };
-        body.Children().Append(makeCombo(L"分辨率", { L"原始分辨率", L"1080p", L"1440p", L"4K" }, m_expResolutionCombo));
-        body.Children().Append(makeCombo(L"帧率", { L"30 fps", L"60 fps" }, m_expFpsCombo));
-        body.Children().Append(makeCombo(L"编码", { L"H.264", L"HEVC (H.265)" }, m_expCodecCombo));
-        body.Children().Append(makeCombo(L"质量", { L"紧凑", L"高", L"母版" }, m_expQualityCombo));
+        body.Children().Append(makeCombo(TrSource(L"分辨率"), { TrSource(L"原始分辨率"), L"1080p", L"1440p", L"4K" }, m_expResolutionCombo));
+        body.Children().Append(makeCombo(TrSource(L"帧率"), { L"30 fps", L"60 fps" }, m_expFpsCombo));
+        body.Children().Append(makeCombo(TrSource(L"编码"), { L"H.264", L"HEVC (H.265)" }, m_expCodecCombo));
+        body.Children().Append(makeCombo(TrSource(L"质量"), { TrSource(L"紧凑"), TrSource(L"高"), TrSource(L"母版") }, m_expQualityCombo));
         m_expResolutionCombo.SelectedIndex(m_expResolutionIndex);
         m_expFpsCombo.SelectedIndex(m_expFpsIndex);
         m_expCodecCombo.SelectedIndex(m_expCodecIndex);
@@ -3016,45 +3016,46 @@ namespace mortalsc::ui
         header.Children().Append(hint);
         body.Children().Append(header);
 
-        static const struct { const wchar_t* group; const wchar_t* keys; const wchar_t* desc; } kRows[] = {
-            { L"播放", L"Space", L"播放 / 暂停" },
-            { nullptr, L"\u2190 / \u2192", L"上一帧 / 下一帧" },
-            { nullptr, L"Shift+\u2190 / Shift+\u2192", L"后退 / 前进 5 帧" },
-            { nullptr, L"Home / End", L"跳到开头 / 结尾" },
-            { L"编辑", L"S", L"在播放头分割片段" },
-            { nullptr, L"Alt+\u70B9\u51FB\u7247\u6BB5", L"\u5728\u70B9\u51FB\u4F4D\u7F6E\u5206\u5272" },
-            { nullptr, L"Q / W", L"\u6CE2\u7EB9\u4FEE\u526A\u64AD\u653E\u5934\u4E4B\u524D / \u4E4B\u540E" },
-            { nullptr, L"D / Delete", L"\u5220\u9664\u6240\u9009\u7247\u6BB5\uFF08\u540E\u7EED\u524D\u79FB\uFF09\uFF1B\u9009\u4E2D\u8FD0\u955C\u7247\u6BB5\u65F6\u5220\u9664\u8BE5\u8FD0\u955C\u7247\u6BB5" },
-            { nullptr, L"F", L"\u63D2\u5165\u51BB\u7ED3\u5E27" },
-            { nullptr, L"B", L"\u63D2\u5165\u9ED1\u573A" },
-            { nullptr, L"M / \u53CC\u51FB\u6807\u5C3A", L"\u6DFB\u52A0 / \u79FB\u9664\u6807\u8BB0" },
-            { nullptr, L"\u60AC\u505C\u5207\u53E3\u5904", L"\u5408\u5E76\u76F8\u90BB\u540C\u6E90\u7247\u6BB5" },
-            { L"\u8FD0\u955C", L"Ctrl+C", L"\u590D\u5236\u9009\u4E2D\u7684\u7F29\u653E / 3D \u8FD0\u955C\u7247\u6BB5" },
-            { nullptr, L"Ctrl+V", L"\u7C98\u8D34\u8FD0\u955C\u7247\u6BB5\uFF1A\u7C98\u5230\u6240\u9009\u540C\u7C7B\u7247\u6BB5\u4E4B\u540E\uFF0C\u5426\u5219\u5230\u64AD\u653E\u5934\uFF1B\u4F4D\u7F6E\u88AB\u5360\u7528\u65F6\u987A\u5EF6\u5230\u7A7A\u4F4D" },
-            { nullptr, L"Ctrl+Shift+V", L"\u4EC5\u7C98\u8D34\u8FD0\u955C\u5C5E\u6027\uFF08\u7F29\u653E / \u7126\u70B9 / \u7F13\u52A8\u7B49\uFF09\uFF0C\u4FDD\u7559\u76EE\u6807\u7247\u6BB5\u7684\u65F6\u673A" },
-            { nullptr, L"\u70B9\u51FB / \u62D6\u62FD\u7F29\u653E\u30013D \u8F68\u9053\u7A7A\u767D\u5904", L"\u65B0\u5EFA\u8FD0\u955C\u7247\u6BB5\uFF08\u62D6\u62FD\u5B9A\u4E49\u65F6\u673A\uFF09" },
-            { nullptr, L"\u62D6\u52A8\u8FD0\u955C\u7247\u6BB5\u8FB9\u7F18", L"\u8C03\u6574\u8FD0\u955C\u5F00\u59CB / \u7ED3\u675F\u65F6\u673A\uFF08\u53EF\u64A4\u9500\uFF09" },
-            { nullptr, L"\u62D6\u52A8\u76D1\u89C6\u5668\u7126\u70B9\u6807\u8BB0", L"\u8C03\u6574\u7F29\u653E\u7126\u70B9\uFF08\u8FB9\u754C\u5B89\u5168\u533A\u5185\uFF09" },
-            { L"\u97F3\u9891", L"\u70B9\u51FB\u97F3\u9891\u7247\u6BB5", L"\u9009\u62E9\u97F3\u4E50 / \u97F3\u6548 / \u65C1\u767D\u7247\u6BB5\uFF08Ctrl \u5207\u6362\uFF09" },
-            { nullptr, L"Alt+\u70B9\u51FB\u97F3\u9891\u7247\u6BB5", L"\u5728\u70B9\u51FB\u4F4D\u7F6E\u5206\u5272\u97F3\u9891\u7247\u6BB5" },
-            { nullptr, L"D / Delete", L"\u9009\u4E2D\u97F3\u9891\u7247\u6BB5\u65F6\u5220\u9664\u8BE5\u7247\u6BB5" },
-            { nullptr, L"\u65C1\u767D\u5F55\u5236\u4E2D\uff1ASpace", L"\u505C\u6B62\u5E76\u628A\u65C1\u767D\u843D\u5230\u64AD\u653E\u5934\u5904\u7684\u65C1\u767D\u8F68" },
-            { nullptr, L"\u65C1\u767D\u5F55\u5236\u4E2D\uff1AEsc", L"\u653E\u5F03\u672C\u6B21\u65C1\u767D\u5F55\u5236" },
-            { L"\u89C6\u89C9\u56FE\u5C42", L"\u70B9\u51FB / \u62D6\u62FD\u9690\u79C1\u30FB\u89C6\u89C9\u8F68\u9053\u7A7A\u767D\u5904", L"\u65B0\u5EFA\u6A21\u7CCA\u906E\u7F69\uFF08\u9690\u79C1\u8F68\uFF09\u6216 B-Roll \u753B\u4E2D\u753B\uFF08\u89C6\u89C9\u8F68\uFF09" },
-            { nullptr, L"\u62D6\u52A8\u76D1\u89C6\u5668\u4E2D\u7684\u56FE\u5C42\u6846", L"\u79FB\u52A8\u9009\u4E2D\u7684\u6A21\u7CCA / \u805A\u5149 / B-Roll / \u8D34\u7EB8\uFF1B\u62D6\u8FB9\u624B\u67C4\u8C03\u6574\u5927\u5C0F\uFF0C\u81EA\u52A8\u5438\u9644\u753B\u5E03\u4E2D\u5FC3\u4E0E\u8FB9\u7F18" },
-            { nullptr, L"Alt+\u62D6\u52A8\u56FE\u5C42\u6846", L"\u8DF3\u8FC7\u753B\u5E03\u5438\u9644\uFF08\u4E0D\u5438\u9644\u4E2D\u5FC3 / \u8FB9\u7F18 / \u5176\u4ED6\u56FE\u5C42\uFF09" },
-            { nullptr, L"\u5C5E\u6027\u533A\u300C\u4E0A\u79FB / \u4E0B\u79FB\u300D", L"\u6539\u53D8\u9009\u4E2D\u56FE\u5C42\u7684\u5C42\u53F0\uFF08\u8D8A\u4E0A\u8D8A\u9760\u524D\uFF09" },
-            { nullptr, L"D / Delete", L"\u9009\u4E2D\u89C6\u89C9\u56FE\u5C42\u65F6\u5220\u9664\u8BE5\u56FE\u5C42" },
-            { L"\u5386\u53F2", L"Ctrl+Z", L"\u64A4\u9500" },
-            { nullptr, L"Ctrl+Y / Ctrl+Shift+Z", L"\u91CD\u505A" },
-            { L"\u89C6\u56FE", L"+ / - / \u6EDA\u8F6E", L"\u653E\u5927 / \u7F29\u5C0F\u65F6\u95F4\u7EBF" },
-            { nullptr, L"Ctrl+0", L"\u9002\u5E94\u6574\u4E2A\u65F6\u95F4\u7EBF" },
-            { nullptr, L"Shift+\u6EDA\u8F6E / \u4E2D\u952E\u62D6\u52A8", L"\u5E73\u79FB\u65F6\u95F4\u7EBF" },
-            { L"\u9762\u677F", L"Ctrl+E", L"\u5BFC\u51FA\u9762\u677F" },
-            { nullptr, L"Alt+X", L"\u5BFC\u51FA\u6240\u9009\u8303\u56F4" },
-            { nullptr, L"Ctrl+S", L"\u4FDD\u5B58\u65F6\u95F4\u7EBF" },
-            { nullptr, L"Ctrl+/", L"\u5FEB\u6377\u952E\u4E00\u89C8" },
-            { nullptr, L"Esc", L"\u5173\u95ED\u6D6E\u5C42" },
+        struct ShortcutRow { std::wstring group; std::wstring keys; std::wstring desc; };
+        static const ShortcutRow kRows[] = {
+            { std::wstring(TrSource(L"播放").str()), std::wstring(L"Space"), std::wstring(TrSource(L"播放 / 暂停")) },
+            { {}, std::wstring(L"\u2190 / \u2192"), std::wstring(TrSource(L"上一帧 / 下一帧")) },
+            { {}, std::wstring(L"Shift+\u2190 / Shift+\u2192"), std::wstring(TrSource(L"后退 / 前进 5 帧")) },
+            { {}, std::wstring(L"Home / End"), std::wstring(TrSource(L"跳到开头 / 结尾")) },
+            { std::wstring(TrSource(L"编辑").str()), std::wstring(L"S"), std::wstring(TrSource(L"在播放头分割片段")) },
+            { {}, std::wstring(TrSource(L"Alt+\u70B9\u51FB\u7247\u6BB5").str()), std::wstring(TrSource(L"\u5728\u70B9\u51FB\u4F4D\u7F6E\u5206\u5272")) },
+            { {}, std::wstring(L"Q / W"), std::wstring(TrSource(L"\u6CE2\u7EB9\u4FEE\u526A\u64AD\u653E\u5934\u4E4B\u524D / \u4E4B\u540E")) },
+            { {}, std::wstring(L"D / Delete"), std::wstring(TrSource(L"\u5220\u9664\u6240\u9009\u7247\u6BB5\uFF08\u540E\u7EED\u524D\u79FB\uFF09\uFF1B\u9009\u4E2D\u8FD0\u955C\u7247\u6BB5\u65F6\u5220\u9664\u8BE5\u8FD0\u955C\u7247\u6BB5")) },
+            { {}, std::wstring(L"F"), std::wstring(TrSource(L"\u63D2\u5165\u51BB\u7ED3\u5E27")) },
+            { {}, std::wstring(L"B"), std::wstring(TrSource(L"\u63D2\u5165\u9ED1\u573A")) },
+            { {}, std::wstring(TrSource(L"M / \u53CC\u51FB\u6807\u5C3A").str()), std::wstring(TrSource(L"\u6DFB\u52A0 / \u79FB\u9664\u6807\u8BB0")) },
+            { {}, std::wstring(TrSource(L"\u60AC\u505C\u5207\u53E3\u5904").str()), std::wstring(TrSource(L"\u5408\u5E76\u76F8\u90BB\u540C\u6E90\u7247\u6BB5")) },
+            { std::wstring(TrSource(L"\u8FD0\u955C").str()), std::wstring(L"Ctrl+C"), std::wstring(TrSource(L"\u590D\u5236\u9009\u4E2D\u7684\u7F29\u653E / 3D \u8FD0\u955C\u7247\u6BB5")) },
+            { {}, std::wstring(L"Ctrl+V"), std::wstring(TrSource(L"\u7C98\u8D34\u8FD0\u955C\u7247\u6BB5\uFF1A\u7C98\u5230\u6240\u9009\u540C\u7C7B\u7247\u6BB5\u4E4B\u540E\uFF0C\u5426\u5219\u5230\u64AD\u653E\u5934\uFF1B\u4F4D\u7F6E\u88AB\u5360\u7528\u65F6\u987A\u5EF6\u5230\u7A7A\u4F4D")) },
+            { {}, std::wstring(L"Ctrl+Shift+V"), std::wstring(TrSource(L"\u4EC5\u7C98\u8D34\u8FD0\u955C\u5C5E\u6027\uFF08\u7F29\u653E / \u7126\u70B9 / \u7F13\u52A8\u7B49\uFF09\uFF0C\u4FDD\u7559\u76EE\u6807\u7247\u6BB5\u7684\u65F6\u673A")) },
+            { {}, std::wstring(TrSource(L"\u70B9\u51FB / \u62D6\u62FD\u7F29\u653E\u30013D \u8F68\u9053\u7A7A\u767D\u5904").str()), std::wstring(TrSource(L"\u65B0\u5EFA\u8FD0\u955C\u7247\u6BB5\uFF08\u62D6\u62FD\u5B9A\u4E49\u65F6\u673A\uFF09")) },
+            { {}, std::wstring(TrSource(L"\u62D6\u52A8\u8FD0\u955C\u7247\u6BB5\u8FB9\u7F18").str()), std::wstring(TrSource(L"\u8C03\u6574\u8FD0\u955C\u5F00\u59CB / \u7ED3\u675F\u65F6\u673A\uFF08\u53EF\u64A4\u9500\uFF09")) },
+            { {}, std::wstring(TrSource(L"\u62D6\u52A8\u76D1\u89C6\u5668\u7126\u70B9\u6807\u8BB0").str()), std::wstring(TrSource(L"\u8C03\u6574\u7F29\u653E\u7126\u70B9\uFF08\u8FB9\u754C\u5B89\u5168\u533A\u5185\uFF09")) },
+            { std::wstring(TrSource(L"\u97F3\u9891").str()), std::wstring(TrSource(L"\u70B9\u51FB\u97F3\u9891\u7247\u6BB5").str()), std::wstring(TrSource(L"\u9009\u62E9\u97F3\u4E50 / \u97F3\u6548 / \u65C1\u767D\u7247\u6BB5\uFF08Ctrl \u5207\u6362\uFF09")) },
+            { {}, std::wstring(TrSource(L"Alt+\u70B9\u51FB\u97F3\u9891\u7247\u6BB5").str()), std::wstring(TrSource(L"\u5728\u70B9\u51FB\u4F4D\u7F6E\u5206\u5272\u97F3\u9891\u7247\u6BB5")) },
+            { {}, std::wstring(L"D / Delete"), std::wstring(TrSource(L"\u9009\u4E2D\u97F3\u9891\u7247\u6BB5\u65F6\u5220\u9664\u8BE5\u7247\u6BB5")) },
+            { {}, std::wstring(TrSource(L"\u65C1\u767D\u5F55\u5236\u4E2D\uff1ASpace").str()), std::wstring(TrSource(L"\u505C\u6B62\u5E76\u628A\u65C1\u767D\u843D\u5230\u64AD\u653E\u5934\u5904\u7684\u65C1\u767D\u8F68")) },
+            { {}, std::wstring(TrSource(L"\u65C1\u767D\u5F55\u5236\u4E2D\uff1AEsc").str()), std::wstring(TrSource(L"\u653E\u5F03\u672C\u6B21\u65C1\u767D\u5F55\u5236")) },
+            { std::wstring(TrSource(L"\u89C6\u89C9\u56FE\u5C42").str()), std::wstring(TrSource(L"\u70B9\u51FB / \u62D6\u62FD\u9690\u79C1\u30FB\u89C6\u89C9\u8F68\u9053\u7A7A\u767D\u5904").str()), std::wstring(TrSource(L"\u65B0\u5EFA\u6A21\u7CCA\u906E\u7F69\uFF08\u9690\u79C1\u8F68\uFF09\u6216 B-Roll \u753B\u4E2D\u753B\uFF08\u89C6\u89C9\u8F68\uFF09")) },
+            { {}, std::wstring(TrSource(L"\u62D6\u52A8\u76D1\u89C6\u5668\u4E2D\u7684\u56FE\u5C42\u6846").str()), std::wstring(TrSource(L"\u79FB\u52A8\u9009\u4E2D\u7684\u6A21\u7CCA / \u805A\u5149 / B-Roll / \u8D34\u7EB8\uFF1B\u62D6\u8FB9\u624B\u67C4\u8C03\u6574\u5927\u5C0F\uFF0C\u81EA\u52A8\u5438\u9644\u753B\u5E03\u4E2D\u5FC3\u4E0E\u8FB9\u7F18")) },
+            { {}, std::wstring(TrSource(L"Alt+\u62D6\u52A8\u56FE\u5C42\u6846").str()), std::wstring(TrSource(L"\u8DF3\u8FC7\u753B\u5E03\u5438\u9644\uFF08\u4E0D\u5438\u9644\u4E2D\u5FC3 / \u8FB9\u7F18 / \u5176\u4ED6\u56FE\u5C42\uFF09")) },
+            { {}, std::wstring(TrSource(L"\u5C5E\u6027\u533A\u300C\u4E0A\u79FB / \u4E0B\u79FB\u300D").str()), std::wstring(TrSource(L"\u6539\u53D8\u9009\u4E2D\u56FE\u5C42\u7684\u5C42\u53F0\uFF08\u8D8A\u4E0A\u8D8A\u9760\u524D\uFF09")) },
+            { {}, std::wstring(L"D / Delete"), std::wstring(TrSource(L"\u9009\u4E2D\u89C6\u89C9\u56FE\u5C42\u65F6\u5220\u9664\u8BE5\u56FE\u5C42")) },
+            { std::wstring(TrSource(L"\u5386\u53F2").str()), std::wstring(L"Ctrl+Z"), std::wstring(TrSource(L"\u64A4\u9500")) },
+            { {}, std::wstring(L"Ctrl+Y / Ctrl+Shift+Z"), std::wstring(TrSource(L"\u91CD\u505A")) },
+            { std::wstring(TrSource(L"\u89C6\u56FE").str()), std::wstring(TrSource(L"+ / - / \u6EDA\u8F6E").str()), std::wstring(TrSource(L"\u653E\u5927 / \u7F29\u5C0F\u65F6\u95F4\u7EBF")) },
+            { {}, std::wstring(L"Ctrl+0"), std::wstring(TrSource(L"\u9002\u5E94\u6574\u4E2A\u65F6\u95F4\u7EBF")) },
+            { {}, std::wstring(TrSource(L"Shift+\u6EDA\u8F6E / \u4E2D\u952E\u62D6\u52A8").str()), std::wstring(TrSource(L"\u5E73\u79FB\u65F6\u95F4\u7EBF")) },
+            { std::wstring(TrSource(L"\u9762\u677F").str()), std::wstring(L"Ctrl+E"), std::wstring(TrSource(L"\u5BFC\u51FA\u9762\u677F")) },
+            { {}, std::wstring(L"Alt+X"), std::wstring(TrSource(L"\u5BFC\u51FA\u6240\u9009\u8303\u56F4")) },
+            { {}, std::wstring(L"Ctrl+S"), std::wstring(TrSource(L"\u4FDD\u5B58\u65F6\u95F4\u7EBF")) },
+            { {}, std::wstring(L"Ctrl+/"), std::wstring(TrSource(L"\u5FEB\u6377\u952E\u4E00\u89C8")) },
+            { {}, std::wstring(L"Esc"), std::wstring(TrSource(L"\u5173\u95ED\u6D6E\u5C42")) },
         };
         auto columns = c::Grid{};
         columns.ColumnDefinitions().Append(te::TeColumnStar());
@@ -3067,13 +3068,13 @@ namespace mortalsc::ui
         int col = 0;
         for (const auto& row : kRows)
         {
-            if (row.group)
+            if (!row.group.empty())
             {
                 auto g = te::TeText(m_theme, row.group, 11.0, true);
                 g.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
                 g.Margin(x::Thickness{ 0, 6, 0, 2 });
                 target[col].Children().Append(g);
-                if (row.group == std::wstring_view(L"\u5386\u53F2")) col = 1;   // 历史 starts the right column
+                if (row.group == TrSource(L"\u5386\u53F2").str()) col = 1;   // 历史 starts the right column
             }
             auto line = c::Grid{};
             line.ColumnDefinitions().Append(te::TeColumn(150.0));
@@ -3398,7 +3399,7 @@ namespace mortalsc::ui
             SubtitleCue cue{};
             cue.start100ns = start;
             cue.end100ns = end;
-            cue.primaryText = "新字幕内容";
+            cue.primaryText = TrS("新字幕内容");
             auto r = AddTimelineSubtitleCue(*m_timeline, std::move(cue));
             if (r.Ok())
             {
@@ -3407,7 +3408,7 @@ namespace mortalsc::ui
                 {
                     if (c.start100ns == start) { createdId = c.id; break; }
                 }
-                CommitTimelineEdit(std::move(r.value), "已新建字幕块");
+                CommitTimelineEdit(std::move(r.value), TrS("已新建字幕块"));
                 if (!createdId.empty()) SelectSubtitleCue(createdId, false);
             }
         };
@@ -3426,10 +3427,10 @@ namespace mortalsc::ui
             auto r = MergeClips(*m_timeline, first, second);
             if (!r.Ok())
             {
-                SetStatus("合并失败：" + r.error.message);
+                SetStatus(TrS("合并失败：") + r.error.message);
                 return;
             }
-            ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已合并相邻片段");
+            ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已合并相邻片段"));
         };
         cb.onSelectionChanged = [this](const std::vector<std::string>& ids) { OnTimelineSelectionChanged(ids); };
         cb.onSourceDropped = [this](int64_t at, const TimelineEditorDragPayload& payload) { OnSourceDropped(at, payload); };
@@ -3518,7 +3519,7 @@ namespace mortalsc::ui
         ComputePreviewSize();
         RequestPreviewFrame(m_playhead100ns, false);
         PersistLayout();
-        SetStatus("已恢复默认布局");
+        SetStatus(TrS("已恢复默认布局"));
     }
 
     inline void TimelineEditorWindow::TogglePane(bool bin)
@@ -3596,7 +3597,7 @@ namespace mortalsc::ui
         {
             if (HasEditTimelineFile(m_packageDirUtf8))
             {
-                SetStatus("读取 edit_timeline.json 失败：" + result.error.message);
+                SetStatus(TrS("读取 edit_timeline.json 失败：") + result.error.message);
                 LogError("[timeline-editor] load failed (" + m_packageDirUtf8 + "): " + result.error.message);
             }
             loaded = std::make_shared<EditTimeline>();
@@ -3677,7 +3678,7 @@ namespace mortalsc::ui
         RequestPreviewFrame(m_playhead100ns, true);
         m_window.Activate();
         FocusRoot();
-        SetStatus("已打开项目：" + m_projectName);
+        SetStatus(TrS("已打开项目：") + m_projectName);
     }
 
     inline void TimelineEditorWindow::Activate()
@@ -3691,7 +3692,7 @@ namespace mortalsc::ui
         FocusRoot();
     }
 
-    inline void TimelineEditorWindow::ApplyTimeline(std::shared_ptr<const EditTimeline> next, bool record, const char* status)
+    inline void TimelineEditorWindow::ApplyTimeline(std::shared_ptr<const EditTimeline> next, bool record, const std::string& status)
     {
         if (!next) return;
         if (m_speedLive) CommitLiveSpeed();
@@ -3705,7 +3706,7 @@ namespace mortalsc::ui
         m_dirty = true;
         AfterTimelineChanged(true);
         ScheduleSave();
-        if (status) SetStatus(status);
+        if (!status.empty()) SetStatus(status);
     }
 
     inline void TimelineEditorWindow::AfterTimelineChanged(bool structureChanged)
@@ -3920,7 +3921,7 @@ namespace mortalsc::ui
             m_history.Push(m_timeline);
             m_dirty = true;
             ScheduleSave();
-            SetStatus("已设置速度");
+            SetStatus(TrS("已设置速度"));
         }
         m_speedLiveBase.reset();
         UpdateToolbarState();
@@ -3943,7 +3944,7 @@ namespace mortalsc::ui
         const ErrorInfo saved = SaveEditTimeline(m_packageDirUtf8, *m_timeline, true);
         if (!saved.Ok())
         {
-            SetStatus("保存 edit_timeline.json 失败：" + saved.message);
+            SetStatus(TrS("保存 edit_timeline.json 失败：") + saved.message);
             LogError("[timeline-editor] save failed: " + saved.message);
             return;
         }
@@ -3962,11 +3963,11 @@ namespace mortalsc::ui
         if (m_dirty)
         {
             FlushSave();
-            if (!m_dirty) SetStatus("已保存");
+            if (!m_dirty) SetStatus(TrS("已保存"));
         }
         else
         {
-            SetStatus("没有需要保存的更改");
+            SetStatus(TrS("没有需要保存的更改"));
         }
         return !m_dirty;
     }
@@ -4015,7 +4016,7 @@ namespace mortalsc::ui
 
     inline bool TimelineEditorWindow::ApplyToEachSelected(
         const std::function<Result<EditTimeline>(const EditTimeline&, const std::string&)>& op,
-        std::shared_ptr<const EditTimeline>& out, const char* failureStatus)
+        std::shared_ptr<const EditTimeline>& out, const std::string& failureStatus)
     {
         if (!m_timeline) return false;
         const std::vector<std::string> ids = EffectiveSelection();
@@ -4026,7 +4027,7 @@ namespace mortalsc::ui
             Result<EditTimeline> r = op(*current, id);
             if (!r.Ok())
             {
-                if (failureStatus) SetStatus(std::string(failureStatus) + r.error.message);
+                if (!failureStatus.empty()) SetStatus(failureStatus + r.error.message);
                 return false;
             }
             current = std::make_shared<EditTimeline>(std::move(r.value));
@@ -4043,14 +4044,14 @@ namespace mortalsc::ui
         CommitSubtitleLive();
         if (!m_history.Undo())
         {
-            SetStatus("没有可撤销的操作");
+            SetStatus(TrS("没有可撤销的操作"));
             return;
         }
         m_timeline = m_history.Current();
         m_dirty = true;
         AfterTimelineChanged(true);
         ScheduleSave();
-        SetStatus("已撤销");
+        SetStatus(TrS("已撤销"));
     }
 
     inline void TimelineEditorWindow::Redo()
@@ -4061,14 +4062,14 @@ namespace mortalsc::ui
         CommitSubtitleLive();
         if (!m_history.Redo())
         {
-            SetStatus("没有可重做的操作");
+            SetStatus(TrS("没有可重做的操作"));
             return;
         }
         m_timeline = m_history.Current();
         m_dirty = true;
         AfterTimelineChanged(true);
         ScheduleSave();
-        SetStatus("已重做");
+        SetStatus(TrS("已重做"));
     }
 
     inline std::string TimelineEditorWindow::SelectedClipId() const
@@ -4141,7 +4142,7 @@ namespace mortalsc::ui
     {
         if (!m_timeline || m_timeline->clips.empty())
         {
-            SetStatus("时间线为空，无法播放");
+            SetStatus(TrS("时间线为空，无法播放"));
             return;
         }
         if (m_playhead100ns >= Duration100ns()) SetPlayhead100ns(0);
@@ -4214,12 +4215,12 @@ namespace mortalsc::ui
         const EditClip* clip = m_timeline->ClipAt(m_playhead100ns);
         if (!clip)
         {
-            SetStatus("播放头不在片段内，无法分割");
+            SetStatus(TrS("播放头不在片段内，无法分割"));
             return false;
         }
         if (m_playhead100ns <= clip->timelineStart100ns || m_playhead100ns >= clip->TimelineEnd100ns())
         {
-            SetStatus("播放头位于片段边界，无法分割");
+            SetStatus(TrS("播放头位于片段边界，无法分割"));
             return false;
         }
         return SplitClipAt(clip->id, m_playhead100ns);
@@ -4231,7 +4232,7 @@ namespace mortalsc::ui
         Result<EditTimeline> r = SplitClip(*m_timeline, clipId, t);
         if (!r.Ok())
         {
-            SetStatus("分割失败：" + r.error.message);
+            SetStatus(TrS("分割失败：") + r.error.message);
             return false;
         }
         std::string rightId;
@@ -4245,7 +4246,7 @@ namespace mortalsc::ui
         }
         m_pendingSelection.clear();
         if (!rightId.empty()) m_pendingSelection.push_back(rightId);
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已分割片段");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已分割片段"));
         return true;
     }
 
@@ -4255,18 +4256,18 @@ namespace mortalsc::ui
         const EditClip* clip = m_timeline->ClipAt(m_playhead100ns);
         if (!clip)
         {
-            SetStatus("播放头不在片段内，无法修剪");
+            SetStatus(TrS("播放头不在片段内，无法修剪"));
             return false;
         }
         Result<EditTimeline> r = RippleTrimClip(*m_timeline, clip->id, side, m_playhead100ns);
         if (!r.Ok())
         {
-            SetStatus("修剪失败：" + r.error.message);
+            SetStatus(TrS("修剪失败：") + r.error.message);
             return false;
         }
         const int64_t dur = r.value.Duration100ns();
         ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
-            side == EditTrimSide::Before ? "已修剪播放头之前的内容" : "已修剪播放头之后的内容");
+            side == EditTrimSide::Before ? TrS("已修剪播放头之前的内容") : TrS("已修剪播放头之后的内容"));
         if (m_playhead100ns > dur) SetPlayhead100ns(dur);
         if (side == EditTrimSide::Before && clip->timelineStart100ns < m_playhead100ns) SetPlayhead100ns(clip->timelineStart100ns);
         return true;
@@ -4277,11 +4278,11 @@ namespace mortalsc::ui
         if (!m_timeline) return false;
         std::shared_ptr<const EditTimeline> next;
         if (!ApplyToEachSelected([speed](const EditTimeline& tl, const std::string& id) { return SetClipSpeed(tl, id, speed); },
-                next, "设置速度失败："))
+                next, TrS("设置速度失败：")))
         {
             return next == nullptr ? false : true;
         }
-        ApplyTimeline(std::move(next), true, "已设置片段速度");
+        ApplyTimeline(std::move(next), true, TrS("已设置片段速度"));
         return true;
     }
 
@@ -4291,7 +4292,7 @@ namespace mortalsc::ui
         std::vector<std::string> ids = SortedSelectionByStart();
         if (ids.empty())
         {
-            SetStatus("没有可删除的片段");
+            SetStatus(TrS("没有可删除的片段"));
             return false;
         }
         // Delete from the end so earlier ripple deletes never shift later targets.
@@ -4302,14 +4303,14 @@ namespace mortalsc::ui
             Result<EditTimeline> r = RippleDeleteClip(*current, id);
             if (!r.Ok())
             {
-                SetStatus("删除失败：" + r.error.message);
+                SetStatus(TrS("删除失败：") + r.error.message);
                 return false;
             }
             current = std::make_shared<EditTimeline>(std::move(r.value));
         }
         m_pendingSelection.clear();
         m_selection.clear();
-        ApplyTimeline(std::move(current), true, ids.size() == 1 ? "已删除片段（后续前移）" : "已删除所选片段（后续前移）");
+        ApplyTimeline(std::move(current), true, ids.size() == 1 ? TrS("已删除片段（后续前移）") : TrS("已删除所选片段（后续前移）"));
         return true;
     }
 
@@ -4320,12 +4321,12 @@ namespace mortalsc::ui
         Result<EditTimeline> r = MergeClips(*m_timeline, b.firstId, b.secondId);
         if (!r.Ok())
         {
-            SetStatus("合并失败：" + r.error.message);
+            SetStatus(TrS("合并失败：") + r.error.message);
             return false;
         }
         m_pendingSelection.clear();
         m_pendingSelection.push_back(b.firstId);
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已合并相邻同源片段");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已合并相邻同源片段"));
         return true;
     }
 
@@ -4336,16 +4337,16 @@ namespace mortalsc::ui
         Result<EditTimeline> r = MergeAllAdjacentClips(*m_timeline, &merged);
         if (!r.Ok())
         {
-            SetStatus("合并失败：" + r.error.message);
+            SetStatus(TrS("合并失败：") + r.error.message);
             return 0;
         }
         if (merged == 0)
         {
-            SetStatus("没有可合并的相邻同源片段");
+            SetStatus(TrS("没有可合并的相邻同源片段"));
             return 0;
         }
         ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
-            ("已合并 " + std::to_string(merged) + " 处相邻片段").c_str());
+            (TrS("已合并 ") + std::to_string(merged) + TrS(" 处相邻片段")).c_str());
         return static_cast<int>(merged);
     }
 
@@ -4355,14 +4356,14 @@ namespace mortalsc::ui
         const EditClip* clip = m_timeline->ClipAt(m_playhead100ns);
         if (!clip || clip->kind != EditClipKind::Media)
         {
-            SetStatus("播放头需要位于媒体片段内才能插入冻结帧");
+            SetStatus(TrS("播放头需要位于媒体片段内才能插入冻结帧"));
             return false;
         }
         const int64_t dur = std::max<int64_t>(te::TeSecTo100(seconds), 1);
         Result<EditTimeline> r = InsertFreezeFrame(*m_timeline, clip->id, m_playhead100ns, dur);
         if (!r.Ok())
         {
-            SetStatus("插入冻结帧失败：" + r.error.message);
+            SetStatus(TrS("插入冻结帧失败：") + r.error.message);
             return false;
         }
         m_pendingSelection.clear();
@@ -4374,7 +4375,7 @@ namespace mortalsc::ui
                 break;
             }
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已插入冻结帧");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已插入冻结帧"));
         return true;
     }
 
@@ -4385,7 +4386,7 @@ namespace mortalsc::ui
         Result<EditTimeline> r = InsertBlack(*m_timeline, m_playhead100ns, dur);
         if (!r.Ok())
         {
-            SetStatus("插入黑场失败：" + r.error.message);
+            SetStatus(TrS("插入黑场失败：") + r.error.message);
             return false;
         }
         m_pendingSelection.clear();
@@ -4397,7 +4398,7 @@ namespace mortalsc::ui
                 break;
             }
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已插入黑场");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已插入黑场"));
         return true;
     }
 
@@ -4415,13 +4416,13 @@ namespace mortalsc::ui
             const int64_t dist = m.timeline100ns > t ? m.timeline100ns - t : t - m.timeline100ns;
             if (dist <= tolerance) return RemoveMarker(m.id);
         }
-        Result<EditTimeline> r = AddMarker(*m_timeline, t, "标记 " + std::to_string(m_timeline->markers.size() + 1));
+        Result<EditTimeline> r = AddMarker(*m_timeline, t, TrS("标记 ") + std::to_string(m_timeline->markers.size() + 1));
         if (!r.Ok())
         {
-            SetStatus("添加标记失败：" + r.error.message);
+            SetStatus(TrS("添加标记失败：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已添加标记");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已添加标记"));
         return true;
     }
 
@@ -4431,10 +4432,10 @@ namespace mortalsc::ui
         Result<EditTimeline> r = mortalsc::RemoveMarker(*m_timeline, markerId);   // core op (not the member)
         if (!r.Ok())
         {
-            SetStatus("移除标记失败：" + r.error.message);
+            SetStatus(TrS("移除标记失败：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已移除标记");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已移除标记"));
         return true;
     }
 
@@ -4508,7 +4509,7 @@ namespace mortalsc::ui
             payload.sourceIn100ns, payload.sourceOut100ns);
         if (!r.Ok())
         {
-            SetStatus("插入失败：" + r.error.message);
+            SetStatus(TrS("插入失败：") + r.error.message);
             return;
         }
         m_pendingSelection.clear();
@@ -4520,7 +4521,7 @@ namespace mortalsc::ui
                 break;
             }
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已从媒体区插入片段");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已从媒体区插入片段"));
         SetPlayhead100ns(at);
     }
 
@@ -4580,7 +4581,7 @@ namespace mortalsc::ui
         if (!job) return;
         if (m_bgRunning.load())
         {
-            SetStatus("上一个后台任务尚未完成，请稍候");
+            SetStatus(TrS("上一个后台任务尚未完成，请稍候"));
             return;
         }
         if (m_bgThread.joinable() && m_bgThread.get_id() != std::this_thread::get_id()) m_bgThread.join();
@@ -4601,7 +4602,7 @@ namespace mortalsc::ui
             try
             {
                 ok = static_cast<bool>(j->work) && j->work(*j);
-                if (!ok && j->error.empty()) j->error = "未知错误";
+                if (!ok && j->error.empty()) j->error = TrS("未知错误");
             }
             catch (const std::exception& ex)
             {
@@ -4610,7 +4611,7 @@ namespace mortalsc::ui
             }
             catch (...)
             {
-                j->error = "未知错误";
+                j->error = TrS("未知错误");
                 ok = false;
             }
             j->done.store(true);
@@ -4660,7 +4661,7 @@ namespace mortalsc::ui
             }
             return;
         }
-        const std::string error = job->failurePrefix + (job->error.empty() ? std::string("未知错误") : job->error);
+        const std::string error = job->failurePrefix + (job->error.empty() ? std::string(TrS("未知错误")) : job->error);
         SetStatus(error);
         LogWarn("[timeline-editor] background edit failed: " + error);
     }
@@ -4669,7 +4670,7 @@ namespace mortalsc::ui
     {
         if (m_host.automation) return;
         std::wstring path;
-        if (!te::TePickMediaFileDialog(m_hwnd, mode == ImportMediaMode::Copy ? L"复制导入媒体" : L"引用导入媒体", L"", path)) return;
+        if (!te::TePickMediaFileDialog(m_hwnd, mode == ImportMediaMode::Copy ? TrSource(L"复制导入媒体") : TrSource(L"引用导入媒体"), L"", path)) return;
         ImportMediaPath(WideToUtf8(path), mode);
     }
 
@@ -4678,14 +4679,14 @@ namespace mortalsc::ui
         if (pathUtf8.empty() || !m_timeline) return false;
         if (m_bgRunning.load())
         {
-            SetStatus("上一个后台任务尚未完成，请稍候");
+            SetStatus(TrS("上一个后台任务尚未完成，请稍候"));
             return false;
         }
         auto job = std::make_shared<BgEditJob>();
         const bool copy = mode == ImportMediaMode::Copy;
-        job->title = copy ? "正在复制并导入媒体" : "正在引用导入媒体";
-        job->successMessage = copy ? "已复制导入媒体并插入时间线" : "已引用导入媒体并插入时间线";
-        job->failurePrefix = "导入失败：";
+        job->title = copy ? TrS("正在复制并导入媒体") : TrS("正在引用导入媒体");
+        job->successMessage = copy ? TrS("已复制导入媒体并插入时间线") : TrS("已引用导入媒体并插入时间线");
+        job->failurePrefix = TrS("导入失败：");
         std::shared_ptr<const EditTimeline> base = m_timeline;
         const std::string packageDir = m_packageDirUtf8;
         const std::string mediaPath = pathUtf8;
@@ -4725,7 +4726,7 @@ namespace mortalsc::ui
             initialDir = Utf8ToWide(te_detail::ParentDirOf(resolved.value));
         }
         std::wstring path;
-        if (!te::TePickMediaFileDialog(m_hwnd, L"重新链接媒体文件", initialDir, path)) return;
+        if (!te::TePickMediaFileDialog(m_hwnd, TrSource(L"重新链接媒体文件"), initialDir, path)) return;
         RelinkSourcePath(sourceId, WideToUtf8(path));
     }
 
@@ -4734,13 +4735,13 @@ namespace mortalsc::ui
         if (sourceId.empty() || pathUtf8.empty() || !m_timeline) return false;
         if (m_bgRunning.load())
         {
-            SetStatus("上一个后台任务尚未完成，请稍候");
+            SetStatus(TrS("上一个后台任务尚未完成，请稍候"));
             return false;
         }
         auto job = std::make_shared<BgEditJob>();
-        job->title = "正在重新链接媒体";
-        job->successMessage = "已重新链接媒体源";
-        job->failurePrefix = "重新链接失败：";
+        job->title = TrS("正在重新链接媒体");
+        job->successMessage = TrS("已重新链接媒体源");
+        job->failurePrefix = TrS("重新链接失败：");
         std::shared_ptr<const EditTimeline> base = m_timeline;
         const std::string packageDir = m_packageDirUtf8;
         const std::string mediaPath = pathUtf8;
@@ -4831,7 +4832,7 @@ namespace mortalsc::ui
         {
             cancel = true;
             std::weak_ptr<TimelineEditorWindow> weak = weak_from_this();
-            ShowConfirm(L"导出仍在进行", L"关闭剪辑台会取消当前导出并删除未完成的文件。确定要关闭吗？",
+            ShowConfirm(TrSource(L"导出仍在进行"), TrSource(L"关闭剪辑台会取消当前导出并删除未完成的文件。确定要关闭吗？"),
                 [weak]() { auto self = weak.lock(); if (self) self->Close(true); });
             return;
         }
@@ -4880,7 +4881,7 @@ namespace mortalsc::ui
         dlg.XamlRoot(m_root.XamlRoot());
         dlg.Title(winrt::box_value(winrt::hstring(title)));
         dlg.Content(winrt::box_value(winrt::hstring(body)));
-        dlg.CloseButtonText(winrt::hstring(L"确定"));
+        dlg.CloseButtonText(winrt::hstring(TrSource(L"确定")));
         dlg.DefaultButton(c::ContentDialogButton::Close);
         m_dialogOpen = true;
         auto weak = weak_from_this();
@@ -4923,8 +4924,8 @@ namespace mortalsc::ui
         dlg.XamlRoot(m_root.XamlRoot());
         dlg.Title(winrt::box_value(winrt::hstring(title)));
         dlg.Content(winrt::box_value(winrt::hstring(body)));
-        dlg.PrimaryButtonText(winrt::hstring(L"确定"));
-        dlg.CloseButtonText(winrt::hstring(L"取消"));
+        dlg.PrimaryButtonText(winrt::hstring(TrSource(L"确定")));
+        dlg.CloseButtonText(winrt::hstring(TrSource(L"取消")));
         dlg.DefaultButton(c::ContentDialogButton::Close);
         m_dialogOpen = true;
         auto weak = weak_from_this();
@@ -5042,8 +5043,8 @@ namespace mortalsc::ui
                 if (!meta.empty()) meta += L" \u00B7 ";
                 meta += te::TeFormatDurationHuman(source.duration100ns);
             }
-            meta += source.hasAudio ? L" \u00B7 \u6709\u97F3\u9891" : L" \u00B7 \u65E0\u97F3\u9891";
-            if (source.external) meta += L" \u00B7 \u5916\u90E8\u6587\u4EF6";
+            meta += source.hasAudio ? TrSource(L" \u00B7 \u6709\u97F3\u9891") : TrSource(L" \u00B7 \u65E0\u97F3\u9891");
+            if (source.external) meta += TrSource(L" \u00B7 \u5916\u90E8\u6587\u4EF6");
             return meta;
         }
 
@@ -5063,12 +5064,12 @@ namespace mortalsc::ui
         inline std::wstring CacheBadgeText(const wchar_t* prefix, te::TeCacheState state, const std::string& error)
         {
             std::wstring text(prefix);
-            const wchar_t* label = te::TeCacheStateLabel(state);
+            const std::wstring label = te::TeCacheStateLabel(state);
             if (state == te::TeCacheState::Ready)
             {
                 text += L"\u2713";
             }
-            else if (label && *label)
+            else if (!label.empty())
             {
                 text += label;
             }
@@ -5155,8 +5156,8 @@ namespace mortalsc::ui
             std::wstring summary;
             if (m_timeline)
             {
-                summary = std::to_wstring(sourceCount) + L" \u4E2A\u5A92\u4F53\u6E90 \u00B7 " +
-                    std::to_wstring(m_timeline->clips.size()) + L" \u4E2A\u7247\u6BB5";
+                summary = std::to_wstring(sourceCount) + TrSource(L" \u4E2A\u5A92\u4F53\u6E90 \u00B7 ") +
+                    std::to_wstring(m_timeline->clips.size()) + TrSource(L" \u4E2A\u7247\u6BB5");
                 if (m_timeline->Duration100ns() > 0) summary += L" \u00B7 " + te::TeFormatTimecode(m_timeline->Duration100ns());
             }
             m_binSummary.Text(winrt::hstring(summary));
@@ -5254,7 +5255,7 @@ namespace mortalsc::ui
         auto gripIcon = te::TeIcon(m_theme, L"\uE76F", 13.0, m_theme.textSecondary);
         grip.Child(gripIcon);
         c::ToolTipService::SetToolTip(grip, winrt::box_value(winrt::hstring(
-            L"\u62D6\u5230\u65F6\u95F4\u7EBF\u63D2\u5165\u6240\u9009\u8303\u56F4\u7684\u7247\u6BB5")));
+            TrSource(L"\u62D6\u5230\u65F6\u95F4\u7EBF\u63D2\u5165\u6240\u9009\u8303\u56F4\u7684\u7247\u6BB5"))));
         c::Grid::SetColumn(grip, 1);
         head.Children().Append(grip);
         body.Children().Append(head);
@@ -5278,7 +5279,7 @@ namespace mortalsc::ui
         barCanvas.Children().Append(hi);
         bar.Child(barCanvas);
         c::ToolTipService::SetToolTip(bar, winrt::box_value(winrt::hstring(
-            L"\u5728\u6761\u4E0A\u62D6\u52A8\u9884\u9009\u6765\u6E90\u8303\u56F4\uFF1B\u53CC\u51FB\u6062\u590D\u6574\u6BB5")));
+            TrSource(L"\u5728\u6761\u4E0A\u62D6\u52A8\u9884\u9009\u6765\u6E90\u8303\u56F4\uFF1B\u53CC\u51FB\u6062\u590D\u6574\u6BB5"))));
         auto rangeText = te::TeText(m_theme, L"", 10.5, true, true);
 
         auto updateRange = [bar, hi, rangeText, srcDurSec, sourceId, sourceDuration = source.duration100ns, this]()
@@ -5305,13 +5306,13 @@ namespace mortalsc::ui
             hi.Opacity(r.touched ? 0.95 : 0.35);
             if (r.touched)
             {
-                rangeText.Text(winrt::hstring(L"\u8303\u56F4 " + te::TeFormatTimecode(te::TeSecTo100(inSec)) + L" \u2013 " +
-                    te::TeFormatTimecode(te::TeSecTo100(outSec)) + L" \u00B7 \u53CC\u51FB\u6761\u6062\u590D\u6574\u6BB5"));
+                rangeText.Text(winrt::hstring(TrSource(L"\u8303\u56F4 ") + te::TeFormatTimecode(te::TeSecTo100(inSec)) + L" \u2013 " +
+                    te::TeFormatTimecode(te::TeSecTo100(outSec)) + TrSource(L" \u00B7 \u53CC\u51FB\u6761\u6062\u590D\u6574\u6BB5")));
             }
             else
             {
-                rangeText.Text(winrt::hstring(L"\u5168\u6BB5 " + te::TeFormatTimecode(sourceDuration) +
-                    L" \u00B7 \u5728\u6761\u4E0A\u62D6\u52A8\u53EF\u9884\u9009\u8303\u56F4"));
+                rangeText.Text(winrt::hstring(TrSource(L"\u5168\u6BB5 ") + te::TeFormatTimecode(sourceDuration) +
+                    TrSource(L" \u00B7 \u5728\u6761\u4E0A\u62D6\u52A8\u53EF\u9884\u9009\u8303\u56F4")));
             }
         };
         auto secAt = [bar, srcDurSec](inp::PointerRoutedEventArgs const& e) -> double
@@ -5388,7 +5389,7 @@ namespace mortalsc::ui
             if (!ids.empty())
             {
                 SelectClipIds(ids);
-                SetStatus("\u5DF2\u9009\u4E2D\u8BE5\u5A92\u4F53\u6E90\u7684\u5168\u90E8\u7247\u6BB5");
+                SetStatus(TrS("\u5DF2\u9009\u4E2D\u8BE5\u5A92\u4F53\u6E90\u7684\u5168\u90E8\u7247\u6BB5"));
             }
             e.Handled(true);
         });
@@ -5439,7 +5440,7 @@ namespace mortalsc::ui
                 m_dragPayload.sourceId, m_dragPayload.sourceIn100ns, m_dragPayload.sourceOut100ns)));
             try
             {
-                e.Data().Properties().Title(winrt::hstring(L"\u63D2\u5165\u5A92\u4F53\u7247\u6BB5"));
+                e.Data().Properties().Title(winrt::hstring(TrSource(L"\u63D2\u5165\u5A92\u4F53\u7247\u6BB5")));
             }
             catch (...) {}
         });
@@ -5485,30 +5486,30 @@ namespace mortalsc::ui
             std::wstring info;
             if (!m_timeline || m_timeline->clips.empty())
             {
-                info = L"\u65F6\u95F4\u7EBF\u8FD8\u6CA1\u6709\u7247\u6BB5\u3002\n\u4F7F\u7528\u5A92\u4F53\u533A\u7684\u300C\u590D\u5236\u5BFC\u5165 / \u5F15\u7528\u5BFC\u5165\u300D\u6DFB\u52A0\u5A92\u4F53\u3002";
+                info = TrSource(L"\u65F6\u95F4\u7EBF\u8FD8\u6CA1\u6709\u7247\u6BB5\u3002\n\u4F7F\u7528\u5A92\u4F53\u533A\u7684\u300C\u590D\u5236\u5BFC\u5165 / \u5F15\u7528\u5BFC\u5165\u300D\u6DFB\u52A0\u5A92\u4F53\u3002");
             }
             else if (!clip)
             {
-                info = L"\u672A\u9009\u62E9\u7247\u6BB5\u3002\n\u70B9\u51FB\u65F6\u95F4\u7EBF\u4E2D\u7684\u7247\u6BB5\uFF0C\u6216\u628A\u64AD\u653E\u5934\u79FB\u5230\u7247\u6BB5\u5185\u3002";
+                info = TrSource(L"\u672A\u9009\u62E9\u7247\u6BB5\u3002\n\u70B9\u51FB\u65F6\u95F4\u7EBF\u4E2D\u7684\u7247\u6BB5\uFF0C\u6216\u628A\u64AD\u653E\u5934\u79FB\u5230\u7247\u6BB5\u5185\u3002");
             }
             else
             {
-                info = std::wstring(te_detail::ClipKindLabel(clip->kind));
+                info = te_detail::ClipKindLabel(clip->kind);
                 if (clip->kind == EditClipKind::Media)
                 {
                     info += L" \u00B7 ";
-                    info += source ? mortalsc::Utf8ToWide(te_detail::SourceNameUtf8(*source)) : L"\uFF08\u5A92\u4F53\u6E90\u7F3A\u5931\uFF09";
+                    info += source ? mortalsc::Utf8ToWide(te_detail::SourceNameUtf8(*source)) : TrSource(L"\uFF08\u5A92\u4F53\u6E90\u7F3A\u5931\uFF09");
                 }
-                info += L"\n\u65F6\u95F4\u7EBF ";
+                info += TrSource(L"\n\u65F6\u95F4\u7EBF ");
                 info += te_detail::SpanText(clip->timelineStart100ns, clip->TimelineEnd100ns());
                 info += L" \u00B7 " + te::TeFormatDurationHuman(clip->duration100ns);
                 if (clip->kind == EditClipKind::Media)
                 {
-                    info += L"\n\u6765\u6E90 " + te_detail::SpanText(clip->sourceIn100ns, clip->sourceOut100ns);
-                    if (std::abs(clip->speed - 1.0) > 1e-9) info += L" \u00B7 \u901F\u5EA6 " + te_detail::SpeedText(clip->speed);
+                    info += TrSource(L"\n\u6765\u6E90 ") + te_detail::SpanText(clip->sourceIn100ns, clip->sourceOut100ns);
+                    if (std::abs(clip->speed - 1.0) > 1e-9) info += TrSource(L" \u00B7 \u901F\u5EA6 ") + te_detail::SpeedText(clip->speed);
                 }
-                if (!clip->label.empty()) info += L"\n\u6807\u7B7E\uFF1A" + mortalsc::Utf8ToWide(clip->label);
-                if (m_selection.size() > 1) info += L"\n\u5DF2\u9009\u62E9 " + std::to_wstring(m_selection.size()) + L" \u4E2A\u7247\u6BB5";
+                if (!clip->label.empty()) info += TrSource(L"\n\u6807\u7B7E\uFF1A") + mortalsc::Utf8ToWide(clip->label);
+                if (m_selection.size() > 1) info += TrSource(L"\n\u5DF2\u9009\u62E9 ") + std::to_wstring(m_selection.size()) + TrSource(L" \u4E2A\u7247\u6BB5");
             }
             m_clipInfoText.Text(winrt::hstring(info));
         }
@@ -5532,32 +5533,32 @@ namespace mortalsc::ui
         {
             m_mergeAllBtn.IsEnabled(!m_mergeBoundaries.empty());
             m_mergeAllBtn.Content(winrt::box_value(winrt::hstring(m_mergeBoundaries.empty()
-                ? std::wstring(L"\u5408\u5E76\u5168\u90E8\u76F8\u90BB\u540C\u6E90\u7247\u6BB5")
-                : L"\u5408\u5E76\u5168\u90E8\u76F8\u90BB\u540C\u6E90\u7247\u6BB5 (" + std::to_wstring(m_mergeBoundaries.size()) + L")")));
+                ? std::wstring(TrSource(L"\u5408\u5E76\u5168\u90E8\u76F8\u90BB\u540C\u6E90\u7247\u6BB5"))
+                : TrSource(L"\u5408\u5E76\u5168\u90E8\u76F8\u90BB\u540C\u6E90\u7247\u6BB5 (") + std::to_wstring(m_mergeBoundaries.size()) + L")")));
         }
         if (m_projectInfoText)
         {
-            std::wstring info = L"\u9879\u76EE\uFF1A" + mortalsc::Utf8ToWide(m_projectName);
+            std::wstring info = TrSource(L"\u9879\u76EE\uFF1A") + mortalsc::Utf8ToWide(m_projectName);
             if (m_timeline)
             {
-                info += L"\n\u7247\u6BB5 " + std::to_wstring(m_timeline->clips.size()) +
-                    L" \u00B7 \u6807\u8BB0 " + std::to_wstring(m_timeline->markers.size()) +
-                    L" \u00B7 \u5A92\u4F53\u6E90 " + std::to_wstring(m_timeline->sources.size());
-                info += L"\n\u65F6\u957F " + te::TeFormatDurationHuman(m_timeline->Duration100ns());
+                info += TrSource(L"\n\u7247\u6BB5 ") + std::to_wstring(m_timeline->clips.size()) +
+                    TrSource(L" \u00B7 \u6807\u8BB0 ") + std::to_wstring(m_timeline->markers.size()) +
+                    TrSource(L" \u00B7 \u5A92\u4F53\u6E90 ") + std::to_wstring(m_timeline->sources.size());
+                info += TrSource(L"\n\u65F6\u957F ") + te::TeFormatDurationHuman(m_timeline->Duration100ns());
                 if (m_primaryW && m_primaryH)
                 {
                     info += L" \u00B7 " + std::to_wstring(m_primaryW) + L"\u00D7" + std::to_wstring(m_primaryH);
                 }
                 info += m_timeline->derivedFromLegacyProject
-                    ? L"\n\u6765\u6E90\uFF1A\u65E7\u7248\u5DE5\u7A0B\uFF08\u6574\u6BB5\u7247\u6BB5\uFF0C\u9996\u6B21\u7F16\u8F91\u540E\u5199\u5165 edit_timeline.json\uFF09"
-                    : L"\n\u6765\u6E90\uFF1A\u526A\u8F91\u65F6\u95F4\u7EBF\uFF08edit_timeline.json\uFF09";
+                    ? TrSource(L"\n\u6765\u6E90\uFF1A\u65E7\u7248\u5DE5\u7A0B\uFF08\u6574\u6BB5\u7247\u6BB5\uFF0C\u9996\u6B21\u7F16\u8F91\u540E\u5199\u5165 edit_timeline.json\uFF09")
+                    : TrSource(L"\n\u6765\u6E90\uFF1A\u526A\u8F91\u65F6\u95F4\u7EBF\uFF08edit_timeline.json\uFF09");
             }
-            info += m_dirty ? L"\n\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539" : (TimelineFileExists() ? L"\n\u5DF2\u4FDD\u5B58" : L"\n\u5C1A\u672A\u5199\u5165 edit_timeline.json");
-            if (m_previewError.empty()) info += L"\n\u7F13\u5B58\u76EE\u5F55\uFF1A<\u7528\u6237\u76EE\u5F55>\\.mortalsc\\cache";
-            else info += L"\n\u9884\u89C8\uFF1A" + mortalsc::Utf8ToWide(m_previewError);
+            info += m_dirty ? TrSource(L"\n\u6709\u672A\u4FDD\u5B58\u7684\u66F4\u6539") : (TimelineFileExists() ? TrSource(L"\n\u5DF2\u4FDD\u5B58") : TrSource(L"\n\u5C1A\u672A\u5199\u5165 edit_timeline.json"));
+            if (m_previewError.empty()) info += TrSource(L"\n\u7F13\u5B58\u76EE\u5F55\uFF1A<\u7528\u6237\u76EE\u5F55>\\.mortalsc\\cache");
+            else info += TrSource(L"\n\u9884\u89C8\uFF1A") + mortalsc::Utf8ToWide(m_previewError);
             if (m_timeline && m_timeline->schemaVersion > 0)
             {
-                info += L"\n\u65F6\u95F4\u7EBF\u7ED3\u6784 v" + std::to_wstring(m_timeline->schemaVersion);
+                info += TrSource(L"\n\u65F6\u95F4\u7EBF\u7ED3\u6784 v") + std::to_wstring(m_timeline->schemaVersion);
             }
             m_projectInfoText.Text(winrt::hstring(info));
         }
@@ -5629,11 +5630,11 @@ namespace mortalsc::ui
         if (count > shown)
         {
             m_markerList.Children().Append(te::TeText(m_theme,
-                L"\u2026 \u53E6\u6709 " + std::to_wstring(count - shown) + L" \u4E2A\u6807\u8BB0", 10.5, true));
+                TrSource(L"\u2026 \u53E6\u6709 ") + std::to_wstring(count - shown) + TrSource(L" \u4E2A\u6807\u8BB0"), 10.5, true));
         }
     }
 
-    inline void TimelineEditorWindow::SetPlayButtonGlyph(const wchar_t* glyph, const wchar_t* tooltip)
+    inline void TimelineEditorWindow::SetPlayButtonGlyph(const wchar_t* glyph, const std::wstring& tooltip)
     {
         if (!m_playBtn) return;
         m_playBtn.Content(te::TeIcon(m_theme, glyph, 14.0, m_theme.textPrimary));
@@ -5706,8 +5707,8 @@ namespace mortalsc::ui
                 m_voiceoverBtn.Content(sp);
             }
             te::ctl::ToolTipService::SetToolTip(m_voiceoverBtn, winrt::box_value(winrt::hstring(recording
-                ? L"停止录制并把旁白落到播放头处 (Space)"
-                : L"在播放头录制旁白（原片静音播放；空格落轨，Esc 放弃）")));
+                ? TrSource(L"停止录制并把旁白落到播放头处 (Space)")
+                : TrSource(L"在播放头录制旁白（原片静音播放；空格落轨，Esc 放弃）"))));
         }
         if (m_audioUi.importBtn) m_audioUi.importBtn.IsEnabled(!m_bgRunning.load() && hasClips && m_voJob == nullptr);
         if (m_audioUi.compactBtn) m_audioUi.compactBtn.IsEnabled(!busy && m_timeline && !m_timeline->audio.clips.empty());
@@ -5715,21 +5716,21 @@ namespace mortalsc::ui
         {
             m_audioUi.voiceoverBtn.IsEnabled(hasClips && !busy && !m_host.automation);
             if (m_host.automation) m_audioUi.voiceoverBtn.IsEnabled(false);
-            m_audioUi.voiceoverBtn.Content(winrt::box_value(winrt::hstring(m_voJob ? L"停止并落轨 (Space)" : L"录制旁白")));
+            m_audioUi.voiceoverBtn.Content(winrt::box_value(winrt::hstring(m_voJob ? TrSource(L"停止并落轨 (Space)") : TrSource(L"录制旁白"))));
         }
         if (m_audioUi.exportM4aBtn)
         {
             const bool m4aBusy = m_audioExportState == ExportState::Running;
             m_audioUi.exportM4aBtn.IsEnabled(hasClips && !busy && !m4aBusy);
             m_audioUi.exportM4aBtn.Content(winrt::box_value(winrt::hstring(m4aBusy
-                ? std::wstring(L"导出中 ") + std::to_wstring(m_audioExportPercent) + L"%"
-                : L"导出纯音频 .m4a")));
+                ? std::wstring(TrSource(L"导出中 ")) + std::to_wstring(m_audioExportPercent) + L"%"
+                : TrSource(L"导出纯音频 .m4a"))));
         }
         if (m_audioUi.synthAuditionTypingBtn) m_audioUi.synthAuditionTypingBtn.IsEnabled(!m_voJob);
         if (m_audioUi.synthAuditionClickBtn) m_audioUi.synthAuditionClickBtn.IsEnabled(!m_voJob);
         if (m_audioUi.synthAuditionWhooshBtn) m_audioUi.synthAuditionWhooshBtn.IsEnabled(!m_voJob);
         SetPlayButtonGlyph(m_playing ? L"\uE769" : L"\uE768",
-            m_playing ? L"\u6682\u505C (Space)" : L"\u64AD\u653E / \u6682\u505C (Space)");
+            m_playing ? TrSource(L"\u6682\u505C (Space)") : TrSource(L"\u64AD\u653E / \u6682\u505C (Space)"));
         if (m_exportBtn) m_exportBtn.IsEnabled(!busy && hasClips);
         if (m_expStartBtn) m_expStartBtn.IsEnabled(!busy && hasClips);
         if (m_importCopyBtn) m_importCopyBtn.IsEnabled(!m_bgRunning.load());
@@ -5738,7 +5739,7 @@ namespace mortalsc::ui
         {
             const bool cancelling = busy && m_exportJob && m_exportJob->cancel.load();
             m_exportCancelBtn.IsEnabled(busy && !cancelling);
-            m_exportCancelBtn.Content(winrt::box_value(winrt::hstring(cancelling ? L"\u6B63\u5728\u53D6\u6D88\u2026" : L"\u53D6\u6D88\u5BFC\u51FA")));
+            m_exportCancelBtn.Content(winrt::box_value(winrt::hstring(cancelling ? TrSource(L"\u6B63\u5728\u53D6\u6D88\u2026") : TrSource(L"\u53D6\u6D88\u5BFC\u51FA"))));
         }
     }
 
@@ -5750,33 +5751,33 @@ namespace mortalsc::ui
             if (m_previewW > 0 && m_previewH > 0)
             {
                 stats += std::to_wstring(m_previewW) + L"\u00D7" + std::to_wstring(m_previewH);
-                stats += m_layout.lowResPreview ? L" \u6D41\u7545" : L" \u539F\u753B";
+                stats += m_layout.lowResPreview ? TrSource(L" \u6D41\u7545") : TrSource(L" \u539F\u753B");
             }
             if (m_lastFrameUsedGpu) stats += L" \u00B7 GPU";
-            stats += m_layout.snapEnabled ? L" \u00B7 \u5438\u9644\u5F00" : L" \u00B7 \u5438\u9644\u5173";
+            stats += m_layout.snapEnabled ? TrSource(L" \u00B7 \u5438\u9644\u5F00") : TrSource(L" \u00B7 \u5438\u9644\u5173");
             if (m_timeline && te_motion::HasMotion(*m_timeline))
             {
-                stats += L" \u00B7 \u8FD0\u955C";
+                stats += TrSource(L" \u00B7 \u8FD0\u955C");
                 if (m_lastFrameMotionApplied) stats += m_lastFrameMotionSubframes > 1
-                    ? L" \u00B7 " + std::to_wstring(m_lastFrameMotionSubframes) + L" \u5B50\u5E27"
+                    ? L" \u00B7 " + std::to_wstring(m_lastFrameMotionSubframes) + TrSource(L" \u5B50\u5E27")
                     : std::wstring();
             }
-            if (m_bgRunning.load()) stats += L" \u00B7 \u540E\u53F0\u4EFB\u52A1\u4E2D";
-            if (m_exportState == ExportState::Running) stats += L" \u00B7 \u5BFC\u51FA\u4E2D";
+            if (m_bgRunning.load()) stats += TrSource(L" \u00B7 \u540E\u53F0\u4EFB\u52A1\u4E2D");
+            if (m_exportState == ExportState::Running) stats += TrSource(L" \u00B7 \u5BFC\u51FA\u4E2D");
             // v0.11 audio
-            if (m_voJob) stats += L" \u00B7 \u65C1\u767D\u5F55\u5236\u4E2D";
-            if (m_audioExportState == ExportState::Running) stats += L" \u00B7 .m4a \u5BFC\u51FA\u4E2D";
-            if (m_audioAnalysisState.load() == 1) stats += L" \u00B7 \u54CD\u5EA6\u5206\u6790\u4E2D";
-            if (m_audioPlaying.load()) stats += L" \u00B7 \u97F3\u9891\u9884\u89C8";
-            if (stats.empty()) stats = L"\u5C31\u7EEA";
+            if (m_voJob) stats += TrSource(L" \u00B7 \u65C1\u767D\u5F55\u5236\u4E2D");
+            if (m_audioExportState == ExportState::Running) stats += TrSource(L" \u00B7 .m4a \u5BFC\u51FA\u4E2D");
+            if (m_audioAnalysisState.load() == 1) stats += TrSource(L" \u00B7 \u54CD\u5EA6\u5206\u6790\u4E2D");
+            if (m_audioPlaying.load()) stats += TrSource(L" \u00B7 \u97F3\u9891\u9884\u89C8");
+            if (stats.empty()) stats = TrSource(L"\u5C31\u7EEA");
             m_statsText.Text(winrt::hstring(stats));
         }
-        if (m_statusText && m_statusUtf8.empty()) m_statusText.Text(winrt::hstring(L"\u5C31\u7EEA"));
+        if (m_statusText && m_statusUtf8.empty()) m_statusText.Text(winrt::hstring(TrSource(L"\u5C31\u7EEA")));
     }
 
     inline void TimelineEditorWindow::UpdateTitle()
     {
-        std::wstring title = L"\u526A\u8F91\u53F0 \u2014 " + mortalsc::Utf8ToWide(m_projectName);
+        std::wstring title = TrSource(L"\u526A\u8F91\u53F0 \u2014 ") + mortalsc::Utf8ToWide(m_projectName);
         if (m_dirty) title += L" *";
         if (m_titleText) m_titleText.Text(winrt::hstring(title));
         try { m_window.Title(winrt::hstring(title)); } catch (...) {}
@@ -5798,15 +5799,15 @@ namespace mortalsc::ui
                     const EditClip& clip = m_timeline->clips[static_cast<size_t>(index)];
                     badge = te_detail::ClipKindLabel(clip.kind);
                     if (clip.kind == EditClipKind::Media && std::abs(clip.speed - 1.0) > 1e-9) badge += L" \u00B7 " + te_detail::SpeedText(clip.speed);
-                    badge += L" \u00B7 \u7247\u6BB5 " + std::to_wstring(index + 1) + L"/" + std::to_wstring(m_timeline->clips.size());
+                    badge += TrSource(L" \u00B7 \u7247\u6BB5 ") + std::to_wstring(index + 1) + L"/" + std::to_wstring(m_timeline->clips.size());
                 }
                 else
                 {
-                    badge = m_timeline->clips.empty() ? L"\u7A7A\u65F6\u95F4\u7EBF" : L"\u7ED3\u5C3E";
+                    badge = m_timeline->clips.empty() ? TrSource(L"\u7A7A\u65F6\u95F4\u7EBF") : TrSource(L"\u7ED3\u5C3E");
                 }
             }
-            if (m_hover100ns >= 0) badge += L" \u00B7 \u60AC\u505C\u9884\u89C8";
-            if (m_lastFrameHasPip) badge += L" \u00B7 \u753B\u4E2D\u753B";
+            if (m_hover100ns >= 0) badge += TrSource(L" \u00B7 \u60AC\u505C\u9884\u89C8");
+            if (m_lastFrameHasPip) badge += TrSource(L" \u00B7 \u753B\u4E2D\u753B");
             m_monitorBadge.Text(winrt::hstring(badge));
         }
     }
@@ -5818,15 +5819,15 @@ namespace mortalsc::ui
         std::wstring text;
         if (!m_timeline || m_timeline->clips.empty())
         {
-            text = L"\u65F6\u95F4\u7EBF\u4E3A\u7A7A\u3002\n\u4ECE\u5A92\u4F53\u533A\u62D6\u5165\u7247\u6BB5\uFF0C\u6216\u4F7F\u7528\u300C\u590D\u5236\u5BFC\u5165 / \u5F15\u7528\u5BFC\u5165\u300D\u6DFB\u52A0\u5A92\u4F53\u3002";
+            text = TrSource(L"\u65F6\u95F4\u7EBF\u4E3A\u7A7A\u3002\n\u4ECE\u5A92\u4F53\u533A\u62D6\u5165\u7247\u6BB5\uFF0C\u6216\u4F7F\u7528\u300C\u590D\u5236\u5BFC\u5165 / \u5F15\u7528\u5BFC\u5165\u300D\u6DFB\u52A0\u5A92\u4F53\u3002");
         }
         else if (!m_previewError.empty())
         {
-            text = L"\u9884\u89C8\u4E0D\u53EF\u7528\uFF1A\n" + mortalsc::Utf8ToWide(m_previewError) + L"\n\uFF08\u5BFC\u51FA\u4E0D\u53D7\u5F71\u54CD\uFF09";
+            text = TrSource(L"\u9884\u89C8\u4E0D\u53EF\u7528\uFF1A\n") + mortalsc::Utf8ToWide(m_previewError) + TrSource(L"\n\uFF08\u5BFC\u51FA\u4E0D\u53D7\u5F71\u54CD\uFF09");
         }
         else if (m_shown100ns < 0)
         {
-            text = m_layout.lowResPreview ? L"\u6B63\u5728\u6253\u5F00\u6D41\u7545\u9884\u89C8\u2026" : L"\u6B63\u5728\u6253\u5F00\u539F\u753B\u9884\u89C8\u2026";
+            text = m_layout.lowResPreview ? TrSource(L"\u6B63\u5728\u6253\u5F00\u6D41\u7545\u9884\u89C8\u2026") : TrSource(L"\u6B63\u5728\u6253\u5F00\u539F\u753B\u9884\u89C8\u2026");
         }
         if (!text.empty())
         {
@@ -5852,12 +5853,12 @@ namespace mortalsc::ui
         {
             wchar_t zoom[32]{};
             swprintf_s(zoom, L"%.0f", m_timelineCtl.Zoom());
-            std::wstring info = L"\u7F29\u653E " + std::wstring(zoom) + L" px/s";
+            std::wstring info = TrSource(L"\u7F29\u653E ") + std::wstring(zoom) + L" px/s";
             if (m_timeline)
             {
-                info += L" \u00B7 \u7247\u6BB5 " + std::to_wstring(m_timeline->clips.size()) +
-                    L" \u00B7 \u6807\u8BB0 " + std::to_wstring(m_timeline->markers.size()) +
-                    L" \u00B7 \u65F6\u957F " + te::TeFormatDurationHuman(m_timeline->Duration100ns());
+                info += TrSource(L" \u00B7 \u7247\u6BB5 ") + std::to_wstring(m_timeline->clips.size()) +
+                    TrSource(L" \u00B7 \u6807\u8BB0 ") + std::to_wstring(m_timeline->markers.size()) +
+                    TrSource(L" \u00B7 \u65F6\u957F ") + te::TeFormatDurationHuman(m_timeline->Duration100ns());
             }
             m_timelineInfo.Text(winrt::hstring(info));
         }
@@ -5880,8 +5881,8 @@ namespace mortalsc::ui
         {
             m_expRangeSelectedRadio.IsEnabled(hasRange);
             m_expRangeSelectedRadio.Content(winrt::box_value(winrt::hstring(hasRange
-                ? L"\u6240\u9009\u8FDE\u7EED\u7247\u6BB5\u8303\u56F4 " + te_detail::SpanText(start100ns, end100ns) + L" (Alt+X)"
-                : L"\u6240\u9009\u8FDE\u7EED\u7247\u6BB5\u8303\u56F4 (Alt+X) \u2014 \u8BF7\u5148\u9009\u4E2D\u8FDE\u7EED\u7247\u6BB5")));
+                ? TrSource(L"\u6240\u9009\u8FDE\u7EED\u7247\u6BB5\u8303\u56F4 ") + te_detail::SpanText(start100ns, end100ns) + L" (Alt+X)"
+                : TrSource(L"\u6240\u9009\u8FDE\u7EED\u7247\u6BB5\u8303\u56F4 (Alt+X) \u2014 \u8BF7\u5148\u9009\u4E2D\u8FDE\u7EED\u7247\u6BB5"))));
         }
         if (!hasRange && m_expRangeOnly)
         {
@@ -5893,7 +5894,7 @@ namespace mortalsc::ui
             const bool hasClips = m_timeline && !m_timeline->clips.empty();
             m_expStartBtn.IsEnabled(hasClips && m_exportState != ExportState::Running);
             m_expStartBtn.Content(winrt::box_value(winrt::hstring(m_expRangeOnly
-                ? L"\u5BFC\u51FA\u6240\u9009\u8303\u56F4" : L"\u5BFC\u51FA\u6574\u4E2A\u65F6\u95F4\u7EBF")));
+                ? TrSource(L"\u5BFC\u51FA\u6240\u9009\u8303\u56F4") : TrSource(L"\u5BFC\u51FA\u6574\u4E2A\u65F6\u95F4\u7EBF"))));
         }
         RefreshExportEstimate();
     }
@@ -5903,7 +5904,7 @@ namespace mortalsc::ui
         if (!m_expEstimateText) return;
         if (!m_timeline || m_timeline->clips.empty())
         {
-            m_expEstimateText.Text(winrt::hstring(L"\u65F6\u95F4\u7EBF\u4E3A\u7A7A\uFF0C\u65E0\u6CD5\u5BFC\u51FA\u3002"));
+            m_expEstimateText.Text(winrt::hstring(TrSource(L"\u65F6\u95F4\u7EBF\u4E3A\u7A7A\uFF0C\u65E0\u6CD5\u5BFC\u51FA\u3002")));
             if (m_expMotionText) m_expMotionText.Text(winrt::hstring(L""));
             return;
         }
@@ -5912,45 +5913,45 @@ namespace mortalsc::ui
         Result<TimelineExportEstimate> estimate = EstimateTimelineExport(*m_timeline, options, m_primaryW, m_primaryH);
         if (!estimate.Ok())
         {
-            m_expEstimateText.Text(winrt::hstring(L"\u65E0\u6CD5\u4F30\u7B97\uFF1A" + mortalsc::Utf8ToWide(estimate.error.message)));
+            m_expEstimateText.Text(winrt::hstring(TrSource(L"\u65E0\u6CD5\u4F30\u7B97\uFF1A") + mortalsc::Utf8ToWide(estimate.error.message)));
             return;
         }
         const TimelineExportEstimate& e = estimate.value;
-        std::wstring text = L"\u8F93\u51FA " + std::to_wstring(e.width) + L"\u00D7" + std::to_wstring(e.height) +
+        std::wstring text = TrSource(L"\u8F93\u51FA ") + std::to_wstring(e.width) + L"\u00D7" + std::to_wstring(e.height) +
             L" \u00B7 " + std::to_wstring(e.fps) + L" fps \u00B7 " + mortalsc::Utf8ToWide(ToString(e.codec)) +
             L" \u00B7 " + mortalsc::Utf8ToWide(TimelineExportQualityLabel(e.quality)) +
-            L" \u00B7 \u65F6\u957F " + te::TeFormatDurationHuman(e.duration100ns);
-        text += L"\n\u89C6\u9891 " + std::to_wstring(e.videoBitrateMbps) + L" Mbps";
-        if (e.audioKbps > 0) text += L" \u00B7 \u97F3\u9891 " + std::to_wstring(e.audioKbps) + L" kbps";
-        text += L" \u00B7 \u9884\u8BA1\u7EA6 " + mortalsc::Utf8ToWide(FormatFileSizeHuman(e.estimatedSizeBytes));
+            TrSource(L" \u00B7 \u65F6\u957F ") + te::TeFormatDurationHuman(e.duration100ns);
+        text += TrSource(L"\n\u89C6\u9891 ") + std::to_wstring(e.videoBitrateMbps) + L" Mbps";
+        if (e.audioKbps > 0) text += TrSource(L" \u00B7 \u97F3\u9891 ") + std::to_wstring(e.audioKbps) + L" kbps";
+        text += TrSource(L" \u00B7 \u9884\u8BA1\u7EA6 ") + mortalsc::Utf8ToWide(FormatFileSizeHuman(e.estimatedSizeBytes));
         if (m_expRangeOnly)
         {
             int64_t start100ns = 0;
             int64_t end100ns = 0;
             if (SelectedContiguousRange(start100ns, end100ns))
             {
-                text += L"\n\u8303\u56F4 " + te_detail::SpanText(start100ns, end100ns);
+                text += TrSource(L"\n\u8303\u56F4 ") + te_detail::SpanText(start100ns, end100ns);
             }
         }
         if (e.hevcSpaceSaving && e.codec == VideoCodec::H264)
         {
-            text += L"\n\u63D0\u793A\uFF1A\u5207\u6362\u5230 HEVC \u53EF\u660E\u663E\u51CF\u5C0F\u6587\u4EF6\u4F53\u79EF\u3002";
+            text += TrSource(L"\n\u63D0\u793A\uFF1A\u5207\u6362\u5230 HEVC \u53EF\u660E\u663E\u51CF\u5C0F\u6587\u4EF6\u4F53\u79EF\u3002");
         }
         if (e.codec == VideoCodec::Hevc && m_hevcChecked && !m_hevcAvailable)
         {
-            text += L"\n\u6CE8\u610F\uFF1A\u672A\u68C0\u6D4B\u5230\u53EF\u7528\u7684 HEVC \u786C\u4EF6\u7F16\u7801\u5668\uFF0C\u5BFC\u51FA\u53EF\u80FD\u5931\u8D25\u3002";
+            text += TrSource(L"\n\u6CE8\u610F\uFF1A\u672A\u68C0\u6D4B\u5230\u53EF\u7528\u7684 HEVC \u786C\u4EF6\u7F16\u7801\u5668\uFF0C\u5BFC\u51FA\u53EF\u80FD\u5931\u8D25\u3002");
         }
         m_expEstimateText.Text(winrt::hstring(text));
         if (m_expMotionText)
         {
             const std::string summary = MotionSummaryUtf8();
-            m_expMotionText.Text(winrt::hstring(summary.empty() ? std::wstring() : L"\u8FD0\u955C\uFF1A" + mortalsc::Utf8ToWide(summary)));
+            m_expMotionText.Text(winrt::hstring(summary.empty() ? std::wstring() : TrSource(L"\u8FD0\u955C\uFF1A") + mortalsc::Utf8ToWide(summary)));
         }
         if (m_expSceneText)
         {
             std::wstring sceneLine;
             const std::string scSummary = SceneSummaryUtf8();
-            if (!scSummary.empty()) sceneLine = L"\u573A\u666F\uFF1A" + mortalsc::Utf8ToWide(scSummary);
+            if (!scSummary.empty()) sceneLine = TrSource(L"\u573A\u666F\uFF1A") + mortalsc::Utf8ToWide(scSummary);
             // v0.11: the mix chain summary travels with the scene line.
             if (m_timeline && !IsAudioIdentity(m_timeline->audio))
             {
@@ -5980,8 +5981,8 @@ namespace mortalsc::ui
         switch (m_exportState)
         {
         case ExportState::Running:
-            status = (m_exportJob && m_exportJob->cancel.load()) ? L"\u6B63\u5728\u53D6\u6D88\u5BFC\u51FA\u2026"
-                : L"\u6B63\u5728\u5BFC\u51FA\u2026 " + (m_exportJob ? mortalsc::Utf8ToWide(te_detail::FileNameOf(m_exportJob->outputPathUtf8)) : L"");
+            status = (m_exportJob && m_exportJob->cancel.load()) ? TrSource(L"\u6B63\u5728\u53D6\u6D88\u5BFC\u51FA\u2026")
+                : TrSource(L"\u6B63\u5728\u5BFC\u51FA\u2026 ") + (m_exportJob ? mortalsc::Utf8ToWide(te_detail::FileNameOf(m_exportJob->outputPathUtf8)) : L"");
             break;
         case ExportState::Completed:
         {
@@ -5992,15 +5993,15 @@ namespace mortalsc::ui
                 size = std::filesystem::file_size(mortalsc::PathFromUtf8(m_exportLastPath), ec);
                 if (ec) size = 0;
             }
-            status = L"\u5BFC\u51FA\u5B8C\u6210\uFF1A" + mortalsc::Utf8ToWide(m_exportLastPath) +
-                L"\uFF08" + mortalsc::Utf8ToWide(FormatFileSizeHuman(size)) + L"\uFF09";
+            status = TrSource(L"\u5BFC\u51FA\u5B8C\u6210\uFF1A") + mortalsc::Utf8ToWide(m_exportLastPath) +
+                TrSource(L"\uFF08") + mortalsc::Utf8ToWide(FormatFileSizeHuman(size)) + TrSource(L"\uFF09");
             break;
         }
         case ExportState::Cancelled:
-            status = L"\u5DF2\u53D6\u6D88\u5BFC\u51FA\uFF0C\u672A\u5B8C\u6210\u7684\u6587\u4EF6\u5DF2\u6E05\u7406\u3002";
+            status = TrSource(L"\u5DF2\u53D6\u6D88\u5BFC\u51FA\uFF0C\u672A\u5B8C\u6210\u7684\u6587\u4EF6\u5DF2\u6E05\u7406\u3002");
             break;
         case ExportState::Failed:
-            status = L"\u5BFC\u51FA\u5931\u8D25\uFF1A" + mortalsc::Utf8ToWide(m_exportLastError);
+            status = TrSource(L"\u5BFC\u51FA\u5931\u8D25\uFF1A") + mortalsc::Utf8ToWide(m_exportLastError);
             break;
         default:
             break;
@@ -6052,8 +6053,8 @@ namespace mortalsc::ui
         {
             visual->waveState = te::TeCacheState::Failed;
             visual->thumbState = te::TeCacheState::Failed;
-            visual->waveError = "\u6587\u4EF6\u7F3A\u5931";
-            visual->thumbError = "\u6587\u4EF6\u7F3A\u5931";
+            visual->waveError = TrS("\u6587\u4EF6\u7F3A\u5931");
+            visual->thumbError = TrS("\u6587\u4EF6\u7F3A\u5931");
             return;
         }
         if (!source->hasAudio)
@@ -6198,11 +6199,11 @@ namespace mortalsc::ui
         if (m_closed || m_closingStarted || !visual) return;
         namespace x = te::xaml;
         const std::string& id = visual->sourceId;
-        auto badgeText = [](const wchar_t* prefix, te::TeCacheState state, bool exists) -> std::wstring
+        auto badgeText = [](const std::wstring& prefix, te::TeCacheState state, bool exists) -> std::wstring
         {
-            if (!exists) return std::wstring(prefix) + L" \u00B7 \u6587\u4EF6\u7F3A\u5931";
-            const wchar_t* label = te::TeCacheStateLabel(state);
-            if (!label || !*label) return std::wstring(prefix);
+            if (!exists) return std::wstring(prefix) + TrSource(L" \u00B7 \u6587\u4EF6\u7F3A\u5931");
+            const std::wstring label = te::TeCacheStateLabel(state);
+            if (label.empty()) return std::wstring(prefix);
             return std::wstring(prefix) + L" \u00B7 " + label;
         };
         auto brushFor = [this](te::TeCacheState state, bool exists) -> te::med::Brush
@@ -6215,13 +6216,13 @@ namespace mortalsc::ui
         auto waveIt = m_cardWaveBadge.find(id);
         if (waveIt != m_cardWaveBadge.end() && waveIt->second)
         {
-            waveIt->second.Text(winrt::hstring(badgeText(L"\u6CE2\u5F62", visual->waveState, visual->fileExists)));
+            waveIt->second.Text(winrt::hstring(badgeText(TrSource(L"\u6CE2\u5F62"), visual->waveState, visual->fileExists)));
             waveIt->second.Foreground(brushFor(visual->waveState, visual->fileExists));
         }
         auto thumbIt = m_cardThumbBadge.find(id);
         if (thumbIt != m_cardThumbBadge.end() && thumbIt->second)
         {
-            thumbIt->second.Text(winrt::hstring(badgeText(L"\u7F29\u7565\u56FE", visual->thumbState, visual->fileExists)));
+            thumbIt->second.Text(winrt::hstring(badgeText(TrSource(L"\u7F29\u7565\u56FE"), visual->thumbState, visual->fileExists)));
             thumbIt->second.Foreground(brushFor(visual->thumbState, visual->fileExists));
         }
         auto missingIt = m_cardMissingBadge.find(id);
@@ -6500,7 +6501,7 @@ namespace mortalsc::ui
         }
         if (!ok)
         {
-            OnPreviewFailed(error.empty() ? "\u672A\u77E5\u9519\u8BEF" : error);
+            OnPreviewFailed(error.empty() ? TrS("\u672A\u77E5\u9519\u8BEF") : error);
             return;
         }
         m_previewError.clear();
@@ -6524,7 +6525,7 @@ namespace mortalsc::ui
         if (!frame.success)
         {
             if (frame.cancelled) return;
-            OnPreviewFailed(frame.error.message.empty() ? "\u6E32\u67D3\u5931\u8D25" : frame.error.message);
+            OnPreviewFailed(frame.error.message.empty() ? TrS("\u6E32\u67D3\u5931\u8D25") : frame.error.message);
             return;
         }
         if (!frame.bgraPixels.empty() && frame.width && frame.height)
@@ -6669,12 +6670,12 @@ namespace mortalsc::ui
     {
         if (m_exportState == ExportState::Running)
         {
-            SetStatus("\u5DF2\u6709\u5BFC\u51FA\u4EFB\u52A1\u5728\u8FD0\u884C");
+            SetStatus(TrS("\u5DF2\u6709\u5BFC\u51FA\u4EFB\u52A1\u5728\u8FD0\u884C"));
             return false;
         }
         if (!m_timeline || m_timeline->clips.empty())
         {
-            SetStatus("\u65F6\u95F4\u7EBF\u4E3A\u7A7A\uFF0C\u65E0\u6CD5\u5BFC\u51FA");
+            SetStatus(TrS("\u65F6\u95F4\u7EBF\u4E3A\u7A7A\uFF0C\u65E0\u6CD5\u5BFC\u51FA"));
             return false;
         }
         if (rangeOnly)
@@ -6683,7 +6684,7 @@ namespace mortalsc::ui
             int64_t end100ns = 0;
             if (!SelectedContiguousRange(start100ns, end100ns))
             {
-                SetStatus("\u8BF7\u5148\u9009\u4E2D\u8FDE\u7EED\u7684\u7247\u6BB5\u8303\u56F4");
+                SetStatus(TrS("\u8BF7\u5148\u9009\u4E2D\u8FDE\u7EED\u7684\u7247\u6BB5\u8303\u56F4"));
                 return false;
             }
         }
@@ -6698,9 +6699,9 @@ namespace mortalsc::ui
         if (made.Ok()) made = CheckDirectoryWritable(dir);
         if (!made.Ok())
         {
-            SetStatus("\u5BFC\u51FA\u76EE\u5F55\u4E0D\u53EF\u7528");
-            ShowMessage(L"\u65E0\u6CD5\u5BFC\u51FA",
-                L"\u5BFC\u51FA\u76EE\u5F55\u4E0D\u53EF\u7528\uFF1A\n" + mortalsc::Utf8ToWide(dir) + L"\n" + mortalsc::Utf8ToWide(made.message));
+            SetStatus(TrS("\u5BFC\u51FA\u76EE\u5F55\u4E0D\u53EF\u7528"));
+            ShowMessage(TrSource(L"\u65E0\u6CD5\u5BFC\u51FA"),
+                TrSource(L"\u5BFC\u51FA\u76EE\u5F55\u4E0D\u53EF\u7528\uFF1A\n") + mortalsc::Utf8ToWide(dir) + L"\n" + mortalsc::Utf8ToWide(made.message));
             return false;
         }
 
@@ -6720,8 +6721,8 @@ namespace mortalsc::ui
         ErrorInfo valid = ValidateTimelineExportOptions(job->options, *job->timeline);
         if (!valid.Ok())
         {
-            SetStatus("\u5BFC\u51FA\u53C2\u6570\u65E0\u6548");
-            ShowMessage(L"\u65E0\u6CD5\u5BFC\u51FA", L"\u5BFC\u51FA\u53C2\u6570\u65E0\u6548\uFF1A" + mortalsc::Utf8ToWide(valid.message));
+            SetStatus(TrS("\u5BFC\u51FA\u53C2\u6570\u65E0\u6548"));
+            ShowMessage(TrSource(L"\u65E0\u6CD5\u5BFC\u51FA"), TrSource(L"\u5BFC\u51FA\u53C2\u6570\u65E0\u6548\uFF1A") + mortalsc::Utf8ToWide(valid.message));
             return false;
         }
 
@@ -6734,7 +6735,7 @@ namespace mortalsc::ui
         m_exportStripVisible = true;
         SetExportPanelVisible(false);
         SetShortcutSheetVisible(false);
-        SetStatus(rangeOnly ? "\u6B63\u5728\u5BFC\u51FA\u6240\u9009\u8303\u56F4\u2026" : "\u6B63\u5728\u5BFC\u51FA\u6574\u4E2A\u65F6\u95F4\u7EBF\u2026");
+        SetStatus(rangeOnly ? TrS("\u6B63\u5728\u5BFC\u51FA\u6240\u9009\u8303\u56F4\u2026") : TrS("\u6B63\u5728\u5BFC\u51FA\u6574\u4E2A\u65F6\u95F4\u7EBF\u2026"));
         UpdateExportStrip();
         UpdateToolbarState();
         UpdateStatusBar();
@@ -6779,12 +6780,12 @@ namespace mortalsc::ui
         catch (const std::exception& ex)
         {
             result = TimelineExportResult{};
-            result.error = ErrorInfo::Make(ErrorCode::RuntimeError, std::string("\u5BFC\u51FA\u7EBF\u7A0B\u5F02\u5E38\uFF1A") + ex.what());
+            result.error = ErrorInfo::Make(ErrorCode::RuntimeError, std::string(TrS("\u5BFC\u51FA\u7EBF\u7A0B\u5F02\u5E38\uFF1A")) + ex.what());
         }
         catch (...)
         {
             result = TimelineExportResult{};
-            result.error = ErrorInfo::Make(ErrorCode::RuntimeError, "\u5BFC\u51FA\u7EBF\u7A0B\u5F02\u5E38");
+            result.error = ErrorInfo::Make(ErrorCode::RuntimeError, TrS("\u5BFC\u51FA\u7EBF\u7A0B\u5F02\u5E38"));
         }
         if (job->cancel.load()) result.cancelled = true;
         if (result.cancelled || !result.success)
@@ -6830,7 +6831,7 @@ namespace mortalsc::ui
             m_exportLastError.clear();
             m_exportLastPath.clear();
             m_exportLastPercent = -1;
-            SetStatus("\u5DF2\u53D6\u6D88\u5BFC\u51FA\uFF0C\u672A\u5B8C\u6210\u7684\u6587\u4EF6\u5DF2\u6E05\u7406");
+            SetStatus(TrS("\u5DF2\u53D6\u6D88\u5BFC\u51FA\uFF0C\u672A\u5B8C\u6210\u7684\u6587\u4EF6\u5DF2\u6E05\u7406"));
             LogInfo("[timeline-editor] export cancelled: " + job->outputPathUtf8);
         }
         else if (result.success)
@@ -6839,8 +6840,8 @@ namespace mortalsc::ui
             m_exportLastPath = result.outputPath.empty() ? job->outputPathUtf8 : result.outputPath;
             m_exportLastError.clear();
             m_exportLastPercent = 100;
-            SetStatus("\u5BFC\u51FA\u5B8C\u6210\uFF1A" + te_detail::FileNameOf(m_exportLastPath) +
-                "\uFF08" + FormatFileSizeHuman(result.fileSizeBytes) + "\uFF09");
+            SetStatus(TrS("\u5BFC\u51FA\u5B8C\u6210\uFF1A") + te_detail::FileNameOf(m_exportLastPath) +
+                TrS("\uFF08") + FormatFileSizeHuman(result.fileSizeBytes) + TrS("\uFF09"));
             LogInfo("[timeline-editor] export finished: " + m_exportLastPath + " bytes=" +
                 std::to_string(result.fileSizeBytes) + " frames=" + std::to_string(result.videoFramesWritten) +
                 " fastPath=" + std::to_string(result.usedFastPath ? 1 : 0));
@@ -6857,7 +6858,7 @@ namespace mortalsc::ui
             m_exportLastError = result.error.message;
             m_exportLastPath.clear();
             m_exportLastPercent = -1;
-            SetStatus("\u5BFC\u51FA\u5931\u8D25\uFF1A" + result.error.message);
+            SetStatus(TrS("\u5BFC\u51FA\u5931\u8D25\uFF1A") + result.error.message);
             LogError("[timeline-editor] export failed: " + result.error.message);
         }
         for (const std::string& warning : result.warnings)
@@ -6871,9 +6872,9 @@ namespace mortalsc::ui
         UpdateInspector();
         if (m_exportState == ExportState::Failed && !m_host.automation && !shuttingDown)
         {
-            ShowMessage(L"\u5BFC\u51FA\u5931\u8D25",
-                L"\u5BFC\u51FA\u5931\u8D25\uFF1A\n" + mortalsc::Utf8ToWide(result.error.message) +
-                L"\n\n\u8F93\u51FA\uFF1A" + mortalsc::Utf8ToWide(job->outputPathUtf8));
+            ShowMessage(TrSource(L"\u5BFC\u51FA\u5931\u8D25"),
+                TrSource(L"\u5BFC\u51FA\u5931\u8D25\uFF1A\n") + mortalsc::Utf8ToWide(result.error.message) +
+                TrSource(L"\n\n\u8F93\u51FA\uFF1A") + mortalsc::Utf8ToWide(job->outputPathUtf8));
         }
     }
 
@@ -6882,7 +6883,7 @@ namespace mortalsc::ui
         const std::shared_ptr<ExportJob> job = m_exportJob;
         if (m_exportState != ExportState::Running || !job) return;
         job->cancel.store(true);
-        SetStatus("\u6B63\u5728\u53D6\u6D88\u5BFC\u51FA\u2026");
+        SetStatus(TrS("\u6B63\u5728\u53D6\u6D88\u5BFC\u51FA\u2026"));
         UpdateExportStrip();
         UpdateToolbarState();
     }
@@ -6996,7 +6997,7 @@ namespace mortalsc::ui
             if (m_voJob)
             {
                 FinishVoiceover(false);
-                SetStatus("已放弃旁白录制");
+                SetStatus(TrS("已放弃旁白录制"));
                 FocusRoot();
                 e.Handled(true);
                 return;
@@ -7288,17 +7289,17 @@ namespace mortalsc::ui
     // Live edits
     // -----------------------------------------------------------------------
 
-    inline void TimelineEditorWindow::SetMotionLiveStatus(const char* status)
+    inline void TimelineEditorWindow::SetMotionLiveStatus(const std::string& status)
     {
-        m_motionLiveStatus = status ? std::string(status) : std::string();
+        m_motionLiveStatus = status;
     }
 
-    inline bool TimelineEditorWindow::ApplyMotionLive(Result<EditTimeline> next, const char* failureStatus)
+    inline bool TimelineEditorWindow::ApplyMotionLive(Result<EditTimeline> next, const std::string& failureStatus)
     {
         if (!m_timeline) return false;
         if (!next.Ok())
         {
-            if (failureStatus) SetStatus(std::string(failureStatus) + next.error.message);
+            if (!failureStatus.empty()) SetStatus(failureStatus + next.error.message);
             return false;
         }
         if (!m_motionLive)
@@ -7329,7 +7330,7 @@ namespace mortalsc::ui
             m_history.Push(m_timeline);
             m_dirty = true;
             ScheduleSave();
-            SetStatus(status.empty() ? std::string("已更新运镜") : status);
+            SetStatus(status.empty() ? std::string(TrS("已更新运镜")) : status);
         }
         m_motionLiveBase.reset();
         UpdateToolbarState();
@@ -7435,7 +7436,7 @@ namespace mortalsc::ui
         m_dirty = true;
         if (final)
         {
-            SetMotionLiveStatus("已调整运镜片段时机");
+            SetMotionLiveStatus(TrS("已调整运镜片段时机"));
             AfterTimelineChanged(false);
             CommitMotionLive();
             return;
@@ -7466,7 +7467,7 @@ namespace mortalsc::ui
         const int64_t total = Duration100ns();
         if (total <= 0)
         {
-            SetStatus("时间线为空，无法新建运镜片段");
+            SetStatus(TrS("时间线为空，无法新建运镜片段"));
             return false;
         }
         int64_t dur = te_motion::SecTo100(durationSec);
@@ -7479,18 +7480,18 @@ namespace mortalsc::ui
         Result<EditTimeline> r = te_motion::PasteAtNextFreeSlot(*m_timeline, cb, anchor, &at);
         if (!r.Ok())
         {
-            SetStatus(std::string("新建失败：") + r.error.message);
+            SetStatus(std::string(TrS("新建失败：")) + r.error.message);
             return false;
         }
         if (!SelectNewMotionClip(r.value, kind, at))
         {
-            SetStatus("新建失败：未找到新建的运镜片段");
+            SetStatus(TrS("新建失败：未找到新建的运镜片段"));
             return false;
         }
         std::string id = m_pendingMotionSel.id;
         m_3dKeyframeIndex = 0;
         ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
-            kind == MotionClipKind::Zoom ? "已新建缩放片段（可拖动监视器上的锚点调整焦点）" : "已新建 3D 运镜片段");
+            kind == MotionClipKind::Zoom ? TrS("已新建缩放片段（可拖动监视器上的锚点调整焦点）") : TrS("已新建 3D 运镜片段"));
         if (outId) *outId = id;
         return true;
     }
@@ -7540,17 +7541,17 @@ namespace mortalsc::ui
     {
         if (!m_timeline || m_timeline->clips.empty())
         {
-            SetStatus("时间线为空，无法生成自动缩放");
+            SetStatus(TrS("时间线为空，无法生成自动缩放"));
             return false;
         }
         if (m_bgRunning.load())
         {
-            SetStatus("上一个后台任务尚未完成，请稍候");
+            SetStatus(TrS("上一个后台任务尚未完成，请稍候"));
             return false;
         }
         auto job = std::make_shared<BgEditJob>();
-        job->title = "正在按录制的鼠标点击生成自动缩放";
-        job->failurePrefix = "自动缩放失败：";
+        job->title = TrS("正在按录制的鼠标点击生成自动缩放");
+        job->failurePrefix = TrS("自动缩放失败：");
         job->motionKind = MotionClipKind::Zoom;
         std::shared_ptr<const EditTimeline> base = m_timeline;
         const std::string packageDir = m_packageDirUtf8;
@@ -7565,7 +7566,7 @@ namespace mortalsc::ui
             }
             if (r.value.stats.clipsAdded == 0)
             {
-                j.error = "没有从录制的鼠标点击生成片段（需要工程内 events/mouse.jsonl 中的左键点击）";
+                j.error = TrS("没有从录制的鼠标点击生成片段（需要工程内 events/mouse.jsonl 中的左键点击）");
                 return false;
             }
             for (const ZoomClip& z : r.value.timeline.motion.zooms)
@@ -7576,8 +7577,8 @@ namespace mortalsc::ui
                     break;
                 }
             }
-            j.successMessage = "已生成自动缩放：" + std::to_string(r.value.stats.clipsAdded) + " 个片段（" +
-                std::to_string(r.value.stats.clicks) + " 次点击）";
+            j.successMessage = TrS("已生成自动缩放：") + std::to_string(r.value.stats.clipsAdded) + TrS(" 个片段（") +
+                std::to_string(r.value.stats.clicks) + TrS(" 次点击）");
             j.timeline = std::make_shared<EditTimeline>(std::move(r.value.timeline));
             return true;
         };
@@ -7590,18 +7591,18 @@ namespace mortalsc::ui
         if (!m_timeline) return false;
         if (te_motion::CountAutoZoomClips(*m_timeline) == 0)
         {
-            SetStatus("没有自动缩放片段");
+            SetStatus(TrS("没有自动缩放片段"));
             return false;
         }
         const int removed = te_motion::CountAutoZoomClips(*m_timeline);
         Result<EditTimeline> r = te_motion::ClearAutoZoom(*m_timeline);
         if (!r.Ok())
         {
-            SetStatus("清除失败：" + r.error.message);
+            SetStatus(TrS("清除失败：") + r.error.message);
             return false;
         }
         ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
-            ("已清除 " + std::to_string(removed) + " 个自动缩放片段").c_str());
+            (TrS("已清除 ") + std::to_string(removed) + TrS(" 个自动缩放片段")).c_str());
         return true;
     }
 
@@ -7610,7 +7611,7 @@ namespace mortalsc::ui
         const ZoomClip* z = SelectedZoom();
         if (!z)
         {
-            SetStatus("请先选中一个缩放片段");
+            SetStatus(TrS("请先选中一个缩放片段"));
             return false;
         }
         Result<EditTimeline> r = te_motion::MutateZoom(*m_timeline, z->id, [&props](ZoomClip& t)
@@ -7628,10 +7629,10 @@ namespace mortalsc::ui
         });
         if (!r.Ok())
         {
-            SetStatus("设置失败：" + r.error.message);
+            SetStatus(TrS("设置失败：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已更新缩放片段");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已更新缩放片段"));
         return true;
     }
 
@@ -7640,16 +7641,16 @@ namespace mortalsc::ui
         const ZoomClip* z = SelectedZoom();
         if (!z)
         {
-            SetStatus("请先选中一个缩放片段");
+            SetStatus(TrS("请先选中一个缩放片段"));
             return false;
         }
         Result<EditTimeline> r = te_motion::SetZoomTiming(*m_timeline, z->id, start100ns, duration100ns);
         if (!r.Ok())
         {
-            SetStatus("设置时机失败：" + r.error.message);
+            SetStatus(TrS("设置时机失败：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已调整缩放片段时机");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已调整缩放片段时机"));
         return true;
     }
 
@@ -7658,16 +7659,16 @@ namespace mortalsc::ui
         const Motion3dClip* c = Selected3d();
         if (!c)
         {
-            SetStatus("请先选中一个 3D 运镜片段");
+            SetStatus(TrS("请先选中一个 3D 运镜片段"));
             return false;
         }
         Result<EditTimeline> r = te_motion::Set3dTiming(*m_timeline, c->id, start100ns, duration100ns);
         if (!r.Ok())
         {
-            SetStatus("设置时机失败：" + r.error.message);
+            SetStatus(TrS("设置时机失败：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已调整 3D 运镜片段时机");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已调整 3D 运镜片段时机"));
         return true;
     }
 
@@ -7676,12 +7677,12 @@ namespace mortalsc::ui
         const ZoomClip* z = SelectedZoom();
         if (!z) return false;
         if (std::abs(z->focusX - focusX) < 1e-9 && std::abs(z->focusY - focusY) < 1e-9) return true;
-        SetMotionLiveStatus("已调整焦点");
+        SetMotionLiveStatus(TrS("已调整焦点"));
         return ApplyMotionLive(te_motion::MutateZoom(*m_timeline, z->id, [focusX, focusY](ZoomClip& t)
         {
             t.focusX = focusX;
             t.focusY = focusY;
-        }), "设置焦点失败：");
+        }), TrS("设置焦点失败："));
     }
 
     inline bool TimelineEditorWindow::ToggleZoomAutomatic()
@@ -7689,18 +7690,18 @@ namespace mortalsc::ui
         const ZoomClip* z = SelectedZoom();
         if (!z)
         {
-            SetStatus("请先选中一个缩放片段");
+            SetStatus(TrS("请先选中一个缩放片段"));
             return false;
         }
         const bool automatic = !z->automatic;
         Result<EditTimeline> r = te_motion::SetZoomAutomaticFlag(*m_timeline, z->id, automatic);
         if (!r.Ok())
         {
-            SetStatus("设置失败：" + r.error.message);
+            SetStatus(TrS("设置失败：") + r.error.message);
             return false;
         }
         ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
-            automatic ? "已标记为自动缩放片段" : "已取消自动标记（「清除自动」不再移除它）");
+            automatic ? TrS("已标记为自动缩放片段") : TrS("已取消自动标记（「清除自动」不再移除它）"));
         return true;
     }
 
@@ -7708,20 +7709,20 @@ namespace mortalsc::ui
     {
         if (!m_timeline || m_motionSel.Empty())
         {
-            SetStatus("没有选中的运镜片段");
+            SetStatus(TrS("没有选中的运镜片段"));
             return false;
         }
         Result<EditTimeline> r = mortalsc::RemoveMotionClip(*m_timeline, m_motionSel.id);
         if (!r.Ok())
         {
-            SetStatus("删除失败：" + r.error.message);
+            SetStatus(TrS("删除失败：") + r.error.message);
             return false;
         }
         const MotionClipKind kind = m_motionSel.kind;
         m_motionSel.Clear();
         m_focusDragging = false;
         ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
-            kind == MotionClipKind::Zoom ? "已删除缩放片段" : "已删除 3D 运镜片段");
+            kind == MotionClipKind::Zoom ? TrS("已删除缩放片段") : TrS("已删除 3D 运镜片段"));
         return true;
     }
 
@@ -7730,13 +7731,13 @@ namespace mortalsc::ui
         const Motion3dClip* c = Selected3d();
         if (!c)
         {
-            SetStatus("请先选中一个 3D 运镜片段");
+            SetStatus(TrS("请先选中一个 3D 运镜片段"));
             return false;
         }
         te_motion::KeyframeEdit edit{};
         edit.values = values;
-        SetMotionLiveStatus("已更新 3D 关键帧");
-        return ApplyMotionLive(te_motion::Update3dKeyframe(*m_timeline, c->id, index, edit), "设置失败：");
+        SetMotionLiveStatus(TrS("已更新 3D 关键帧"));
+        return ApplyMotionLive(te_motion::Update3dKeyframe(*m_timeline, c->id, index, edit), TrS("设置失败："));
     }
 
     inline bool TimelineEditorWindow::Set3dKeyframeEasing(size_t index, MotionEasing easing, const MotionEasingParams& params)
@@ -7744,7 +7745,7 @@ namespace mortalsc::ui
         const Motion3dClip* c = Selected3d();
         if (!c)
         {
-            SetStatus("请先选中一个 3D 运镜片段");
+            SetStatus(TrS("请先选中一个 3D 运镜片段"));
             return false;
         }
         te_motion::KeyframeEdit edit{};
@@ -7753,10 +7754,10 @@ namespace mortalsc::ui
         Result<EditTimeline> r = te_motion::Update3dKeyframe(*m_timeline, c->id, index, edit);
         if (!r.Ok())
         {
-            SetStatus("设置失败：" + r.error.message);
+            SetStatus(TrS("设置失败：") + r.error.message);
             return false;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已更新关键帧缓动");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已更新关键帧缓动"));
         return true;
     }
 
@@ -7765,14 +7766,14 @@ namespace mortalsc::ui
         const Motion3dClip* c = Selected3d();
         if (!c)
         {
-            SetStatus("请先选中一个 3D 运镜片段");
+            SetStatus(TrS("请先选中一个 3D 运镜片段"));
             return false;
         }
         const int64_t rel = std::clamp<int64_t>(m_playhead100ns - c->start100ns, 0, c->duration100ns);
         Result<EditTimeline> r = te_motion::Add3dKeyframeAt(*m_timeline, c->id, rel);
         if (!r.Ok())
         {
-            SetStatus("添加关键帧失败：" + r.error.message + "（把播放头移到片段内其他位置）");
+            SetStatus(TrS("添加关键帧失败：") + r.error.message + TrS("（把播放头移到片段内其他位置）"));
             return false;
         }
         if (const Motion3dClip* updated = te_motion::Find3d(r.value, c->id))
@@ -7780,7 +7781,7 @@ namespace mortalsc::ui
             const int index = te_motion_ui::KeyframeIndexOfTime(*updated, rel);
             if (index >= 0) m_3dKeyframeIndex = index;
         }
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已添加 3D 关键帧");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已添加 3D 关键帧"));
         return true;
     }
 
@@ -7789,22 +7790,22 @@ namespace mortalsc::ui
         const Motion3dClip* c = Selected3d();
         if (!c)
         {
-            SetStatus("请先选中一个 3D 运镜片段");
+            SetStatus(TrS("请先选中一个 3D 运镜片段"));
             return false;
         }
         if (c->keyframes.size() <= 1)
         {
-            SetStatus("至少保留一个关键帧");
+            SetStatus(TrS("至少保留一个关键帧"));
             return false;
         }
         Result<EditTimeline> r = te_motion::Remove3dKeyframeAt(*m_timeline, c->id, index);
         if (!r.Ok())
         {
-            SetStatus("删除关键帧失败：" + r.error.message);
+            SetStatus(TrS("删除关键帧失败：") + r.error.message);
             return false;
         }
         m_3dKeyframeIndex = static_cast<int>(std::min<size_t>(index, c->keyframes.size() - 2));
-        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已删除 3D 关键帧");
+        ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已删除 3D 关键帧"));
         return true;
     }
 
@@ -7817,34 +7818,34 @@ namespace mortalsc::ui
     inline bool TimelineEditorWindow::SetMotionSettings(const te_motion::SettingsEdit& edit)
     {
         if (!m_timeline) return false;
-        SetMotionLiveStatus("已更新运镜设置");
-        return ApplyMotionLive(te_motion::ApplySettings(*m_timeline, edit), "设置失败：");
+        SetMotionLiveStatus(TrS("已更新运镜设置"));
+        return ApplyMotionLive(te_motion::ApplySettings(*m_timeline, edit), TrS("设置失败："));
     }
 
     inline bool TimelineEditorWindow::SetOpening(const te_motion::OpeningEdit& edit)
     {
         if (!m_timeline) return false;
-        SetMotionLiveStatus("已更新开场");
-        return ApplyMotionLive(te_motion::ApplyOpening(*m_timeline, edit), "设置失败：");
+        SetMotionLiveStatus(TrS("已更新开场"));
+        return ApplyMotionLive(te_motion::ApplyOpening(*m_timeline, edit), TrS("设置失败："));
     }
 
     inline bool TimelineEditorWindow::CopyMotionClipSelected()
     {
         if (!m_timeline || m_motionSel.Empty())
         {
-            SetStatus("请先选中一个缩放 / 3D 运镜片段");
+            SetStatus(TrS("请先选中一个缩放 / 3D 运镜片段"));
             return false;
         }
         Result<MotionClipboard> r = mortalsc::CopyMotionClip(*m_timeline, m_motionSel.kind, m_motionSel.id);
         if (!r.Ok())
         {
-            SetStatus("复制失败：" + r.error.message);
+            SetStatus(TrS("复制失败：") + r.error.message);
             return false;
         }
         m_motionClipboard = std::move(r.value);
         SetStatus(m_motionSel.kind == MotionClipKind::Zoom
-            ? "已复制缩放片段（Ctrl+V 粘贴到播放头之后，Ctrl+Shift+V 仅粘贴属性）"
-            : "已复制 3D 运镜片段（Ctrl+V 粘贴到播放头之后，Ctrl+Shift+V 仅粘贴属性）");
+            ? TrS("已复制缩放片段（Ctrl+V 粘贴到播放头之后，Ctrl+Shift+V 仅粘贴属性）")
+            : TrS("已复制 3D 运镜片段（Ctrl+V 粘贴到播放头之后，Ctrl+Shift+V 仅粘贴属性）"));
         UpdateInspector();
         return true;
     }
@@ -7855,7 +7856,7 @@ namespace mortalsc::ui
     {
         if (!m_timeline || !m_motionClipboard)
         {
-            SetStatus("剪贴板中没有运镜片段（先选中缩放 / 3D 片段按 Ctrl+C）");
+            SetStatus(TrS("剪贴板中没有运镜片段（先选中缩放 / 3D 片段按 Ctrl+C）"));
             return false;
         }
         const MotionClipboard& cb = *m_motionClipboard;
@@ -7864,16 +7865,16 @@ namespace mortalsc::ui
         {
             if (!sameKindAsSelection)
             {
-                SetStatus("仅粘贴属性需要先选中一个同类的运镜片段");
+                SetStatus(TrS("仅粘贴属性需要先选中一个同类的运镜片段"));
                 return false;
             }
             Result<EditTimeline> r = mortalsc::PasteMotionAttributesOnly(*m_timeline, cb, m_motionSel.kind, m_motionSel.id);
             if (!r.Ok())
             {
-                SetStatus("粘贴属性失败：" + r.error.message);
+                SetStatus(TrS("粘贴属性失败：") + r.error.message);
                 return false;
             }
-            ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, "已粘贴运镜属性（时机保持不变）");
+            ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true, TrS("已粘贴运镜属性（时机保持不变）"));
             return true;
         }
         int64_t anchor = m_playhead100ns;
@@ -7886,17 +7887,17 @@ namespace mortalsc::ui
         Result<EditTimeline> r = te_motion::PasteAtNextFreeSlot(*m_timeline, cb, anchor, &at);
         if (!r.Ok())
         {
-            SetStatus("粘贴失败：" + r.error.message);
+            SetStatus(TrS("粘贴失败：") + r.error.message);
             return false;
         }
         if (!SelectNewMotionClip(r.value, cb.kind, at))
         {
-            SetStatus("粘贴失败：未找到粘贴的运镜片段");
+            SetStatus(TrS("粘贴失败：未找到粘贴的运镜片段"));
             return false;
         }
         m_3dKeyframeIndex = 0;
         ApplyTimeline(std::make_shared<EditTimeline>(std::move(r.value)), true,
-            cb.kind == MotionClipKind::Zoom ? "已粘贴缩放片段" : "已粘贴 3D 运镜片段");
+            cb.kind == MotionClipKind::Zoom ? TrS("已粘贴缩放片段") : TrS("已粘贴 3D 运镜片段"));
         return true;
     }
 
@@ -7905,29 +7906,29 @@ namespace mortalsc::ui
         if (!m_timeline || !te_motion::HasMotion(*m_timeline)) return {};
         const MotionTrack& m = m_timeline->motion;
         std::wstring s;
-        if (!m.zooms.empty()) s += L"缩放 " + std::to_wstring(m.zooms.size()) + L" 个";
+        if (!m.zooms.empty()) s += TrSource(L"缩放 ") + std::to_wstring(m.zooms.size()) + TrSource(L" 个");
         if (!m.clips3d.empty())
         {
             if (!s.empty()) s += L" · ";
-            s += L"3D " + std::to_wstring(m.clips3d.size()) + L" 个";
+            s += L"3D " + std::to_wstring(m.clips3d.size()) + TrSource(L" 个");
         }
         if (m.opening.duration100ns > 0 && m.opening.preset != OpeningPreset::None)
         {
             if (!s.empty()) s += L" · ";
-            s += L"开场 ";
+            s += TrSource(L"开场 ");
             s += te_motion::PresetLabel(m.opening.preset);
         }
-        if (m.parallax.enabled) s += L" · 视差";
-        if (m.vignette.enabled) s += L" · 暗角";
-        if (m.motionBlur.enabled) s += L" · 运动模糊 " + std::to_wstring(m.motionBlur.subframes) + L" 子帧";
-        if (m.dof.enabled) s += L" · 景深";
+        if (m.parallax.enabled) s += TrSource(L" · 视差");
+        if (m.vignette.enabled) s += TrSource(L" · 暗角");
+        if (m.motionBlur.enabled) s += TrSource(L" · 运动模糊 ") + std::to_wstring(m.motionBlur.subframes) + TrSource(L" 子帧");
+        if (m.dof.enabled) s += TrSource(L" · 景深");
         return WideToUtf8(s);
     }
 
     inline std::string TimelineEditorWindow::MotionQualityHintUtf8() const
     {
         if (!m_timeline || !te_motion::HasMotion(*m_timeline)) return {};
-        if (m_framesRendered.load() == 0) return "首帧渲染后显示硬件 / 软件质量档位";
+        if (m_framesRendered.load() == 0) return TrS("首帧渲染后显示硬件 / 软件质量档位");
         return WideToUtf8(te_motion::QualityHint(m_lastFrameUsedGpu, m_timeline->motion));
     }
 
@@ -7988,7 +7989,7 @@ namespace mortalsc::ui
             const double v = std::wcstod(text.c_str(), &end);
             if (text.empty() || end == text.c_str() || !std::isfinite(v) || v < 0.0)
             {
-                SetStatus("请输入非负秒数，例如 1.250");
+                SetStatus(TrS("请输入非负秒数，例如 1.250"));
                 UpdateInspector();
                 return;
             }
@@ -8119,7 +8120,7 @@ namespace mortalsc::ui
             row.Children().Append(combo);
             return row;
         };
-        auto smallButton = [this](const wchar_t* text, const wchar_t* tooltip, x::Style style, std::function<void()> action) -> c::Button
+        auto smallButton = [this](const std::wstring& text, const std::wstring& tooltip, x::Style style, std::function<void()> action) -> c::Button
         {
             c::Button b = te::TeButton(m_theme, text, style, 11.0);
             b.Padding(x::Thickness{ 8, 3, 8, 3 });
@@ -8130,7 +8131,7 @@ namespace mortalsc::ui
         };
         // Copy / paste / delete row; the buttons are handed back to the caller
         // so UpdateMotionInspector can enable each of them individually.
-        auto buttonRow = [&smallButton](std::vector<std::tuple<const wchar_t*, const wchar_t*, std::function<void()>>> items,
+        auto buttonRow = [&smallButton](std::vector<std::tuple<std::wstring, std::wstring, std::function<void()>>> items,
             std::vector<c::Button*> out) -> c::StackPanel
         {
             auto row = te::TeStack(c::Orientation::Horizontal, 4);
@@ -8186,7 +8187,7 @@ namespace mortalsc::ui
         };
 
         ui.section = te::TeStack(c::Orientation::Vertical, 8);
-        ui.section.Children().Append(MakeSectionTitle(L"运镜"));
+        ui.section.Children().Append(MakeSectionTitle(TrSource(L"运镜")));
 
         ui.info = te::TeText(m_theme, L"", 11.0, true);
         ui.info.TextWrapping(x::TextWrapping::Wrap);
@@ -8280,14 +8281,14 @@ namespace mortalsc::ui
         ui.zoomCard = te::TeCard(m_theme);
         auto zoomBody = te::TeStack(c::Orientation::Vertical, 6);
         auto zoomHead = te::TeStack(c::Orientation::Horizontal, 6);
-        zoomHead.Children().Append(cardTitle(L"缩放片段"));
+        zoomHead.Children().Append(cardTitle(TrSource(L"缩放片段")));
         ui.autoToggle = te::prim::ToggleButton{};
-        ui.autoToggle.Content(winrt::box_value(winrt::hstring(L"自动")));
+        ui.autoToggle.Content(winrt::box_value(winrt::hstring(TrSource(L"自动"))));
         ui.autoToggle.FontSize(10.5);
         ui.autoToggle.Padding(x::Thickness{ 8, 2, 8, 2 });
         ui.autoToggle.VerticalAlignment(x::VerticalAlignment::Center);
         te::ctl::ToolTipService::SetToolTip(ui.autoToggle, winrt::box_value(winrt::hstring(
-            L"自动生成标记：「自动缩放」会替换、 「清除自动」会移除所有自动片段；手动片段不受影响")));
+            TrSource(L"自动生成标记：「自动缩放」会替换、 「清除自动」会移除所有自动片段；手动片段不受影响"))));
         ui.autoToggle.Checked([this](wf::IInspectable const&, x::RoutedEventArgs const&) { if (!m_updatingUi) ToggleZoomAutomatic(); });
         ui.autoToggle.Unchecked([this](wf::IInspectable const&, x::RoutedEventArgs const&) { if (!m_updatingUi) ToggleZoomAutomatic(); });
         zoomHead.Children().Append(ui.autoToggle);
@@ -8304,28 +8305,28 @@ namespace mortalsc::ui
                 return z && SetZoomClipTiming(z->start100ns, std::max<int64_t>(kMotionMinClipDuration100ns,
                     te_motion::SecTo100(sec) - z->start100ns));
             }));
-        const auto mutateZoomLive = [this](const char* status, auto&& fn) -> bool
+        const auto mutateZoomLive = [this](const std::string& status, auto&& fn) -> bool
         {
             const ZoomClip* z = SelectedZoom();
             if (!z) return false;
             SetMotionLiveStatus(status);
-            return ApplyMotionLive(te_motion::MutateZoom(*m_timeline, z->id, std::forward<decltype(fn)>(fn)), "设置失败：");
+            return ApplyMotionLive(te_motion::MutateZoom(*m_timeline, z->id, std::forward<decltype(fn)>(fn)), TrS("设置失败："));
         };
-        zoomBody.Children().Append(sliderRow(L"缩放", ui.zoom, kMotionMinZoom, kMotionMaxZoom, 0.05, 2, L"\u00D7",
-            [mutateZoomLive](double v) { mutateZoomLive("已调整缩放", [v](ZoomClip& t) { t.zoom = v; }); }));
-        zoomBody.Children().Append(comboRow(L"保持方式", ui.holdCombo, { L"保持", L"慢推" }));
+        zoomBody.Children().Append(sliderRow(TrSource(L"缩放"), ui.zoom, kMotionMinZoom, kMotionMaxZoom, 0.05, 2, L"\u00D7",
+            [mutateZoomLive](double v) { mutateZoomLive(TrS("已调整缩放"), [v](ZoomClip& t) { t.zoom = v; }); }));
+        zoomBody.Children().Append(comboRow(TrSource(L"保持方式"), ui.holdCombo, { TrSource(L"保持"), TrSource(L"慢推") }));
         hookCombo(ui.holdCombo, [this](int index)
         {
             ZoomClip props{};
             if (const ZoomClip* z = SelectedZoom()) { props = *z; props.holdMode = index == 1 ? ZoomHoldMode::SlowPush : ZoomHoldMode::Hold; SetZoomClipProps(props); }
         });
-        zoomBody.Children().Append(sliderRow(L"慢推", ui.push, 1.0, 1.5, 0.01, 2, L"\u00D7",
-            [mutateZoomLive](double v) { mutateZoomLive("已调整慢推", [v](ZoomClip& t) { t.pushZoom = v; }); }));
-        zoomBody.Children().Append(sliderRow(L"焦点 X", ui.focusX, 0.0, 1.0, 0.005, 3, L"",
+        zoomBody.Children().Append(sliderRow(TrSource(L"慢推"), ui.push, 1.0, 1.5, 0.01, 2, L"\u00D7",
+            [mutateZoomLive](double v) { mutateZoomLive(TrS("已调整慢推"), [v](ZoomClip& t) { t.pushZoom = v; }); }));
+        zoomBody.Children().Append(sliderRow(TrSource(L"焦点 X"), ui.focusX, 0.0, 1.0, 0.005, 3, L"",
             [this](double v) { if (const ZoomClip* z = SelectedZoom()) SetZoomClipFocus(v, z->focusY); }));
-        zoomBody.Children().Append(sliderRow(L"焦点 Y", ui.focusY, 0.0, 1.0, 0.005, 3, L"",
+        zoomBody.Children().Append(sliderRow(TrSource(L"焦点 Y"), ui.focusY, 0.0, 1.0, 0.005, 3, L"",
             [this](double v) { if (const ZoomClip* z = SelectedZoom()) SetZoomClipFocus(z->focusX, v); }));
-        zoomBody.Children().Append(comboRow(L"缓动", ui.easingCombo,
+        zoomBody.Children().Append(comboRow(TrSource(L"缓动"), ui.easingCombo,
             { te_motion::EasingLabel(MotionEasing::Linear), te_motion::EasingLabel(MotionEasing::Quad), te_motion::EasingLabel(MotionEasing::Cubic),
               te_motion::EasingLabel(MotionEasing::Quint), te_motion::EasingLabel(MotionEasing::Spring), te_motion::EasingLabel(MotionEasing::Bezier) }));
         hookCombo(ui.easingCombo, [this](int index)
@@ -8333,28 +8334,28 @@ namespace mortalsc::ui
             ZoomClip props{};
             if (const ZoomClip* z = SelectedZoom()) { props = *z; props.easing = te_motion::EasingFromIndex(index); SetZoomClipProps(props); }
         });
-        ui.springRow = sliderRow(L"阻尼", ui.springDamping, 0.5, 2.0, 0.01, 2, L"",
-            [mutateZoomLive](double v) { mutateZoomLive("已调整弹簧阻尼", [v](ZoomClip& t) { t.easingParams.springDampingRatio = v; }); });
+        ui.springRow = sliderRow(TrSource(L"阻尼"), ui.springDamping, 0.5, 2.0, 0.01, 2, L"",
+            [mutateZoomLive](double v) { mutateZoomLive(TrS("已调整弹簧阻尼"), [v](ZoomClip& t) { t.easingParams.springDampingRatio = v; }); });
         zoomBody.Children().Append(ui.springRow);
         ui.bezierRows = te::TeStack(c::Orientation::Vertical, 6);
         ui.bezierRows.Children().Append(sliderRow(L"X1", ui.bezierX1, 0.0, 1.0, 0.005, 3, L"",
-            [mutateZoomLive](double v) { mutateZoomLive("已调整贝塞尔曲线", [v](ZoomClip& t) { t.easingParams.bezierX1 = v; }); }));
+            [mutateZoomLive](double v) { mutateZoomLive(TrS("已调整贝塞尔曲线"), [v](ZoomClip& t) { t.easingParams.bezierX1 = v; }); }));
         ui.bezierRows.Children().Append(sliderRow(L"Y1", ui.bezierY1, -1.0, 2.0, 0.005, 3, L"",
-            [mutateZoomLive](double v) { mutateZoomLive("已调整贝塞尔曲线", [v](ZoomClip& t) { t.easingParams.bezierY1 = v; }); }));
+            [mutateZoomLive](double v) { mutateZoomLive(TrS("已调整贝塞尔曲线"), [v](ZoomClip& t) { t.easingParams.bezierY1 = v; }); }));
         ui.bezierRows.Children().Append(sliderRow(L"X2", ui.bezierX2, 0.0, 1.0, 0.005, 3, L"",
-            [mutateZoomLive](double v) { mutateZoomLive("已调整贝塞尔曲线", [v](ZoomClip& t) { t.easingParams.bezierX2 = v; }); }));
+            [mutateZoomLive](double v) { mutateZoomLive(TrS("已调整贝塞尔曲线"), [v](ZoomClip& t) { t.easingParams.bezierX2 = v; }); }));
         ui.bezierRows.Children().Append(sliderRow(L"Y2", ui.bezierY2, -1.0, 2.0, 0.005, 3, L"",
-            [mutateZoomLive](double v) { mutateZoomLive("已调整贝塞尔曲线", [v](ZoomClip& t) { t.easingParams.bezierY2 = v; }); }));
+            [mutateZoomLive](double v) { mutateZoomLive(TrS("已调整贝塞尔曲线"), [v](ZoomClip& t) { t.easingParams.bezierY2 = v; }); }));
         zoomBody.Children().Append(ui.bezierRows);
-        zoomBody.Children().Append(sliderRow(L"入场", ui.transIn, 0.0, 1000.0, 10.0, 0, L" ms",
-            [mutateZoomLive](double v) { mutateZoomLive("已调整入场过渡", [v](ZoomClip& t) { t.transitionIn100ns = te_motion::MsTo100(v); }); }));
-        zoomBody.Children().Append(sliderRow(L"出场", ui.transOut, 0.0, 1000.0, 10.0, 0, L" ms",
-            [mutateZoomLive](double v) { mutateZoomLive("已调整出场过渡", [v](ZoomClip& t) { t.transitionOut100ns = te_motion::MsTo100(v); }); }));
+        zoomBody.Children().Append(sliderRow(TrSource(L"入场"), ui.transIn, 0.0, 1000.0, 10.0, 0, L" ms",
+            [mutateZoomLive](double v) { mutateZoomLive(TrS("已调整入场过渡"), [v](ZoomClip& t) { t.transitionIn100ns = te_motion::MsTo100(v); }); }));
+        zoomBody.Children().Append(sliderRow(TrSource(L"出场"), ui.transOut, 0.0, 1000.0, 10.0, 0, L" ms",
+            [mutateZoomLive](double v) { mutateZoomLive(TrS("已调整出场过渡"), [v](ZoomClip& t) { t.transitionOut100ns = te_motion::MsTo100(v); }); }));
         zoomBody.Children().Append(buttonRow({
-            { L"复制", L"复制所选缩放片段 (Ctrl+C)", copyAction },
-            { L"粘贴", L"在所选片段之后 / 播放头粘贴完整片段 (Ctrl+V)", pasteAction },
-            { L"粘贴属性", L"把剪贴板中的缩放 / 焦点 / 缓动应用到所选片段 (Ctrl+Shift+V)", pasteAttrsAction },
-            { L"删除", L"删除所选缩放片段 (D / Delete)", deleteAction } },
+            { TrSource(L"复制"), TrSource(L"复制所选缩放片段 (Ctrl+C)"), copyAction },
+            { TrSource(L"粘贴"), TrSource(L"在所选片段之后 / 播放头粘贴完整片段 (Ctrl+V)"), pasteAction },
+            { TrSource(L"粘贴属性"), TrSource(L"把剪贴板中的缩放 / 焦点 / 缓动应用到所选片段 (Ctrl+Shift+V)"), pasteAttrsAction },
+            { TrSource(L"删除"), TrSource(L"删除所选缩放片段 (D / Delete)"), deleteAction } },
             { &ui.copyBtn, &ui.pasteBtn, &ui.pasteAttrsBtn, &ui.deleteBtn }));
         ui.zoomCard.Child(zoomBody);
         ui.section.Children().Append(ui.zoomCard);
@@ -8362,7 +8363,7 @@ namespace mortalsc::ui
         // ---- 3D clip ---------------------------------------------------------
         ui.d3Card = te::TeCard(m_theme);
         auto d3Body = te::TeStack(c::Orientation::Vertical, 6);
-        d3Body.Children().Append(cardTitle(L"3D 运镜片段"));
+        d3Body.Children().Append(cardTitle(TrSource(L"3D 运镜片段")));
         d3Body.Children().Append(timingRow(ui.d3StartBox, ui.d3EndBox,
             [this](double sec)
             {
@@ -8382,11 +8383,11 @@ namespace mortalsc::ui
         ui.keyframeCombo = te_motion_ui::MakeCombo({});
         ui.keyframeCombo.HorizontalAlignment(x::HorizontalAlignment::Stretch);
         keyRow.Children().Append(ui.keyframeCombo);
-        ui.addKeyBtn = smallButton(L"+帧", L"在播放头位置添加关键帧 (最多 16 个)", m_theme.ghostStyle, [this]() { Add3dKeyframeAtPlayhead(); });
+        ui.addKeyBtn = smallButton(TrSource(L"+帧"), TrSource(L"在播放头位置添加关键帧 (最多 16 个)"), m_theme.ghostStyle, [this]() { Add3dKeyframeAtPlayhead(); });
         ui.addKeyBtn.Margin(x::Thickness{ 6, 0, 0, 0 });
         c::Grid::SetColumn(ui.addKeyBtn, 1);
         keyRow.Children().Append(ui.addKeyBtn);
-        ui.removeKeyBtn = smallButton(L"\u2212帧", L"移除所选关键帧 (至少保留一个)", m_theme.ghostStyle, [this]() { Remove3dKeyframe(static_cast<size_t>(m_3dKeyframeIndex)); });
+        ui.removeKeyBtn = smallButton(TrSource(L"\u2212帧"), TrSource(L"移除所选关键帧 (至少保留一个)"), m_theme.ghostStyle, [this]() { Remove3dKeyframe(static_cast<size_t>(m_3dKeyframeIndex)); });
         ui.removeKeyBtn.Margin(x::Thickness{ 4, 0, 0, 0 });
         c::Grid::SetColumn(ui.removeKeyBtn, 2);
         keyRow.Children().Append(ui.removeKeyBtn);
@@ -8401,21 +8402,21 @@ namespace mortalsc::ui
             values.*member = v;
             return Set3dKeyframeValues(idx, values);
         };
-        d3Body.Children().Append(sliderRow(L"俯仰", ui.pitch, -kMotionMaxAngleDeg, kMotionMaxAngleDeg, 0.5, 1, L"\u00B0",
+        d3Body.Children().Append(sliderRow(TrSource(L"俯仰"), ui.pitch, -kMotionMaxAngleDeg, kMotionMaxAngleDeg, 0.5, 1, L"\u00B0",
             [set3d](double v) { set3d(&Motion3dValues::pitchDeg, v); }));
-        d3Body.Children().Append(sliderRow(L"偏航", ui.yaw, -kMotionMaxAngleDeg, kMotionMaxAngleDeg, 0.5, 1, L"\u00B0",
+        d3Body.Children().Append(sliderRow(TrSource(L"偏航"), ui.yaw, -kMotionMaxAngleDeg, kMotionMaxAngleDeg, 0.5, 1, L"\u00B0",
             [set3d](double v) { set3d(&Motion3dValues::yawDeg, v); }));
-        d3Body.Children().Append(sliderRow(L"滚转", ui.roll, -kMotionMaxAngleDeg, kMotionMaxAngleDeg, 0.5, 1, L"\u00B0",
+        d3Body.Children().Append(sliderRow(TrSource(L"滚转"), ui.roll, -kMotionMaxAngleDeg, kMotionMaxAngleDeg, 0.5, 1, L"\u00B0",
             [set3d](double v) { set3d(&Motion3dValues::rollDeg, v); }));
-        d3Body.Children().Append(sliderRow(L"透视", ui.perspective, 0.0, 1.0, 0.01, 2, L"",
+        d3Body.Children().Append(sliderRow(TrSource(L"透视"), ui.perspective, 0.0, 1.0, 0.01, 2, L"",
             [set3d](double v) { set3d(&Motion3dValues::perspective, v); }));
-        d3Body.Children().Append(sliderRow(L"缩放", ui.d3Zoom, kMotionMin3dZoom, kMotionMax3dZoom, 0.05, 2, L"\u00D7",
+        d3Body.Children().Append(sliderRow(TrSource(L"缩放"), ui.d3Zoom, kMotionMin3dZoom, kMotionMax3dZoom, 0.05, 2, L"\u00D7",
             [set3d](double v) { set3d(&Motion3dValues::zoom, v); }));
-        d3Body.Children().Append(sliderRow(L"偏移 X", ui.offsetX, -kMotionMaxOffset, kMotionMaxOffset, 0.01, 2, L"",
+        d3Body.Children().Append(sliderRow(TrSource(L"偏移 X"), ui.offsetX, -kMotionMaxOffset, kMotionMaxOffset, 0.01, 2, L"",
             [set3d](double v) { set3d(&Motion3dValues::offsetX, v); }));
-        d3Body.Children().Append(sliderRow(L"偏移 Y", ui.offsetY, -kMotionMaxOffset, kMotionMaxOffset, 0.01, 2, L"",
+        d3Body.Children().Append(sliderRow(TrSource(L"偏移 Y"), ui.offsetY, -kMotionMaxOffset, kMotionMaxOffset, 0.01, 2, L"",
             [set3d](double v) { set3d(&Motion3dValues::offsetY, v); }));
-        d3Body.Children().Append(comboRow(L"缓动至下一帧", ui.d3EasingCombo,
+        d3Body.Children().Append(comboRow(TrSource(L"缓动至下一帧"), ui.d3EasingCombo,
             { te_motion::EasingLabel(MotionEasing::Linear), te_motion::EasingLabel(MotionEasing::Quad), te_motion::EasingLabel(MotionEasing::Cubic),
               te_motion::EasingLabel(MotionEasing::Quint), te_motion::EasingLabel(MotionEasing::Spring), te_motion::EasingLabel(MotionEasing::Bezier) }));
         hookCombo(ui.d3EasingCombo, [this](int index)
@@ -8426,10 +8427,10 @@ namespace mortalsc::ui
             Set3dKeyframeEasing(idx, te_motion::EasingFromIndex(index), c->keyframes[idx].easingParams);
         });
         d3Body.Children().Append(buttonRow({
-            { L"复制", L"复制所选 3D 运镜片段 (Ctrl+C)", copyAction },
-            { L"粘贴", L"在所选片段之后 / 播放头粘贴完整片段 (Ctrl+V)", pasteAction },
-            { L"粘贴属性", L"把剪贴板中的关键帧姿态 / 缓动应用到所选片段 (Ctrl+Shift+V)", pasteAttrsAction },
-            { L"删除", L"删除所选 3D 运镜片段 (D / Delete)", deleteAction } },
+            { TrSource(L"复制"), TrSource(L"复制所选 3D 运镜片段 (Ctrl+C)"), copyAction },
+            { TrSource(L"粘贴"), TrSource(L"在所选片段之后 / 播放头粘贴完整片段 (Ctrl+V)"), pasteAction },
+            { TrSource(L"粘贴属性"), TrSource(L"把剪贴板中的关键帧姿态 / 缓动应用到所选片段 (Ctrl+Shift+V)"), pasteAttrsAction },
+            { TrSource(L"删除"), TrSource(L"删除所选 3D 运镜片段 (D / Delete)"), deleteAction } },
             { &ui.d3CopyBtn, &ui.d3PasteBtn, &ui.d3PasteAttrsBtn, &ui.d3DeleteBtn }));
         ui.d3Card.Child(d3Body);
         ui.section.Children().Append(ui.d3Card);
@@ -8437,31 +8438,31 @@ namespace mortalsc::ui
         // ---- track-wide settings -----------------------------------------------
         ui.settingsCard = te::TeCard(m_theme);
         auto settingsBody = te::TeStack(c::Orientation::Vertical, 6);
-        settingsBody.Children().Append(cardTitle(L"全局运镜"));
-        ui.parallaxToggle = te_motion_ui::MakeCheck(L"鼠标跟随视差（推荐 6°–8°）");
+        settingsBody.Children().Append(cardTitle(TrSource(L"全局运镜")));
+        ui.parallaxToggle = te_motion_ui::MakeCheck(TrSource(L"鼠标跟随视差（推荐 6°–8°）"));
         hookCheck(ui.parallaxToggle, [this](bool on) { te_motion::SettingsEdit e{}; e.parallaxEnabled = on; SetMotionSettings(e); });
         settingsBody.Children().Append(ui.parallaxToggle);
-        settingsBody.Children().Append(sliderRow(L"视差强度", ui.parallax, 0.0, kMotionMaxParallaxDeg, 0.5, 1, L"\u00B0",
+        settingsBody.Children().Append(sliderRow(TrSource(L"视差强度"), ui.parallax, 0.0, kMotionMaxParallaxDeg, 0.5, 1, L"\u00B0",
             [this](double v) { te_motion::SettingsEdit e{}; e.parallaxStrength = v; SetMotionSettings(e); }));
-        ui.vignetteToggle = te_motion_ui::MakeCheck(L"暗角");
+        ui.vignetteToggle = te_motion_ui::MakeCheck(TrSource(L"暗角"));
         hookCheck(ui.vignetteToggle, [this](bool on) { te_motion::SettingsEdit e{}; e.vignetteEnabled = on; SetMotionSettings(e); });
         settingsBody.Children().Append(ui.vignetteToggle);
-        settingsBody.Children().Append(sliderRow(L"暗角强度", ui.vignette, 0.0, 1.0, 0.01, 2, L"",
+        settingsBody.Children().Append(sliderRow(TrSource(L"暗角强度"), ui.vignette, 0.0, 1.0, 0.01, 2, L"",
             [this](double v) { te_motion::SettingsEdit e{}; e.vignetteStrength = v; SetMotionSettings(e); }));
-        ui.blurToggle = te_motion_ui::MakeCheck(L"多子帧运动模糊");
+        ui.blurToggle = te_motion_ui::MakeCheck(TrSource(L"多子帧运动模糊"));
         hookCheck(ui.blurToggle, [this](bool on) { te_motion::SettingsEdit e{}; e.blurEnabled = on; SetMotionSettings(e); });
         settingsBody.Children().Append(ui.blurToggle);
-        settingsBody.Children().Append(sliderRow(L"子帧数", ui.subframes,
+        settingsBody.Children().Append(sliderRow(TrSource(L"子帧数"), ui.subframes,
             static_cast<double>(kMotionMinMotionBlurSubframes), static_cast<double>(kMotionMaxMotionBlurSubframes), 1.0, 0, L"",
             [this](double v) { te_motion::SettingsEdit e{}; e.blurSubframes = static_cast<int>(std::lround(v)); SetMotionSettings(e); }));
-        settingsBody.Children().Append(sliderRow(L"快门", ui.shutter, 0.01, 1.0, 0.01, 2, L"",
+        settingsBody.Children().Append(sliderRow(TrSource(L"快门"), ui.shutter, 0.01, 1.0, 0.01, 2, L"",
             [this](double v) { te_motion::SettingsEdit e{}; e.blurShutter = v; SetMotionSettings(e); }));
-        ui.dofToggle = te_motion_ui::MakeCheck(L"景深（硬件 GPU；软件渲染自动降级关闭）");
+        ui.dofToggle = te_motion_ui::MakeCheck(TrSource(L"景深（硬件 GPU；软件渲染自动降级关闭）"));
         hookCheck(ui.dofToggle, [this](bool on) { te_motion::SettingsEdit e{}; e.dofEnabled = on; SetMotionSettings(e); });
         settingsBody.Children().Append(ui.dofToggle);
-        settingsBody.Children().Append(sliderRow(L"景深强度", ui.dof, 0.01, 1.0, 0.01, 2, L"",
+        settingsBody.Children().Append(sliderRow(TrSource(L"景深强度"), ui.dof, 0.01, 1.0, 0.01, 2, L"",
             [this](double v) { te_motion::SettingsEdit e{}; e.dofStrength = v; SetMotionSettings(e); }));
-        settingsBody.Children().Append(sliderRow(L"边缘内缩", ui.inset, 0.0, kMotionMaxEdgeSafeInset, 0.005, 3, L"",
+        settingsBody.Children().Append(sliderRow(TrSource(L"边缘内缩"), ui.inset, 0.0, kMotionMaxEdgeSafeInset, 0.005, 3, L"",
             [this](double v) { te_motion::SettingsEdit e{}; e.edgeInset = v; SetMotionSettings(e); }));
         ui.qualityText = te::TeText(m_theme, L"", 10.5, true);
         ui.qualityText.TextWrapping(x::TextWrapping::Wrap);
@@ -8472,8 +8473,8 @@ namespace mortalsc::ui
         // ---- opening --------------------------------------------------------------
         ui.openingCard = te::TeCard(m_theme);
         auto openingBody = te::TeStack(c::Orientation::Vertical, 6);
-        openingBody.Children().Append(cardTitle(L"开场"));
-        openingBody.Children().Append(comboRow(L"预设", ui.presetCombo,
+        openingBody.Children().Append(cardTitle(TrSource(L"开场")));
+        openingBody.Children().Append(comboRow(TrSource(L"预设"), ui.presetCombo,
             { te_motion::PresetLabel(OpeningPreset::None), te_motion::PresetLabel(OpeningPreset::Gather),
               te_motion::PresetLabel(OpeningPreset::Slide), te_motion::PresetLabel(OpeningPreset::Light3d) }));
         hookCombo(ui.presetCombo, [this](int index)
@@ -8489,9 +8490,9 @@ namespace mortalsc::ui
             SetOpening(e);
         });
         auto elementRow = te::TeStack(c::Orientation::Horizontal, 12);
-        ui.screenToggle = te_motion_ui::MakeCheck(L"屏幕");
-        ui.cameraToggle = te_motion_ui::MakeCheck(L"摄像头");
-        ui.posterToggle = te_motion_ui::MakeCheck(L"海报");
+        ui.screenToggle = te_motion_ui::MakeCheck(TrSource(L"屏幕"));
+        ui.cameraToggle = te_motion_ui::MakeCheck(TrSource(L"摄像头"));
+        ui.posterToggle = te_motion_ui::MakeCheck(TrSource(L"海报"));
         hookCheck(ui.screenToggle, [this](bool on) { te_motion::OpeningEdit e{}; e.animateScreen = on; SetOpening(e); });
         hookCheck(ui.cameraToggle, [this](bool on) { te_motion::OpeningEdit e{}; e.animateCamera = on; SetOpening(e); });
         hookCheck(ui.posterToggle, [this](bool on) { te_motion::OpeningEdit e{}; e.showPoster = on; SetOpening(e); });
@@ -8499,7 +8500,7 @@ namespace mortalsc::ui
         elementRow.Children().Append(ui.cameraToggle);
         elementRow.Children().Append(ui.posterToggle);
         openingBody.Children().Append(elementRow);
-        openingBody.Children().Append(sliderRow(L"时长", ui.openDuration, 0.0, 10.0, 0.1, 1, L" s",
+        openingBody.Children().Append(sliderRow(TrSource(L"时长"), ui.openDuration, 0.0, 10.0, 0.1, 1, L" s",
             [this](double v)
             {
                 te_motion::OpeningEdit e{};
@@ -8513,7 +8514,7 @@ namespace mortalsc::ui
                 }
                 SetOpening(e);
             }));
-        openingBody.Children().Append(sliderRow(L"交错", ui.openStagger, 0.0, 10.0, 0.05, 2, L" s",
+        openingBody.Children().Append(sliderRow(TrSource(L"交错"), ui.openStagger, 0.0, 10.0, 0.05, 2, L" s",
             [this](double v) { te_motion::OpeningEdit e{}; e.stagger100ns = te_motion::SecTo100(v); SetOpening(e); }));
         ui.openingCard.Child(openingBody);
         ui.section.Children().Append(ui.openingCard);
@@ -8554,18 +8555,18 @@ namespace mortalsc::ui
 
         // ---- summary ----
         std::wstring info;
-        if (!hasTimeline) info = L"时间线为空。";
+        if (!hasTimeline) info = TrSource(L"时间线为空。");
         else
         {
             const MotionTrack& m = m_timeline->motion;
-            info = L"缩放 " + std::to_wstring(m.zooms.size()) + L" 个（自动 " + std::to_wstring(te_motion::CountAutoZoomClips(*m_timeline)) +
-                L"）\u00B7 3D " + std::to_wstring(m.clips3d.size()) + L" 个";
+            info = TrSource(L"缩放 ") + std::to_wstring(m.zooms.size()) + TrSource(L" 个（自动 ") + std::to_wstring(te_motion::CountAutoZoomClips(*m_timeline)) +
+                TrSource(L"）\u00B7 3D ") + std::to_wstring(m.clips3d.size()) + TrSource(L" 个");
             if (m.opening.duration100ns > 0 && m.opening.preset != OpeningPreset::None)
             {
-                info += L"\u00B7 开场 ";
+                info += TrSource(L"\u00B7 开场 ");
                 info += te_motion::PresetLabel(m.opening.preset);
             }
-            info += L"\n在下方缩放 / 3D 轨道的空白处点击或拖拽新建片段；选中缩放片段后可拖动监视器上的锚点调整焦点。";
+            info += TrSource(L"\n在下方缩放 / 3D 轨道的空白处点击或拖拽新建片段；选中缩放片段后可拖动监视器上的锚点调整焦点。");
         }
         ui.info.Text(winrt::hstring(info));
 
@@ -8611,7 +8612,7 @@ namespace mortalsc::ui
             labels.reserve(d3->keyframes.size());
             for (size_t i = 0; i < d3->keyframes.size(); ++i)
             {
-                std::wstring label = L"关键帧 " + std::to_wstring(i + 1) + L" \u00B7 " +
+                std::wstring label = TrSource(L"关键帧 ") + std::to_wstring(i + 1) + L" \u00B7 " +
                     te_motion_ui::SecondsText(d3->keyframes[i].time100ns) + L" s";
                 key += label;
                 key += L'\n';
@@ -8837,7 +8838,7 @@ namespace mortalsc::ui
         const te::wf::Rect monitorBoard{ 0.0f, 0.0f, static_cast<float>(m_monitorFrameW), static_cast<float>(m_monitorFrameH) };
         te_motion::BoardGeometry monitorGeom{};
         int mode = 0;
-        const wchar_t* tag = nullptr;
+        std::wstring tag;
         bool draggable = false;
         if (hasTimeline)
         {
@@ -8847,7 +8848,7 @@ namespace mortalsc::ui
             if (monitorGeom.threeDActive || openingActive)
             {
                 mode = 2;
-                tag = openingActive ? L"开场姿态（3D / 位移）" : L"3D 运镜";
+                tag = (openingActive ? TrSource(L"开场姿态（3D / 位移）") : TrSource(L"3D 运镜")).str();
             }
             else if (monitorGeom.zoom > 1.0001)
             {
@@ -8879,7 +8880,7 @@ namespace mortalsc::ui
         {
             draggable = ZoomClipDraggable();
         }
-        DrawFocusOverlay(m_monitorOverlay, monitorGeom, 7.0, draggable, tag, true);
+        DrawFocusOverlay(m_monitorOverlay, monitorGeom, 7.0, draggable, tag.empty() ? nullptr : tag.c_str(), true);
         m_monitorOverlay.canvas.IsHitTestVisible(draggable);
         te_motion_ui::SetHandCursor(m_monitorOverlay.canvas, draggable);
 
@@ -8902,7 +8903,7 @@ namespace mortalsc::ui
                     thumbGeom = te_motion::ComputeBoardGeometry(board, m_previewW, m_previewH, *m_timeline, m_shown100ns);
                 }
             }
-            DrawFocusOverlay(ui.focusOverlay, thumbGeom, 5.0, draggable, tag, false);
+            DrawFocusOverlay(ui.focusOverlay, thumbGeom, 5.0, draggable, tag.empty() ? nullptr : tag.c_str(), false);
             ui.focusOverlay.canvas.IsHitTestVisible(draggable);
             te_motion_ui::SetHandCursor(ui.focusOverlay.canvas, draggable);
             if (ui.focusImage)
@@ -8914,11 +8915,11 @@ namespace mortalsc::ui
             if (ui.focusHint)
             {
                 std::wstring hint;
-                if (!hasTimeline) hint = L"预览打开后显示最近一帧。";
-                else if (mode == 2) hint = L"当前帧带 3D / 开场姿态，焦点锚点不适用；拖动时间线查看其他位置。";
-                else if (mode == 1 && draggable) hint = L"拖动锚点调整焦点；虚线框为焦点可达范围（含边缘安全内缩），不会露出黑边。";
-                else if (mode == 1) hint = L"选中覆盖当前帧的缩放片段后即可拖动锚点。";
-                else hint = L"当前帧为 1× 全图；把播放头移到缩放片段内查看焦点。";
+                if (!hasTimeline) hint = TrSource(L"预览打开后显示最近一帧。");
+                else if (mode == 2) hint = TrSource(L"当前帧带 3D / 开场姿态，焦点锚点不适用；拖动时间线查看其他位置。");
+                else if (mode == 1 && draggable) hint = TrSource(L"拖动锚点调整焦点；虚线框为焦点可达范围（含边缘安全内缩），不会露出黑边。");
+                else if (mode == 1) hint = TrSource(L"选中覆盖当前帧的缩放片段后即可拖动锚点。");
+                else hint = TrSource(L"当前帧为 1× 全图；把播放头移到缩放片段内查看焦点。");
                 if (ui.focusHint.Text() != winrt::hstring(hint)) ui.focusHint.Text(winrt::hstring(hint));
             }
         }
@@ -8989,7 +8990,7 @@ namespace mortalsc::ui
         m_focusDragView = MotionViewState{};
         if (m_focusDragMoved)
         {
-            SetMotionLiveStatus("已调整焦点");
+            SetMotionLiveStatus(TrS("已调整焦点"));
             CommitMotionLive();
         }
         m_focusDragMoved = false;

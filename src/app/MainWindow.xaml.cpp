@@ -47,6 +47,11 @@ using namespace winrt::Microsoft::UI::Xaml;
 using namespace winrt::Microsoft::UI::Xaml::Controls;
 using namespace winrt::Microsoft::UI::Xaml::Media;
 using namespace winrt::Windows::Foundation;
+// v0.16 localization helpers (zh source lookup) live in namespace mortalsc.
+using mortalsc::LocalizedText;
+using mortalsc::Tr;
+using mortalsc::TrS;
+using mortalsc::TrSource;
 
 namespace winrt::MortalSC::implementation
 {
@@ -187,15 +192,15 @@ namespace winrt::MortalSC::implementation
             std::chrono::steady_clock::time_point pollStart{};
         };
 
-        const wchar_t* HotkeyActionLabel(mortalsc::HotkeyAction action)
+        std::wstring HotkeyActionLabel(mortalsc::HotkeyAction action)
         {
             switch (action)
             {
-                case mortalsc::HotkeyAction::StartStopRecording: return L"开始 / 停止录制";
-                case mortalsc::HotkeyAction::PauseResume: return L"暂停 / 继续录制";
-                case mortalsc::HotkeyAction::AddMarker: return L"添加时间轴标记";
-                case mortalsc::HotkeyAction::ToggleMainWindow: return L"显示 / 隐藏主窗口";
-                default: return L"快捷键";
+                case mortalsc::HotkeyAction::StartStopRecording: return TrSource(L"开始 / 停止录制");
+                case mortalsc::HotkeyAction::PauseResume: return TrSource(L"暂停 / 继续录制");
+                case mortalsc::HotkeyAction::AddMarker: return TrSource(L"添加时间轴标记");
+                case mortalsc::HotkeyAction::ToggleMainWindow: return TrSource(L"显示 / 隐藏主窗口");
+                default: return TrSource(L"快捷键");
             }
         }
 
@@ -368,7 +373,7 @@ namespace winrt::MortalSC::implementation
             if (m_desktopGuard.RecoverIfNeeded())
             {
                 mortalsc::LogWarn("Recovered stale desktop guard marker from a previous session.");
-                ShowWarningBanner(L"检测到上次异常退出，已自动恢复桌面图标与任务栏设置。");
+                ShowWarningBanner(TrSource(L"检测到上次异常退出，已自动恢复桌面图标与任务栏设置。"));
             }
         }
 
@@ -400,7 +405,7 @@ namespace winrt::MortalSC::implementation
                     std::wstring text = mortalsc::Utf8ToWide(warn);
                     if (warn.find("fell back to full system audio capture") != std::string::npos)
                     {
-                        text = L"所选应用音频不可用，已回退全部系统声音继续录制。详情：" + text;
+                        text = TrSource(L"所选应用音频不可用，已回退全部系统声音继续录制。详情：") + text;
                     }
                     ShowWarningBanner(text);
                 });
@@ -414,7 +419,7 @@ namespace winrt::MortalSC::implementation
             {
                 dq.TryEnqueue([this, msg = err.message]()
                 {
-                    ShowWarningBanner(L"录制发生错误：" + mortalsc::Utf8ToWide(msg));
+                    ShowWarningBanner(TrSource(L"录制发生错误：") + mortalsc::Utf8ToWide(msg));
                 });
             }
         };
@@ -428,7 +433,7 @@ namespace winrt::MortalSC::implementation
                 {
                     if (!m_stoppingInProgress && m_recorder.GetState() != mortalsc::RecorderState::Idle)
                     {
-                        ShowWarningBanner(L"目标录制窗口已关闭，已自动结束并保存当前视频。");
+                        ShowWarningBanner(TrSource(L"目标录制窗口已关闭，已自动结束并保存当前视频。"));
                         StopRecordingWorkflow(false);
                     }
                 });
@@ -442,8 +447,8 @@ namespace winrt::MortalSC::implementation
             {
                 dq.TryEnqueue([this]()
                 {
-                    ShowWarningBanner(L"麦克风已断开：录制继续，当前仅采集系统声音；请检查麦克风连接后重新开始录制。");
-                    MicStatusCaption().Text(L"麦克风已断开，请检查设备连接");
+                    ShowWarningBanner(TrSource(L"麦克风已断开：录制继续，当前仅采集系统声音；请检查麦克风连接后重新开始录制。"));
+                    MicStatusCaption().Text(TrSource(L"麦克风已断开，请检查设备连接"));
                     const bool automated = m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode || m_smokeOverlayMode || m_smokeV06Mode;
                     if (!automated)
                     {
@@ -454,7 +459,7 @@ namespace winrt::MortalSC::implementation
                         }
                         if (!mainVisible)
                         {
-                            m_tray.ShowBalloonHint(L"麦克风已断开", L"录制继续，当前仅采集系统声音。");
+                            m_tray.ShowBalloonHint(TrSource(L"麦克风已断开"), TrSource(L"录制继续，当前仅采集系统声音。"));
                         }
                     }
                 });
@@ -563,7 +568,7 @@ namespace winrt::MortalSC::implementation
             if (m_activeView == ActiveView::Complete && m_clipSourceDurationSec > 0.0)
             {
                 const double pos = GetCurrentPreviewPositionSeconds();
-                const std::wstring text = L"预览位置 " +
+                const std::wstring text = TrSource(L"预览位置 ") +
                     mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(pos, true)) + L" / " +
                     mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(m_clipSourceDurationSec, true));
                 ClipPlayheadText().Text(text);
@@ -794,7 +799,7 @@ namespace winrt::MortalSC::implementation
         }
 
         ThemeToggleIcon().Glyph(dark ? L"\uE708" : L"\uE706");
-        ThemeToggleLabel().Text(dark ? L"深色" : L"浅色");
+        ThemeToggleLabel().Text(dark ? TrSource(L"深色") : TrSource(L"浅色"));
         SyncTitleBarCaptionColors(dark);
 
         // Update theme segment buttons in Settings
@@ -892,24 +897,24 @@ namespace winrt::MortalSC::implementation
         if (view == ActiveView::Library)
         {
             NavLibraryIcon().Glyph(L"\uE72B");
-            NavLibraryLabel().Text(L"返回");
+            NavLibraryLabel().Text(TrSource(L"返回"));
             StartLibraryScan(!m_libraryHasScanned);
         }
         else
         {
             NavLibraryIcon().Glyph(L"\uE8F1");
-            NavLibraryLabel().Text(L"录制库");
+            NavLibraryLabel().Text(TrSource(L"录制库"));
         }
 
         if (view == ActiveView::Settings)
         {
             NavSettingsIcon().Glyph(L"\uE72B");
-            NavSettingsLabel().Text(L"返回");
+            NavSettingsLabel().Text(TrSource(L"返回"));
         }
         else
         {
             NavSettingsIcon().Glyph(L"\uE713");
-            NavSettingsLabel().Text(L"设置");
+            NavSettingsLabel().Text(TrSource(L"设置"));
         }
     }
 
@@ -926,7 +931,7 @@ namespace winrt::MortalSC::implementation
             if (d.isPrimary) primaryIdx = static_cast<int>(i);
 
             std::ostringstream oss;
-            oss << (d.isPrimary ? "主显示器 " : "显示器 ") << (i + 1)
+            oss << (d.isPrimary ? TrS("主显示器 ") : TrS("显示器 ")) << (i + 1)
                 << " · " << d.width << "×" << d.height << " @ " << d.refreshRateHz << "Hz";
             if (!d.dxgiAdapterName.empty())
             {
@@ -944,12 +949,12 @@ namespace winrt::MortalSC::implementation
             ModeScreenSubtext().Text(mortalsc::Utf8ToWide(sub.str()));
 
             std::ostringstream gpu;
-            gpu << "GPU: " << (d.dxgiAdapterName.empty() ? "自动" : d.dxgiAdapterName);
+            gpu << "GPU: " << (d.dxgiAdapterName.empty() ? TrS("自动") : d.dxgiAdapterName);
             GpuBadgeText().Text(mortalsc::Utf8ToWide(gpu.str()));
         }
         else
         {
-            ModeScreenSubtext().Text(L"未检测到显示器");
+            ModeScreenSubtext().Text(TrSource(L"未检测到显示器"));
         }
         m_suppressUiEvents = false;
     }
@@ -973,7 +978,7 @@ namespace winrt::MortalSC::implementation
             label << w.title;
             if (w.isMinimized)
             {
-                label << " [已最小化]";
+                label << TrS(" [已最小化]");
             }
             else if (w.width > 0 && w.height > 0)
             {
@@ -990,7 +995,7 @@ namespace winrt::MortalSC::implementation
         }
         else
         {
-            ModeWindowSubtext().Text(L"暂无可选窗口");
+            ModeWindowSubtext().Text(TrSource(L"暂无可选窗口"));
         }
         m_suppressUiEvents = false;
         RefreshAudioApps();
@@ -1050,7 +1055,7 @@ namespace winrt::MortalSC::implementation
         }
         if (m_audioApps.empty())
         {
-            AudioAppCombo().Items().Append(box_value(L"未检测到可选择的应用程序"));
+            AudioAppCombo().Items().Append(box_value(TrSource(L"未检测到可选择的应用程序")));
             AudioAppCombo().SelectedIndex(0);
         }
         else if (selectedIdx >= 0)
@@ -1069,25 +1074,25 @@ namespace winrt::MortalSC::implementation
 
         if (m_micDevices.empty())
         {
-            MicDeviceCombo().Items().Append(box_value(L"未检测到可用麦克风"));
+            MicDeviceCombo().Items().Append(box_value(TrSource(L"未检测到可用麦克风")));
             MicDeviceCombo().SelectedIndex(0);
             MicDeviceCombo().IsEnabled(false);
-            SettingsMicCombo().Items().Append(box_value(L"未检测到可用麦克风"));
+            SettingsMicCombo().Items().Append(box_value(TrSource(L"未检测到可用麦克风")));
             SettingsMicCombo().SelectedIndex(0);
             SettingsMicCombo().IsEnabled(false);
-            MicStatusCaption().Text(L"未检测到麦克风硬件（开启时将自动降级）");
+            MicStatusCaption().Text(TrSource(L"未检测到麦克风硬件（开启时将自动降级）"));
         }
         else
         {
             MicDeviceCombo().IsEnabled(true);
             SettingsMicCombo().IsEnabled(true);
-            MicDeviceCombo().Items().Append(box_value(L"系统默认麦克风"));
-            SettingsMicCombo().Items().Append(box_value(L"系统默认麦克风"));
+            MicDeviceCombo().Items().Append(box_value(TrSource(L"系统默认麦克风")));
+            SettingsMicCombo().Items().Append(box_value(TrSource(L"系统默认麦克风")));
             int selectedIdx = 0;
             for (size_t i = 0; i < m_micDevices.size(); ++i)
             {
                 std::string label = m_micDevices[i].name;
-                if (m_micDevices[i].isDefault) label += " (默认)";
+                if (m_micDevices[i].isDefault) label += TrS(" (默认)");
                 const std::wstring wLabel = mortalsc::Utf8ToWide(label);
                 MicDeviceCombo().Items().Append(box_value(wLabel));
                 SettingsMicCombo().Items().Append(box_value(wLabel));
@@ -1098,7 +1103,7 @@ namespace winrt::MortalSC::implementation
             }
             MicDeviceCombo().SelectedIndex(selectedIdx);
             SettingsMicCombo().SelectedIndex(selectedIdx);
-            MicStatusCaption().Text(L"录制人声旁白并与系统声自动混音");
+            MicStatusCaption().Text(TrSource(L"录制人声旁白并与系统声自动混音"));
         }
         m_suppressUiEvents = false;
     }
@@ -1111,9 +1116,9 @@ namespace winrt::MortalSC::implementation
 
         if (m_cameras.empty())
         {
-            CameraDeviceCombo().Items().Append(box_value(L"未检测到摄像头"));
+            CameraDeviceCombo().Items().Append(box_value(TrSource(L"未检测到摄像头")));
             CameraDeviceCombo().SelectedIndex(0);
-            CameraStatusCaption().Text(L"未检测到摄像头");
+            CameraStatusCaption().Text(TrSource(L"未检测到摄像头"));
             if (m_config.enableCamera)
             {
                 m_config.enableCamera = false;
@@ -1122,7 +1127,7 @@ namespace winrt::MortalSC::implementation
         }
         else
         {
-            CameraDeviceCombo().Items().Append(box_value(L"默认摄像头（" + mortalsc::Utf8ToWide(m_cameras[0].name) + L"）"));
+            CameraDeviceCombo().Items().Append(box_value(TrSource(L"默认摄像头（") + mortalsc::Utf8ToWide(m_cameras[0].name) + TrSource(L"）")));
             int selectedIdx = 0;
             for (size_t i = 0; i < m_cameras.size(); ++i)
             {
@@ -1134,7 +1139,7 @@ namespace winrt::MortalSC::implementation
                 }
             }
             CameraDeviceCombo().SelectedIndex(selectedIdx);
-            CameraStatusCaption().Text(L"在录制画面角落叠加圆形人像小窗（整屏 / 窗口 / 区域均生效）");
+            CameraStatusCaption().Text(TrSource(L"在录制画面角落叠加圆形人像小窗（整屏 / 窗口 / 区域均生效）"));
         }
 
         m_suppressUiEvents = false;
@@ -1168,14 +1173,14 @@ namespace winrt::MortalSC::implementation
                 m_config.compactHevc = false;
                 PersistConfig();
             }
-            CodecHintText().Text(L"当前显卡不支持 D3D11 硬件 HEVC，已禁用 HEVC 并默认 H.264");
+            CodecHintText().Text(TrSource(L"当前显卡不支持 D3D11 硬件 HEVC，已禁用 HEVC 并默认 H.264"));
             CodecHintText().Visibility(Visibility::Visible);
-            ToolTipService::SetToolTip(CodecHevcBtn(), box_value(L"当前 GPU 未检测到支持 D3D11 硬件加速的 HEVC 编码器"));
+            ToolTipService::SetToolTip(CodecHevcBtn(), box_value(TrSource(L"当前 GPU 未检测到支持 D3D11 硬件加速的 HEVC 编码器")));
         }
         else
         {
             CodecHintText().Visibility(Visibility::Collapsed);
-            ToolTipService::SetToolTip(CodecHevcBtn(), box_value(L"硬件 HEVC (H.265) 编码，同等画质体积更小"));
+            ToolTipService::SetToolTip(CodecHevcBtn(), box_value(TrSource(L"硬件 HEVC (H.265) 编码，同等画质体积更小")));
         }
         UpdateOptionButtonsVisuals();
     }
@@ -1220,7 +1225,7 @@ namespace winrt::MortalSC::implementation
         ToolTipService::SetToolTip(SettingsRecDirText(), box_value(recDirW));
         SettingsExportDirText().Text(expDirW);
         ToolTipService::SetToolTip(SettingsExportDirText(), box_value(expDirW));
-        SettingsConfigPathCaption().Text(L"配置文件位置：" + mortalsc::Utf8ToWide(mortalsc::GetConfigFilePathUtf8()));
+        SettingsConfigPathCaption().Text(TrSource(L"配置文件位置：") + mortalsc::Utf8ToWide(mortalsc::GetConfigFilePathUtf8()));
 
         UpdateSourceModeVisuals();
         UpdateRegionSummaryUi();
@@ -1279,7 +1284,7 @@ namespace winrt::MortalSC::implementation
         SystemAudioToggle().IsEnabled(!cameraOnly && isIdle);
         ToolTipService::SetToolTip(
             SystemAudioToggle(),
-            box_value(cameraOnly ? L"仅摄像头模式不捕获系统声音，仅使用麦克风录制人声" : L"捕获桌面与应用播放音轨"));
+            box_value(cameraOnly ? TrSource(L"仅摄像头模式不捕获系统声音，仅使用麦克风录制人声") : TrSource(L"捕获桌面与应用播放音轨")));
 
         UpdateCameraModeSummaryUi();
         UpdateCameraControlsVisuals();
@@ -1291,24 +1296,24 @@ namespace winrt::MortalSC::implementation
         if (m_hasSelectedRegion && m_selectedRegion.IsValid())
         {
             std::wostringstream title;
-            title << L"已选区域：" << m_selectedRegion.width << L" × " << m_selectedRegion.height << L" px";
+            title << TrSource(L"已选区域：") << m_selectedRegion.width << L" × " << m_selectedRegion.height << L" px";
             RegionSummaryTitle().Text(title.str());
 
             std::wostringstream detail;
-            detail << L"物理坐标起点 (" << m_selectedRegion.x << L", " << m_selectedRegion.y << L") · 原始清晰度无拉伸录制";
+            detail << TrSource(L"物理坐标起点 (") << m_selectedRegion.x << L", " << m_selectedRegion.y << TrSource(L") · 原始清晰度无拉伸录制");
             RegionSummaryDetail().Text(detail.str());
 
             std::wostringstream sub;
             sub << m_selectedRegion.width << L" × " << m_selectedRegion.height << L" px";
             ModeRegionSubtext().Text(sub.str());
-            SelectRegionButtonLabel().Text(L"重新选择");
+            SelectRegionButtonLabel().Text(TrSource(L"重新选择"));
         }
         else
         {
-            RegionSummaryTitle().Text(L"尚未框选录制区域");
-            RegionSummaryDetail().Text(L"点击右侧按钮在屏幕上拖拽选择任意物理像素区域（支持多显示器）。");
-            ModeRegionSubtext().Text(L"自由拖拽框选区域");
-            SelectRegionButtonLabel().Text(L"框选区域");
+            RegionSummaryTitle().Text(TrSource(L"尚未框选录制区域"));
+            RegionSummaryDetail().Text(TrSource(L"点击右侧按钮在屏幕上拖拽选择任意物理像素区域（支持多显示器）。"));
+            ModeRegionSubtext().Text(TrSource(L"自由拖拽框选区域"));
+            SelectRegionButtonLabel().Text(TrSource(L"框选区域"));
         }
     }
 
@@ -1363,8 +1368,8 @@ namespace winrt::MortalSC::implementation
         CompactHevcLabel().Opacity(compactAvailable ? 1.0 : 0.55);
         CompactHevcCaption().Text(
             compactAvailable
-                ? L"已启用 HEVC，可进一步压低码率并同步更新估算"
-                : L"仅 HEVC 可用，压低码率并同步更新容量估算");
+                ? TrSource(L"已启用 HEVC，可进一步压低码率并同步更新估算")
+                : TrSource(L"仅 HEVC 可用，压低码率并同步更新容量估算"));
 
         ApplyPreviewShapeVisuals();
         UpdateCameraControlsVisuals();
@@ -1448,11 +1453,11 @@ namespace winrt::MortalSC::implementation
         if (!supported)
         {
             AudioAppHintText().Text(
-                L"当前系统不支持按应用单独采集声音（需要 Windows 11 或 Windows Server 2022 及以上），已自动回退为全部系统声音。");
+                TrSource(L"当前系统不支持按应用单独采集声音（需要 Windows 11 或 Windows Server 2022 及以上），已自动回退为全部系统声音。"));
         }
         else if (!m_config.enableSystemAudio)
         {
-            AudioAppHintText().Text(L"系统声音总开关已关闭；开启后可选择「全部系统声音」或「仅所选应用」。");
+            AudioAppHintText().Text(TrSource(L"系统声音总开关已关闭；开启后可选择「全部系统声音」或「仅所选应用」。"));
         }
         else if (appMode)
         {
@@ -1462,23 +1467,23 @@ namespace winrt::MortalSC::implementation
             {
                 if (m_audioAppIdentityMismatch)
                 {
-                    AudioAppHintText().Text(L"所选应用的进程身份与已保存记录不一致（PID 可能已被其他程序复用），已取消自动选中，请重新选择目标应用。");
+                    AudioAppHintText().Text(TrSource(L"所选应用的进程身份与已保存记录不一致（PID 可能已被其他程序复用），已取消自动选中，请重新选择目标应用。"));
                 }
                 else
                 {
                     AudioAppHintText().Text(m_config.audioAppPid != 0
-                        ? L"上次选择的应用（PID " + std::to_wstring(m_config.audioAppPid) + L"）当前未运行，请重新选择或刷新应用列表。"
-                        : L"请选择要单独采集声音的应用；开始录制前会检查目标进程是否仍在运行。");
+                        ? TrSource(L"上次选择的应用（PID ") + std::to_wstring(m_config.audioAppPid) + TrSource(L"）当前未运行，请重新选择或刷新应用列表。")
+                        : TrSource(L"请选择要单独采集声音的应用；开始录制前会检查目标进程是否仍在运行。"));
                 }
             }
             else
             {
-                AudioAppHintText().Text(L"仅采集所选应用及其子进程的声音；开始录制前会校验目标进程身份；目标进程退出后会停止该应用音频采集并给出提示。");
+                AudioAppHintText().Text(TrSource(L"仅采集所选应用及其子进程的声音；开始录制前会校验目标进程身份；目标进程退出后会停止该应用音频采集并给出提示。"));
             }
         }
         else
         {
-            AudioAppHintText().Text(L"默认采集全部系统声音；切换到「仅所选应用」可只录制单个应用及其子进程的声音。");
+            AudioAppHintText().Text(TrSource(L"默认采集全部系统声音；切换到「仅所选应用」可只录制单个应用及其子进程的声音。"));
         }
 
         wchar_t gainBuf[32]{};
@@ -1518,8 +1523,8 @@ namespace winrt::MortalSC::implementation
         PrompterScrollSpeedValueText().Text(buf);
 
         PrompterSpeechHintText().Text(m_config.prompterSpeechFollow
-            ? L"已开启语音跟随：打开提词悬浮窗后会异步启动 Windows 自带离线语音识别，仅在本机识别并跟随当前提词行滚动；若缺少语言包、启动超时（约 6 秒）或无匹配语音（约 8 秒）将自动降级为按速度滚动并在悬浮窗状态栏提示。"
-            : L"语音跟随默认关闭，不会下载任何外部模型或联网上传音频。");
+            ? TrSource(L"已开启语音跟随：打开提词悬浮窗后会异步启动 Windows 自带离线语音识别，仅在本机识别并跟随当前提词行滚动；若缺少语言包、启动超时（约 6 秒）或无匹配语音（约 8 秒）将自动降级为按速度滚动并在悬浮窗状态栏提示。")
+            : TrSource(L"语音跟随默认关闭，不会下载任何外部模型或联网上传音频。"));
     }
 
     mortalsc::ui::MemoOverlayOptions MainWindow::BuildMemoOverlayOptions() const
@@ -1573,7 +1578,7 @@ namespace winrt::MortalSC::implementation
             };
             if (!m_memoOverlay.Show(BuildMemoOverlayOptions(), std::move(cbs)))
             {
-                ShowWarningBanner(L"无法打开备忘 / 提词悬浮窗，请重试。");
+                ShowWarningBanner(TrSource(L"无法打开备忘 / 提词悬浮窗，请重试。"));
             }
         }
         else
@@ -1664,13 +1669,13 @@ namespace winrt::MortalSC::implementation
         ToolTipService::SetToolTip(
             SpaceEstimateText(),
             box_value(
-                L"按 " + std::to_wstring(w) + L"×" + std::to_wstring(h) + L" @ " +
-                std::to_wstring(m_config.fps) + L" FPS 估算：视频 " +
+                TrSource(L"按 ") + std::to_wstring(w) + L"×" + std::to_wstring(h) + L" @ " +
+                std::to_wstring(m_config.fps) + TrSource(L" FPS 估算：视频 ") +
                 std::to_wstring(estimate.videoBitrateMbps) + L" Mbps" +
-                (hasAudio ? L" + AAC 0.192 Mbps" : L"（无音频）") +
+                (hasAudio ? L" + AAC 0.192 Mbps" : TrSource(L"（无音频）")) +
                 (m_config.codec == mortalsc::VideoCodec::Hevc
-                    ? (m_config.compactHevc ? L"（HEVC 紧凑码率）" : L"（HEVC）")
-                    : L"（H.264）")));
+                    ? (m_config.compactHevc ? TrSource(L"（HEVC 紧凑码率）") : TrSource(L"（HEVC）"))
+                    : TrSource(L"（H.264）"))));
     }
 
     void MainWindow::RefreshCameraTiers()
@@ -1727,7 +1732,7 @@ namespace winrt::MortalSC::implementation
             std::wstring label = FormatCameraTierLabel(tier);
             if (!m_supportedCameraTiers.empty() && !isSupported(tier))
             {
-                label += L"（自动回退）";
+                label += TrSource(L"（自动回退）");
             }
             CameraTierCombo().Items().Append(box_value(label));
             if (tier == m_config.cameraTier)
@@ -1742,11 +1747,11 @@ namespace winrt::MortalSC::implementation
 
         if (m_cameras.empty())
         {
-            CameraTierHintText().Text(L"未检测到摄像头设备。");
+            CameraTierHintText().Text(TrSource(L"未检测到摄像头设备。"));
         }
         else if (m_supportedCameraTiers.empty())
         {
-            CameraTierHintText().Text(L"未能读取摄像头原生分辨率清单，录制时将按所选档位自动协商最接近的可用格式。");
+            CameraTierHintText().Text(TrSource(L"未能读取摄像头原生分辨率清单，录制时将按所选档位自动协商最接近的可用格式。"));
         }
         else
         {
@@ -1756,11 +1761,11 @@ namespace winrt::MortalSC::implementation
                 if (i > 0) supportedList += L" / ";
                 supportedList += FormatCameraTierLabel(m_supportedCameraTiers[i]);
             }
-            std::wstring hint = L"当前摄像头原生支持：" + supportedList + L"。";
+            std::wstring hint = TrSource(L"当前摄像头原生支持：") + supportedList + TrSource(L"。");
             if (!isSupported(m_config.cameraTier))
             {
-                hint += L"所选 " + FormatCameraTierLabel(m_config.cameraTier) +
-                        L" 不支持，录制时会自动回退到最接近的可用档位。";
+                hint += TrSource(L"所选 ") + FormatCameraTierLabel(m_config.cameraTier) +
+                        TrSource(L" 不支持，录制时会自动回退到最接近的可用档位。");
             }
             CameraTierHintText().Text(hint);
         }
@@ -1773,7 +1778,7 @@ namespace winrt::MortalSC::implementation
         const bool hasCam = !m_cameras.empty();
         const bool cameraOnly = (m_captureMode == mortalsc::CaptureMode::Camera);
 
-        std::wstring deviceName = L"默认摄像头";
+        std::wstring deviceName = TrSource(L"默认摄像头");
         if (!m_cameras.empty())
         {
             if (!m_config.cameraDeviceId.empty())
@@ -1794,38 +1799,38 @@ namespace winrt::MortalSC::implementation
         }
 
         const std::wstring summaryDetail =
-            L"设备：" + deviceName +
-            L" · 清晰度：" + FormatCameraTierLabel(m_config.cameraTier) +
-            L" · 镜像：" + (m_config.cameraMirror ? L"开" : L"关") +
-            L" · 麦克风：" + (m_config.enableMicrophone ? L"开" : L"关");
+            TrSource(L"设备：") + deviceName +
+            TrSource(L" · 清晰度：") + FormatCameraTierLabel(m_config.cameraTier) +
+            TrSource(L" · 镜像：") + (m_config.cameraMirror ? TrSource(L"开") : TrSource(L"关")) +
+            TrSource(L" · 麦克风：") + (m_config.enableMicrophone ? TrSource(L"开") : TrSource(L"关"));
 
-        CameraModeSummaryTitle().Text(L"仅摄像头录制 · " + FormatCameraTierLabel(m_config.cameraTier));
+        CameraModeSummaryTitle().Text(TrSource(L"仅摄像头录制 · ") + FormatCameraTierLabel(m_config.cameraTier));
         CameraModeSummaryDetail().Text(
             hasCam
-                ? summaryDetail + L"（不捕获屏幕内容）"
-                : L"未检测到摄像头设备，请连接设备后点击「刷新」或在设置中检查隐私权限。");
+                ? summaryDetail + TrSource(L"（不捕获屏幕内容）")
+                : TrSource(L"未检测到摄像头设备，请连接设备后点击「刷新」或在设置中检查隐私权限。"));
 
         if (cameraOnly)
         {
-            CameraCardTitleText().Text(L"摄像头画面");
+            CameraCardTitleText().Text(TrSource(L"摄像头画面"));
             ModeCameraSubtext().Text(hasCam
                 ? (deviceName + L" · " + FormatCameraTierLabel(m_config.cameraTier))
-                : L"未检测到摄像头");
+                : TrSource(L"未检测到摄像头"));
             CameraStatusCaption().Text(hasCam
-                ? L"仅摄像头模式：直接采集摄像头原生画面，不捕获屏幕内容（麦克风与镜像在此生效）"
-                : L"未检测到摄像头，请连接设备后点击右侧刷新");
+                ? TrSource(L"仅摄像头模式：直接采集摄像头原生画面，不捕获屏幕内容（麦克风与镜像在此生效）")
+                : TrSource(L"未检测到摄像头，请连接设备后点击右侧刷新"));
             if (!hasCam)
             {
-                CameraStatusCaption().Text(L"未检测到摄像头");
+                CameraStatusCaption().Text(TrSource(L"未检测到摄像头"));
             }
         }
         else
         {
-            CameraCardTitleText().Text(L"摄像头画中画");
-            ModeCameraSubtext().Text(hasCam ? L"口播 / 人像直录" : L"未检测到摄像头");
+            CameraCardTitleText().Text(TrSource(L"摄像头画中画"));
+            ModeCameraSubtext().Text(hasCam ? TrSource(L"口播 / 人像直录") : TrSource(L"未检测到摄像头"));
             CameraStatusCaption().Text(hasCam
-                ? L"在录制画面角落叠加圆形人像小窗（整屏 / 窗口 / 区域均生效）"
-                : L"未检测到摄像头");
+                ? TrSource(L"在录制画面角落叠加圆形人像小窗（整屏 / 窗口 / 区域均生效）")
+                : TrSource(L"未检测到摄像头"));
         }
     }
 
@@ -1919,49 +1924,49 @@ namespace winrt::MortalSC::implementation
             const bool capturing = m_hotkeyCaptureAction >= 0;
             if (static_cast<int>(idx) == m_hotkeyCaptureAction)
             {
-                text = L"请按下新的组合键…（Esc 取消）";
+                text = TrSource(L"请按下新的组合键…（Esc 取消）");
                 color = ColorHelper::FromArgb(255, 249, 115, 22);
             }
             else if (capturing)
             {
                 if (hasConflict)
                 {
-                    text = std::wstring(L"冲突：与「") + HotkeyActionLabel(other) + L"」重复";
+                    text = std::wstring(TrSource(L"冲突：与「")) + HotkeyActionLabel(other) + TrSource(L"」重复");
                     color = ColorHelper::FromArgb(255, 239, 68, 68);
                 }
                 else if (m_hotkeyOsFailed[idx])
                 {
-                    text = L"注册失败：可能被其他程序占用";
+                    text = TrSource(L"注册失败：可能被其他程序占用");
                     color = ColorHelper::FromArgb(255, 245, 158, 11);
                 }
                 else
                 {
-                    text = L"捕获中暂挂，结束后恢复";
+                    text = TrSource(L"捕获中暂挂，结束后恢复");
                     color = ColorHelper::FromArgb(255, 245, 158, 11);
                 }
             }
             else if (hasConflict && !m_hotkeyRegistered[idx])
             {
-                text = std::wstring(L"冲突：与「") + HotkeyActionLabel(other) + L"」重复，未生效";
+                text = std::wstring(TrSource(L"冲突：与「")) + HotkeyActionLabel(other) + TrSource(L"」重复，未生效");
                 color = ColorHelper::FromArgb(255, 239, 68, 68);
             }
             else if (m_hotkeyRegistered[idx])
             {
                 text = hasConflict
-                    ? (std::wstring(L"已生效（与「") + HotkeyActionLabel(other) + L"」冲突，对方未生效）")
-                    : L"已生效";
+                    ? (std::wstring(TrSource(L"已生效（与「")) + HotkeyActionLabel(other) + TrSource(L"」冲突，对方未生效）"))
+                    : TrSource(L"已生效");
                 color = hasConflict
                     ? ColorHelper::FromArgb(255, 245, 158, 11)
                     : ColorHelper::FromArgb(255, 16, 185, 129);
             }
             else if (m_hotkeyOsFailed[idx])
             {
-                text = L"注册失败：可能被其他程序占用";
+                text = TrSource(L"注册失败：可能被其他程序占用");
                 color = ColorHelper::FromArgb(255, 245, 158, 11);
             }
             else
             {
-                text = L"未注册";
+                text = TrSource(L"未注册");
             }
             statusText.Text(text);
             statusText.Foreground(SolidColorBrush(color));
@@ -1981,22 +1986,22 @@ namespace winrt::MortalSC::implementation
         std::wstring summary;
         if (m_hotkeyCaptureAction >= 0)
         {
-            summary = L"正在捕获快捷键，原全局快捷键已暂时挂起；按 Esc 取消并恢复。";
+            summary = TrSource(L"正在捕获快捷键，原全局快捷键已暂时挂起；按 Esc 取消并恢复。");
         }
         else
         {
-            summary = L"已注册 " + std::to_wstring(registeredCount) + L" / 4 个全局快捷键";
+            summary = TrSource(L"已注册 ") + std::to_wstring(registeredCount) + TrSource(L" / 4 个全局快捷键");
             if (anyConflict)
             {
-                summary += L"；存在重复绑定冲突，请在下方更换组合键或点击「恢复默认」。";
+                summary += TrSource(L"；存在重复绑定冲突，请在下方更换组合键或点击「恢复默认」。");
             }
             else if (registeredCount < static_cast<int>(mortalsc::kHotkeyActionCount))
             {
-                summary += L"；未注册的快捷键可能被其他程序占用，仍可使用悬浮录制条或界面按钮操作，也可在下方更换组合键。";
+                summary += TrSource(L"；未注册的快捷键可能被其他程序占用，仍可使用悬浮录制条或界面按钮操作，也可在下方更换组合键。");
             }
             else
             {
-                summary += L"；在任意应用（包括全屏程序）中均可触发。";
+                summary += TrSource(L"；在任意应用（包括全屏程序）中均可触发。");
             }
         }
         HotkeyRegistrationSummary().Text(summary);
@@ -2004,8 +2009,8 @@ namespace winrt::MortalSC::implementation
         if (m_hotkeyCaptureAction >= 0 && m_hotkeyCaptureAction < static_cast<int>(mortalsc::kHotkeyActionCount))
         {
             const auto action = static_cast<mortalsc::HotkeyAction>(m_hotkeyCaptureAction);
-            std::wstring prompt = std::wstring(L"正在设置「") + HotkeyActionLabel(action) +
-                L"」：请直接按下新的组合键（需含 Ctrl / Alt / Shift / Win，或功能键 F1–F24，Esc 取消）。";
+            std::wstring prompt = std::wstring(TrSource(L"正在设置「")) + HotkeyActionLabel(action) +
+                TrSource(L"」：请直接按下新的组合键（需含 Ctrl / Alt / Shift / Win，或功能键 F1–F24，Esc 取消）。");
             if (!m_hotkeyCaptureMessage.empty())
             {
                 prompt += L"\n" + m_hotkeyCaptureMessage;
@@ -2015,16 +2020,16 @@ namespace winrt::MortalSC::implementation
         }
         else
         {
-            HotkeyHintText().Text(L"点击右侧快捷键按钮后按下新的组合键（需包含 Ctrl / Alt / Shift / Win，或功能键 F1–F24）；按 Esc 取消。");
+            HotkeyHintText().Text(TrSource(L"点击右侧快捷键按钮后按下新的组合键（需包含 Ctrl / Alt / Shift / Win，或功能键 F1–F24）；按 Esc 取消。"));
             HotkeyHintText().Foreground(SolidColorBrush(ColorHelper::FromArgb(255, 156, 163, 178)));
         }
 
         const std::wstring footer =
-            L"全局快捷键：" +
-            mortalsc::Utf8ToWide(mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::StartStopRecording])) + L" 开始/停止 · " +
-            mortalsc::Utf8ToWide(mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::PauseResume])) + L" 暂停 · " +
-            mortalsc::Utf8ToWide(mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::AddMarker])) + L" 标记 · " +
-            mortalsc::Utf8ToWide(mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::ToggleMainWindow])) + L" 显隐窗口";
+            TrSource(L"全局快捷键：") +
+            mortalsc::Utf8ToWide(mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::StartStopRecording])) + TrSource(L" 开始/停止 · ") +
+            mortalsc::Utf8ToWide(mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::PauseResume])) + TrSource(L" 暂停 · ") +
+            mortalsc::Utf8ToWide(mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::AddMarker])) + TrSource(L" 标记 · ") +
+            mortalsc::Utf8ToWide(mortalsc::SerializeHotkey(m_hotkeys[mortalsc::HotkeyAction::ToggleMainWindow])) + TrSource(L" 显隐窗口");
         HotkeyFooterText().Text(footer);
     }
 
@@ -2099,7 +2104,7 @@ namespace winrt::MortalSC::implementation
         const std::string serialized = mortalsc::SerializeHotkey(binding);
         if (serialized.empty())
         {
-            m_hotkeyCaptureMessage = L"该按键组合无效：请同时按住 Ctrl / Alt / Shift / Win 之一，或使用 F1–F24 功能键。";
+            m_hotkeyCaptureMessage = TrSource(L"该按键组合无效：请同时按住 Ctrl / Alt / Shift / Win 之一，或使用 F1–F24 功能键。");
             UpdateHotkeyStatusUi();
             return;
         }
@@ -2110,8 +2115,8 @@ namespace winrt::MortalSC::implementation
         mortalsc::HotkeyAction other{};
         if (mortalsc::FindConflictForAction(candidate, action, other))
         {
-            m_hotkeyCaptureMessage = std::wstring(L"冲突：") + mortalsc::Utf8ToWide(serialized) +
-                L" 已分配给「" + HotkeyActionLabel(other) + L"」，请换一个组合键（Esc 取消）。";
+            m_hotkeyCaptureMessage = std::wstring(TrSource(L"冲突：")) + mortalsc::Utf8ToWide(serialized) +
+                TrSource(L" 已分配给「") + HotkeyActionLabel(other) + TrSource(L"」，请换一个组合键（Esc 取消）。");
             UpdateHotkeyStatusUi();
             return;
         }
@@ -2120,15 +2125,15 @@ namespace winrt::MortalSC::implementation
         // must keep the previous binding intact and stay in capture for retry/cancel.
         if (!m_hwnd)
         {
-            m_hotkeyCaptureMessage = L"无法验证快捷键：主窗口当前不可用，请稍后重试。";
+            m_hotkeyCaptureMessage = TrSource(L"无法验证快捷键：主窗口当前不可用，请稍后重试。");
             UpdateHotkeyStatusUi();
             return;
         }
         if (!RegisterHotKey(m_hwnd, kHotkeyProbeId, binding.EffectiveModifiers(), binding.virtualKey))
         {
             const DWORD err = GetLastError();
-            m_hotkeyCaptureMessage = std::wstring(L"冲突：") + mortalsc::Utf8ToWide(serialized) +
-                L" 已被其他程序占用，请换一个组合键（Esc 取消）。";
+            m_hotkeyCaptureMessage = std::wstring(TrSource(L"冲突：")) + mortalsc::Utf8ToWide(serialized) +
+                TrSource(L" 已被其他程序占用，请换一个组合键（Esc 取消）。");
             mortalsc::LogWarn(
                 "Hotkey capture tentative RegisterHotKey failed for " + serialized +
                 " error=" + std::to_string(err));
@@ -2238,7 +2243,7 @@ namespace winrt::MortalSC::implementation
                     mortalsc::LogInfo("Global hotkey PauseResume ignored while not recording.");
                     if (!m_smokeMode && !m_smokeLibraryMode)
                     {
-                        m_tray.ShowBalloonHint(L"暂停 / 继续", L"当前未在录制，快捷键暂无可操作任务。");
+                        m_tray.ShowBalloonHint(TrSource(L"暂停 / 继续"), TrSource(L"当前未在录制，快捷键暂无可操作任务。"));
                     }
                 }
                 return;
@@ -2255,7 +2260,7 @@ namespace winrt::MortalSC::implementation
                     mortalsc::LogInfo("Global hotkey AddMarker ignored while not recording.");
                     if (!m_smokeMode && !m_smokeLibraryMode)
                     {
-                        m_tray.ShowBalloonHint(L"添加标记", L"当前未在录制，时间轴标记仅在录制中生效。");
+                        m_tray.ShowBalloonHint(TrSource(L"添加标记"), TrSource(L"当前未在录制，时间轴标记仅在录制中生效。"));
                     }
                 }
                 return;
@@ -2301,7 +2306,7 @@ namespace winrt::MortalSC::implementation
             m_previewCameraRunning = false;
             if (m_cameraPreview.IsVisible())
             {
-                m_cameraPreview.SetStatusText(L"预览暂不可用：" + mortalsc::Utf8ToWide(err.message));
+                m_cameraPreview.SetStatusText(TrSource(L"预览暂不可用：") + mortalsc::Utf8ToWide(err.message));
             }
             return;
         }
@@ -2573,32 +2578,32 @@ namespace winrt::MortalSC::implementation
         {
             case mortalsc::RecorderState::Recording:
                 HeaderStatusDot().Fill(SolidColorBrush(ColorHelper::FromArgb(255, 239, 68, 68)));
-                HeaderStatusText().Text(customText.empty() ? L"正在录制" : customText);
+                HeaderStatusText().Text(customText.empty() ? TrSource(L"正在录制") : customText);
                 StartRecordButton().IsEnabled(false);
-                StartRecordButtonText().Text(L"录制中...");
+                StartRecordButtonText().Text(TrSource(L"录制中..."));
                 break;
             case mortalsc::RecorderState::Paused:
                 HeaderStatusDot().Fill(SolidColorBrush(ColorHelper::FromArgb(255, 245, 158, 11)));
-                HeaderStatusText().Text(customText.empty() ? L"已暂停" : customText);
+                HeaderStatusText().Text(customText.empty() ? TrSource(L"已暂停") : customText);
                 StartRecordButton().IsEnabled(false);
                 break;
             case mortalsc::RecorderState::Starting:
                 HeaderStatusDot().Fill(SolidColorBrush(ColorHelper::FromArgb(255, 249, 115, 22)));
-                HeaderStatusText().Text(customText.empty() ? L"准备中" : customText);
+                HeaderStatusText().Text(customText.empty() ? TrSource(L"准备中") : customText);
                 StartRecordButton().IsEnabled(false);
-                StartRecordButtonText().Text(L"正在启动...");
+                StartRecordButtonText().Text(TrSource(L"正在启动..."));
                 break;
             case mortalsc::RecorderState::Stopping:
                 HeaderStatusDot().Fill(SolidColorBrush(ColorHelper::FromArgb(255, 56, 189, 248)));
-                HeaderStatusText().Text(customText.empty() ? L"正在保存" : customText);
+                HeaderStatusText().Text(customText.empty() ? TrSource(L"正在保存") : customText);
                 StartRecordButton().IsEnabled(false);
-                StartRecordButtonText().Text(L"正在封口...");
+                StartRecordButtonText().Text(TrSource(L"正在封口..."));
                 break;
             default:
                 HeaderStatusDot().Fill(SolidColorBrush(ColorHelper::FromArgb(255, 16, 185, 129)));
-                HeaderStatusText().Text(customText.empty() ? L"就绪" : customText);
+                HeaderStatusText().Text(customText.empty() ? TrSource(L"就绪") : customText);
                 StartRecordButton().IsEnabled(true);
-                StartRecordButtonText().Text(L"开始录制");
+                StartRecordButtonText().Text(TrSource(L"开始录制"));
                 break;
         }
         UpdateCameraControlsVisuals();
@@ -2699,7 +2704,7 @@ namespace winrt::MortalSC::implementation
         DialogRequest req;
         req.title = std::move(title);
         req.message = std::move(message);
-        req.closeButtonText = L"知道了";
+        req.closeButtonText = TrSource(L"知道了");
         EnqueueDialog(std::move(req));
     }
 
@@ -2828,7 +2833,7 @@ namespace winrt::MortalSC::implementation
             {
                 dlg.PrimaryButtonText(req->primaryButtonText);
             }
-            dlg.CloseButtonText(req->closeButtonText.empty() ? L"取消" : req->closeButtonText);
+            dlg.CloseButtonText(req->closeButtonText.empty() ? TrSource(L"取消") : req->closeButtonText);
             dlg.DefaultButton(ContentDialogButton::Close);
         }
         catch (const hresult_error& e)
@@ -2874,11 +2879,11 @@ namespace winrt::MortalSC::implementation
                         }
                         else if (status == AsyncStatus::Canceled)
                         {
-                            error = L"对话框已取消";
+                            error = TrSource(L"对话框已取消");
                         }
                         else
                         {
-                            error = L"对话框显示异常";
+                            error = TrSource(L"对话框显示异常");
                         }
                     }
                     catch (const hresult_error& e)
@@ -2889,7 +2894,7 @@ namespace winrt::MortalSC::implementation
                     }
                     catch (...)
                     {
-                        error = L"未知错误";
+                        error = TrSource(L"未知错误");
                         mortalsc::LogError("Dialog ShowAsync failed with unknown exception.");
                     }
 
@@ -3133,7 +3138,7 @@ namespace winrt::MortalSC::implementation
             ModeScreenSubtext().Text(mortalsc::Utf8ToWide(sub.str()));
 
             std::ostringstream gpu;
-            gpu << "GPU: " << (d.dxgiAdapterName.empty() ? "自动" : d.dxgiAdapterName);
+            gpu << "GPU: " << (d.dxgiAdapterName.empty() ? TrS("自动") : d.dxgiAdapterName);
             GpuBadgeText().Text(mortalsc::Utf8ToWide(gpu.str()));
             RefreshEncoderCapabilities();
         }
@@ -3190,7 +3195,7 @@ namespace winrt::MortalSC::implementation
         if (!ok)
         {
             ShowAndActivateMainWindow();
-            ShowWarningBanner(L"无法打开区域框选浮层，请重试。");
+            ShowWarningBanner(TrSource(L"无法打开区域框选浮层，请重试。"));
         }
     }
 
@@ -3305,7 +3310,7 @@ namespace winrt::MortalSC::implementation
             m_audioAppIdentityMismatch = false;
             UpdateAudioControlsVisuals();
             PersistConfig();
-            ShowWarningBanner(L"当前系统不支持按应用单独采集声音，已自动回退为全部系统声音。");
+            ShowWarningBanner(TrSource(L"当前系统不支持按应用单独采集声音，已自动回退为全部系统声音。"));
             return;
         }
         m_config.audioSource = mortalsc::AudioSourceMode::SelectedApp;
@@ -3679,13 +3684,13 @@ namespace winrt::MortalSC::implementation
     void MainWindow::ChangeRecordingDirButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
         std::wstring picked;
-        if (mortalsc::ui::PickFolderDialog(m_hwnd, L"选择录制视频保存目录", mortalsc::Utf8ToWide(m_config.recordingDir), picked))
+        if (mortalsc::ui::PickFolderDialog(m_hwnd, TrSource(L"选择录制视频保存目录"), mortalsc::Utf8ToWide(m_config.recordingDir), picked))
         {
             const std::string pickedUtf8 = mortalsc::WideToUtf8(picked);
             auto check = mortalsc::CheckDirectoryWritable(pickedUtf8);
             if (!check.Ok())
             {
-                ShowMessageDialogAsync(L"目录不可写", L"所选目录无法写入文件，请更换具有写权限的文件夹：\n" + picked);
+                ShowMessageDialogAsync(TrSource(L"目录不可写"), TrSource(L"所选目录无法写入文件，请更换具有写权限的文件夹：\n") + picked);
                 return;
             }
             m_config.recordingDir = pickedUtf8;
@@ -3704,13 +3709,13 @@ namespace winrt::MortalSC::implementation
     void MainWindow::ChangeExportDirButton_Click(IInspectable const&, RoutedEventArgs const&)
     {
         std::wstring picked;
-        if (mortalsc::ui::PickFolderDialog(m_hwnd, L"选择默认导出目录", mortalsc::Utf8ToWide(m_config.exportDir), picked))
+        if (mortalsc::ui::PickFolderDialog(m_hwnd, TrSource(L"选择默认导出目录"), mortalsc::Utf8ToWide(m_config.exportDir), picked))
         {
             const std::string pickedUtf8 = mortalsc::WideToUtf8(picked);
             auto check = mortalsc::CheckDirectoryWritable(pickedUtf8);
             if (!check.Ok())
             {
-                ShowMessageDialogAsync(L"目录不可写", L"所选导出目录无法写入文件，请更换其他文件夹：\n" + picked);
+                ShowMessageDialogAsync(TrSource(L"目录不可写"), TrSource(L"所选导出目录无法写入文件，请更换其他文件夹：\n") + picked);
                 return;
             }
             m_config.exportDir = pickedUtf8;
@@ -3760,9 +3765,9 @@ namespace winrt::MortalSC::implementation
         if (!dirCheck.Ok())
         {
             ShowMessageDialogAsync(
-                L"保存目录不可用",
-                L"无法写入当前录制保存目录：\n" + mortalsc::Utf8ToWide(m_config.recordingDir) +
-                L"\n\n请检查权限或点击底部「更改」重新选择目录。");
+                TrSource(L"保存目录不可用"),
+                TrSource(L"无法写入当前录制保存目录：\n") + mortalsc::Utf8ToWide(m_config.recordingDir) +
+                TrSource(L"\n\n请检查权限或点击底部「更改」重新选择目录。"));
             return;
         }
 
@@ -3776,7 +3781,7 @@ namespace winrt::MortalSC::implementation
             }
             if (m_displays.empty())
             {
-                ShowMessageDialogAsync(L"未找到显示器", L"当前未检测到可录制的活动显示器。");
+                ShowMessageDialogAsync(TrSource(L"未找到显示器"), TrSource(L"当前未检测到可录制的活动显示器。"));
                 return;
             }
             const int idx = std::clamp(DisplayCombo().SelectedIndex(), 0, static_cast<int>(m_displays.size()) - 1);
@@ -3787,19 +3792,19 @@ namespace winrt::MortalSC::implementation
             const int idx = WindowCombo().SelectedIndex();
             if (idx < 0 || static_cast<size_t>(idx) >= m_windows.size())
             {
-                ShowMessageDialogAsync(L"请选择窗口", L"请先在下拉列表中选择需要录制的目标窗口，或点击「刷新窗口」。");
+                ShowMessageDialogAsync(TrSource(L"请选择窗口"), TrSource(L"请先在下拉列表中选择需要录制的目标窗口，或点击「刷新窗口」。"));
                 return;
             }
             HWND targetHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(m_windows[idx].hwnd));
             if (!IsWindow(targetHwnd) || !IsWindowVisible(targetHwnd))
             {
                 RefreshWindows();
-                ShowMessageDialogAsync(L"目标窗口已失效", L"所选窗口已关闭或不可见，窗口列表已自动刷新，请重新选择。");
+                ShowMessageDialogAsync(TrSource(L"目标窗口已失效"), TrSource(L"所选窗口已关闭或不可见，窗口列表已自动刷新，请重新选择。"));
                 return;
             }
             if (IsIconic(targetHwnd))
             {
-                ShowMessageDialogAsync(L"目标窗口已最小化", L"Windows 图形捕获无法录制最小化状态的窗口，请先将该窗口还原显示后再开始录制。");
+                ShowMessageDialogAsync(TrSource(L"目标窗口已最小化"), TrSource(L"Windows 图形捕获无法录制最小化状态的窗口，请先将该窗口还原显示后再开始录制。"));
                 return;
             }
             targetMonitor = MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTONEAREST);
@@ -3808,7 +3813,7 @@ namespace winrt::MortalSC::implementation
         {
             if (!m_hasSelectedRegion || !m_selectedRegion.IsValid())
             {
-                ShowMessageDialogAsync(L"请先框选区域", L"您选择了区域录制模式，请先点击「框选区域」在屏幕上划定录制范围。");
+                ShowMessageDialogAsync(TrSource(L"请先框选区域"), TrSource(L"您选择了区域录制模式，请先点击「框选区域」在屏幕上划定录制范围。"));
                 return;
             }
             POINT center{
@@ -3829,10 +3834,10 @@ namespace winrt::MortalSC::implementation
             if (m_cameras.empty())
             {
                 ShowMessageDialogAsync(
-                    L"未检测到摄像头",
+                    TrSource(L"未检测到摄像头"),
                     cameraOnlyMode
-                        ? L"当前为「仅摄像头」录制模式，但未检测到可用的摄像头设备。\n请连接摄像头后点击刷新，或切换为其他录制模式。"
-                        : L"您开启了摄像头画中画，但当前未检测到可用的摄像头设备。\n请连接摄像头后点击刷新，或关闭摄像头开关再开始录制。");
+                        ? TrSource(L"当前为「仅摄像头」录制模式，但未检测到可用的摄像头设备。\n请连接摄像头后点击刷新，或切换为其他录制模式。")
+                        : TrSource(L"您开启了摄像头画中画，但当前未检测到可用的摄像头设备。\n请连接摄像头后点击刷新，或关闭摄像头开关再开始录制。"));
                 return;
             }
         }
@@ -3843,7 +3848,7 @@ namespace winrt::MortalSC::implementation
             m_config.codec = mortalsc::VideoCodec::H264;
             UpdateOptionButtonsVisuals();
             PersistConfig();
-            ShowMessageDialogAsync(L"编码器已回退", L"当前 GPU 不支持硬件加速 HEVC 编码，已自动切换为 H.264。请再次点击「开始录制」。");
+            ShowMessageDialogAsync(TrSource(L"编码器已回退"), TrSource(L"当前 GPU 不支持硬件加速 HEVC 编码，已自动切换为 H.264。请再次点击「开始录制」。"));
             return;
         }
 
@@ -3863,7 +3868,7 @@ namespace winrt::MortalSC::implementation
                 UpdateAudioControlsVisuals();
                 PersistConfig();
                 mortalsc::LogWarn("Selected-app loopback unsupported; falling back to full system audio capture.");
-                ShowWarningBanner(L"当前系统不支持按应用单独采集声音，已自动回退为全部系统声音继续录制。");
+                ShowWarningBanner(TrSource(L"当前系统不支持按应用单独采集声音，已自动回退为全部系统声音继续录制。"));
             }
             else
             {
@@ -3874,9 +3879,9 @@ namespace winrt::MortalSC::implementation
                     RefreshAudioApps();
                     UpdateAudioControlsVisuals();
                     std::wstring message = targetPid == 0
-                        ? std::wstring(L"已启用「仅所选应用」音频，请先在「音频采集」中选择要录制的应用，或点击刷新应用列表。")
-                        : (L"所选应用（PID " + std::to_wstring(targetPid) + L"）当前未运行或无法访问，请重新选择或刷新应用列表。");
-                    ShowMessageDialogAsync(L"目标应用未运行", message);
+                        ? std::wstring(TrSource(L"已启用「仅所选应用」音频，请先在「音频采集」中选择要录制的应用，或点击刷新应用列表。"))
+                        : (TrSource(L"所选应用（PID ") + std::to_wstring(targetPid) + TrSource(L"）当前未运行或无法访问，请重新选择或刷新应用列表。"));
+                    ShowMessageDialogAsync(TrSource(L"目标应用未运行"), message);
                     return;
                 }
                 if (!HasPersistedAudioAppIdentity(m_config))
@@ -3906,8 +3911,8 @@ namespace winrt::MortalSC::implementation
                         PersistConfig();
                         mortalsc::LogWarn("Selected-app PID identity mismatch; reselection required.");
                         ShowMessageDialogAsync(
-                            L"所选应用已变化",
-                            L"所选应用已变化或无法验证进程身份，请重新选择应用。");
+                            TrSource(L"所选应用已变化"),
+                            TrSource(L"所选应用已变化或无法验证进程身份，请重新选择应用。"));
                         return;
                     }
                 }
@@ -3923,7 +3928,7 @@ namespace winrt::MortalSC::implementation
         const int countdownSec = m_smokeRecordMode ? 0 : m_config.countdownSeconds;
         if (countdownSec > 0)
         {
-            UpdateHeaderStatus(mortalsc::RecorderState::Starting, L"倒计时中");
+            UpdateHeaderStatus(mortalsc::RecorderState::Starting, TrSource(L"倒计时中"));
             bool started = m_countdownOverlay.Start(
                 countdownSec,
                 [this](bool completed)
@@ -3978,7 +3983,7 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::LaunchActualRecording()
     {
-        UpdateHeaderStatus(mortalsc::RecorderState::Starting, L"正在启动");
+        UpdateHeaderStatus(mortalsc::RecorderState::Starting, TrSource(L"正在启动"));
 
         // Legacy --smoke-record keeps the v0.4/v0.5 single-MP4 contract.
         const bool useProjectMode = m_config.projectMode && !m_config.minimalMode && !m_smokeRecordMode;
@@ -4064,14 +4069,14 @@ namespace winrt::MortalSC::implementation
             if (err.code == mortalsc::ErrorCode::CameraUnavailable)
             {
                 ShowMessageDialogAsync(
-                    L"摄像头启动失败",
-                    mortalsc::Utf8ToWide(err.message) + L"\n\n录制未启动，您可以关闭摄像头开关或更换设备后重试。");
+                    TrSource(L"摄像头启动失败"),
+                    mortalsc::Utf8ToWide(err.message) + TrSource(L"\n\n录制未启动，您可以关闭摄像头开关或更换设备后重试。"));
             }
             else
             {
                 ShowMessageDialogAsync(
-                    L"无法开始录制",
-                    L"录制引擎启动失败：\n" + mortalsc::Utf8ToWide(err.message));
+                    TrSource(L"无法开始录制"),
+                    TrSource(L"录制引擎启动失败：\n") + mortalsc::Utf8ToWide(err.message));
             }
             return;
         }
@@ -4083,7 +4088,7 @@ namespace winrt::MortalSC::implementation
             {
                 const std::string reason = m_desktopGuard.LastError();
                 mortalsc::LogWarn("Desktop guard activate failed: " + reason);
-                ShowWarningBanner(L"防干扰桌面模式未能应用：" + mortalsc::Utf8ToWide(reason));
+                ShowWarningBanner(TrSource(L"防干扰桌面模式未能应用：") + mortalsc::Utf8ToWide(reason));
             }
         }
 
@@ -4123,7 +4128,7 @@ namespace winrt::MortalSC::implementation
             {
                 if (!m_hotkeyRegistered[i])
                 {
-                    if (!failedHotkeys.empty()) failedHotkeys += L"、";
+                    if (!failedHotkeys.empty()) failedHotkeys += TrSource(L"、");
                     failedHotkeys += mortalsc::Utf8ToWide(
                         mortalsc::SerializeHotkey(m_hotkeys[static_cast<mortalsc::HotkeyAction>(i)]));
                 }
@@ -4131,8 +4136,8 @@ namespace winrt::MortalSC::implementation
             if (!failedHotkeys.empty())
             {
                 ShowWarningBanner(
-                    L"部分全局快捷键未生效（" + failedHotkeys +
-                    L"），可能被其他程序占用；您仍可使用悬浮录制条按钮或界面按钮操作，也可在设置中更换组合键。");
+                    TrSource(L"部分全局快捷键未生效（") + failedHotkeys +
+                    TrSource(L"），可能被其他程序占用；您仍可使用悬浮录制条按钮或界面按钮操作，也可在设置中更换组合键。"));
             }
         }
 
@@ -4206,7 +4211,7 @@ namespace winrt::MortalSC::implementation
         if (m_telemetryTimer) m_telemetryTimer.Stop();
         m_floatingBar.Hide();
         RestoreDesktopGuard("recording-stopped");
-        UpdateHeaderStatus(mortalsc::RecorderState::Stopping, L"正在封口");
+        UpdateHeaderStatus(mortalsc::RecorderState::Stopping, TrSource(L"正在封口"));
         m_tray.UpdateRecorderState(mortalsc::RecorderState::Stopping);
 
         if (m_stopRecordThread.joinable())
@@ -4274,7 +4279,7 @@ namespace winrt::MortalSC::implementation
                     if (!result.stats.loopbackFallbackReason.empty())
                     {
                         ShowWarningBanner(
-                            L"所选应用音频不可用，已回退全部系统声音并继续录制。原因：" +
+                            TrSource(L"所选应用音频不可用，已回退全部系统声音并继续录制。原因：") +
                             mortalsc::Utf8ToWide(result.stats.loopbackFallbackReason));
                     }
                 }
@@ -4282,8 +4287,8 @@ namespace winrt::MortalSC::implementation
                 {
                     SwitchView(ActiveView::Studio);
                     ShowMessageDialogAsync(
-                        L"录制保存异常",
-                        L"结束录制时发生错误：\n" + mortalsc::Utf8ToWide(result.error.message));
+                        TrSource(L"录制保存异常"),
+                        TrSource(L"结束录制时发生错误：\n") + mortalsc::Utf8ToWide(result.error.message));
                 }
             });
         });
@@ -4332,11 +4337,11 @@ namespace winrt::MortalSC::implementation
             mortalsc::LogError("OpenProjectPackage failed: " + manifestRes.error.message);
             if (source == CompleteSource::Library)
             {
-                ShowLibraryWarningBanner(L"无法打开工程：" + mortalsc::Utf8ToWide(manifestRes.error.message));
+                ShowLibraryWarningBanner(TrSource(L"无法打开工程：") + mortalsc::Utf8ToWide(manifestRes.error.message));
             }
             else
             {
-                ShowWarningBanner(L"无法读取录制工程：" + mortalsc::Utf8ToWide(manifestRes.error.message));
+                ShowWarningBanner(TrSource(L"无法读取录制工程：") + mortalsc::Utf8ToWide(manifestRes.error.message));
             }
             return;
         }
@@ -4362,31 +4367,31 @@ namespace winrt::MortalSC::implementation
         m_lastCompletedProjectPath = projectPath;
         CompleteProjectCard().Visibility(Visibility::Visible);
         CompleteProjectTitleText().Text(recovered
-            ? L"已从未完成录制恢复为多轨工程（.mortalsc）"
-            : L"多轨录制工程已保存（.mortalsc）");
+            ? TrSource(L"已从未完成录制恢复为多轨工程（.mortalsc）")
+            : TrSource(L"多轨录制工程已保存（.mortalsc）"));
         CompleteHeaderTitleText().Text(source == CompleteSource::Library
-            ? L"工程预览与导出"
-            : (recovered ? L"崩溃恢复完成" : L"录制完成（多轨工程）"));
+            ? TrSource(L"工程预览与导出")
+            : (recovered ? TrSource(L"崩溃恢复完成") : TrSource(L"录制完成（多轨工程）")));
         CompleteFileNameText().Text(mortalsc::Utf8ToWide(projectPath));
         std::wostringstream info;
-        info << L"工程：" << mortalsc::Utf8ToWide(m.name)
-             << L" · 轨道 " << m.tracks.size()
-             << L" 条 · 时长 " << FormatDurationMmSs(m.durationSec)
-             << L" · 标记 " << m.markers.size();
+        info << TrSource(L"工程：") << mortalsc::Utf8ToWide(m.name)
+             << TrSource(L" · 轨道 ") << m.tracks.size()
+             << TrSource(L" 条 · 时长 ") << FormatDurationMmSs(m.durationSec)
+             << TrSource(L" · 标记 ") << m.markers.size();
         if (m.keyHintsEnabled || m.recordKeysAndHints)
         {
-            info << L" · 快捷键提示已开启（仅组合键与时间戳，不含文字）";
+            info << TrSource(L" · 快捷键提示已开启（仅组合键与时间戳，不含文字）");
         }
         else
         {
-            info << L" · 快捷键提示关闭（未创建按键事件文件）";
+            info << TrSource(L" · 快捷键提示关闭（未创建按键事件文件）");
         }
         if (m.recovered || recovered)
         {
-            info << L" · 已从崩溃恢复";
+            info << TrSource(L" · 已从崩溃恢复");
         }
         CompleteProjectInfoText().Text(info.str());
-        CompleteMarkersText().Text(std::to_wstring(m.markers.size()) + L" 个标记");
+        CompleteMarkersText().Text(std::to_wstring(m.markers.size()) + TrSource(L" 个标记"));
 
         // v0.7 Post-production shared GPU frame compositor controls & live preview
         const auto resolvedComp = mortalsc::ResolveEffectiveProjectCompositor(m, nullptr, &m_config.compositorDefaults);
@@ -4403,7 +4408,7 @@ namespace winrt::MortalSC::implementation
         }
         else if (isBaked)
         {
-            CompBakedCursorNoticeText().Text(L"提示：源屏幕轨已包含原始硬件光标（cursorMode=baked），后期默认跳过矢量光标以避免重影。");
+            CompBakedCursorNoticeText().Text(TrSource(L"提示：源屏幕轨已包含原始硬件光标（cursorMode=baked），后期默认跳过矢量光标以避免重影。"));
             CompBakedCursorNoticeText().Visibility(Visibility::Visible);
         }
         else
@@ -4412,11 +4417,11 @@ namespace winrt::MortalSC::implementation
         }
         if (m.keyHintsEnabled || m.recordKeysAndHints)
         {
-            CompKeyHintsStatusText().Text(L"已启用快捷键与输入节奏提示轨（仅显示组合键与「正在输入...」，绝不记录输入正文）。");
+            CompKeyHintsStatusText().Text(TrSource(L"已启用快捷键与输入节奏提示轨（仅显示组合键与「正在输入...」，绝不记录输入正文）。"));
         }
         else
         {
-            CompKeyHintsStatusText().Text(L"当前工程未开启按键提示轨；如需录制按键提示可在设置页按需启用（默认关闭，隐私安全）。");
+            CompKeyHintsStatusText().Text(TrSource(L"当前工程未开启按键提示轨；如需录制按键提示可在设置页按需启用（默认关闭，隐私安全）。"));
         }
         m_suppressCompositorEvents = true;
         ProjectPreviewScrubSlider().Maximum(std::max(0.1, m.durationSec));
@@ -4467,13 +4472,13 @@ namespace winrt::MortalSC::implementation
 
         if (source == CompleteSource::Library)
         {
-            CompleteHeaderTitleText().Text(L"视频预览与剪辑");
-            CompleteBackButtonLabel().Text(L"返回录制库");
+            CompleteHeaderTitleText().Text(TrSource(L"视频预览与剪辑"));
+            CompleteBackButtonLabel().Text(TrSource(L"返回录制库"));
         }
         else
         {
-            CompleteHeaderTitleText().Text(L"录制完成");
-            CompleteBackButtonLabel().Text(L"返回录制台");
+            CompleteHeaderTitleText().Text(TrSource(L"录制完成"));
+            CompleteBackButtonLabel().Text(TrSource(L"返回录制台"));
         }
 
         const auto probe = mortalsc::ProbeMp4MediaInfo(mp4Path);
@@ -4518,7 +4523,7 @@ namespace winrt::MortalSC::implementation
         }
         else
         {
-            CompleteSpecText().Text(L"媒体信息不可用");
+            CompleteSpecText().Text(TrSource(L"媒体信息不可用"));
         }
 
         const std::string sidecarPath = mortalsc::BuildMarkersSidecarPath(mp4Path);
@@ -4560,11 +4565,11 @@ namespace winrt::MortalSC::implementation
 
         if (!m_completedMarkers.empty())
         {
-            CompleteMarkersText().Text(std::to_wstring(m_completedMarkers.size()) + L" 个标记 (.markers.json)");
+            CompleteMarkersText().Text(std::to_wstring(m_completedMarkers.size()) + TrSource(L" 个标记 (.markers.json)"));
         }
         else
         {
-            CompleteMarkersText().Text(L"无标记");
+            CompleteMarkersText().Text(TrSource(L"无标记"));
         }
     }
 
@@ -4606,7 +4611,7 @@ namespace winrt::MortalSC::implementation
         ClipEndSlider().Value(m_clipEndSec);
         m_suppressClipEvents = false;
 
-        const std::wstring playheadInit = L"预览位置 00:00.0 / " +
+        const std::wstring playheadInit = TrSource(L"预览位置 00:00.0 / ") +
             mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(m_clipSourceDurationSec, true));
         ClipPlayheadText().Text(playheadInit);
 
@@ -4672,7 +4677,7 @@ namespace winrt::MortalSC::implementation
             if (ghostStyle) jumpBtn.Style(ghostStyle);
             jumpBtn.HorizontalAlignment(HorizontalAlignment::Left);
             jumpBtn.Padding(Thickness{ 6, 4, 8, 4 });
-            ToolTipService::SetToolTip(jumpBtn, box_value(L"点击跳转预览播放器至此标记时间"));
+            ToolTipService::SetToolTip(jumpBtn, box_value(TrSource(L"点击跳转预览播放器至此标记时间")));
 
             StackPanel jumpContent;
             jumpContent.Orientation(Orientation::Horizontal);
@@ -4693,7 +4698,7 @@ namespace winrt::MortalSC::implementation
             timeTb.VerticalAlignment(VerticalAlignment::Center);
 
             TextBlock labelTb;
-            labelTb.Text(mortalsc::Utf8ToWide(marker.label.empty() ? ("标记 #" + std::to_string(marker.index)) : marker.label));
+            labelTb.Text(mortalsc::Utf8ToWide(marker.label.empty() ? (TrS("标记 #") + std::to_string(marker.index)) : marker.label));
             labelTb.FontFamily(appFont);
             labelTb.FontSize(12.5);
             labelTb.Foreground(primaryTextBrush);
@@ -4718,7 +4723,7 @@ namespace winrt::MortalSC::implementation
 
             Button setStartBtn;
             if (secondaryStyle) setStartBtn.Style(secondaryStyle);
-            setStartBtn.Content(box_value(L"设为入点"));
+            setStartBtn.Content(box_value(TrSource(L"设为入点")));
             setStartBtn.Padding(Thickness{ 9, 4, 9, 4 });
             setStartBtn.FontSize(11.5);
             setStartBtn.Click([this, markerSec](IInspectable const&, RoutedEventArgs const&)
@@ -4734,7 +4739,7 @@ namespace winrt::MortalSC::implementation
 
             Button setEndBtn;
             if (secondaryStyle) setEndBtn.Style(secondaryStyle);
-            setEndBtn.Content(box_value(L"设为出点"));
+            setEndBtn.Content(box_value(TrSource(L"设为出点")));
             setEndBtn.Padding(Thickness{ 9, 4, 9, 4 });
             setEndBtn.FontSize(11.5);
             setEndBtn.Click([this, markerSec](IInspectable const&, RoutedEventArgs const&)
@@ -4774,8 +4779,8 @@ namespace winrt::MortalSC::implementation
         if (validation.valid)
         {
             const std::wstring durStr = mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(validation.durationSeconds, true));
-            ClipSummaryBadgeText().Text(L"片段时长 " + durStr + L" / 总时长 " + totalStr);
-            ClipRangeSummaryText().Text(L"入点 " + startStr + L" / 出点 " + endStr + L" / 片段时长 " + durStr);
+            ClipSummaryBadgeText().Text(TrSource(L"片段时长 ") + durStr + TrSource(L" / 总时长 ") + totalStr);
+            ClipRangeSummaryText().Text(TrSource(L"入点 ") + startStr + TrSource(L" / 出点 ") + endStr + TrSource(L" / 片段时长 ") + durStr);
             ClipValidationErrorText().Visibility(Visibility::Collapsed);
             ExportClipButton().IsEnabled(!m_clipExportInProgress && !m_lastCompletedMp4Path.empty());
 
@@ -4783,13 +4788,13 @@ namespace winrt::MortalSC::implementation
             {
                 const std::string clipName = mortalsc::BuildClipOutputFilename(
                     m_lastCompletedMp4Path, validation.startSeconds, validation.endSeconds);
-                ClipExportPreviewNameText().Text(L"预计输出文件：" + mortalsc::Utf8ToWide(clipName));
+                ClipExportPreviewNameText().Text(TrSource(L"预计输出文件：") + mortalsc::Utf8ToWide(clipName));
             }
         }
         else
         {
-            ClipSummaryBadgeText().Text(L"区间无效 / 总时长 " + totalStr);
-            ClipRangeSummaryText().Text(L"入点 " + startStr + L" / 出点 " + endStr + L" / 片段时长 00:00.0");
+            ClipSummaryBadgeText().Text(TrSource(L"区间无效 / 总时长 ") + totalStr);
+            ClipRangeSummaryText().Text(TrSource(L"入点 ") + startStr + TrSource(L" / 出点 ") + endStr + TrSource(L" / 片段时长 00:00.0"));
             ClipValidationErrorText().Text(mortalsc::Utf8ToWide(validation.error.message));
             ClipValidationErrorText().Visibility(Visibility::Visible);
             ExportClipButton().IsEnabled(false);
@@ -4851,7 +4856,7 @@ namespace winrt::MortalSC::implementation
                     const double clamped = std::clamp(seconds, 0.0, std::max(0.0, m_clipSourceDurationSec));
                     const int64_t ticks = static_cast<int64_t>(std::llround(clamped * 1e7));
                     session.Position(winrt::Windows::Foundation::TimeSpan{ ticks });
-                    const std::wstring text = L"预览位置 " +
+                    const std::wstring text = TrSource(L"预览位置 ") +
                         mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(clamped, true)) + L" / " +
                         mortalsc::Utf8ToWide(mortalsc::FormatClipTimestampDisplay(m_clipSourceDurationSec, true));
                     ClipPlayheadText().Text(text);
@@ -4972,9 +4977,9 @@ namespace winrt::MortalSC::implementation
         if (!dirErr.Ok())
         {
             ShowMessageDialogAsync(
-                L"导出目录不可用",
-                L"无法写入当前配置的导出目录：\n" + mortalsc::Utf8ToWide(m_config.exportDir) +
-                L"\n\n请在「设置 -> 导出目录」中重新选择有写权限的文件夹。");
+                TrSource(L"导出目录不可用"),
+                TrSource(L"无法写入当前配置的导出目录：\n") + mortalsc::Utf8ToWide(m_config.exportDir) +
+                TrSource(L"\n\n请在「设置 -> 导出目录」中重新选择有写权限的文件夹。"));
             return;
         }
 
@@ -5004,7 +5009,7 @@ namespace winrt::MortalSC::implementation
         ClipExportProgressBar().IsIndeterminate(false);
         ClipExportProgressBar().Value(0.0);
         ClipExportPercentText().Text(L"0%");
-        ClipExportStatusText().Text(L"正在后台直出标准 MP4...");
+        ClipExportStatusText().Text(TrSource(L"正在后台直出标准 MP4..."));
         CancelClipExportButton().IsEnabled(true);
 
         mortalsc::LogInfo("Starting project MP4 export -> " + outputPath);
@@ -5093,7 +5098,7 @@ namespace winrt::MortalSC::implementation
                 {
                     cleanupFailedJob();
                     mortalsc::LogInfo("Project MP4 export cancelled by user.");
-                    ShowWarningBanner(L"已取消一键直出 MP4，未生成导出文件。");
+                    ShowWarningBanner(TrSource(L"已取消一键直出 MP4，未生成导出文件。"));
                     return;
                 }
                 if (!res.success)
@@ -5101,8 +5106,8 @@ namespace winrt::MortalSC::implementation
                     cleanupFailedJob();
                     mortalsc::LogError("Export project to MP4 failed: " + res.error.message);
                     ShowMessageDialogAsync(
-                        L"直出 MP4 失败",
-                        L"无法将工程直出为标准 MP4：\n" + mortalsc::Utf8ToWide(res.error.message));
+                        TrSource(L"直出 MP4 失败"),
+                        TrSource(L"无法将工程直出为标准 MP4：\n") + mortalsc::Utf8ToWide(res.error.message));
                     return;
                 }
 
@@ -5117,31 +5122,31 @@ namespace winrt::MortalSC::implementation
                 std::wstring title;
                 if (res.videoCopiedOnly)
                 {
-                    title = L"已一键直出纯视频标准 MP4（工程无音频/摄像头轨，直接复制屏幕轨）";
+                    title = TrSource(L"已一键直出纯视频标准 MP4（工程无音频/摄像头轨，直接复制屏幕轨）");
                 }
                 else if (hasCamera && hasAudio)
                 {
                     title = res.compositorApplied
-                        ? L"已一键直出标准 MP4（混音音频 + 摄像头画中画 + 后期光标与特效合成）"
-                        : L"已一键直出标准 MP4（已混音音频 + 摄像头画中画）";
+                        ? TrSource(L"已一键直出标准 MP4（混音音频 + 摄像头画中画 + 后期光标与特效合成）")
+                        : TrSource(L"已一键直出标准 MP4（已混音音频 + 摄像头画中画）");
                 }
                 else if (hasCamera)
                 {
                     title = res.compositorApplied
-                        ? L"已一键直出标准 MP4（摄像头画中画 + 后期光标与特效合成）"
-                        : L"已一键直出标准 MP4（摄像头画中画）";
+                        ? TrSource(L"已一键直出标准 MP4（摄像头画中画 + 后期光标与特效合成）")
+                        : TrSource(L"已一键直出标准 MP4（摄像头画中画）");
                 }
                 else if (res.compositorApplied && hasAudio)
                 {
-                    title = L"已一键直出标准 MP4（含混音音频 + 后期光标与特效合成）";
+                    title = TrSource(L"已一键直出标准 MP4（含混音音频 + 后期光标与特效合成）");
                 }
                 else if (res.compositorApplied)
                 {
-                    title = L"已一键直出标准 MP4（已应用后期高清矢量光标与特效合成）";
+                    title = TrSource(L"已一键直出标准 MP4（已应用后期高清矢量光标与特效合成）");
                 }
                 else
                 {
-                    title = L"已一键直出标准 MP4（含混音音频）";
+                    title = TrSource(L"已一键直出标准 MP4（含混音音频）");
                 }
                 for (const auto& w : res.warnings)
                 {
@@ -5180,7 +5185,7 @@ namespace winrt::MortalSC::implementation
     {
         if (!m_completeIsProject || m_lastCompletedProjectPath.empty())
         {
-            ShowMessageDialogAsync(L"剪辑台仅适用于 .mortalsc 工程", L"请先在媒体库中选择一个工程并打开，再进入剪辑台。");
+            ShowMessageDialogAsync(TrSource(L"剪辑台仅适用于 .mortalsc 工程"), TrSource(L"请先在媒体库中选择一个工程并打开，再进入剪辑台。"));
             return;
         }
         OpenTimelineEditorForProject(m_lastCompletedProjectPath);
@@ -5191,7 +5196,7 @@ namespace winrt::MortalSC::implementation
         if (packageDirUtf8.empty() || m_windowClosing.load()) return;
         if (!std::filesystem::exists(mortalsc::PathFromUtf8(packageDirUtf8)))
         {
-            ShowMessageDialogAsync(L"工程不存在", L"找不到工程目录，可能已被移动或删除。");
+            ShowMessageDialogAsync(TrSource(L"工程不存在"), TrSource(L"找不到工程目录，可能已被移动或删除。"));
             return;
         }
         if (m_timelineEditor && !m_timelineEditor->IsClosed())
@@ -5225,7 +5230,7 @@ namespace winrt::MortalSC::implementation
         auto editor = mortalsc::ui::TimelineEditorWindow::Create(packageDirUtf8, std::move(host), m_config.editor);
         if (!editor)
         {
-            ShowMessageDialogAsync(L"无法打开剪辑台", L"创建剪辑台窗口失败，请查看日志获取详细信息。");
+            ShowMessageDialogAsync(TrSource(L"无法打开剪辑台"), TrSource(L"创建剪辑台窗口失败，请查看日志获取详细信息。"));
             return;
         }
         m_timelineEditor = editor;
@@ -5273,8 +5278,8 @@ namespace winrt::MortalSC::implementation
         {
             mortalsc::LogError("Export recording failed: " + res.error.message);
             ShowMessageDialogAsync(
-                L"导出失败",
-                L"无法将视频导出至目标目录：\n" + mortalsc::Utf8ToWide(res.error.message));
+                TrSource(L"导出失败"),
+                TrSource(L"无法将视频导出至目标目录：\n") + mortalsc::Utf8ToWide(res.error.message));
             return;
         }
 
@@ -5282,11 +5287,11 @@ namespace winrt::MortalSC::implementation
         const std::wstring expPathW = mortalsc::Utf8ToWide(res.value.exportedPath);
         if (res.value.alreadyInExportDir)
         {
-            CompleteExportTitle().Text(L"完整视频已位于配置的导出目录中（无需重复复制）");
+            CompleteExportTitle().Text(TrSource(L"完整视频已位于配置的导出目录中（无需重复复制）"));
         }
         else
         {
-            CompleteExportTitle().Text(L"已复制完整视频到导出目录");
+            CompleteExportTitle().Text(TrSource(L"已复制完整视频到导出目录"));
             mortalsc::LogInfo("Exported full recording to: " + res.value.exportedPath);
         }
         CompleteExportPathText().Text(expPathW);
@@ -5334,10 +5339,10 @@ namespace winrt::MortalSC::implementation
             if (m_lastCompletedProjectPath.empty() || HasPendingDialog()) return;
             const std::string projectPath = m_lastCompletedProjectPath;
             DialogRequest req;
-            req.title = L"删除录制工程？";
-            req.message = L"确定将此 .mortalsc 多轨录制工程移至系统回收站吗？工程内的屏幕视频轨、事件轨和工程清单会一并移入回收站。";
-            req.primaryButtonText = L"移至回收站";
-            req.closeButtonText = L"取消";
+            req.title = TrSource(L"删除录制工程？");
+            req.message = TrSource(L"确定将此 .mortalsc 多轨录制工程移至系统回收站吗？工程内的屏幕视频轨、事件轨和工程清单会一并移入回收站。");
+            req.primaryButtonText = TrSource(L"移至回收站");
+            req.closeButtonText = TrSource(L"取消");
             auto weakSelf = get_weak();
             req.onPrimary = [weakSelf, projectPath]()
             {
@@ -5364,7 +5369,7 @@ namespace winrt::MortalSC::implementation
                 }
                 else
                 {
-                    self->ShowWarningBanner(L"删除工程失败，工程可能正被其他程序占用。");
+                    self->ShowWarningBanner(TrSource(L"删除工程失败，工程可能正被其他程序占用。"));
                 }
             };
             EnqueueDialog(std::move(req));
@@ -5376,10 +5381,10 @@ namespace winrt::MortalSC::implementation
 
         const std::string mp4Path = m_lastCompletedMp4Path;
         DialogRequest req;
-        req.title = L"移至回收站？";
-        req.message = L"确定将此录制视频移至系统回收站吗？若包含关联的 .markers.json 标记文件也将一并移入回收站。";
-        req.primaryButtonText = L"移至回收站";
-        req.closeButtonText = L"取消";
+        req.title = TrSource(L"移至回收站？");
+        req.message = TrSource(L"确定将此录制视频移至系统回收站吗？若包含关联的 .markers.json 标记文件也将一并移入回收站。");
+        req.primaryButtonText = TrSource(L"移至回收站");
+        req.closeButtonText = TrSource(L"取消");
         auto weakSelf = get_weak();
         req.onPrimary = [weakSelf, mp4Path]()
         {
@@ -5405,8 +5410,8 @@ namespace winrt::MortalSC::implementation
                 {
                     const std::wstring sidecarW = mortalsc::Utf8ToWide(outcome.sidecarPath);
                     const std::wstring partialMsg =
-                        L"视频已移至回收站，但关联的 .markers.json 标记文件未能移入回收站：" + sidecarW +
-                        L"。请手动删除该文件或检查是否被占用。";
+                        TrSource(L"视频已移至回收站，但关联的 .markers.json 标记文件未能移入回收站：") + sidecarW +
+                        TrSource(L"。请手动删除该文件或检查是否被占用。");
                     if (source == CompleteSource::Library)
                     {
                         self->ShowLibraryWarningBanner(partialMsg);
@@ -5416,17 +5421,17 @@ namespace winrt::MortalSC::implementation
                         self->ShowWarningBanner(partialMsg);
                     }
                     self->ShowMessageDialogAsync(
-                        L"部分文件未能删除",
-                        L"视频已移至回收站，但关联的 .markers.json 标记文件未能移入回收站：\n" + sidecarW +
-                        L"\n\n请手动删除该文件或检查是否被其他程序占用。");
+                        TrSource(L"部分文件未能删除"),
+                        TrSource(L"视频已移至回收站，但关联的 .markers.json 标记文件未能移入回收站：\n") + sidecarW +
+                        TrSource(L"\n\n请手动删除该文件或检查是否被其他程序占用。"));
                 }
             }
             else
             {
-                self->ShowWarningBanner(L"删除文件失败，文件可能正被其他程序占用。");
+                self->ShowWarningBanner(TrSource(L"删除文件失败，文件可能正被其他程序占用。"));
                 if (self->m_completeSource == CompleteSource::Library)
                 {
-                    self->ShowMessageDialogAsync(L"删除失败", L"无法将该视频移至回收站，文件可能正被其他程序占用。");
+                    self->ShowMessageDialogAsync(TrSource(L"删除失败"), TrSource(L"无法将该视频移至回收站，文件可能正被其他程序占用。"));
                 }
             }
         };
@@ -5539,9 +5544,9 @@ namespace winrt::MortalSC::implementation
         if (!dirErr.Ok())
         {
             ShowMessageDialogAsync(
-                L"导出目录不可用",
-                L"无法写入当前配置的导出目录：\n" + mortalsc::Utf8ToWide(m_config.exportDir) +
-                L"\n\n请在「设置 -> 导出目录」中重新选择有写权限的文件夹。");
+                TrSource(L"导出目录不可用"),
+                TrSource(L"无法写入当前配置的导出目录：\n") + mortalsc::Utf8ToWide(m_config.exportDir) +
+                TrSource(L"\n\n请在「设置 -> 导出目录」中重新选择有写权限的文件夹。"));
             return;
         }
 
@@ -5570,7 +5575,7 @@ namespace winrt::MortalSC::implementation
         ClipExportProgressPanel().Visibility(Visibility::Visible);
         ClipExportProgressBar().Value(0.0);
         ClipExportPercentText().Text(L"0%");
-        ClipExportStatusText().Text(L"正在导出片段...");
+        ClipExportStatusText().Text(TrSource(L"正在导出片段..."));
         CancelClipExportButton().IsEnabled(true);
 
         mortalsc::LogInfo("Starting clip export -> " + outPath +
@@ -5618,7 +5623,7 @@ namespace winrt::MortalSC::implementation
 
                     m_clipExportBannerVisual = ClipExportBannerVisual::Success;
                     ApplyClipExportBannerTheme();
-                    std::wstring titleText = L"片段导出成功（时长 " + durW + L" · " + FormatFileSize(result.fileSizeBytes) + L"）";
+                    std::wstring titleText = TrSource(L"片段导出成功（时长 ") + durW + L" · " + FormatFileSize(result.fileSizeBytes) + TrSource(L"）");
                     if (!result.warnings.empty())
                     {
                         titleText += L" · " + mortalsc::Utf8ToWide(result.warnings.front());
@@ -5641,8 +5646,8 @@ namespace winrt::MortalSC::implementation
                 {
                     m_clipExportBannerVisual = ClipExportBannerVisual::Cancelled;
                     ApplyClipExportBannerTheme();
-                    ClipExportResultTitle().Text(L"已取消片段导出");
-                    ClipExportResultPathText().Text(L"已自动清理未完成的临时文件，不会留下损坏视频。");
+                    ClipExportResultTitle().Text(TrSource(L"已取消片段导出"));
+                    ClipExportResultPathText().Text(TrSource(L"已自动清理未完成的临时文件，不会留下损坏视频。"));
                     OpenClipExportedFolderButton().Visibility(Visibility::Collapsed);
                     ClipExportResultBanner().Visibility(Visibility::Visible);
 
@@ -5652,8 +5657,8 @@ namespace winrt::MortalSC::implementation
                 {
                     mortalsc::LogError("Clip export failed: " + result.error.message);
                     ShowMessageDialogAsync(
-                        L"片段导出失败",
-                        L"无法完成片段裁剪导出：\n" + mortalsc::Utf8ToWide(result.error.message));
+                        TrSource(L"片段导出失败"),
+                        TrSource(L"无法完成片段裁剪导出：\n") + mortalsc::Utf8ToWide(result.error.message));
                 }
             });
         });
@@ -5665,13 +5670,13 @@ namespace winrt::MortalSC::implementation
         {
             if (m_projectExportJob) m_projectExportJob->cancel.store(true);
             CancelClipExportButton().IsEnabled(false);
-            ClipExportStatusText().Text(L"正在取消直出（完成后会清理导出文件）...");
+            ClipExportStatusText().Text(TrSource(L"正在取消直出（完成后会清理导出文件）..."));
             return;
         }
         if (!m_clipExportInProgress) return;
         m_clipExportCancel.store(true);
         CancelClipExportButton().IsEnabled(false);
-        ClipExportStatusText().Text(L"正在取消并清理临时文件...");
+        ClipExportStatusText().Text(TrSource(L"正在取消并清理临时文件..."));
     }
 
     void MainWindow::OpenClipExportedFolderButton_Click(IInspectable const&, RoutedEventArgs const&)
@@ -5713,7 +5718,7 @@ namespace winrt::MortalSC::implementation
         }
         if (!m_config.minimizeToTrayHintShown)
         {
-            m_tray.ShowBalloonHint(L"MortalSC 已在后台运行", L"点击系统托盘图标可随时恢复窗口或右键退出程序。");
+            m_tray.ShowBalloonHint(TrSource(L"MortalSC 已在后台运行"), TrSource(L"点击系统托盘图标可随时恢复窗口或右键退出程序。"));
             m_config.minimizeToTrayHintShown = true;
             PersistConfig();
         }
@@ -5753,10 +5758,10 @@ namespace winrt::MortalSC::implementation
 
         auto weakSelf = get_weak();
         DialogRequest req;
-        req.title = L"正在录制中";
-        req.message = L"当前仍有录制任务在进行。退出将自动停止录制并安全封口保存已录制的 MP4 文件，确定退出吗？";
-        req.primaryButtonText = L"停止并退出";
-        req.closeButtonText = L"继续录制";
+        req.title = TrSource(L"正在录制中");
+        req.message = TrSource(L"当前仍有录制任务在进行。退出将自动停止录制并安全封口保存已录制的 MP4 文件，确定退出吗？");
+        req.primaryButtonText = TrSource(L"停止并退出");
+        req.closeButtonText = TrSource(L"继续录制");
         req.onPrimary = [weakSelf]()
         {
             auto self = weakSelf.get();
@@ -5773,7 +5778,7 @@ namespace winrt::MortalSC::implementation
             auto self = weakSelf.get();
             if (!self) return;
             self->m_exitConfirmPending = false;
-            self->ShowWarningBanner(L"无法显示退出确认框，请重试。");
+            self->ShowWarningBanner(TrSource(L"无法显示退出确认框，请重试。"));
         };
         EnqueueDialog(std::move(req));
     }
@@ -5909,7 +5914,7 @@ namespace winrt::MortalSC::implementation
         LibraryEmptyPanel().Visibility(Visibility::Collapsed);
         LibraryItemsPanel().Visibility(Visibility::Collapsed);
         LibraryLoadingPanel().Visibility(Visibility::Visible);
-        LibrarySummaryText().Text(L"正在扫描：" + mortalsc::Utf8ToWide(targetDir));
+        LibrarySummaryText().Text(TrSource(L"正在扫描：") + mortalsc::Utf8ToWide(targetDir));
         ToolTipService::SetToolTip(LibrarySummaryText(), box_value(mortalsc::Utf8ToWide(targetDir)));
 
         auto dq = DispatcherQueue();
@@ -5970,12 +5975,12 @@ namespace winrt::MortalSC::implementation
                     self->m_libraryDirty = true;
                     self->m_libraryHasScanned = true;
                     const std::wstring dirW = mortalsc::Utf8ToWide(targetDir);
-                    self->LibrarySummaryText().Text(L"无法扫描录制目录：" + dirW);
+                    self->LibrarySummaryText().Text(TrSource(L"无法扫描录制目录：") + dirW);
                     self->ShowLibraryWarningBanner(
-                        L"读取录制库失败：" + mortalsc::Utf8ToWide(scanRes.error.message));
-                    self->LibraryEmptyTitleText().Text(L"无法读取录制目录");
+                        TrSource(L"读取录制库失败：") + mortalsc::Utf8ToWide(scanRes.error.message));
+                    self->LibraryEmptyTitleText().Text(TrSource(L"无法读取录制目录"));
                     self->LibraryEmptyDescriptionText().Text(
-                        L"无法访问当前录制目录，请检查目录权限或前往设置更换保存目录：\n" + dirW);
+                        TrSource(L"无法访问当前录制目录，请检查目录权限或前往设置更换保存目录：\n") + dirW);
                     self->LibraryEmptyPanel().Visibility(Visibility::Visible);
                     self->LibraryItemsPanel().Visibility(Visibility::Collapsed);
                 }
@@ -6019,29 +6024,29 @@ namespace winrt::MortalSC::implementation
         {
             if (m_libraryDirectoryMissing)
             {
-                LibrarySummaryText().Text(L"录制目录不存在 · 目录：" + dirW);
-                LibraryEmptyTitleText().Text(L"录制目录不存在");
+                LibrarySummaryText().Text(TrSource(L"录制目录不存在 · 目录：") + dirW);
+                LibraryEmptyTitleText().Text(TrSource(L"录制目录不存在"));
                 LibraryEmptyDescriptionText().Text(
-                    L"当前录制保存目录不存在或已被移除：\n" + dirW +
-                    L"\n开始新录制时会自动创建该目录，或在设置中更换录制保存目录。");
+                    TrSource(L"当前录制保存目录不存在或已被移除：\n") + dirW +
+                    TrSource(L"\n开始新录制时会自动创建该目录，或在设置中更换录制保存目录。"));
             }
             else
             {
-                LibrarySummaryText().Text(L"共 0 个录制 · 目录：" + dirW);
-                LibraryEmptyTitleText().Text(L"录制库暂无视频");
+                LibrarySummaryText().Text(TrSource(L"共 0 个录制 · 目录：") + dirW);
+                LibraryEmptyTitleText().Text(TrSource(L"录制库暂无视频"));
                 LibraryEmptyDescriptionText().Text(
-                    L"当前录制目录中还没有 MP4 文件。您可以立即开始一段新录制，或在设置中更换录制保存目录。");
+                    TrSource(L"当前录制目录中还没有 MP4 文件。您可以立即开始一段新录制，或在设置中更换录制保存目录。"));
             }
             LibraryEmptyPanel().Visibility(Visibility::Visible);
             LibraryItemsPanel().Visibility(Visibility::Collapsed);
             return;
         }
 
-        LibraryEmptyTitleText().Text(L"录制库暂无视频");
+        LibraryEmptyTitleText().Text(TrSource(L"录制库暂无视频"));
         LibraryEmptyDescriptionText().Text(
-            L"当前录制目录中还没有 MP4 文件。您可以立即开始一段新录制，或在设置中更换录制保存目录。");
+            TrSource(L"当前录制目录中还没有 MP4 文件。您可以立即开始一段新录制，或在设置中更换录制保存目录。"));
         LibrarySummaryText().Text(
-            L"共 " + std::to_wstring(m_libraryEntries.size()) + L" 个录制 · 总大小 " +
+            TrSource(L"共 ") + std::to_wstring(m_libraryEntries.size()) + TrSource(L" 个录制 · 总大小 ") +
             FormatFileSize(m_libraryTotalBytes) + L" · " + dirW);
         LibraryEmptyPanel().Visibility(Visibility::Collapsed);
         LibraryItemsPanel().Visibility(Visibility::Visible);
@@ -6146,7 +6151,7 @@ namespace winrt::MortalSC::implementation
                 badge.VerticalAlignment(VerticalAlignment::Center);
 
                 TextBlock badgeTb;
-                badgeTb.Text(std::to_wstring(entry.markerCount) + L" 个标记");
+                badgeTb.Text(std::to_wstring(entry.markerCount) + TrSource(L" 个标记"));
                 badgeTb.FontFamily(appFont);
                 badgeTb.FontSize(11);
                 badgeTb.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
@@ -6223,9 +6228,9 @@ namespace winrt::MortalSC::implementation
             if (secondaryBtnStyle) editorBtn.Style(secondaryBtnStyle);
             editorBtn.Padding(Thickness{ 10, 6, 10, 6 });
             editorBtn.FontSize(12);
-            editorBtn.Content(box_value(L"剪辑台"));
+            editorBtn.Content(box_value(TrSource(L"剪辑台")));
             editorBtn.IsEnabled(entry.isProject && !entry.newerSchema && entry.mediaInfoValid);
-            ToolTipService::SetToolTip(editorBtn, box_value(L"在剪辑台中打开：时间线剪辑、变速、标记与导出"));
+            ToolTipService::SetToolTip(editorBtn, box_value(TrSource(L"在剪辑台中打开：时间线剪辑、变速、标记与导出")));
             editorBtn.Click([this, filePath = entry.filePath](IInspectable const&, RoutedEventArgs const&)
             {
                 OpenTimelineEditorForProject(filePath);
@@ -6235,13 +6240,13 @@ namespace winrt::MortalSC::implementation
             if (primaryBtnStyle) openBtn.Style(primaryBtnStyle);
             openBtn.Padding(Thickness{ 12, 6, 12, 6 });
             openBtn.FontSize(12);
-            openBtn.Content(box_value(entry.isProject ? L"打开工程" : L"预览 / 剪辑"));
+            openBtn.Content(box_value(entry.isProject ? TrSource(L"打开工程") : TrSource(L"预览 / 剪辑")));
             openBtn.IsEnabled(entry.isProject ? (!entry.newerSchema && entry.mediaInfoValid) : entry.mediaInfoValid);
             if (!openBtn.IsEnabled())
             {
                 ToolTipService::SetToolTip(openBtn, box_value(entry.newerSchema
-                    ? L"该工程由更新版本的 MortalSC 创建，当前版本只读保护，不会覆盖写入"
-                    : (entry.isProject ? L"该工程清单或屏幕视频轨不可用，无法打开" : L"该视频媒体信息不可用，无法预览或剪辑")));
+                    ? TrSource(L"该工程由更新版本的 MortalSC 创建，当前版本只读保护，不会覆盖写入")
+                    : (entry.isProject ? TrSource(L"该工程清单或屏幕视频轨不可用，无法打开") : TrSource(L"该视频媒体信息不可用，无法预览或剪辑"))));
             }
             openBtn.Click([this, entry](IInspectable const&, RoutedEventArgs const&)
             {
@@ -6252,8 +6257,8 @@ namespace winrt::MortalSC::implementation
             if (secondaryBtnStyle) renameBtn.Style(secondaryBtnStyle);
             renameBtn.Padding(Thickness{ 10, 6, 10, 6 });
             renameBtn.FontSize(12);
-            renameBtn.Content(box_value(L"重命名"));
-            ToolTipService::SetToolTip(renameBtn, box_value(L"重命名此录制条目（.mp4 或 .mortalsc 工程）"));
+            renameBtn.Content(box_value(TrSource(L"重命名")));
+            ToolTipService::SetToolTip(renameBtn, box_value(TrSource(L"重命名此录制条目（.mp4 或 .mortalsc 工程）")));
             renameBtn.Click([this, entry](IInspectable const&, RoutedEventArgs const&)
             {
                 RenameLibraryEntry(entry);
@@ -6263,8 +6268,8 @@ namespace winrt::MortalSC::implementation
             if (secondaryBtnStyle) revealBtn.Style(secondaryBtnStyle);
             revealBtn.Padding(Thickness{ 10, 6, 10, 6 });
             revealBtn.FontSize(12);
-            revealBtn.Content(box_value(L"打开位置"));
-            ToolTipService::SetToolTip(revealBtn, box_value(L"在资源管理器中定位此视频文件"));
+            revealBtn.Content(box_value(TrSource(L"打开位置")));
+            ToolTipService::SetToolTip(revealBtn, box_value(TrSource(L"在资源管理器中定位此视频文件")));
             revealBtn.Click([filePath = entry.filePath](IInspectable const&, RoutedEventArgs const&)
             {
                 mortalsc::ui::RevealFileInExplorer(mortalsc::Utf8ToWide(filePath));
@@ -6274,8 +6279,8 @@ namespace winrt::MortalSC::implementation
             if (dangerBtnStyle) deleteBtn.Style(dangerBtnStyle);
             deleteBtn.Padding(Thickness{ 10, 6, 10, 6 });
             deleteBtn.FontSize(12);
-            deleteBtn.Content(box_value(L"移至回收站"));
-            ToolTipService::SetToolTip(deleteBtn, box_value(L"删除后 5 秒内可撤销，超时后移入系统回收站"));
+            deleteBtn.Content(box_value(TrSource(L"移至回收站")));
+            ToolTipService::SetToolTip(deleteBtn, box_value(TrSource(L"删除后 5 秒内可撤销，超时后移入系统回收站")));
             deleteBtn.Click([this, filePath = entry.filePath, fileName = entry.fileName](IInspectable const&, RoutedEventArgs const&)
             {
                 ConfirmDeleteLibraryEntry(filePath, fileName);
@@ -6303,7 +6308,7 @@ namespace winrt::MortalSC::implementation
         {
             if (entry.newerSchema)
             {
-                ShowLibraryWarningBanner(L"该工程由更新版本的 MortalSC 创建，当前版本仅只读展示，不会覆盖写入。");
+                ShowLibraryWarningBanner(TrSource(L"该工程由更新版本的 MortalSC 创建，当前版本仅只读展示，不会覆盖写入。"));
                 return;
             }
             PopulateCompleteProjectView(entry.filePath, CompleteSource::Library, entry.recovered);
@@ -6328,11 +6333,11 @@ namespace winrt::MortalSC::implementation
         if (entry.filePath.empty() || HasPendingDialog()) return;
         DialogRequest req;
         req.showTextInput = true;
-        req.title = entry.isProject ? L"重命名工程" : L"重命名录制";
-        req.message = L"输入新的名称（无需输入扩展名）：";
+        req.title = entry.isProject ? TrSource(L"重命名工程") : TrSource(L"重命名录制");
+        req.message = TrSource(L"输入新的名称（无需输入扩展名）：");
         req.initialInput = mortalsc::Utf8ToWide(entry.fileName);
-        req.primaryButtonText = L"重命名";
-        req.closeButtonText = L"取消";
+        req.primaryButtonText = TrSource(L"重命名");
+        req.closeButtonText = TrSource(L"取消");
         req.onPrimaryInput = [weakSelf = get_weak(), filePath = entry.filePath](const std::wstring& input)
         {
             auto self = weakSelf.get();
@@ -6341,7 +6346,7 @@ namespace winrt::MortalSC::implementation
             auto res = mortalsc::RenameRecordingLibraryEntry(filePath, newName);
             if (!res.Ok())
             {
-                self->ShowLibraryWarningBanner(L"重命名失败：" + mortalsc::Utf8ToWide(res.error.message));
+                self->ShowLibraryWarningBanner(TrSource(L"重命名失败：") + mortalsc::Utf8ToWide(res.error.message));
                 return;
             }
             if (mortalsc::AreSameFilePath(self->m_lastCompletedMp4Path, filePath))
@@ -6364,11 +6369,11 @@ namespace winrt::MortalSC::implementation
         if (mp4Path.empty() || HasPendingDialog()) return;
 
         DialogRequest req;
-        req.title = L"删除录制？";
-        req.message = L"确定删除「" + mortalsc::Utf8ToWide(fileName) +
-                      L"」吗？删除后 5 秒内可点击「撤销删除」恢复；超时后将移入系统回收站并清理关联标记文件。";
-        req.primaryButtonText = L"删除";
-        req.closeButtonText = L"取消";
+        req.title = TrSource(L"删除录制？");
+        req.message = TrSource(L"确定删除「") + mortalsc::Utf8ToWide(fileName) +
+                      TrSource(L"」吗？删除后 5 秒内可点击「撤销删除」恢复；超时后将移入系统回收站并清理关联标记文件。");
+        req.primaryButtonText = TrSource(L"删除");
+        req.closeButtonText = TrSource(L"取消");
         req.onPrimary = [weakSelf = get_weak(), mp4Path = std::move(mp4Path),
                          fileName = std::move(fileName)]()
         {
@@ -6399,7 +6404,7 @@ namespace winrt::MortalSC::implementation
             if (!err.Ok())
             {
                 self->ShowLibraryWarningBanner(
-                    L"删除失败，文件可能正被其他程序占用：" + mortalsc::Utf8ToWide(fileName));
+                    TrSource(L"删除失败，文件可能正被其他程序占用：") + mortalsc::Utf8ToWide(fileName));
                 return;
             }
             if (isCurrentCompleted)
@@ -6416,7 +6421,7 @@ namespace winrt::MortalSC::implementation
 
             if (self->LibraryUndoDeleteButton())
             {
-                self->LibraryUndoDeleteLabel().Text(L"撤销删除 (5s)");
+                self->LibraryUndoDeleteLabel().Text(TrSource(L"撤销删除 (5s)"));
                 self->LibraryUndoDeleteButton().Visibility(Visibility::Visible);
             }
             if (self->m_libraryUndoTimer)
@@ -6447,7 +6452,7 @@ namespace winrt::MortalSC::implementation
                 const int secs = static_cast<int>((remainingMs + 999) / 1000);
                 if (s->LibraryUndoDeleteLabel())
                 {
-                    s->LibraryUndoDeleteLabel().Text(L"撤销删除 (" + std::to_wstring(secs) + L"s)");
+                    s->LibraryUndoDeleteLabel().Text(TrSource(L"撤销删除 (") + std::to_wstring(secs) + L"s)");
                 }
             });
             self->m_libraryUndoTimer.Start();
@@ -6466,7 +6471,7 @@ namespace winrt::MortalSC::implementation
         auto err = mortalsc::UndoStagedDelete(m_stagedLibraryDelete);
         if (!err.Ok())
         {
-            ShowLibraryWarningBanner(L"撤销删除失败：" + mortalsc::Utf8ToWide(err.message));
+            ShowLibraryWarningBanner(TrSource(L"撤销删除失败：") + mortalsc::Utf8ToWide(err.message));
             FinalizeStagedLibraryDelete();
             return;
         }
@@ -6558,23 +6563,23 @@ namespace winrt::MortalSC::implementation
             if (corruptCount > 0)
             {
                 ShowWarningBanner(
-                    L"发现 " + std::to_wstring(corruptCount) +
-                    L" 个损坏或路径异常的恢复日志，已跳过并记录到日志文件。");
+                    TrSource(L"发现 ") + std::to_wstring(corruptCount) +
+                    TrSource(L" 个损坏或路径异常的恢复日志，已跳过并记录到日志文件。"));
             }
             return;
         }
         const size_t count = scan.value.size();
         DialogRequest req;
-        req.title = L"发现未完成的录制";
-        req.message = L"检测到上次录制异常中断，共发现 " + std::to_wstring(count) +
-                      L" 个未完成会话。是否一键恢复为可播放/可编辑的录制？恢复会保留已写入的完整视频片段，并清理损坏的尾部数据。";
+        req.title = TrSource(L"发现未完成的录制");
+        req.message = TrSource(L"检测到上次录制异常中断，共发现 ") + std::to_wstring(count) +
+                      TrSource(L" 个未完成会话。是否一键恢复为可播放/可编辑的录制？恢复会保留已写入的完整视频片段，并清理损坏的尾部数据。");
         if (corruptCount > 0)
         {
-            req.message += L"\n\n另有 " + std::to_wstring(corruptCount) +
-                L" 个损坏或路径异常的恢复日志无法恢复，将被跳过并记录到日志。";
+            req.message += TrSource(L"\n\n另有 ") + std::to_wstring(corruptCount) +
+                TrSource(L" 个损坏或路径异常的恢复日志无法恢复，将被跳过并记录到日志。");
         }
-        req.primaryButtonText = L"一键恢复";
-        req.closeButtonText = L"暂不恢复";
+        req.primaryButtonText = TrSource(L"一键恢复");
+        req.closeButtonText = TrSource(L"暂不恢复");
         auto weakSelf = get_weak();
         req.onPrimary = [weakSelf, recoveryDir]()
         {
@@ -6592,8 +6597,8 @@ namespace winrt::MortalSC::implementation
                 if (corruptCount > 0)
                 {
                     self->ShowWarningBanner(
-                        L"没有可恢复的会话；已跳过 " + std::to_wstring(corruptCount) +
-                        L" 个损坏或路径异常的恢复日志，详情见日志文件。");
+                        TrSource(L"没有可恢复的会话；已跳过 ") + std::to_wstring(corruptCount) +
+                        TrSource(L" 个损坏或路径异常的恢复日志，详情见日志文件。"));
                 }
                 return;
             }
@@ -6627,20 +6632,20 @@ namespace winrt::MortalSC::implementation
             std::wstring summary;
             if (failed > 0)
             {
-                summary = L"已恢复 " + std::to_wstring(recovered) + L" 个未完成录制，" +
-                          std::to_wstring(failed) + L" 个恢复失败，暂存数据仍保留供排查。";
+                summary = TrSource(L"已恢复 ") + std::to_wstring(recovered) + TrSource(L" 个未完成录制，") +
+                          std::to_wstring(failed) + TrSource(L" 个恢复失败，暂存数据仍保留供排查。");
             }
             else
             {
-                summary = L"已成功恢复 " + std::to_wstring(recovered) + L" 个未完成录制，可在录制库中查看。";
+                summary = TrSource(L"已成功恢复 ") + std::to_wstring(recovered) + TrSource(L" 个未完成录制，可在录制库中查看。");
             }
             if (warningCount > 0)
             {
-                summary += L"（" + std::to_wstring(warningCount) + L" 条提示，详见日志）";
+                summary += TrSource(L"（") + std::to_wstring(warningCount) + TrSource(L" 条提示，详见日志）");
             }
             if (corruptCount > 0)
             {
-                summary += L"（已跳过 " + std::to_wstring(corruptCount) + L" 个损坏或路径异常的恢复日志）";
+                summary += TrSource(L"（已跳过 ") + std::to_wstring(corruptCount) + TrSource(L" 个损坏或路径异常的恢复日志）");
             }
             self->ShowWarningBanner(summary);
         };
@@ -7014,8 +7019,8 @@ namespace winrt::MortalSC::implementation
         std::filesystem::create_directories(tempDir, ec);
         m_memoPathOverride = mortalsc::PathToUtf8(tempDir / L"memo.txt");
         m_prompterPathOverride = mortalsc::PathToUtf8(tempDir / L"prompter.txt");
-        mortalsc::WriteLocalTextFileUtf8(m_memoPathOverride, "初始备忘内容");
-        mortalsc::WriteLocalTextFileUtf8(m_prompterPathOverride, "第一行提词\n第二行提词\n第三行提词\n第四行提词");
+        mortalsc::WriteLocalTextFileUtf8(m_memoPathOverride, TrS("初始备忘内容"));
+        mortalsc::WriteLocalTextFileUtf8(m_prompterPathOverride, TrS("第一行提词\n第二行提词\n第三行提词\n第四行提词"));
 
         {
             std::ofstream log(logPath, std::ios::trunc);
@@ -7142,17 +7147,17 @@ namespace winrt::MortalSC::implementation
 
                 m_memoOverlay.SelectTab(0);
                 const bool memoEditOpened = m_memoOverlay.BeginEditMode();
-                m_memoOverlay.SetEditText(L"录制前检查清单\n第二行备忘");
+                m_memoOverlay.SetEditText(TrSource(L"录制前检查清单\n第二行备忘"));
                 const bool memoEditWasOpen = m_memoOverlay.IsEditMode();
                 m_memoOverlay.EndEditMode();
-                const std::string expectedMemo = mortalsc::WideToUtf8(L"录制前检查清单\n第二行备忘");
+                const std::string expectedMemo = mortalsc::WideToUtf8(TrSource(L"录制前检查清单\n第二行备忘").str());
                 const std::string savedMemo = mortalsc::ReadLocalTextFileUtf8(m_memoPathOverride).value;
 
                 m_memoOverlay.SelectTab(1);
                 const bool prompterEditOpened = m_memoOverlay.BeginEditMode();
-                m_memoOverlay.SetEditText(L"提词第一句\n提词第二句\n提词第三句");
+                m_memoOverlay.SetEditText(TrSource(L"提词第一句\n提词第二句\n提词第三句"));
                 m_memoOverlay.EndEditMode();
-                const std::string expectedPrompter = mortalsc::WideToUtf8(L"提词第一句\n提词第二句\n提词第三句");
+                const std::string expectedPrompter = mortalsc::WideToUtf8(TrSource(L"提词第一句\n提词第二句\n提词第三句").str());
                 const std::string savedPrompter = mortalsc::ReadLocalTextFileUtf8(m_prompterPathOverride).value;
 
                 log << "SMOKE_OVERLAY_EDIT memo_edit_opened=" << (memoEditOpened ? "true" : "false")
@@ -7705,7 +7710,7 @@ namespace winrt::MortalSC::implementation
                     const bool uniqueGone = !std::filesystem::exists(mortalsc::PathFromUtf8(uniquePath), cec) &&
                                             !std::filesystem::exists(mortalsc::PathFromUtf8(uniquePartial), cec);
                     const bool prePartialGone = !std::filesystem::exists(mortalsc::PathFromUtf8(prePartial), cec);
-                    const std::string cancelMsg = "导出已取消。";
+                    const std::string cancelMsg = TrS("导出已取消。");
                     st->cancelOk = preRes.cancelled && !preRes.success &&
                         preRes.error.code == mortalsc::ErrorCode::Cancelled &&
                         preRes.error.message == cancelMsg && prePreserved && prePartialGone &&
@@ -8490,8 +8495,8 @@ namespace winrt::MortalSC::implementation
                             m_previewBitmap.Invalidate();
                             CompositedPreviewImage().Source(m_previewBitmap);
                             ProjectPreviewEngineBadge().Text(frame.usedHardwareGpu
-                                ? L"GPU 共享合成器 · 与导出一致"
-                                : L"共享合成器 (WARP) · 与导出一致");
+                                ? TrSource(L"GPU 共享合成器 · 与导出一致")
+                                : TrSource(L"共享合成器 (WARP) · 与导出一致"));
                             if (!frame.warnings.empty())
                             {
                                 CompBakedCursorNoticeText().Text(mortalsc::Utf8ToWide(frame.warnings.front()));
@@ -12494,7 +12499,7 @@ namespace winrt::MortalSC::implementation
                 mortalsc::SubtitleCue cue{};
                 cue.start100ns = 1'000'000LL;
                 cue.end100ns = std::min<int64_t>(tl->Duration100ns(), 18'000'000LL);
-                cue.primaryText = "欢迎体验 MortalSC v0.13.0 双语字幕工作台，一键收紧气口停顿。";
+                cue.primaryText = TrS("欢迎体验 MortalSC v0.13.0 双语字幕工作台，一键收紧气口停顿。");
                 cue.secondaryText = "Welcome to MortalSC v0.13.0 bilingual subtitle workbench, one-click pause tightening.";
                 auto rAdd = mortalsc::AddTimelineSubtitleCue(*tl, cue);
                 if (!rAdd.Ok()) { failNow("add_cue_failed:" + rAdd.error.message); return; }

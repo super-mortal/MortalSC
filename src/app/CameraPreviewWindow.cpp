@@ -477,7 +477,7 @@ void CameraPreviewWindow::Render() {
         }
     } else {
         fillShapeBackdrop();
-        const std::wstring placeholder = statusText_.empty() ? L"等待摄像头画面..." : statusText_;
+        const std::wstring placeholder = statusText_.empty() ? TrSource(L"等待摄像头画面...") : statusText_;
         if (textFormat_) {
             renderTarget_->DrawTextW(
                 placeholder.c_str(),

@@ -120,6 +120,25 @@ std::wstring CUnescapeWide(const std::string& utf8Body) {
     for (size_t i = 0; i < body.size(); ++i) {
         if (body[i] == L'\\' && i + 1 < body.size()) {
             const wchar_t n = body[i + 1];
+            if (n == L'u' && i + 5 < body.size()) {
+                // \uXXXX escape (as written in C++ wide literals)
+                unsigned code = 0;
+                bool ok = true;
+                for (int k = 0; k < 4; ++k) {
+                    const wchar_t h = body[i + 2 + k];
+                    unsigned v;
+                    if (h >= L'0' && h <= L'9') v = static_cast<unsigned>(h - L'0');
+                    else if (h >= L'a' && h <= L'f') v = static_cast<unsigned>(h - L'a' + 10);
+                    else if (h >= L'A' && h <= L'F') v = static_cast<unsigned>(h - L'A' + 10);
+                    else { ok = false; break; }
+                    code = code * 16 + v;
+                }
+                if (ok) {
+                    out += static_cast<wchar_t>(code);
+                    i += 5;
+                    continue;
+                }
+            }
             switch (n) {
                 case L'n': out += L'\n'; ++i; continue;
                 case L't': out += L'\t'; ++i; continue;

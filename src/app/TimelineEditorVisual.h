@@ -73,24 +73,24 @@ namespace mortalsc::ui
         {
             switch (family)
             {
-            case VisualClipFamily::Spotlight: return L"聚光";
-            case VisualClipFamily::Overlay: return L"B-Roll 画中画";
-            case VisualClipFamily::Sticker: return L"贴纸";
-            default: return L"模糊遮罩";
+            case VisualClipFamily::Spotlight: return TrSource(L"聚光");
+            case VisualClipFamily::Overlay: return TrSource(L"B-Roll 画中画");
+            case VisualClipFamily::Sticker: return TrSource(L"贴纸");
+            default: return TrSource(L"模糊遮罩");
             }
         }
 
         inline std::vector<std::wstring> AnimationNames()
         {
             return {
-                L"无（直接出现）", L"淡入 / 淡出", L"弹出 Pop", L"上滑入", L"下滑入", L"左滑入", L"右滑入",
-                L"放大 Zoom In", L"缩小 Zoom Out", L"弹跳 Bounce", L"旋转 Spin", L"翻转 Flip"
+                TrSource(L"无（直接出现）"), TrSource(L"淡入 / 淡出"), TrSource(L"弹出 Pop"), TrSource(L"上滑入"), TrSource(L"下滑入"), TrSource(L"左滑入"), TrSource(L"右滑入"),
+                TrSource(L"放大 Zoom In"), TrSource(L"缩小 Zoom Out"), TrSource(L"弹跳 Bounce"), TrSource(L"旋转 Spin"), TrSource(L"翻转 Flip")
             };
         }
 
         inline std::vector<std::wstring> MaskShapeNames()
         {
-            return { L"矩形", L"圆角矩形", L"圆形" };
+            return { TrSource(L"矩形"), TrSource(L"圆角矩形"), TrSource(L"圆形") };
         }
 
         inline int MaskShapeIndex(OverlayMaskShape shape) noexcept
@@ -335,7 +335,7 @@ namespace mortalsc::ui
                 edit(next);
                 return UpdateStickerClip(tl, next);
             }
-            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "视觉图层中不存在 ID 为 \"" + id + "\" 的片段。");
+            return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, TrS("视觉图层中不存在 ID 为 \"") + id + TrS("\" 的片段。"));
         }
 
         inline Result<EditTimeline> WithRect(const EditTimeline& tl, const std::string& id, const NormalizedRect2D& rect)

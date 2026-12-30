@@ -7,7 +7,7 @@
 
 namespace mortalsc::ui
 {
-    inline void TimelineEditorWindow::ApplySubtitleLive(EditTimeline next, const char* status)
+    inline void TimelineEditorWindow::ApplySubtitleLive(EditTimeline next, const std::string& status)
     {
         auto shared = std::make_shared<EditTimeline>(std::move(next));
         if (!m_subLive)
@@ -15,7 +15,7 @@ namespace mortalsc::ui
             m_subLive = true;
             m_subLiveBase = m_timeline;
         }
-        if (status) m_subLiveStatus = status;
+        if (!status.empty()) m_subLiveStatus = status;
         m_timeline = shared;
         m_dirty = true;
         m_timelineCtl.SetTimeline(m_timeline);
@@ -39,7 +39,7 @@ namespace mortalsc::ui
             m_history.Push(m_timeline);
             m_dirty = true;
             ScheduleSave();
-            SetStatus(status.empty() ? std::string("已更新字幕") : status);
+            SetStatus(status.empty() ? std::string(TrS("已更新字幕")) : status);
         }
         m_subLiveBase.reset();
         UpdateToolbarState();
@@ -116,7 +116,7 @@ namespace mortalsc::ui
         guideCard.Background(m_theme.cyanSubtle);
         guideCard.BorderBrush(m_theme.cyan);
         m_subWorkbench.guideText = te::TeText(m_theme,
-            L"工作流建议：请先完成主时间线剪辑定稿与气口收紧，再识别生成字幕，可减少反复校对。",
+            TrSource(L"工作流建议：请先完成主时间线剪辑定稿与气口收紧，再识别生成字幕，可减少反复校对。"),
             11.0, false);
         m_subWorkbench.guideText.TextWrapping(x::TextWrapping::Wrap);
         guideCard.Child(m_subWorkbench.guideText);
@@ -125,7 +125,7 @@ namespace mortalsc::ui
         // Section 1: Acoustic pause tightening
         auto pauseCard = te::TeCard(m_theme, 6.0, x::Thickness{ 8, 8, 8, 8 });
         auto pauseStack = te::TeStack(c::Orientation::Vertical, 6);
-        pauseStack.Children().Append(MakeSectionTitle(L"声学气口与停顿收紧"));
+        pauseStack.Children().Append(MakeSectionTitle(TrSource(L"声学气口与停顿收紧")));
 
         auto scopeRow = c::Grid{};
         scopeRow.ColumnDefinitions().Append(te::TeColumnStar());
@@ -133,10 +133,10 @@ namespace mortalsc::ui
         scopeRow.Children().Append(te::TeText(m_theme, L"分析/识别音轨", 11.0, true));
         m_subWorkbench.audioScopeCombo = c::ComboBox{};
         m_subWorkbench.audioScopeCombo.FontSize(11.5);
-        m_subWorkbench.audioScopeCombo.Items().Append(winrt::box_value(winrt::hstring(L"自动（优先麦克风）")));
-        m_subWorkbench.audioScopeCombo.Items().Append(winrt::box_value(winrt::hstring(L"仅麦克风")));
-        m_subWorkbench.audioScopeCombo.Items().Append(winrt::box_value(winrt::hstring(L"仅系统声音")));
-        m_subWorkbench.audioScopeCombo.Items().Append(winrt::box_value(winrt::hstring(L"混合轨道")));
+        m_subWorkbench.audioScopeCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"自动（优先麦克风）"))));
+        m_subWorkbench.audioScopeCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"仅麦克风"))));
+        m_subWorkbench.audioScopeCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"仅系统声音"))));
+        m_subWorkbench.audioScopeCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"混合轨道"))));
         m_subWorkbench.audioScopeCombo.SelectedIndex(0);
         c::Grid::SetColumn(m_subWorkbench.audioScopeCombo, 1);
         scopeRow.Children().Append(m_subWorkbench.audioScopeCombo);
@@ -148,9 +148,9 @@ namespace mortalsc::ui
         padRow.Children().Append(te::TeText(m_theme, L"两侧对称换气留白", 11.0, true));
         m_subWorkbench.padFramesCombo = c::ComboBox{};
         m_subWorkbench.padFramesCombo.FontSize(11.5);
-        m_subWorkbench.padFramesCombo.Items().Append(winrt::box_value(winrt::hstring(L"2 帧（紧凑）")));
-        m_subWorkbench.padFramesCombo.Items().Append(winrt::box_value(winrt::hstring(L"3 帧（推荐）")));
-        m_subWorkbench.padFramesCombo.Items().Append(winrt::box_value(winrt::hstring(L"4 帧（舒缓）")));
+        m_subWorkbench.padFramesCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"2 帧（紧凑）"))));
+        m_subWorkbench.padFramesCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"3 帧（推荐）"))));
+        m_subWorkbench.padFramesCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"4 帧（舒缓）"))));
         m_subWorkbench.padFramesCombo.SelectedIndex(1);
         c::Grid::SetColumn(m_subWorkbench.padFramesCombo, 1);
         padRow.Children().Append(m_subWorkbench.padFramesCombo);
@@ -165,7 +165,7 @@ namespace mortalsc::ui
         pauseStack.Children().Append(pauseBtnRow);
 
         m_subWorkbench.pauseStatusText = te::TeText(m_theme,
-            L"10 ms 帧能量与自适应底噪分析（≥0.35 s 停顿，跨 ≤20 ms 轻微杂音），收紧支持一键撤销。", 10.5, true);
+            TrSource(L"10 ms 帧能量与自适应底噪分析（≥0.35 s 停顿，跨 ≤20 ms 轻微杂音），收紧支持一键撤销。"), 10.5, true);
         m_subWorkbench.pauseStatusText.TextWrapping(x::TextWrapping::Wrap);
         pauseStack.Children().Append(m_subWorkbench.pauseStatusText);
         pauseCard.Child(pauseStack);
@@ -174,13 +174,13 @@ namespace mortalsc::ui
         // Section 2: Compliant tiered speech recognition
         auto speechCard = te::TeCard(m_theme, 6.0, x::Thickness{ 8, 8, 8, 8 });
         auto speechStack = te::TeStack(c::Orientation::Vertical, 6);
-        speechStack.Children().Append(MakeSectionTitle(L"本机识别建轴"));
+        speechStack.Children().Append(MakeSectionTitle(TrSource(L"本机识别建轴")));
 
         m_subWorkbench.channelCombo = c::ComboBox{};
         m_subWorkbench.channelCombo.HorizontalAlignment(x::HorizontalAlignment::Stretch);
         m_subWorkbench.channelCombo.FontSize(11.5);
-        m_subWorkbench.channelCombo.Items().Append(winrt::box_value(winrt::hstring(L"Windows 内置离线识别（零捆绑模型）")));
-        m_subWorkbench.channelCombo.Items().Append(winrt::box_value(winrt::hstring(L"用户自配兼容转写 API（词级时间戳）")));
+        m_subWorkbench.channelCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"Windows 内置离线识别（零捆绑模型）"))));
+        m_subWorkbench.channelCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"用户自配兼容转写 API（词级时间戳）"))));
         m_subWorkbench.channelCombo.SelectedIndex(0);
         speechStack.Children().Append(m_subWorkbench.channelCombo);
 
@@ -204,7 +204,7 @@ namespace mortalsc::ui
         speechStack.Children().Append(langRow);
 
         m_subWorkbench.filterFillersCheck = c::CheckBox{};
-        m_subWorkbench.filterFillersCheck.Content(winrt::box_value(winrt::hstring(L"过滤纯填充音（嗯/啊/uh/um），保留数字与版本号")));
+        m_subWorkbench.filterFillersCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"过滤纯填充音（嗯/啊/uh/um），保留数字与版本号"))));
         m_subWorkbench.filterFillersCheck.IsChecked(true);
         m_subWorkbench.filterFillersCheck.FontSize(11.0);
         speechStack.Children().Append(m_subWorkbench.filterFillersCheck);
@@ -216,10 +216,10 @@ namespace mortalsc::ui
         m_subWorkbench.apiUrlBox.PlaceholderText(winrt::hstring(L"https://.../v1/audio/transcriptions"));
         m_subWorkbench.apiUrlBox.FontSize(11.0);
         m_subWorkbench.apiModelBox = c::TextBox{};
-        m_subWorkbench.apiModelBox.PlaceholderText(winrt::hstring(L"模型名（如 whisper-1）"));
+        m_subWorkbench.apiModelBox.PlaceholderText(winrt::hstring(TrSource(L"模型名（如 whisper-1）")));
         m_subWorkbench.apiModelBox.FontSize(11.0);
         m_subWorkbench.apiKeyBox = c::PasswordBox{};
-        m_subWorkbench.apiKeyBox.PlaceholderText(winrt::hstring(L"API 密钥（仅存本机配置，不写入日志/工程）"));
+        m_subWorkbench.apiKeyBox.PlaceholderText(winrt::hstring(TrSource(L"API 密钥（仅存本机配置，不写入日志/工程）")));
         m_subWorkbench.apiKeyBox.FontSize(11.0);
         m_subWorkbench.saveApiConfigBtn = te::TeButton(m_theme, L"保存本机 API 配置", m_theme.secondaryStyle, 11.0);
         m_subWorkbench.apiConfigBox.Children().Append(m_subWorkbench.apiUrlBox);
@@ -233,7 +233,7 @@ namespace mortalsc::ui
         speechStack.Children().Append(m_subWorkbench.openSpeechSettingsBtn);
 
         m_subWorkbench.speechStatusText = te::TeText(m_theme,
-            L"仅使用本机 Windows 语音语言包或用户自配 API，安装包不捆绑第三方语音大模型。", 10.5, true);
+            TrSource(L"仅使用本机 Windows 语音语言包或用户自配 API，安装包不捆绑第三方语音大模型。"), 10.5, true);
         m_subWorkbench.speechStatusText.TextWrapping(x::TextWrapping::Wrap);
         speechStack.Children().Append(m_subWorkbench.speechStatusText);
 
@@ -276,14 +276,14 @@ namespace mortalsc::ui
         // Section 3: SRT import/export + sentence-by-sentence proofreading list
         auto srtCard = te::TeCard(m_theme, 6.0, x::Thickness{ 8, 8, 8, 8 });
         auto srtStack = te::TeStack(c::Orientation::Vertical, 6);
-        srtStack.Children().Append(MakeSectionTitle(L"逐句双语校对与 SRT"));
+        srtStack.Children().Append(MakeSectionTitle(TrSource(L"逐句双语校对与 SRT")));
 
         auto srtRow = te::TeStack(c::Orientation::Horizontal, 4);
         m_subWorkbench.srtSlotCombo = c::ComboBox{};
         m_subWorkbench.srtSlotCombo.FontSize(11.0);
-        m_subWorkbench.srtSlotCombo.Items().Append(winrt::box_value(winrt::hstring(L"双语")));
-        m_subWorkbench.srtSlotCombo.Items().Append(winrt::box_value(winrt::hstring(L"主语")));
-        m_subWorkbench.srtSlotCombo.Items().Append(winrt::box_value(winrt::hstring(L"副语")));
+        m_subWorkbench.srtSlotCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"双语"))));
+        m_subWorkbench.srtSlotCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"主语"))));
+        m_subWorkbench.srtSlotCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"副语"))));
         m_subWorkbench.srtSlotCombo.SelectedIndex(0);
         m_subWorkbench.importSrtBtn = te::TeButton(m_theme, L"导入 SRT", m_theme.secondaryStyle, 11.0);
         m_subWorkbench.exportSrtBtn = te::TeButton(m_theme, L"导出 SRT", m_theme.ghostStyle, 11.0);
@@ -348,16 +348,16 @@ namespace mortalsc::ui
             cfg.speechApiKey = mortalsc::WideToUtf8(self->m_subWorkbench.apiKeyBox.Password());
             ErrorInfo err = SaveAppConfig(cfg);
             const std::wstring okMsg = cfg.speechApiKey.empty()
-                ? L"已更新本机配置并清除已保存的 API 密钥。"
-                : L"已通过当前用户 Windows DPAPI 加密保存 API 配置（不明文落盘，不写入工程或日志）。";
+                ? TrSource(L"已更新本机配置并清除已保存的 API 密钥。")
+                : TrSource(L"已通过当前用户 Windows DPAPI 加密保存 API 配置（不明文落盘，不写入工程或日志）。");
             self->m_subWorkbench.speechStatusText.Text(winrt::hstring(
-                err.Ok() ? okMsg : (L"保存配置失败：" + mortalsc::Utf8ToWide(err.message))));
+                err.Ok() ? okMsg : (TrSource(L"保存配置失败：") + mortalsc::Utf8ToWide(err.message))));
         });
         m_subWorkbench.cancelSubJobBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
             if (auto self = weak.lock(); self && alive->alive.load())
             {
                 self->CancelSubtitleBackgroundJob(false);
-                self->SetStatus("正在取消后台分析/识别任务...");
+                self->SetStatus(TrS("正在取消后台分析/识别任务..."));
             }
         });
         m_subWorkbench.openSpeechSettingsBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
@@ -377,8 +377,8 @@ namespace mortalsc::ui
                                        : (slotIdx == 2) ? SrtLanguageSlot::Secondary
                                                         : SrtLanguageSlot::Bilingual;
             auto res = ImportSrtIntoTimeline(*self->m_timeline, path, slot);
-            if (!res.Ok()) { self->SetStatus("导入 SRT 失败：" + res.error.message); return; }
-            self->CommitTimelineEdit(std::move(res.value), "已导入 SRT 字幕");
+            if (!res.Ok()) { self->SetStatus(TrS("导入 SRT 失败：") + res.error.message); return; }
+            self->CommitTimelineEdit(std::move(res.value), TrS("已导入 SRT 字幕"));
         });
         m_subWorkbench.exportSrtBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
             auto self = weak.lock();
@@ -391,7 +391,7 @@ namespace mortalsc::ui
                       : (slotIdx == 2) ? SrtLanguageSlot::Secondary
                                        : SrtLanguageSlot::Bilingual;
             ErrorInfo err = ExportSrtFile(self->m_timeline->subtitles.cues, path, opts);
-            self->SetStatus(err.Ok() ? ("已导出 SRT：" + path) : ("导出 SRT 失败：" + err.message));
+            self->SetStatus(err.Ok() ? (TrS("已导出 SRT：") + path) : (TrS("导出 SRT 失败：") + err.message));
         });
         m_subWorkbench.addCueBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
             auto self = weak.lock();
@@ -410,15 +410,15 @@ namespace mortalsc::ui
             const int64_t end = std::min(total, start + 2 * te::kTeSec);
             if (end - start < kSubtitleMinCueDuration100ns)
             {
-                self->SetStatus("当前时间位置无足够空位插入新字幕");
+                self->SetStatus(TrS("当前时间位置无足够空位插入新字幕"));
                 return;
             }
             SubtitleCue cue{};
             cue.start100ns = start;
             cue.end100ns = end;
-            cue.primaryText = "新字幕内容";
+            cue.primaryText = TrS("新字幕内容");
             auto res = AddTimelineSubtitleCue(*self->m_timeline, std::move(cue));
-            if (!res.Ok()) { self->SetStatus("新增字幕失败：" + res.error.message); return; }
+            if (!res.Ok()) { self->SetStatus(TrS("新增字幕失败：") + res.error.message); return; }
             std::string createdId;
             if (!res.value.subtitles.cues.empty())
             {
@@ -427,12 +427,12 @@ namespace mortalsc::ui
                     if (c.start100ns == start) { createdId = c.id; break; }
                 }
             }
-            self->CommitTimelineEdit(std::move(res.value), "已新增字幕");
+            self->CommitTimelineEdit(std::move(res.value), TrS("已新增字幕"));
             if (!createdId.empty()) self->SelectSubtitleCue(createdId, false);
         });
     }
 
-    inline void TimelineEditorWindow::SetSubtitleJobBusy(bool busy, const wchar_t* label)
+    inline void TimelineEditorWindow::SetSubtitleJobBusy(bool busy, const std::wstring& label)
     {
         if (m_subWorkbench.analyzePausesBtn) m_subWorkbench.analyzePausesBtn.IsEnabled(!busy);
         if (m_subWorkbench.transcribeBtn) m_subWorkbench.transcribeBtn.IsEnabled(!busy);
@@ -444,7 +444,7 @@ namespace mortalsc::ui
         {
             m_subWorkbench.subJobBox.Visibility(busy ? te::xaml::Visibility::Visible : te::xaml::Visibility::Collapsed);
         }
-        if (m_subWorkbench.subJobText && label)
+        if (m_subWorkbench.subJobText && !label.empty())
         {
             m_subWorkbench.subJobText.Text(winrt::hstring(label));
         }
@@ -498,7 +498,7 @@ namespace mortalsc::ui
         if (m_subWorkbench.tightenPausesBtn) m_subWorkbench.tightenPausesBtn.IsEnabled(false);
         if (m_subWorkbench.pauseStatusText)
         {
-            m_subWorkbench.pauseStatusText.Text(L"时间线已修改，之前的停顿分析结果已失效，请重新点击「分析停顿」。");
+            m_subWorkbench.pauseStatusText.Text(TrSource(L"时间线已修改，之前的停顿分析结果已失效，请重新点击「分析停顿」。"));
         }
     }
 
@@ -520,10 +520,10 @@ namespace mortalsc::ui
         auto job = std::make_shared<SubtitleBgJobState>();
         m_subBgJob = job;
         m_subBgRunning.store(true);
-        SetSubtitleJobBusy(true, L"正在后台分析 10 ms 声学停顿...");
+        SetSubtitleJobBusy(true, TrSource(L"正在后台分析 10 ms 声学停顿..."));
         if (m_subWorkbench.pauseStatusText)
         {
-            m_subWorkbench.pauseStatusText.Text(L"正在后台提取音频并分析声学停顿，可随时点击「取消任务」...");
+            m_subWorkbench.pauseStatusText.Text(TrSource(L"正在后台提取音频并分析声学停顿，可随时点击「取消任务」..."));
         }
 
         auto tlCopy = m_timeline;
@@ -557,9 +557,9 @@ namespace mortalsc::ui
                     self->SetSubtitleJobBusy(false);
                     if (self->m_subWorkbench.pauseStatusText)
                     {
-                        self->m_subWorkbench.pauseStatusText.Text(L"已取消声学停顿分析。");
+                        self->m_subWorkbench.pauseStatusText.Text(TrSource(L"已取消声学停顿分析。"));
                     }
-                    self->SetStatus("已取消声学停顿分析");
+                    self->SetStatus(TrS("已取消声学停顿分析"));
                     return;
                 }
                 if (!sharedRep->Ok())
@@ -568,9 +568,9 @@ namespace mortalsc::ui
                     if (self->m_subWorkbench.pauseStatusText)
                     {
                         self->m_subWorkbench.pauseStatusText.Text(winrt::hstring(
-                            L"停顿分析失败：" + mortalsc::Utf8ToWide(sharedRep->error.message)));
+                            TrSource(L"停顿分析失败：") + mortalsc::Utf8ToWide(sharedRep->error.message)));
                     }
-                    self->SetStatus("停顿分析失败");
+                    self->SetStatus(TrS("停顿分析失败"));
                     return;
                 }
                 // Discard stale pause plan if the main timeline changed while analysis ran in background (P2-1).
@@ -582,9 +582,9 @@ namespace mortalsc::ui
                     self->SetSubtitleJobBusy(false);
                     if (self->m_subWorkbench.pauseStatusText)
                     {
-                        self->m_subWorkbench.pauseStatusText.Text(L"后台分析期间时间线已变更，旧停顿计划已丢弃，请重新点击「分析停顿」。");
+                        self->m_subWorkbench.pauseStatusText.Text(TrSource(L"后台分析期间时间线已变更，旧停顿计划已丢弃，请重新点击「分析停顿」。"));
                     }
-                    self->SetStatus("停顿分析结果已过期，请重新分析");
+                    self->SetStatus(TrS("停顿分析结果已过期，请重新分析"));
                     return;
                 }
                 self->m_lastPauseReport = std::move(sharedRep->value);
@@ -596,7 +596,7 @@ namespace mortalsc::ui
                         te_sub::FormatPauseSummaryText(self->m_lastPauseReport, self->m_lastPausePlan)));
                 }
                 self->SetSubtitleJobBusy(false);
-                self->SetStatus("已完成声学停顿分析");
+                self->SetStatus(TrS("已完成声学停顿分析"));
             });
         });
     }
@@ -608,7 +608,7 @@ namespace mortalsc::ui
             ComputeTimelineAudioTopologyFingerprint(*m_timeline) != m_lastPausePlan.timelineFingerprint)
         {
             InvalidateStalePausePlanIfNeeded();
-            SetStatus("时间线已变更，请重新分析停顿后再收紧");
+            SetStatus(TrS("时间线已变更，请重新分析停顿后再收紧"));
             return;
         }
         auto res = ApplyPauseTightenToTimelineDetailed(*m_timeline, m_lastPausePlan);
@@ -616,9 +616,9 @@ namespace mortalsc::ui
         {
             if (m_subWorkbench.pauseStatusText)
             {
-                m_subWorkbench.pauseStatusText.Text(winrt::hstring(L"收紧停顿失败：" + mortalsc::Utf8ToWide(res.error.message)));
+                m_subWorkbench.pauseStatusText.Text(winrt::hstring(TrSource(L"收紧停顿失败：") + mortalsc::Utf8ToWide(res.error.message)));
             }
-            SetStatus("收紧停顿失败：" + res.error.message);
+            SetStatus(TrS("收紧停顿失败：") + res.error.message);
             return;
         }
         const size_t appliedCuts = res.value.appliedCuts;
@@ -631,20 +631,20 @@ namespace mortalsc::ui
 
         if (appliedCuts == 0)
         {
-            const std::wstring msg = L"未删除任何停顿（全部停顿因最短时长保护被跳过，时间线未更改）。";
+            const std::wstring msg = TrSource(L"未删除任何停顿（全部停顿因最短时长保护被跳过，时间线未更改）。");
             if (m_subWorkbench.pauseStatusText) m_subWorkbench.pauseStatusText.Text(msg);
-            SetStatus("停顿收紧已跳过（无有效可删区间）");
+            SetStatus(TrS("停顿收紧已跳过（无有效可删区间）"));
             return;
         }
         char msg[200]{};
         if (skippedCuts > 0)
         {
-            std::snprintf(msg, sizeof(msg), "已一键收紧 %zu 处停顿（跳过 %zu 处，实际节省 %.2f s，可 Ctrl+Z 撤销）",
+            std::snprintf(msg, sizeof(msg), TrS("已一键收紧 %zu 处停顿（跳过 %zu 处，实际节省 %.2f s，可 Ctrl+Z 撤销）").c_str(),
                 appliedCuts, skippedCuts, savedSec);
         }
         else
         {
-            std::snprintf(msg, sizeof(msg), "已一键收紧 %zu 处停顿（实际节省 %.2f s，可 Ctrl+Z 撤销）",
+            std::snprintf(msg, sizeof(msg), TrS("已一键收紧 %zu 处停顿（实际节省 %.2f s，可 Ctrl+Z 撤销）").c_str(),
                 appliedCuts, savedSec);
         }
         if (m_subWorkbench.pauseStatusText)
@@ -665,11 +665,11 @@ namespace mortalsc::ui
         m_subBgRunning.store(true);
         SetSubtitleJobBusy(true,
             opts.channel == SpeechRecognitionChannel::ExternalCompatibleApi
-                ? L"正在后台调用兼容 API 转写..."
-                : L"正在后台运行 Windows 离线语音识别...");
+                ? TrSource(L"正在后台调用兼容 API 转写...")
+                : TrSource(L"正在后台运行 Windows 离线语音识别..."));
         if (m_subWorkbench.speechStatusText)
         {
-            m_subWorkbench.speechStatusText.Text(L"正在后台提取音频并识别字幕，可随时点击「取消任务」...");
+            m_subWorkbench.speechStatusText.Text(TrSource(L"正在后台提取音频并识别字幕，可随时点击「取消任务」..."));
         }
 
         auto tlCopy = m_timeline;
@@ -696,9 +696,9 @@ namespace mortalsc::ui
                 {
                     if (self->m_subWorkbench.speechStatusText)
                     {
-                        self->m_subWorkbench.speechStatusText.Text(L"已取消语音识别任务。");
+                        self->m_subWorkbench.speechStatusText.Text(TrSource(L"已取消语音识别任务。"));
                     }
-                    self->SetStatus("已取消语音识别");
+                    self->SetStatus(TrS("已取消语音识别"));
                     return;
                 }
                 if (!sharedTr->success)
@@ -713,7 +713,7 @@ namespace mortalsc::ui
                         self->m_subWorkbench.speechStatusText.Text(winrt::hstring(
                             mortalsc::Utf8ToWide(sharedTr->error.message)));
                     }
-                    self->SetStatus("语音识别未完成");
+                    self->SetStatus(TrS("语音识别未完成"));
                     return;
                 }
                 if (self->m_subWorkbench.openSpeechSettingsBtn)
@@ -739,12 +739,12 @@ namespace mortalsc::ui
                 }
                 if (!updated.Ok())
                 {
-                    self->SetStatus("写入识别字幕失败：" + updated.error.message);
+                    self->SetStatus(TrS("写入识别字幕失败：") + updated.error.message);
                     return;
                 }
                 char msg[192]{};
-                std::snprintf(msg, sizeof(msg), "识别完成：%s后共 %zu 条字幕（已过滤 %zu 处填充音，可 Ctrl+Z 撤销）",
-                    appendMode ? "追加" : "更新",
+                std::snprintf(msg, sizeof(msg), TrS("识别完成：%s后共 %zu 条字幕（已过滤 %zu 处填充音，可 Ctrl+Z 撤销）").c_str(),
+                    (appendMode ? TrS("追加") : TrS("更新")).c_str(),
                     updated.value.subtitles.cues.size(),
                     sharedTr->removedFillerCount);
                 if (self->m_subWorkbench.speechStatusText)
@@ -785,11 +785,11 @@ namespace mortalsc::ui
             // Explicit user confirmation before uploading extracted audio to a third-party endpoint.
             const std::wstring safeTarget = mortalsc::Utf8ToWide(SanitizeEndpointForDisplay(opts.apiConfig.endpointUrl));
             const std::wstring prompt =
-                L"即将从当前工程提取人声音频并上传至外部转写服务：\n\n" + safeTarget +
-                L"\n\n音频数据将发送至上述服务端点（密钥不会写入工程或日志）。是否确认继续？";
-            if (MessageBoxW(m_hwnd, prompt.c_str(), L"确认上传音频至外部转写 API", MB_YESNO | MB_ICONWARNING) != IDYES)
+                TrSource(L"即将从当前工程提取人声音频并上传至外部转写服务：\n\n") + safeTarget +
+                TrSource(L"\n\n音频数据将发送至上述服务端点（密钥不会写入工程或日志）。是否确认继续？");
+            if (MessageBoxW(m_hwnd, prompt.c_str(), TrSource(L"确认上传音频至外部转写 API").c_str(), MB_YESNO | MB_ICONWARNING) != IDYES)
             {
-                SetStatus("已取消外部 API 语音识别");
+                SetStatus(TrS("已取消外部 API 语音识别"));
                 return;
             }
         }
@@ -798,16 +798,13 @@ namespace mortalsc::ui
         if (!m_timeline->subtitles.cues.empty())
         {
             wchar_t confirmBuf[256]{};
-            swprintf_s(confirmBuf,
-                L"当前时间线已有 %zu 条字幕。\n\n"
-                L"• 点击「是」：替换现有字幕（支持 Ctrl+Z 撤销）\n"
-                L"• 点击「否」：保留现有字幕并追加不重叠的新字幕\n"
-                L"• 点击「取消」：中止本次识别",
-                m_timeline->subtitles.cues.size());
-            const int choice = MessageBoxW(m_hwnd, confirmBuf, L"覆盖或追加字幕", MB_YESNOCANCEL | MB_ICONQUESTION);
+            const std::wstring confirmMsg = TrSource(L"当前时间线已有 %zu 条字幕。\n\n") + TrSource(L"• 点击「是」：替换现有字幕（支持 Ctrl+Z 撤销）\n") +
+                TrSource(L"• 点击「否」：保留现有字幕并追加不重叠的新字幕\n") + TrSource(L"• 点击「取消」：中止本次识别");
+            swprintf_s(confirmBuf, confirmMsg.c_str(), m_timeline->subtitles.cues.size());
+            const int choice = MessageBoxW(m_hwnd, confirmBuf, TrSource(L"覆盖或追加字幕").c_str(), MB_YESNOCANCEL | MB_ICONQUESTION);
             if (choice == IDCANCEL)
             {
-                SetStatus("已取消语音识别");
+                SetStatus(TrS("已取消语音识别"));
                 return;
             }
             appendMode = (choice == IDNO);
@@ -825,7 +822,7 @@ namespace mortalsc::ui
         if (m_subWorkbench.cueCountText)
         {
             wchar_t buf[64]{};
-            swprintf_s(buf, L"共 %zu 条字幕", cues.size());
+            swprintf_s(buf, TrSource(L"共 %zu 条字幕").c_str(), cues.size());
             m_subWorkbench.cueCountText.Text(winrt::hstring(buf));
         }
 
@@ -859,14 +856,14 @@ namespace mortalsc::ui
                 auto lockBtn = te::TeButton(m_theme, cue.locked ? L"解锁" : L"锁", m_theme.ghostStyle, 10.0);
                 lockBtn.Padding(x::Thickness{ 5, 1, 5, 1 });
                 c::ToolTipService::SetToolTip(lockBtn, winrt::box_value(winrt::hstring(
-                    cue.locked ? L"点击解锁该字幕以允许编辑或删除" : L"锁定该字幕以防止误编辑、删除或批量覆盖")));
+                    cue.locked ? TrSource(L"点击解锁该字幕以允许编辑或删除") : TrSource(L"锁定该字幕以防止误编辑、删除或批量覆盖"))));
                 std::string cid = cue.id;
                 bool nextLocked = !cue.locked;
                 lockBtn.Click([weak, alive, cid, nextLocked](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
                     auto self = weak.lock();
                     if (!self || !alive->alive.load() || !self->m_timeline) return;
                     auto r = SetTimelineSubtitleCueLocked(*self->m_timeline, cid, nextLocked);
-                    if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), nextLocked ? "已锁定字幕" : "已解锁字幕");
+                    if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), nextLocked ? TrS("已锁定字幕") : TrS("已解锁字幕"));
                     else self->SetStatus(r.error.message);
                 });
                 actRow.Children().Append(lockBtn);
@@ -880,15 +877,15 @@ namespace mortalsc::ui
                     auto self = weak.lock();
                     if (!self || !alive->alive.load() || !self->m_timeline) return;
                     auto r = SplitTimelineSubtitleCue(*self->m_timeline, cid);
-                    if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), "已语义拆分字幕");
-                    else self->SetStatus("拆分字幕失败：" + r.error.message);
+                    if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), TrS("已语义拆分字幕"));
+                    else self->SetStatus(TrS("拆分字幕失败：") + r.error.message);
                 });
                 actRow.Children().Append(splitBtn);
             }
             {
                 auto snapBtn = te::TeButton(m_theme, L"贴边", m_theme.ghostStyle, 10.0);
                 snapBtn.Padding(x::Thickness{ 5, 1, 5, 1 });
-                c::ToolTipService::SetToolTip(snapBtn, winrt::box_value(winrt::hstring(L"对齐到最近静音边缘")));
+                c::ToolTipService::SetToolTip(snapBtn, winrt::box_value(winrt::hstring(TrSource(L"对齐到最近静音边缘"))));
                 std::string cid = cue.id;
                 snapBtn.Click([weak, alive, cid](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
                     auto self = weak.lock();
@@ -896,13 +893,13 @@ namespace mortalsc::ui
                     if (self->m_lastPauseReport.pauses.empty())
                     {
                         self->AnalyzeTimelinePausesUi();
-                        self->SetStatus("正在后台分析停顿，分析完成后请再次点击「贴边」");
+                        self->SetStatus(TrS("正在后台分析停顿，分析完成后请再次点击「贴边」"));
                         return;
                     }
                     auto r = SnapTimelineSubtitleCueToSilence(*self->m_timeline, cid, self->m_lastPauseReport.pauses,
                         self->m_lastPauseReport.padEachSide100ns > 0 ? self->m_lastPauseReport.padEachSide100ns : 100LL * 10'000LL);
-                    if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), "已贴齐静音边缘");
-                    else self->SetStatus("贴齐静音失败：" + r.error.message);
+                    if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), TrS("已贴齐静音边缘"));
+                    else self->SetStatus(TrS("贴齐静音失败：") + r.error.message);
                 });
                 actRow.Children().Append(snapBtn);
             }
@@ -917,11 +914,11 @@ namespace mortalsc::ui
                     if (r.Ok())
                     {
                         if (self->m_subSelId == cid) self->m_subSelId.clear();
-                        self->CommitTimelineEdit(std::move(r.value), "已删除字幕");
+                        self->CommitTimelineEdit(std::move(r.value), TrS("已删除字幕"));
                     }
                     else
                     {
-                        self->SetStatus("删除字幕失败：" + r.error.message);
+                        self->SetStatus(TrS("删除字幕失败：") + r.error.message);
                     }
                 });
                 actRow.Children().Append(delBtn);
@@ -946,12 +943,12 @@ namespace mortalsc::ui
 
             auto pBox = c::TextBox{};
             pBox.FontSize(11.5);
-            pBox.PlaceholderText(winrt::hstring(L"主字幕"));
+            pBox.PlaceholderText(winrt::hstring(TrSource(L"主字幕")));
             pBox.Text(winrt::hstring(mortalsc::Utf8ToWide(cue.primaryText)));
             pBox.IsReadOnly(cue.locked);
             auto sBox = c::TextBox{};
             sBox.FontSize(11.0);
-            sBox.PlaceholderText(winrt::hstring(L"第二语言副字幕（可选）"));
+            sBox.PlaceholderText(winrt::hstring(TrSource(L"第二语言副字幕（可选）")));
             sBox.Text(winrt::hstring(mortalsc::Utf8ToWide(cue.secondaryText)));
             sBox.IsReadOnly(cue.locked);
 
@@ -966,8 +963,8 @@ namespace mortalsc::ui
                 updated.secondaryText = mortalsc::WideToUtf8(sBox.Text());
                 if (updated.primaryText == cur->primaryText && updated.secondaryText == cur->secondaryText) return;
                 auto r = UpdateTimelineSubtitleCue(*self->m_timeline, updated);
-                if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), "已校对字幕文本");
-                else self->SetStatus("更新字幕失败：" + r.error.message);
+                if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), TrS("已校对字幕文本"));
+                else self->SetStatus(TrS("更新字幕失败：") + r.error.message);
             };
             pBox.LostFocus([commitCueText](te::wf::IInspectable const&, x::RoutedEventArgs const&) { commitCueText(); });
             sBox.LostFocus([commitCueText](te::wf::IInspectable const&, x::RoutedEventArgs const&) { commitCueText(); });
@@ -987,30 +984,30 @@ namespace mortalsc::ui
         auto alive = m_alive;
 
         m_subUi.section = te::TeStack(c::Orientation::Vertical, 6);
-        m_subUi.section.Children().Append(MakeSectionTitle(L"字幕样式 (v0.13)"));
+        m_subUi.section.Children().Append(MakeSectionTitle(TrSource(L"字幕样式 (v0.13)")));
 
         m_subUi.enabledCheck = c::CheckBox{};
-        m_subUi.enabledCheck.Content(winrt::box_value(winrt::hstring(L"显示字幕轨道")));
+        m_subUi.enabledCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"显示字幕轨道"))));
         m_subUi.enabledCheck.FontSize(11.5);
         m_subUi.section.Children().Append(m_subUi.enabledCheck);
 
         m_subUi.bilingualCombo = c::ComboBox{};
         m_subUi.bilingualCombo.HorizontalAlignment(x::HorizontalAlignment::Stretch);
         m_subUi.bilingualCombo.FontSize(11.5);
-        m_subUi.bilingualCombo.Items().Append(winrt::box_value(winrt::hstring(L"仅主字幕")));
-        m_subUi.bilingualCombo.Items().Append(winrt::box_value(winrt::hstring(L"仅副字幕")));
-        m_subUi.bilingualCombo.Items().Append(winrt::box_value(winrt::hstring(L"中英双语上下排版")));
+        m_subUi.bilingualCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"仅主字幕"))));
+        m_subUi.bilingualCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"仅副字幕"))));
+        m_subUi.bilingualCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"中英双语上下排版"))));
         m_subUi.section.Children().Append(m_subUi.bilingualCombo);
 
         auto visRow = te::TeStack(c::Orientation::Horizontal, 8);
         m_subUi.showPrimaryCheck = c::CheckBox{};
-        m_subUi.showPrimaryCheck.Content(winrt::box_value(winrt::hstring(L"主语")));
+        m_subUi.showPrimaryCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"主语"))));
         m_subUi.showPrimaryCheck.FontSize(11.0);
         m_subUi.showSecondaryCheck = c::CheckBox{};
-        m_subUi.showSecondaryCheck.Content(winrt::box_value(winrt::hstring(L"副语")));
+        m_subUi.showSecondaryCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"副语"))));
         m_subUi.showSecondaryCheck.FontSize(11.0);
         m_subUi.boldCheck = c::CheckBox{};
-        m_subUi.boldCheck.Content(winrt::box_value(winrt::hstring(L"粗体")));
+        m_subUi.boldCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"粗体"))));
         m_subUi.boldCheck.FontSize(11.0);
         visRow.Children().Append(m_subUi.showPrimaryCheck);
         visRow.Children().Append(m_subUi.showSecondaryCheck);
@@ -1028,7 +1025,7 @@ namespace mortalsc::ui
         }
         m_subUi.section.Children().Append(m_subUi.fontCombo);
 
-        auto addSlider = [&](const wchar_t* label, double mn, double mx, double step, te::ctl::Slider& sl, te::ctl::TextBlock& valTb)
+        auto addSlider = [&](const std::wstring& label, double mn, double mx, double step, te::ctl::Slider& sl, te::ctl::TextBlock& valTb)
         {
             auto row = c::Grid{};
             row.ColumnDefinitions().Append(te::TeColumn(68.0));
@@ -1049,9 +1046,9 @@ namespace mortalsc::ui
             m_subUi.section.Children().Append(row);
         };
 
-        addSlider(L"字号比例", 0.5, 2.5, 0.05, m_subUi.fontScaleSlider, m_subUi.fontScaleText);
-        addSlider(L"底边距", 0.01, 0.45, 0.01, m_subUi.bottomMarginSlider, m_subUi.bottomMarginText);
-        addSlider(L"底板透明", 0.0, 1.0, 0.02, m_subUi.backdropOpacitySlider, m_subUi.backdropOpacityText);
+        addSlider(TrSource(L"字号比例"), 0.5, 2.5, 0.05, m_subUi.fontScaleSlider, m_subUi.fontScaleText);
+        addSlider(TrSource(L"底边距"), 0.01, 0.45, 0.01, m_subUi.bottomMarginSlider, m_subUi.bottomMarginText);
+        addSlider(TrSource(L"底板透明"), 0.0, 1.0, 0.02, m_subUi.backdropOpacitySlider, m_subUi.backdropOpacityText);
 
         auto colorRow = c::Grid{};
         colorRow.ColumnDefinitions().Append(te::TeColumnStar());
@@ -1072,17 +1069,17 @@ namespace mortalsc::ui
         m_subUi.animCombo = c::ComboBox{};
         m_subUi.animCombo.HorizontalAlignment(x::HorizontalAlignment::Stretch);
         m_subUi.animCombo.FontSize(11.5);
-        m_subUi.animCombo.Items().Append(winrt::box_value(winrt::hstring(L"动画：无")));
-        m_subUi.animCombo.Items().Append(winrt::box_value(winrt::hstring(L"动画：淡入")));
-        m_subUi.animCombo.Items().Append(winrt::box_value(winrt::hstring(L"动画：上浮")));
-        m_subUi.animCombo.Items().Append(winrt::box_value(winrt::hstring(L"动画：弹出")));
-        m_subUi.animCombo.Items().Append(winrt::box_value(winrt::hstring(L"动画：打字机")));
+        m_subUi.animCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"动画：无"))));
+        m_subUi.animCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"动画：淡入"))));
+        m_subUi.animCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"动画：上浮"))));
+        m_subUi.animCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"动画：弹出"))));
+        m_subUi.animCombo.Items().Append(winrt::box_value(winrt::hstring(TrSource(L"动画：打字机"))));
         m_subUi.section.Children().Append(m_subUi.animCombo);
 
-        addSlider(L"入场时长", 0.0, 1500.0, 20.0, m_subUi.animMsSlider, m_subUi.animMsText);
+        addSlider(TrSource(L"入场时长"), 0.0, 1500.0, 20.0, m_subUi.animMsSlider, m_subUi.animMsText);
 
         m_subUi.holdToNextCheck = c::CheckBox{};
-        m_subUi.holdToNextCheck.Content(winrt::box_value(winrt::hstring(L"保持至下一句（holdToNext）")));
+        m_subUi.holdToNextCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"保持至下一句（holdToNext）"))));
         m_subUi.holdToNextCheck.FontSize(11.0);
         m_subUi.section.Children().Append(m_subUi.holdToNextCheck);
 
@@ -1091,7 +1088,7 @@ namespace mortalsc::ui
         m_subUi.section.Children().Append(m_subUi.selectedCueText);
 
         m_subUi.lockCueCheck = c::CheckBox{};
-        m_subUi.lockCueCheck.Content(winrt::box_value(winrt::hstring(L"锁定选中字幕（防误编辑/删除/批量覆盖）")));
+        m_subUi.lockCueCheck.Content(winrt::box_value(winrt::hstring(TrSource(L"锁定选中字幕（防误编辑/删除/批量覆盖）"))));
         m_subUi.lockCueCheck.FontSize(11.0);
         m_subUi.section.Children().Append(m_subUi.lockCueCheck);
 
@@ -1136,8 +1133,8 @@ namespace mortalsc::ui
 
             auto r = SetTimelineSubtitleStyle(*self->m_timeline, st);
             if (!r.Ok()) return;
-            if (live) self->ApplySubtitleLive(std::move(r.value), "已调整字幕样式");
-            else self->CommitTimelineEdit(std::move(r.value), "已更新字幕样式");
+            if (live) self->ApplySubtitleLive(std::move(r.value), TrS("已调整字幕样式"));
+            else self->CommitTimelineEdit(std::move(r.value), TrS("已更新字幕样式"));
         };
 
         m_subUi.enabledCheck.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
@@ -1145,7 +1142,7 @@ namespace mortalsc::ui
             if (!self || !alive->alive.load() || self->m_updatingUi || !self->m_timeline) return;
             const bool en = self->m_subUi.enabledCheck.IsChecked() && self->m_subUi.enabledCheck.IsChecked().Value();
             auto r = SetTimelineSubtitleEnabled(*self->m_timeline, en);
-            if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), en ? "已显示字幕轨道" : "已隐藏字幕轨道");
+            if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), en ? TrS("已显示字幕轨道") : TrS("已隐藏字幕轨道"));
         });
         m_subUi.bilingualCombo.SelectionChanged([applyStyleChange](te::wf::IInspectable const&, c::SelectionChangedEventArgs const&) { applyStyleChange(false); });
         m_subUi.showPrimaryCheck.Click([applyStyleChange](te::wf::IInspectable const&, x::RoutedEventArgs const&) { applyStyleChange(false); });
@@ -1166,8 +1163,8 @@ namespace mortalsc::ui
             if (!self || !alive->alive.load() || self->m_updatingUi || !self->m_timeline || self->m_subSelId.empty()) return;
             const bool lk = self->m_subUi.lockCueCheck.IsChecked() && self->m_subUi.lockCueCheck.IsChecked().Value();
             auto r = SetTimelineSubtitleCueLocked(*self->m_timeline, self->m_subSelId, lk);
-            if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), lk ? "已锁定字幕" : "已解锁字幕");
-            else self->SetStatus("锁定状态更新失败：" + r.error.message);
+            if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), lk ? TrS("已锁定字幕") : TrS("已解锁字幕"));
+            else self->SetStatus(TrS("锁定状态更新失败：") + r.error.message);
         });
         m_subUi.snapSilenceBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
             auto self = weak.lock();
@@ -1175,20 +1172,20 @@ namespace mortalsc::ui
             if (self->m_lastPauseReport.pauses.empty())
             {
                 self->AnalyzeTimelinePausesUi();
-                self->SetStatus("正在后台分析停顿，分析完成后请再次点击「贴齐静音边」");
+                self->SetStatus(TrS("正在后台分析停顿，分析完成后请再次点击「贴齐静音边」"));
                 return;
             }
             auto r = SnapTimelineSubtitleCueToSilence(*self->m_timeline, self->m_subSelId, self->m_lastPauseReport.pauses,
                 self->m_lastPauseReport.padEachSide100ns > 0 ? self->m_lastPauseReport.padEachSide100ns : 100LL * 10'000LL);
-            if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), "已贴齐静音边缘");
-            else self->SetStatus("贴齐静音失败：" + r.error.message);
+            if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), TrS("已贴齐静音边缘"));
+            else self->SetStatus(TrS("贴齐静音失败：") + r.error.message);
         });
         m_subUi.splitCueBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
             auto self = weak.lock();
             if (!self || !alive->alive.load() || !self->m_timeline || self->m_subSelId.empty()) return;
             auto r = SplitTimelineSubtitleCue(*self->m_timeline, self->m_subSelId);
-            if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), "已语义拆分字幕");
-            else self->SetStatus("拆分字幕失败：" + r.error.message);
+            if (r.Ok()) self->CommitTimelineEdit(std::move(r.value), TrS("已语义拆分字幕"));
+            else self->SetStatus(TrS("拆分字幕失败：") + r.error.message);
         });
         m_subUi.deleteCueBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
             auto self = weak.lock();
@@ -1250,12 +1247,12 @@ namespace mortalsc::ui
         if (hasSel)
         {
             m_subUi.selectedCueText.Text(winrt::hstring(
-                (sel->locked ? L"已选（🔒 已锁定）：" : L"已选：") +
+                (sel->locked ? TrSource(L"已选（🔒 已锁定）：") : TrSource(L"已选：")) +
                 te_detail::SpanText(sel->start100ns, sel->end100ns) + L" · " + te_sub::CueLabel(*sel)));
         }
         else
         {
-            m_subUi.selectedCueText.Text(winrt::hstring(L"点击时间线蓝色字幕块或左栏列表以编辑"));
+            m_subUi.selectedCueText.Text(winrt::hstring(TrSource(L"点击时间线蓝色字幕块或左栏列表以编辑")));
         }
         m_timelineCtl.SetSubtitleSelection(hasSel ? m_subSelId : std::string());
         m_updatingUi = prevUpdating;
@@ -1323,12 +1320,12 @@ namespace mortalsc::ui
         auto r = RemoveTimelineSubtitleCue(*m_timeline, cid);
         if (!r.Ok())
         {
-            SetStatus("删除字幕失败：" + r.error.message);
+            SetStatus(TrS("删除字幕失败：") + r.error.message);
             return false;
         }
         m_subSelId.clear();
         m_timelineCtl.SetSubtitleSelection(std::string());
-        CommitTimelineEdit(std::move(r.value), "已删除字幕");
+        CommitTimelineEdit(std::move(r.value), TrS("已删除字幕"));
         return true;
     }
 
@@ -1339,7 +1336,7 @@ namespace mortalsc::ui
         auto r = MoveOrTrimTimelineSubtitleCue(*m_timeline, cueId, start100ns, start100ns + duration100ns);
         if (!r.Ok())
         {
-            if (finalCommit) SetStatus("微调字幕失败：" + r.error.message);
+            if (finalCommit) SetStatus(TrS("微调字幕失败：") + r.error.message);
             return;
         }
         if (finalCommit)
@@ -1347,17 +1344,17 @@ namespace mortalsc::ui
             if (m_subLive)
             {
                 m_timeline = std::make_shared<EditTimeline>(std::move(r.value));
-                m_subLiveStatus = "已微调字幕时间轴";
+                m_subLiveStatus = TrS("已微调字幕时间轴");
                 CommitSubtitleLive();
             }
             else
             {
-                CommitTimelineEdit(std::move(r.value), "已微调字幕时间轴");
+                CommitTimelineEdit(std::move(r.value), TrS("已微调字幕时间轴"));
             }
         }
         else
         {
-            ApplySubtitleLive(std::move(r.value), "已微调字幕时间轴");
+            ApplySubtitleLive(std::move(r.value), TrS("已微调字幕时间轴"));
         }
     }
 
