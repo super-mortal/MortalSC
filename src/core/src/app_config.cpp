@@ -592,6 +592,7 @@ std::string SerializeAppConfigToJson(const AppConfig& config) {
         oss << "  \"editorInspectorVisible\": " << (ed.inspectorVisible ? "true" : "false") << ",\n";
         oss << "  \"editorLowResPreview\": " << (ed.lowResPreview ? "true" : "false") << ",\n";
         oss << "  \"editorSnapEnabled\": " << (ed.snapEnabled ? "true" : "false") << ",\n";
+        oss << "  \"editorPrerenderCacheEnabled\": " << (ed.prerenderCacheEnabled ? "true" : "false") << ",\n";
         oss << "  \"editorWindowX\": " << ed.windowX << ",\n";
         oss << "  \"editorWindowY\": " << ed.windowY << ",\n";
         oss << "  \"editorWindowWidth\": " << ed.windowWidth << ",\n";
@@ -852,6 +853,7 @@ AppConfig ParseAppConfigFromJson(const std::string& jsonText, const AppConfig& d
         getBool("editorInspectorVisible", ed.inspectorVisible);
         getBool("editorLowResPreview", ed.lowResPreview);
         getBool("editorSnapEnabled", ed.snapEnabled);
+        getBool("editorPrerenderCacheEnabled", ed.prerenderCacheEnabled);   // v0.14 (missing -> default)
         if (getInt("editorWindowX", num)) ed.windowX = static_cast<int32_t>(num);
         if (getInt("editorWindowY", num)) ed.windowY = static_cast<int32_t>(num);
         if (getInt("editorWindowWidth", num)) ed.windowWidth = static_cast<int32_t>(num);

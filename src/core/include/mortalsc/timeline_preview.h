@@ -2,6 +2,7 @@
 
 #include "mortalsc/cursor_motion.h"
 #include "mortalsc/edit_timeline.h"
+#include "mortalsc/html_motion_engine.h"
 #include "mortalsc/types.h"
 
 #include <atomic>
@@ -34,6 +35,17 @@ namespace mortalsc {
 // owns them for their whole lifetime.
 // ---------------------------------------------------------------------------
 
+// v0.14: element boxes of one HTML motion layer of a rendered preview frame
+// (canvas fractions), for the editor's click-to-select / drag hit testing.
+struct HtmlMotionLayerLayout {
+    std::string clipId;
+    std::string templateId;
+    int track = 0;
+    bool transition = false;     // main-track Motion clip (chapter transition)
+    double alpha = 1.0;
+    std::vector<HtmlMotionElementBox> elements;
+};
+
 struct TimelinePreviewFrameResult {
     bool success = false;
     bool cancelled = false;
@@ -56,6 +68,11 @@ struct TimelinePreviewFrameResult {
     bool sceneApplied = false;
     // v0.12: the visual track (privacy / B-Roll overlays / stickers) was rendered.
     bool visualApplied = false;
+    // v0.14: the timeline carries HTML motion; the layers actually drawn and
+    // their element boxes (empty when the WebView2 runtime is missing -- the
+    // frame then renders without them and carries the guidance in warnings).
+    bool htmlApplied = false;
+    std::vector<HtmlMotionLayerLayout> htmlLayers;
     bool usedHardwareGpu = false;
     bool legacyCaptureMetadataMissing = false;
     std::vector<uint8_t> bgraPixels;  // tightly packed B8G8R8A8 (width * 4 stride)
@@ -139,6 +156,11 @@ public:
     bool HasVisual() const noexcept;
     // v0.13: the bound timeline carries enabled subtitle cues.
     bool HasSubtitles() const noexcept;
+    // v0.14: the bound timeline carries HTML motion (transition clips or
+    // overlay lanes). Layers are drawn only when the WebView2 runtime is
+    // available; otherwise the preview renders without them (guidance in
+    // Warnings()).
+    bool HasHtml() const noexcept;
     bool LegacyCaptureMetadataMissing() const noexcept;
     std::string ProjectName() const;
     const std::vector<std::string>& Warnings() const noexcept;

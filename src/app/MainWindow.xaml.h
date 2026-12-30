@@ -142,6 +142,7 @@ namespace winrt::MortalSC::implementation
         void OpenExportDirButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OpenConfigFolderButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OpenLogsFolderButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsClearPrerenderCacheButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
 
         // Settings
         void SettingsCursorToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -263,6 +264,8 @@ namespace winrt::MortalSC::implementation
         void RegisterGlobalHotkeys();
         void UnregisterGlobalHotkeys();
         void UpdateHotkeyStatusUi();
+        // v0.14: settings page "idle pre-render cache" size label.
+        void UpdatePrerenderCacheUi();
         void BeginHotkeyCapture(mortalsc::HotkeyAction action);
         void CancelHotkeyCapture();
         void HandleHotkeyCaptureKey(WPARAM vk);
@@ -355,7 +358,7 @@ namespace winrt::MortalSC::implementation
             return m_smokeMode || m_smokeRecordMode || m_smokeLibraryMode ||
                    m_smokeOverlayMode || m_smokeV06Mode || m_smokeV07Mode || m_smokeV08Mode ||
                    m_smokeV09Mode || m_smokeV10Mode || m_smokeV11Mode ||
-                   m_smokeV12Mode || m_smokeV13Mode;
+                   m_smokeV12Mode || m_smokeV13Mode || m_smokeV14Mode;
         }
 
         // Recording lifecycle
@@ -408,6 +411,7 @@ namespace winrt::MortalSC::implementation
         void StartSmokeV11Mode(const std::wstring& cmdLine);
         void StartSmokeV12Mode(const std::wstring& cmdLine);
         void StartSmokeV13Mode(const std::wstring& cmdLine);
+        void StartSmokeV14Mode(const std::wstring& cmdLine);
         void CompleteSmokeLibraryVerification();
 
         static LRESULT CALLBACK WindowSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR subclassId, DWORD_PTR refData);
@@ -429,6 +433,7 @@ namespace winrt::MortalSC::implementation
         bool m_smokeV11Mode{ false };
         bool m_smokeV12Mode{ false };
         bool m_smokeV13Mode{ false };
+        bool m_smokeV14Mode{ false };
         bool m_smokeHotkeyExitCleanupLogged{ false };
         bool m_stoppingInProgress{ false };
         ActiveView m_activeView{ ActiveView::Studio };

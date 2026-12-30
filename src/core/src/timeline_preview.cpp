@@ -2,6 +2,7 @@
 
 #include "mortalsc/config.h"
 #include "mortalsc/frame_compositor.h"
+#include "mortalsc/html_motion_engine.h"
 #include "mortalsc/project.h"
 #include "export_shared.h"
 #include "mf_scope.h"
@@ -131,7 +132,9 @@ struct TimelinePreviewSession::Impl {
     bool motionActive = false;
     bool sceneActive = false;
     bool visualActive = false;      // v0.12 visual track present
-    bool scenePathActive = false;   // scene || visual -> rendered by CompositeSceneFrame
+    bool scenePathActive = false;   // scene || visual || html -> rendered by CompositeSceneFrame
+    bool htmlActive = false;        // v0.14 HTML motion present (transition / overlays)
+    bool htmlMissingWarned = false; // guidance for a missing WebView2 runtime added once
     bool posterWanted = false;
     int64_t frameDuration100ns = 333'333;
     scene_pipeline::WallpaperAssetCache wallpaperCache;
@@ -210,6 +213,8 @@ struct TimelinePreviewSession::Impl {
         sceneActive = false;
         visualActive = false;
         scenePathActive = false;
+        htmlActive = false;
+        htmlMissingWarned = false;
         posterWanted = false;
         wallpaperCache.Clear();
         visualAssets.Clear();
@@ -217,12 +222,13 @@ struct TimelinePreviewSession::Impl {
         ReleaseRuntime();
     }
 
-    // v0.9/v0.10/v0.12: motion, scene & visual flags of the bound timeline.
+    // v0.9/v0.10/v0.12/v0.14: motion, scene, visual & HTML flags of the bound timeline.
     void UpdateMotionFlags() noexcept {
         motionActive = options.motionEnabled && !IsMotionIdentity(timeline.motion);
         sceneActive = !IsSceneIdentity(timeline.scene);
         visualActive = !IsVisualIdentity(timeline.visual);
-        scenePathActive = sceneActive || visualActive;
+        htmlActive = !IsHtmlMotionIdentity(timeline);
+        scenePathActive = sceneActive || visualActive || htmlActive;
         const OpeningSettings& o = timeline.motion.opening;
         posterWanted = motionActive
             && o.preset != OpeningPreset::None
@@ -666,6 +672,7 @@ bool TimelinePreviewSession::HasSubtitles() const noexcept {
     std::lock_guard<std::mutex> lk(impl_->mutex);
     return impl_->timeline.subtitles.enabled && !impl_->timeline.subtitles.cues.empty();
 }
+bool TimelinePreviewSession::HasHtml() const noexcept { return impl_->htmlActive; }
 bool TimelinePreviewSession::LegacyCaptureMetadataMissing() const noexcept {
     return impl_->legacyCaptureMetadataMissing;
 }
@@ -1032,6 +1039,68 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
         sreq.visual = std::move(evalVisual);
         sreq.overlayFrames = std::move(overlayFrames);
         sreq.stickerImages = std::move(stickerImages);
+
+        // v0.14 HTML motion layers, rendered offline at exactly this output
+        // time (same engine call as the export; editor mode shows the slot
+        // placeholders and asks for the element boxes used by hit testing).
+        std::vector<std::shared_ptr<HtmlMotionBitmap>> htmlBitmaps;
+        bool htmlGuidanceThisFrame = false;
+        if (impl_->htmlActive) {
+            HtmlMotionEngine& engine = HtmlMotionEngine::Shared();
+            const HtmlMotionEngine::Availability avail = engine.Probe();
+            if (avail != HtmlMotionEngine::Availability::Available) {
+                // No runtime: the frame renders without the layers (no crash,
+                // no download); the guidance is reported once per session (on
+                // the frame that first hits the missing runtime).
+                if (!impl_->htmlMissingWarned) {
+                    impl_->htmlMissingWarned = true;
+                    htmlGuidanceThisFrame = true;
+                }
+            } else {
+                const EvaluatedHtmlMotionFrame evalHtml = EvaluateHtmlMotionFrame(timeline, t);
+                const bool cameraVisible = cameraFrameReady && evalScene.cameraGeometry.visible;
+                bool slotAssigned = false;
+                htmlBitmaps.reserve(evalHtml.layers.size());
+                for (const EvaluatedHtmlMotionLayer& layer : evalHtml.layers) {
+                    if (!layer.data || layer.alpha <= 1e-4) continue;
+                    const HtmlMotionTemplateInfo* tpl = FindHtmlMotionTemplate(layer.data->templateId);
+                    if (!tpl) continue;
+                    const bool slotHere = cameraVisible && !slotAssigned && layer.data->showCameraSlot && tpl->hasCameraSlot;
+                    auto bitmap = std::make_shared<HtmlMotionBitmap>();
+                    std::vector<HtmlMotionElementBox> boxes;
+                    const HtmlMotionRenderRequest hreq = MakeHtmlMotionRenderRequest(
+                        *layer.data, layer.localSec, impl_->outW, impl_->outH, slotHere, true, impl_->packageDirUtf8);
+                    ErrorInfo hErr = engine.RenderFrame(hreq, *bitmap, &boxes);
+                    if (!hErr.Ok()) {
+                        res.error = hErr;
+                        return res;
+                    }
+                    if (slotHere) {
+                        slotAssigned = true;
+                        sreq.htmlCameraSlotActive = true;
+                        sreq.htmlCameraSlotRect = layer.data->cameraSlotRect;
+                        sreq.htmlCameraSlotRadius = layer.data->slotCornerRadius;
+                    }
+                    HtmlLayerBitmapRef ref{};
+                    ref.id = layer.id;
+                    ref.bgra = bitmap->bgra.data();
+                    ref.width = bitmap->width;
+                    ref.height = bitmap->height;
+                    ref.alpha = layer.alpha;
+                    ref.keepAlive = bitmap;
+                    htmlBitmaps.push_back(std::move(bitmap));
+                    sreq.htmlLayers.push_back(std::move(ref));
+                    HtmlMotionLayerLayout layout{};
+                    layout.clipId = layer.id;
+                    layout.templateId = layer.templateId;
+                    layout.track = layer.track;
+                    layout.transition = layer.transition != nullptr;
+                    layout.alpha = layer.alpha;
+                    layout.elements = std::move(boxes);
+                    res.htmlLayers.push_back(std::move(layout));
+                }
+            }
+        }
         sreq.outBgra = &impl_->bgra;
 
         ErrorInfo sceneErr = impl_->compositor->CompositeSceneFrame(sreq);
@@ -1041,6 +1110,10 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
         }
         res.sceneApplied = true;
         res.visualApplied = impl_->visualActive;
+        res.htmlApplied = !sreq.htmlLayers.empty();
+        // A frame carrying an HTML motion layer is never reported as a black
+        // frame (the layer is the picture during a Motion transition).
+        if (res.htmlApplied) res.blackFrame = false;
         res.motionApplied = plan.motionActive;
         res.motionSubframes = plan.motionActive ? static_cast<int>(plan.frame.subframes.size()) : 1;
         res.supersample = plan.motionActive ? plan.supersample : 1;
@@ -1055,6 +1128,7 @@ TimelinePreviewFrameResult TimelinePreviewSession::RenderFrame(
         res.success = true;
         ++impl_->stats.renderedFrames;
         res.warnings = impl_->warnings;
+        if (htmlGuidanceThisFrame) res.warnings.push_back(HtmlMotionEngine::MissingRuntimeGuidance());
         return res;
     }
 

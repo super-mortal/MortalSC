@@ -8466,7 +8466,7 @@ void TestV08TimelineModel() {
         EXPECT_FALSE(ParseImportMediaMode("link", mode));
         EXPECT_EQ(std::string(ToString(ImportMediaMode::Reference)), std::string("reference"));
         EXPECT_TRUE(std::string(kEditTimelineFileName) == "edit_timeline.json");
-        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 6);
+        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 7);
         EXPECT_EQ(kEditTimeUnitsPerSecond, 10'000'000LL);
     }
 
@@ -17557,7 +17557,7 @@ void TestV09Schema() {
     }
     EXPECT_TRUE(ValidateEditTimeline(rich).empty());
     EXPECT_EQ(rich.schemaVersion, kCurrentEditTimelineSchemaVersion);
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 6);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 7);
     {
         const std::string json = SerializeEditTimelineJson(rich, 2);
         Result<EditTimeline> parsed = ParseEditTimelineJson(json);
@@ -19318,7 +19318,7 @@ void MeanRegionRgb(
 }
 
 void TestV10Schema() {
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 6);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 7);
 
     // Schema 1 & 2 backward compatibility: load with identity scene, omit "scene" when identity.
     const std::string v1 = R"({"schemaVersion": 1, "sources": [{"id":"src-1","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":30000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-1","sourceIn100ns":0,"sourceOut100ns":30000000,"speed":1}], "markers": []})";
@@ -19328,7 +19328,7 @@ void TestV10Schema() {
     EXPECT_TRUE(p1.Ok());
     EXPECT_TRUE(p2.Ok());
     if (p1.Ok()) {
-        EXPECT_EQ(p1.value.schemaVersion, 6);
+        EXPECT_EQ(p1.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
         EXPECT_TRUE(IsSceneIdentity(p1.value.scene));
         EXPECT_TRUE(SerializeEditTimelineJson(p1.value).find("\"scene\"") == std::string::npos);
         EXPECT_TRUE(IsAudioIdentity(p1.value.audio));
@@ -19339,23 +19339,25 @@ void TestV10Schema() {
         EXPECT_TRUE(SerializeEditTimelineJson(p1.value).find("\"subtitles\"") == std::string::npos);
     }
     if (p2.Ok()) {
-        EXPECT_EQ(p2.value.schemaVersion, 6);
+        EXPECT_EQ(p2.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
         EXPECT_TRUE(IsSceneIdentity(p2.value.scene));
         EXPECT_TRUE(IsVisualIdentity(p2.value.visual));
         EXPECT_TRUE(IsSubtitleTrackIdentity(p2.value.subtitles));
     }
 
-    // Future schema 7 rejected with SchemaUnsupported
-    auto p7 = ParseEditTimelineJson(R"({"schemaVersion": 7, "sources": [], "clips": [], "markers": []})");
-    EXPECT_FALSE(p7.Ok());
-    EXPECT_EQ(p7.error.code, ErrorCode::SchemaUnsupported);
+    // Future schema (current + 1) rejected with SchemaUnsupported
+    auto pFuture = ParseEditTimelineJson("{\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion + 1) +
+        ", \"sources\": [], \"clips\": [], \"markers\": []}");
+    EXPECT_FALSE(pFuture.Ok());
+    EXPECT_EQ(pFuture.error.code, ErrorCode::SchemaUnsupported);
 
-    // Schema 3 (v0.10) loads with identity audio/visual/subtitles, and re-serializes as 6 without those keys.
+    // Schema 3 (v0.10) loads with identity audio / visual / subtitles and an empty HTML motion track,
+    // and re-serializes at the current version without "audio" / "visual" / "subtitles" / "htmlMotion" keys.
     {
         auto p3 = ParseEditTimelineJson(R"({"schemaVersion": 3, "sources": [{"id":"src-1","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":30000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-1","sourceIn100ns":0,"sourceOut100ns":30000000,"speed":1}], "markers": []})");
         EXPECT_TRUE(p3.Ok());
         if (p3.Ok()) {
-            EXPECT_EQ(p3.value.schemaVersion, 6);
+            EXPECT_EQ(p3.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
             EXPECT_TRUE(IsAudioIdentity(p3.value.audio));
             EXPECT_TRUE(SerializeEditTimelineJson(p3.value).find("\"audio\"") == std::string::npos);
             EXPECT_TRUE(IsVisualIdentity(p3.value.visual));
@@ -20531,7 +20533,7 @@ bool ReplaceOnce(std::string& text, const std::string& from, const std::string& 
 // ---------------------------------------------------------------------------
 
 void TestV11SchemaAndJson() {
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 6);
+    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 7);
     EXPECT_TRUE(IsAudioIdentity(AudioTrack{}));
     EXPECT_TRUE(IsSoundSynthIdentity(SoundSynthSettings{}));
     {
@@ -20551,7 +20553,8 @@ void TestV11SchemaAndJson() {
     const EditTimeline tl0 = PaperTimeline3();
     EXPECT_TRUE(IsAudioIdentity(tl0.audio));
     const std::string json0 = SerializeEditTimelineJson(tl0);
-    EXPECT_TRUE(json0.find("\"schemaVersion\": 6") != std::string::npos);
+    const std::string currentSchemaKey = "\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion);
+    EXPECT_TRUE(json0.find(currentSchemaKey) != std::string::npos);
     EXPECT_TRUE(json0.find("\"audio\"") == std::string::npos);
     auto p0 = ParseEditTimelineJson(json0);
     EXPECT_TRUE(p0.Ok());
@@ -20559,17 +20562,17 @@ void TestV11SchemaAndJson() {
     // v0.10 (schema 3) documents without an audio block stay readable.
     {
         std::string json3 = json0;
-        EXPECT_TRUE(ReplaceOnce(json3, "\"schemaVersion\": 6", "\"schemaVersion\": 3"));
+        EXPECT_TRUE(ReplaceOnce(json3, currentSchemaKey, "\"schemaVersion\": 3"));
         auto p3 = ParseEditTimelineJson(json3);
         EXPECT_TRUE(p3.Ok());
         EXPECT_TRUE(IsAudioIdentity(p3.value.audio));
-        EXPECT_TRUE(p3.value.schemaVersion == 6);
+        EXPECT_TRUE(p3.value.schemaVersion == kCurrentEditTimelineSchemaVersion);
         // A newer schema is refused, never silently upgraded.
-        std::string json7 = json0;
-        EXPECT_TRUE(ReplaceOnce(json7, "\"schemaVersion\": 6", "\"schemaVersion\": 7"));
-        auto p7 = ParseEditTimelineJson(json7);
-        EXPECT_FALSE(p7.Ok());
-        EXPECT_EQ(p7.error.code, ErrorCode::SchemaUnsupported);
+        std::string json6 = json0;
+        EXPECT_TRUE(ReplaceOnce(json6, currentSchemaKey, "\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion + 1)));
+        auto p6 = ParseEditTimelineJson(json6);
+        EXPECT_FALSE(p6.Ok());
+        EXPECT_EQ(p6.error.code, ErrorCode::SchemaUnsupported);
     }
 
     // Settings edits persist inside the audio block (identity sub-objects stay omitted).
@@ -21097,7 +21100,7 @@ void TestV11SchemaAndJson() {
         EXPECT_FALSE(SoundSynthFromPreset(plain, out));
     }
 
-    // File persistence: schema 5 on disk, schema 4 (v0.11) files upgrade with their audio block intact, newer schema never overwritten
+    // File persistence: current schema on disk, schema 4 (v0.11) files upgrade with their audio block intact, newer schema never overwritten
     {
         Fixture fx(L"mortalsc_v11_json");
         EXPECT_TRUE(fx.ready);
@@ -21109,7 +21112,7 @@ void TestV11SchemaAndJson() {
         std::vector<uint8_t> bytes;
         EXPECT_TRUE(ReadFileBytes(fx.pkg / L"edit_timeline.json", bytes));
         const std::string text(bytes.begin(), bytes.end());
-        EXPECT_TRUE(text.find("\"schemaVersion\": 6") != std::string::npos);
+        EXPECT_TRUE(text.find("\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion)) != std::string::npos);
         EXPECT_TRUE(text.find("\"audio\"") != std::string::npos);
         EXPECT_TRUE(text.find("\"visual\"") == std::string::npos);
         EXPECT_TRUE(text.find("\"subtitles\"") == std::string::npos);
@@ -21125,24 +21128,24 @@ void TestV11SchemaAndJson() {
         EXPECT_TRUE(std::string(bytes.begin(), bytes.end()).find("\"audio\"") == std::string::npos);
         auto reloaded = LoadEditTimeline(pkg);
         EXPECT_TRUE(reloaded.Ok() && IsAudioIdentity(reloaded.value.audio));
-        // A v0.11 schema 4 file (audio block, no visual/subtitles) loads, upgrades to 6
-        // and keeps the audio block byte-stable (the visual/subtitle tracks are empty)
+        // A v0.11 schema 4 file (audio block, no visual / subtitle / HTML motion data) loads, upgrades to the
+        // current schema and keeps the audio block byte-stable (those tracks are empty)
         std::string older = SerializeEditTimelineJson(tl);
-        EXPECT_TRUE(ReplaceOnce(older, "\"schemaVersion\": 6", "\"schemaVersion\": 4"));
+        EXPECT_TRUE(ReplaceOnce(older, "\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion), "\"schemaVersion\": 4"));
         {
             std::ofstream f(fx.pkg / L"edit_timeline.json", std::ios::binary | std::ios::trunc);
             f.write(older.data(), static_cast<std::streamsize>(older.size()));
         }
         auto upgraded = LoadEditTimeline(pkg);
         EXPECT_TRUE(upgraded.Ok());
-        EXPECT_EQ(upgraded.value.schemaVersion, 6);
+        EXPECT_EQ(upgraded.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
         EXPECT_TRUE(upgraded.value.audio == tl.audio);
         EXPECT_TRUE(IsVisualIdentity(upgraded.value.visual));
         EXPECT_TRUE(IsSubtitleTrackIdentity(upgraded.value.subtitles));
         EXPECT_EQ(SerializeEditTimelineJson(upgraded.value), SerializeEditTimelineJson(tl));
         // A file with a newer schemaVersion is never overwritten
         std::string newer = SerializeEditTimelineJson(tl);
-        EXPECT_TRUE(ReplaceOnce(newer, "\"schemaVersion\": 6", "\"schemaVersion\": 7"));
+        EXPECT_TRUE(ReplaceOnce(newer, "\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion), "\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion + 1)));
         {
             std::ofstream f(fx.pkg / L"edit_timeline.json", std::ios::binary | std::ios::trunc);
             f.write(newer.data(), static_cast<std::streamsize>(newer.size()));
@@ -22908,7 +22911,7 @@ void TestV11PackageMixAndExport() {
         // The 0.25 system tone scaled by the loudness gain (the envelope is unity)
         const double wantPeak = 0.25 * 32767.0 * DbToLin(ad.loudnessGainDb);
         EXPECT_TRUE(std::abs(PeakAbs(pcm) - wantPeak) < 48.0);
-        // Saving the timeline with ducking + loudness keeps schema 5 and reloads identically
+        // Saving the timeline with ducking + loudness keeps the schema and reloads identically
         EXPECT_TRUE(SaveEditTimeline(pkg, tlDuck).Ok());
         const auto re = LoadEditTimeline(pkg);
         EXPECT_TRUE(re.Ok() && re.value.audio == tlDuck.audio && !re.value.derivedFromLegacyProject);
@@ -23037,7 +23040,7 @@ void TestV11Cli() {
     runFail({"--sound-synth-render", PathToUtf8(fx.root / L"x.wav"), "--synth-kind", "typing", "--timeline-audio", pkg, "--audio-duck", "1"});
     EXPECT_FALSE(fs::exists(fx.root / L"x.wav"));
 
-    // --timeline-audio settings: first save creates edit_timeline.json (schema 5)
+    // --timeline-audio settings: first save creates edit_timeline.json (current schema)
     EXPECT_FALSE(fs::exists(tlPath));
     EXPECT_TRUE(runOk({"--timeline-audio", pkg, "--audio-system-gain", "-6", "--audio-mic-denoise", "standard",
                        "--audio-loudness", "1", "--audio-loudness-target", "-20", "--audio-limiter", "1",

@@ -1927,6 +1927,7 @@ struct SharedFrameCompositor::Impl {
     };
     std::vector<StickerBitmapEntry> stickerBitmaps;      // tiny LRU keyed by (serial | pointer, size)
     std::vector<ComPtr<ID2D1Bitmap1>> overlayBitmaps;    // per layer slot (content changes every frame)
+    std::vector<ComPtr<ID2D1Bitmap1>> htmlBitmaps;       // v0.14 per HTML layer slot (new pixels every frame)
     uint64_t stickerUseCounter = 0;
     std::vector<PrivacyPatch> privacyPatches;
 
@@ -1960,6 +1961,7 @@ struct SharedFrameCompositor::Impl {
         backdropH = 0;
         stickerBitmaps.clear();
         overlayBitmaps.clear();
+        htmlBitmaps.clear();
     }
 
     ErrorInfo EnsureDevice() {
@@ -3316,6 +3318,97 @@ struct SharedFrameCompositor::Impl {
         return ErrorInfo::Success();
     }
 
+    // v0.14: uploads one premultiplied HTML motion layer (canvas-sized, new
+    // pixels every frame) into its slot bitmap.
+    ErrorInfo EnsureHtmlBitmap(const HtmlLayerBitmapRef& ref, size_t slotIndex, ID2D1Bitmap1** outBitmap) {
+        *outBitmap = nullptr;
+        if (!ref.bgra || ref.width < 1u || ref.height < 1u) return ErrorInfo::Success();
+        if (htmlBitmaps.size() <= slotIndex) htmlBitmaps.resize(slotIndex + 1);
+        ComPtr<ID2D1Bitmap1>& slot = htmlBitmaps[slotIndex];
+        bool reuse = static_cast<bool>(slot);
+        if (reuse) {
+            const D2D1_SIZE_U sz = slot->GetPixelSize();
+            reuse = (sz.width == ref.width && sz.height == ref.height);
+        }
+        if (!reuse) {
+            slot.Reset();
+            D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f, 96.0f);
+            HRESULT hr = d2dContext->CreateBitmap(D2D1::SizeU(ref.width, ref.height), nullptr, 0, &bp, &slot);
+            if (FAILED(hr) || !slot) {
+                return ErrorInfo::Make(ErrorCode::Direct3DError, "创建 HTML 动效位图失败：" + FormatHResult(hr), hr);
+            }
+        }
+        const D2D1_RECT_U r = D2D1::RectU(0, 0, ref.width, ref.height);
+        HRESULT hr = slot->CopyFromMemory(&r, ref.bgra, ref.width * 4u);
+        if (FAILED(hr)) {
+            return ErrorInfo::Make(ErrorCode::Direct3DError, "上传 HTML 动效帧失败：" + FormatHResult(hr), hr);
+        }
+        *outBitmap = slot.Get();
+        return ErrorInfo::Success();
+    }
+
+    // v0.14: draws the HTML motion layers (full canvas, premultiplied, opacity
+    // = layer alpha) and -- when requested -- the camera picture inside the
+    // active layer's camera slot (rounded clip, aspect-fill) underneath them,
+    // so the template's slot frame borders overlay the picture.
+    ErrorInfo DrawHtmlLayersD2D(const SceneCompositeRequest& req, uint32_t w, uint32_t h) {
+        if (req.htmlLayers.empty()) return ErrorInfo::Success();
+        size_t slotIndex = 0;
+        for (const HtmlLayerBitmapRef& layer : req.htmlLayers) {
+            if (!layer.bgra || layer.alpha <= 1e-4) continue;
+            ID2D1Bitmap1* bitmap = nullptr;
+            ErrorInfo bmErr = EnsureHtmlBitmap(layer, slotIndex++, &bitmap);
+            if (!bmErr.Ok()) return bmErr;
+            if (!bitmap) continue;
+            const float alpha = static_cast<float>(std::clamp(layer.alpha, 0.0, 1.0));
+            d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+            d2dContext->DrawBitmap(
+                bitmap,
+                D2D1::RectF(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)),
+                alpha,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                nullptr,
+                nullptr);
+        }
+        return ErrorInfo::Success();
+    }
+
+    ErrorInfo DrawCameraIntoHtmlSlot(const SceneCompositeRequest& req, uint32_t w, uint32_t h) {
+        if (!req.cameraBgra || req.cameraWidth < 2u || req.cameraHeight < 2u) return ErrorInfo::Success();
+        ErrorInfo camErr = EnsureCameraBitmap(
+            req.cameraBgra, req.cameraWidth, req.cameraHeight, req.scene.cameraGeometry.mirrorHorizontal);
+        if (!camErr.Ok()) return camErr;
+        if (!cameraBitmap) return ErrorInfo::Success();
+        const NormalizedRect2D& nr = req.htmlCameraSlotRect;
+        const float sx = static_cast<float>(w), sy = static_cast<float>(h);
+        D2D1_RECT_F dest = D2D1::RectF(
+            static_cast<float>(nr.left) * sx, static_cast<float>(nr.top) * sy,
+            static_cast<float>(nr.Right()) * sx, static_cast<float>(nr.Bottom()) * sy);
+        if (dest.right - dest.left < 2.0f || dest.bottom - dest.top < 2.0f) return ErrorInfo::Success();
+        const float radius = std::clamp(static_cast<float>(req.htmlCameraSlotRadius), 0.0f, 0.5f) *
+            std::min(dest.right - dest.left, dest.bottom - dest.top);
+        ComPtr<ID2D1RoundedRectangleGeometry> geom;
+        HRESULT hr = d2dFactory->CreateRoundedRectangleGeometry(
+            D2D1::RoundedRect(dest, radius, radius), &geom);
+        D2D1_LAYER_PARAMETERS1 lp{};
+        lp.contentBounds = D2D1::InfiniteRect();
+        lp.geometricMask = SUCCEEDED(hr) ? geom.Get() : nullptr;
+        lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+        lp.maskTransform = D2D1::Matrix3x2F::Identity();
+        lp.opacity = 1.0f;
+        d2dContext->SetTransform(D2D1::Matrix3x2F::Identity());
+        d2dContext->PushLayer(lp, nullptr);
+        const CropRectF cover = ComputeCoverCropRect(cameraW, cameraH,
+            static_cast<uint32_t>(dest.right - dest.left), static_cast<uint32_t>(dest.bottom - dest.top));
+        const D2D1_RECT_F src = D2D1::RectF(cover.x, cover.y, cover.x + cover.width, cover.y + cover.height);
+        d2dContext->DrawBitmap(cameraBitmap.Get(), dest, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, &src, nullptr);
+        d2dContext->PopLayer();
+        return ErrorInfo::Success();
+    }
+
     // Draws one visual layer (overlay video or sticker) into `destRect`.
     ErrorInfo DrawVisualLayerD2D(
         const EvaluatedVisualLayer& layer,
@@ -4050,8 +4143,14 @@ struct SharedFrameCompositor::Impl {
             }
         }
 
+        // v0.14: with an HTML layer carrying a visible camera slot the camera
+        // picture goes INSIDE that slot (under the template, so the slot frame
+        // borders it) instead of the scene camera post geometry.
+        const bool cameraIntoHtmlSlot = req.htmlCameraSlotActive && req.drawCamera && req.cameraBgra &&
+            req.cameraWidth >= 2u && req.cameraHeight >= 2u && !req.htmlLayers.empty();
+
         if (req.drawCamera && req.cameraBgra && req.cameraWidth >= 2u && req.cameraHeight >= 2u &&
-            req.scene.cameraGeometry.visible) {
+            req.scene.cameraGeometry.visible && !cameraIntoHtmlSlot) {
             const uint8_t* camSrc = req.cameraBgra;
             if (req.scene.beauty.enabled &&
                 (req.scene.beauty.smoothStrength > 1e-4f || req.scene.beauty.brightenStrength > 1e-4f)) {
@@ -4090,6 +4189,25 @@ struct SharedFrameCompositor::Impl {
                 d2dContext->EndDraw();
                 d2dContext->SetTarget(nullptr);
                 return lvErr;
+            }
+        }
+
+        // v0.14 HTML motion layers (camera slot picture first, then the
+        // templates: transition layer, overlay lanes).
+        if (cameraIntoHtmlSlot) {
+            ErrorInfo slotErr = DrawCameraIntoHtmlSlot(req, w, h);
+            if (!slotErr.Ok()) {
+                d2dContext->EndDraw();
+                d2dContext->SetTarget(nullptr);
+                return slotErr;
+            }
+        }
+        if (!req.htmlLayers.empty()) {
+            ErrorInfo htmlErr = DrawHtmlLayersD2D(req, w, h);
+            if (!htmlErr.Ok()) {
+                d2dContext->EndDraw();
+                d2dContext->SetTarget(nullptr);
+                return htmlErr;
             }
         }
 

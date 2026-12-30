@@ -93,6 +93,8 @@ bool ParseSynthSoundKind(const std::string& text, SynthSoundKind& out) noexcept;
 int SynthVariantCount(SynthSoundKind kind) noexcept;
 // Name of variant `index` of a kind (out-of-range indices name the first).
 const char* SynthVariantName(SynthSoundKind kind, int index) noexcept;
+// Duration of one rendered sound in milliseconds (independent of pitch).
+double SynthSoundDurationMs(SynthSoundKind kind, int variant) noexcept;
 
 struct SynthSound {
     std::vector<int16_t> pcm; // interleaved 48 kHz stereo

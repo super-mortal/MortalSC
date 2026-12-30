@@ -1136,6 +1136,46 @@
                     </StackPanel>
                 </Border>
 
+                <!-- v0.14 Idle Pre-render Cache Card -->
+                <Border Background="{ThemeResource CardSurfaceBrush}"
+                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="18,16">
+                    <StackPanel Spacing="12">
+                        <TextBlock Text="编辑器空闲预渲染缓存 (v0.14)"
+                                   FontFamily="{StaticResource AppFontFamily}"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource TextSecondaryBrush}" />
+
+                        <TextBlock Text="时间线编辑器在接通电源、空闲且片段长度不少于 10 秒时，自动以低优先级在后台分段预渲染媒体片段；之后仅调整音频的导出会直接复用已缓存的视频段。缓存仅存放在本机 .mortalsc 目录，不联网、不上传，可随时一键清理。"
+                                   FontSize="11.5"
+                                   Foreground="{ThemeResource TextMutedBrush}"
+                                   TextWrapping="Wrap" />
+
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Border Grid.Column="0"
+                                    Background="{ThemeResource SurfaceElevatedBrush}"
+                                    BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="12,8">
+                                <TextBlock x:Name="SettingsPrerenderCacheText"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="12.5"
+                                           Foreground="{ThemeResource TextPrimaryBrush}"
+                                           TextTrimming="CharacterEllipsis" />
+                            </Border>
+                            <Button Grid.Column="1" Content="一键清理" Style="{StaticResource SecondaryButtonStyle}" Click="SettingsClearPrerenderCacheButton_Click" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
                 <!-- Default Capture Preferences Card -->
                 <Border Background="{ThemeResource CardSurfaceBrush}"
                         BorderBrush="{ThemeResource BorderSubtleBrush}"
