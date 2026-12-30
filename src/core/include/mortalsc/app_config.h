@@ -226,4 +226,11 @@ Result<AppConfig> LoadAppConfig(
 // Automatically creates parent directories if needed.
 ErrorInfo SaveAppConfig(const AppConfig& config, const std::string& configFilePathUtf8 = {});
 
+// Fields only the timeline editor writes (v0.13 speech settings, v0.15 editing
+// assistant settings). The editor saves them with a load-modify-save cycle on
+// the shared config.json; the main window caches AppConfig and persists it as
+// a whole, so it must merge these fields from disk first or its next save
+// would roll the editor's change back.
+void MergeEditorOwnedAppConfigFields(AppConfig& target, const AppConfig& disk) noexcept;
+
 } // namespace mortalsc

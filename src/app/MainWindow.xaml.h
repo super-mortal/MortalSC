@@ -233,6 +233,12 @@ namespace winrt::MortalSC::implementation
         void SettingsCloseBehaviorCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
         void SettingsAutoStartToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void SettingsOpenEditorButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // v0.15 assistant page (v0.16 settings center)
+        void SettingsAssistantEnabledToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsAssistantProviderCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
+        void SettingsAssistant_Field_TextChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::TextChangedEventArgs const&);
+        void SettingsAssistantApiKeyBox_PasswordChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void SettingsAssistantSaveButton_Click(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void SettingsUpdateChannelCombo_SelectionChanged(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
         void SettingsUpdateAutoCheckToggle_Toggled(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
         void SettingsUpdateUrlBox_LostFocus(winrt::Windows::Foundation::IInspectable const&, winrt::Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -460,7 +466,20 @@ namespace winrt::MortalSC::implementation
         void SyncSettingsCenterFromConfig();
         void RefreshSettingsDynamicTexts();
         void RefreshAutoStartStatusText();
+        // v0.15 editing assistant configuration mounted into the settings center
+        // (v0.16 integration). Same config.json fields as the editor's config card;
+        // the page edits a copy and writes it with the editor's load-modify-save
+        // cycle, so an open editor is told to re-read the file afterwards.
         void PopulateAssistantPage();
+        void LoadAssistantPageFromConfig();
+        void SaveAssistantPageToConfig();
+        // v0.16: the sentence under "保存本机配置" is rebuilt from the page state on a
+        // language switch (it is a composite text the XAML re-walk cannot resolve).
+        // Validation / save errors are one-shot overlays; the next rebuild falls back
+        // to the unsaved-changes hint because the page is still dirty.
+        enum class AssistantPageStatus : uint8_t { Clean, Dirty, SavedEnabled, SavedDisabled };
+        void UpdateAssistantSaveStatusText();
+        void RefreshAssistantPageStatus();
         void PopulateEditorShortcutCheatsheet();
         void RefreshEnvironmentPage();
         void RefreshAboutPage();
@@ -591,6 +610,10 @@ namespace winrt::MortalSC::implementation
 
         // v0.16 settings center / onboarding / update state (UI thread only unless noted)
         bool m_suppressSettingsEvents{ false };
+        // v0.15 assistant page: the user changed a field but did not press
+        // "保存本机配置" yet; a language switch must then keep the inputs.
+        AssistantPageStatus m_assistantPageStatus{ AssistantPageStatus::Clean };
+        bool AssistantPageDirty() const noexcept { return m_assistantPageStatus == AssistantPageStatus::Dirty; }
         int m_onboardingStep{ -1 };          // -1 = not running, 0..3 = steps
         bool m_onboardingAnimate{ true };
         winrt::Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap m_onboardingHaloBitmap{ nullptr };

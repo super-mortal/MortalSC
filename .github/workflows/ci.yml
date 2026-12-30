@@ -306,13 +306,13 @@ jobs:
           }
           $v16Cases = [int]$Matches[1]
           $v16Passed = [int]$Matches[2]
-          if ($v16Cases -lt 23) {
-            throw "v0.16 resident/i18n unit test case count regressed: $v16Cases < 23."
+          if ($v16Cases -lt 24) {
+            throw "v0.16 resident/i18n unit test case count regressed: $v16Cases < 24."
           }
-          if ($v16Passed -lt 4609) {
-            throw "v0.16 resident/i18n unit assertion count regressed: $v16Passed < 4609."
+          if ($v16Passed -lt 5141) {
+            throw "v0.16 resident/i18n unit assertion count regressed: $v16Passed < 5141."
           }
-          Write-Host "v0.16 resident/i18n unit assertions PASSED: $v16Passed across $v16Cases cases (CI lower bound 4609 / 23 cases)"
+          Write-Host "v0.16 resident/i18n unit assertions PASSED: $v16Passed across $v16Cases cases (CI lower bound 5141 / 24 cases)"
 
       - name: CLI help self-check
         shell: pwsh
@@ -523,8 +523,8 @@ jobs:
           if ($proc.ExitCode -ne 0) { throw "MortalSC.exe --smoke-v16 exited with code $($proc.ExitCode)" }
           if (-not (Test-Path $log)) { throw "Smoke v0.16 log file was not created: $log" }
           if (($text -notmatch "SMOKE_V16_START") -or
-              ($text -notmatch "SMOKE_V16_LANG ok=true label_en=true start_btn_en=true categories_en=true combo_en=true toggle_en=true status_en=true back_zh=true") -or
-              ($text -notmatch "SMOKE_V16_SETTINGS ok=true default_general=true about=true version=0\.16\.0 ") -or
+              ($text -notmatch "SMOKE_V16_LANG ok=true label_en=true start_btn_en=true categories_en=true combo_en=true toggle_en=true status_en=true back_zh=true assistant_toggle_en=true assistant_row_en=true assistant_badge_en=true assistant_hint_en=true assistant_row_zh=true") -or
+              ($text -notmatch "SMOKE_V16_SETTINGS ok=true default_general=true about=true version=0\.16\.0 .* env=true hotkeys=true assistant=true page=true cli_panel=true cli_empty_rejected=true api_panel=true api_rejected=true dirty_kept=true reload=true save=true restore=true") -or
               ($text -notmatch "SMOKE_V16_CLOSE_POLICY ok=true autostart=true initial_off=true enable=true command=true disable=true") -or
               ($text -notmatch "SMOKE_V16_ONBOARDING ok=true halo_d2d=true step0=true step1=true step2_env=true step3=true back=true completed=true replay=true skip=true ") -or
               ($text -notmatch "SMOKE_V16_UPDATE ok=true version=0\.16\.0 semver_newer=true https_defaults=true channels_isolated=true ") -or

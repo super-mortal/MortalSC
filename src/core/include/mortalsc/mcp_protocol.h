@@ -27,7 +27,7 @@ namespace mortalsc {
 
 constexpr const char* kMcpProtocolVersion = "2025-06-18";
 constexpr const char* kMcpServerName = "mortalsc-mcp";
-constexpr const char* kMcpServerVersion = "0.15.0";
+constexpr const char* kMcpServerVersion = "0.16.0";
 // Largest single incoming message accepted (protects the stdio loop).
 constexpr size_t kMcpMaxMessageBytes = 8u * 1024u * 1024u;
 // Default per-tool-call budget; the transport may pass a tighter deadline.

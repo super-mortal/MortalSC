@@ -1730,8 +1730,12 @@
 
                         </StackPanel>
 
-                        <!-- ==================== PAGE: 智能助手（扩展点，后续版本接入） ==================== -->
+                        <!-- ==================== PAGE: 智能助手（v0.15 配置挂载到设置中心，v0.16） ==================== -->
+                        <!-- The switch / provider / key fields below are the same config.json fields the
+                             timeline editor writes (v0.15). See MainWindow::LoadAssistantPageFromConfig /
+                             SaveAssistantConfigFromUi (load-modify-save from disk, like the editor). -->
                         <StackPanel x:Name="SettingsPageAssistant" Spacing="14" Visibility="Collapsed">
+                        <!-- Card 1: configuration -->
                         <Border Background="{ThemeResource CardSurfaceBrush}"
                                 BorderBrush="{ThemeResource BorderSubtleBrush}"
                                 BorderThickness="1"
@@ -1741,21 +1745,102 @@
                                 <Grid>
                                     <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <FontIcon FontFamily="{StaticResource IconFontFamily}" Glyph="&#xE99A;" FontSize="14" Foreground="{ThemeResource AccentPrimaryBrush}" />
-                                        <TextBlock Text="智能助手"
+                                        <TextBlock Text="智能助手 (v0.15)"
                                                    FontFamily="{StaticResource AppFontFamily}"
                                                    FontSize="14"
                                                    FontWeight="SemiBold"
                                                    Foreground="{ThemeResource TextPrimaryBrush}" />
                                     </StackPanel>
+                                    <!-- 已启用 / 未启用 (MainWindow::RefreshAssistantPageStatus) -->
                                     <Border Background="{ThemeResource SegmentTrackBrush}" CornerRadius="9" Padding="8,3" HorizontalAlignment="Right" VerticalAlignment="Center">
-                                        <TextBlock Text="即将推出" FontSize="11" Foreground="{ThemeResource TextMutedBrush}" />
+                                        <TextBlock x:Name="SettingsAssistantStateBadge" Text="未启用" FontSize="11" Foreground="{ThemeResource TextMutedBrush}" />
                                     </Border>
                                 </Grid>
-                                <TextBlock Text="转写校对、字幕润色与口播稿生成等能力将在这里接入。当前版本不包含在线 AI 功能，也不会上传任何音频或文本。" FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                                <TextBlock Text="智能助手运行在剪辑台（时间线编辑器）内：左侧「智能助手」页与 Ctrl+K 快捷指令栏。此处的开关、提供方与密钥和剪辑台共用同一份本机配置（~/.mortalsc/config.json），保存后在两边同时生效。"
+                                           FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" />
                                 <TextBlock Text="已有的本机离线能力：剪辑台中的 Windows 离线语音识别与双语字幕工作台。" FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" />
-                                <!-- Extension host: later releases populate this container (PopulateAssistantPage). -->
-                                <StackPanel x:Name="SettingsAssistantExtensionHost" Spacing="8" />
-                                <TextBlock Text="扩展点：此页面为后续版本预留，不会影响现有录制与编辑功能。" FontSize="11" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" />
+                                <Border Height="1" Background="{ThemeResource BorderSubtleBrush}" />
+                                <!-- Short switch header (the default ToggleSwitch header clips long text at 175% DPI) + description below. -->
+                                <StackPanel Spacing="4">
+                                    <ToggleSwitch x:Name="SettingsAssistantEnabledToggle"
+                                                  Header="启用智能助手"
+                                                  OnContent="开" OffContent="关"
+                                                  Toggled="SettingsAssistantEnabledToggle_Toggled" />
+                                    <TextBlock Text="未启用时不启动任何后台进程 / 命名管道 / 网络连接。" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <!-- Provider: label above a full-width combo (the English item texts are long). -->
+                                <StackPanel Spacing="6">
+                                    <TextBlock Text="提供方" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                    <ComboBox x:Name="SettingsAssistantProviderCombo" HorizontalAlignment="Stretch" SelectionChanged="SettingsAssistantProviderCombo_SelectionChanged">
+                                        <ComboBoxItem Content="内置演示脚本（无进程、无网络）" />
+                                        <ComboBoxItem Content="本机 CLI 代理（经 mortalsc-mcp 本机桥接）" />
+                                        <ComboBoxItem Content="兼容 Tool-Calling API（自备地址 / 模型 / 密钥）" />
+                                    </ComboBox>
+                                </StackPanel>
+                                <!-- CLI agent panel (provider index 1). The hint above the box is built in code (it contains {prompt}). -->
+                                <StackPanel x:Name="SettingsAssistantCliPanel" Spacing="6" Visibility="Collapsed">
+                                    <TextBlock x:Name="SettingsAssistantCliHintText" FontSize="11.5" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                                    <TextBox x:Name="SettingsAssistantCliCommandBox" FontSize="12.5" PlaceholderText="例如：&quot;C:\Program Files\MortalSC\mortalsc-mcp.exe&quot; serve --bridge" TextChanged="SettingsAssistant_Field_TextChanged" />
+                                    <TextBlock Text="仅当提供方为本机 CLI 代理、已启用且工程已打开时，才启动本机命名管道桥接（DACL 仅当前用户、拒绝远程连接、客户端 PID→SID 校验、每会话随机令牌；端点文件 %USERPROFILE%\.mortalsc\mcp-bridge.json）。"
+                                               FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <!-- API panel (provider index 2). -->
+                                <StackPanel x:Name="SettingsAssistantApiPanel" Spacing="6" Visibility="Collapsed">
+                                    <TextBox x:Name="SettingsAssistantApiUrlBox" FontSize="12.5" PlaceholderText="Base URL，例如 https://api.example.com/v1（自动追加 /chat/completions）" TextChanged="SettingsAssistant_Field_TextChanged" />
+                                    <TextBox x:Name="SettingsAssistantApiModelBox" FontSize="12.5" PlaceholderText="模型名（由你的服务提供）" TextChanged="SettingsAssistant_Field_TextChanged" />
+                                    <PasswordBox x:Name="SettingsAssistantApiKeyBox" FontSize="12.5" PlaceholderText="API 密钥（仅以当前用户 Windows DPAPI 加密保存到本机配置，不写入工程 / 日志）" PasswordChanged="SettingsAssistantApiKeyBox_PasswordChanged" />
+                                </StackPanel>
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="单轮超时" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="SettingsAssistantTimeoutCombo" Grid.Column="1" MinWidth="160" VerticalAlignment="Center">
+                                        <ComboBoxItem Content="30 秒" />
+                                        <ComboBoxItem Content="60 秒" />
+                                        <ComboBoxItem Content="2 分钟" />
+                                        <ComboBoxItem Content="5 分钟" />
+                                        <ComboBoxItem Content="10 分钟" />
+                                    </ComboBox>
+                                </Grid>
+                                <Grid ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button Grid.Column="0" Content="保存本机配置" Style="{StaticResource SecondaryButtonStyle}" Click="SettingsAssistantSaveButton_Click" />
+                                    <TextBlock Grid.Column="1" x:Name="SettingsAssistantSaveStatusText" FontSize="11.5" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Card 2: runtime status (the MCP bridge only runs inside the editor) -->
+                        <Border Background="{ThemeResource CardSurfaceBrush}"
+                                BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="12"
+                                Padding="18,16">
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="运行状态"
+                                           FontFamily="{StaticResource AppFontFamily}"
+                                           FontSize="13"
+                                           FontWeight="SemiBold"
+                                           Foreground="{ThemeResource TextSecondaryBrush}" />
+                                <Border Background="{ThemeResource SurfaceElevatedBrush}"
+                                        BorderBrush="{ThemeResource BorderSubtleBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="8"
+                                        Padding="12,8">
+                                    <TextBlock x:Name="SettingsAssistantBridgeStatusText"
+                                               FontFamily="{StaticResource AppFontFamily}"
+                                               FontSize="12.5"
+                                               Foreground="{ThemeResource TextPrimaryBrush}"
+                                               TextWrapping="Wrap" />
+                                </Border>
+                                <!-- Rows (启用状态 / 提供方 / MCP 桥接) are rebuilt in code: MainWindow::RefreshAssistantPageStatus. -->
+                                <StackPanel x:Name="SettingsAssistantExtensionHost" Spacing="6" />
+                                <TextBlock Text="桥接仅在剪辑台打开工程期间运行，关闭剪辑台即停止；主窗口不启动任何助手进程。" FontSize="11" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" />
                             </StackPanel>
                         </Border>
                         </StackPanel>

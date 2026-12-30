@@ -374,7 +374,7 @@ void TestDictionarySourceScanCompleteness() {
                 }
             }
         } else {
-            // Linear scan for \b(Tr|TrSource)(L"...") without recursive regex backtracking.
+            // Linear scan for \b(Tr|TrSource)(L"...") and TrS("...") without recursive regex backtracking.
             for (size_t i = 0; i < text.size(); ++i) {
                 if (text[i] != 'T') continue;
                 if (i > 0 && IsIdentChar(text[i - 1])) continue;
@@ -386,6 +386,11 @@ void TestDictionarySourceScanCompleteness() {
                 } else if (text.compare(i, 5, "Tr(L\"") == 0) {
                     fn = "Tr";
                     litPos = i + 5;
+                } else if (text.compare(i, 5, "TrS(\"") == 0) {
+                    // v0.16 integration: narrow UTF-8 zh sources of status / history
+                    // text (TrS("已保存") -> "Saved") follow the same dictionary rule.
+                    fn = "TrS";
+                    litPos = i + 5;
                 } else {
                     continue;
                 }
@@ -396,7 +401,7 @@ void TestDictionarySourceScanCompleteness() {
                         if (!FindLocalizationEntryByKey(body)) missing.insert(p.filename().string() + ": Tr " + body);
                     } else {
                         if (!FindLocalizationEntryByZh(WideToUtf8(CUnescapeWide(body)))) {
-                            missing.insert(p.filename().string() + ": TrSource " + body);
+                            missing.insert(p.filename().string() + ": " + std::string(fn) + " " + body);
                         }
                     }
                     i = litPos > 0 ? litPos - 1 : i;
@@ -428,7 +433,7 @@ void TestDictionarySourceScanCompleteness() {
     EXPECT_TRUE(missing.empty());
     std::cout << "   dictionary rows: " << GetLocalizationEntryCount()
               << " | xaml literals scanned: " << xamlStrings
-              << " | Tr/TrSource literals scanned: " << trStrings
+              << " | Tr/TrSource/TrS literals scanned: " << trStrings
               << " | cheatsheet table literals scanned: " << tableStrings << "\n";
 }
 
@@ -893,6 +898,68 @@ void TestConfigRoundTripAndLegacyCompat() {
     EXPECT_EQ(AppLanguageFromString(cfg.language), AppLanguage::English);
     EXPECT_EQ(AppLanguageFromString(legacy.language), AppLanguage::System);
     EXPECT_EQ(UpdateChannelFromString(cfg.updateChannel), UpdateChannel::Dev);
+}
+
+// v0.16 integration: the timeline editor (v0.13 speech settings, v0.15 assistant
+// settings) saves its fields through a load-modify-save cycle on config.json,
+// while the main window caches AppConfig and writes it as a whole. The main
+// window must take the editor-owned fields from disk before every save.
+void TestEditorOwnedConfigMerge() {
+    ++g_cases;
+    AppConfig main = MakeDefaultAppConfig();
+    main.language = "en";
+    main.closeBehavior = "exit";
+    main.assistantEnabled = false;
+    main.assistantProvider = "api";
+    main.assistantTimeoutMs = 600'000u;
+    AppConfig disk = MakeDefaultAppConfig();
+    disk.language = "zh";          // older than the cached copy: must NOT win
+    disk.closeBehavior = "tray";
+    disk.assistantEnabled = true;  // saved by the editor: must win
+    disk.assistantProvider = "cli";
+    disk.assistantCliCommand = "mortalsc-mcp.exe serve --bridge";
+    disk.assistantApiBaseUrl = "https://api.example.invalid/v1";
+    disk.assistantApiModel = "m";
+    disk.assistantApiKey = "k";
+    disk.assistantTimeoutMs = 45'000u;
+    disk.speechChannel = "api";
+    disk.speechLanguage = "en-US";
+    disk.speechApiEnabled = true;
+    disk.speechApiEndpoint = "https://speech.example.invalid/v1";
+    disk.speechApiKey = "sk";
+    disk.speechApiModel = "whisper-1";
+    MergeEditorOwnedAppConfigFields(main, disk);
+    // Main-window-owned fields stay as cached.
+    EXPECT_EQ(main.language, std::string("en"));
+    EXPECT_EQ(main.closeBehavior, std::string("exit"));
+    EXPECT_EQ(main.onboardingCompleted, MakeDefaultAppConfig().onboardingCompleted);
+    // Editor-owned fields follow the disk.
+    EXPECT_TRUE(main.assistantEnabled);
+    EXPECT_EQ(main.assistantProvider, std::string("cli"));
+    EXPECT_EQ(main.assistantCliCommand, std::string("mortalsc-mcp.exe serve --bridge"));
+    EXPECT_EQ(main.assistantApiBaseUrl, std::string("https://api.example.invalid/v1"));
+    EXPECT_EQ(main.assistantApiModel, std::string("m"));
+    EXPECT_EQ(main.assistantApiKey, std::string("k"));
+    EXPECT_EQ(main.assistantTimeoutMs, 45'000u);
+    EXPECT_EQ(main.speechChannel, std::string("api"));
+    EXPECT_EQ(main.speechLanguage, std::string("en-US"));
+    EXPECT_TRUE(main.speechApiEnabled);
+    EXPECT_EQ(main.speechApiEndpoint, std::string("https://speech.example.invalid/v1"));
+    EXPECT_EQ(main.speechApiKey, std::string("sk"));
+    EXPECT_EQ(main.speechApiModel, std::string("whisper-1"));
+    // The merged object survives the real config.json round trip (the DPAPI-protected
+    // keys come back as plaintext through ParseAppConfigFromJson).
+    const AppConfig back = ParseAppConfigFromJson(SerializeAppConfigToJson(main));
+    EXPECT_TRUE(back.assistantEnabled);
+    EXPECT_EQ(back.assistantProvider, std::string("cli"));
+    EXPECT_EQ(back.assistantCliCommand, std::string("mortalsc-mcp.exe serve --bridge"));
+    EXPECT_EQ(back.assistantApiBaseUrl, std::string("https://api.example.invalid/v1"));
+    EXPECT_EQ(back.assistantApiKey, std::string("k"));
+    EXPECT_EQ(back.assistantTimeoutMs, 45'000u);
+    EXPECT_EQ(back.speechChannel, std::string("api"));
+    EXPECT_EQ(back.speechApiKey, std::string("sk"));
+    EXPECT_EQ(back.language, std::string("en"));
+    EXPECT_EQ(back.closeBehavior, std::string("exit"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2078,6 +2145,7 @@ int main() {
         {"sha256 & signature gate", TestSha256AndSignatureGate},
         {"transport refuses plaintext", TestTransportRefusesPlaintext},
         {"config round-trip & legacy compat", TestConfigRoundTripAndLegacyCompat},
+        {"editor-owned config merge", TestEditorOwnedConfigMerge},
         {"environment report shape", TestEnvironmentReportShape},
         // Regression coverage added for the independent v0.16.0 review
         {"semantic version strict grammar", TestSemanticVersionStrictGrammar},

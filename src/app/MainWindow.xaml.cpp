@@ -1385,6 +1385,14 @@ namespace winrt::MortalSC::implementation
         {
             return;
         }
+        // v0.16 integration: the timeline editor (v0.13 speech settings, v0.15
+        // assistant settings) saves through a load-modify-save cycle on the same
+        // config.json. Take those fields from disk first so this whole-object
+        // write never rolls a change made in the editor back to a stale value.
+        if (auto latest = mortalsc::LoadAppConfig(); latest.Ok())
+        {
+            mortalsc::MergeEditorOwnedAppConfigFields(m_config, latest.value);
+        }
         auto err = mortalsc::SaveAppConfig(m_config);
         if (!err.Ok())
         {
@@ -3908,9 +3916,9 @@ namespace winrt::MortalSC::implementation
     {
         const mortalsc::PrerenderCacheStats stats = mortalsc::QueryPrerenderCacheStats();
         const std::string label = stats.entryCount == 0
-            ? std::string("缓存：空（上限 ") + mortalsc::FormatPrerenderBytes(stats.quotaBytes) + "）"
-            : ("缓存：" + stats.FormattedTotal() + "，共 " + std::to_string(stats.entryCount) + " 段（上限 " +
-               mortalsc::FormatPrerenderBytes(stats.quotaBytes) + "）");
+            ? TrS("缓存：空（上限 ") + mortalsc::FormatPrerenderBytes(stats.quotaBytes) + TrS("）")
+            : (TrS("缓存：") + stats.FormattedTotal() + TrS("，共 ") + std::to_string(stats.entryCount) + TrS(" 段（上限 ") +
+               mortalsc::FormatPrerenderBytes(stats.quotaBytes) + TrS("）"));
         SettingsPrerenderCacheText().Text(mortalsc::Utf8ToWide(label));
         ToolTipService::SetToolTip(SettingsPrerenderCacheText(), box_value(mortalsc::Utf8ToWide(mortalsc::GetPrerenderCacheDirUtf8())));
     }
@@ -14286,6 +14294,9 @@ namespace winrt::MortalSC::implementation
         SyncUiFromConfig();
         UpdateHeaderStatus(m_recorder.GetState());
         UpdateHotkeyStatusUi();
+        // v0.15 assistant page: composite status texts (badge / rows / sentence) are
+        // rebuilt from the dictionary; a pending edit keeps its inputs.
+        PopulateAssistantPage();
         if (m_onboardingStep >= 0)
         {
             ShowOnboardingStep(m_onboardingStep);
@@ -14330,6 +14341,7 @@ namespace winrt::MortalSC::implementation
         }
         if (m_suppressSettingsEvents) return;
         if (hotkeys) PopulateEditorShortcutCheatsheet();
+        if (assistant) PopulateAssistantPage();
         if (environment) RefreshEnvironmentPage();
         if (about) RefreshAboutPage();
     }
@@ -14413,12 +14425,256 @@ namespace winrt::MortalSC::implementation
 
     void MainWindow::PopulateAssistantPage()
     {
-        // Extension point: later releases populate SettingsAssistantExtensionHost from here.
-        // The placeholder card above it is static XAML; nothing to add in this version.
-        if (SettingsAssistantExtensionHost().Children().Size() != 0)
+        // Runs on settings open, on a language switch and when the page is shown.
+        // Without a pending edit the inputs follow config.json (the editor may have
+        // changed them); with a pending edit only the derived texts are rebuilt so
+        // the switch to English never discards what the user typed.
+        if (!AssistantPageDirty())
         {
-            SettingsAssistantExtensionHost().Children().Clear();
+            LoadAssistantPageFromConfig();
+            return;
         }
+        RefreshAssistantPageStatus();
+    }
+
+    void MainWindow::LoadAssistantPageFromConfig()
+    {
+        // The editor writes these fields with its own load-modify-save cycle, so the
+        // file is the truth (the cached m_config may be older). Mirror the fields
+        // into m_config as well; PersistConfig() merges them again before writing.
+        mortalsc::AppConfig cfg = m_config;
+        if (auto r = mortalsc::LoadAppConfig(); r.Ok())
+        {
+            mortalsc::MergeEditorOwnedAppConfigFields(cfg, r.value);
+        }
+        mortalsc::MergeEditorOwnedAppConfigFields(m_config, cfg);
+        m_suppressSettingsEvents = true;
+        SettingsAssistantEnabledToggle().IsOn(cfg.assistantEnabled);
+        SettingsAssistantProviderCombo().SelectedIndex(
+            cfg.assistantProvider == "cli" ? 1 : (cfg.assistantProvider == "api" ? 2 : 0));
+        SettingsAssistantCliCommandBox().Text(mortalsc::Utf8ToWide(cfg.assistantCliCommand));
+        SettingsAssistantApiUrlBox().Text(mortalsc::Utf8ToWide(cfg.assistantApiBaseUrl));
+        SettingsAssistantApiModelBox().Text(mortalsc::Utf8ToWide(cfg.assistantApiModel));
+        SettingsAssistantApiKeyBox().Password(mortalsc::Utf8ToWide(cfg.assistantApiKey));
+        static const uint32_t kTimeouts[] = { 30'000u, 60'000u, 120'000u, 300'000u, 600'000u };
+        int ti = 2;
+        for (int i = 0; i < 5; ++i)
+        {
+            if (cfg.assistantTimeoutMs == kTimeouts[i]) { ti = i; break; }
+        }
+        SettingsAssistantTimeoutCombo().SelectedIndex(ti);
+        m_suppressSettingsEvents = false;
+        m_assistantPageStatus = AssistantPageStatus::Clean;
+        RefreshAssistantPageStatus();
+    }
+
+    void MainWindow::SaveAssistantPageToConfig()
+    {
+        // Same rules and the same load-modify-save cycle as the editor's config card:
+        // read the file, overlay this page's fields, validate, write back. Nothing is
+        // written before validation passed.
+        mortalsc::AppConfig cfg = m_config;
+        if (auto r = mortalsc::LoadAppConfig(); r.Ok()) cfg = r.value;
+        cfg.assistantEnabled = SettingsAssistantEnabledToggle().IsOn();
+        switch (SettingsAssistantProviderCombo().SelectedIndex())
+        {
+        case 1: cfg.assistantProvider = "cli"; break;
+        case 2: cfg.assistantProvider = "api"; break;
+        default: cfg.assistantProvider = "local"; break;
+        }
+        const auto trim = [](const winrt::hstring& s)
+        {
+            std::wstring w(s.data(), s.size());
+            const auto notSpace = [](wchar_t c) { return !iswspace(c); };
+            const auto first = std::find_if(w.begin(), w.end(), notSpace);
+            const auto last = std::find_if(w.rbegin(), w.rend(), notSpace);
+            return (first < last.base()) ? std::wstring(first, last.base()) : std::wstring();
+        };
+        const auto utf8Of = [](const std::wstring& w) { return mortalsc::WideToUtf8(w); };
+        cfg.assistantCliCommand = utf8Of(std::wstring(SettingsAssistantCliCommandBox().Text().data(),
+            SettingsAssistantCliCommandBox().Text().size()));
+        cfg.assistantApiBaseUrl = utf8Of(trim(SettingsAssistantApiUrlBox().Text()));
+        cfg.assistantApiModel = utf8Of(trim(SettingsAssistantApiModelBox().Text()));
+        cfg.assistantApiKey = utf8Of(std::wstring(SettingsAssistantApiKeyBox().Password().data(),
+            SettingsAssistantApiKeyBox().Password().size()));
+        static const uint32_t kTimeouts[] = { 30'000u, 60'000u, 120'000u, 300'000u, 600'000u };
+        const int ti = SettingsAssistantTimeoutCombo().SelectedIndex();
+        cfg.assistantTimeoutMs = (ti >= 0 && ti < 5) ? kTimeouts[ti] : mortalsc::kAssistantTimeoutDefaultMs;
+
+        auto say = [&](const std::wstring& text) { SettingsAssistantSaveStatusText().Text(text); };
+        if (cfg.assistantProvider == "cli" && trim(SettingsAssistantCliCommandBox().Text()).empty())
+        {
+            say(TrSource(L"请填写 CLI 代理命令（例如 mortalsc-mcp.exe serve --bridge）"));
+            return;
+        }
+        if (cfg.assistantProvider == "api")
+        {
+            // Same rules as the editor / the v0.13 speech API (https only, loopback
+            // http, no userinfo / whitespace): reject before anything is written.
+            const mortalsc::ErrorInfo apiErr = mortalsc::ValidateAssistantApiConfig(
+                cfg.assistantApiBaseUrl, cfg.assistantApiModel, cfg.assistantApiKey);
+            if (!apiErr.Ok())
+            {
+                say(TrSource(L"API 配置无效：") + mortalsc::Utf8ToWide(apiErr.message));
+                return;
+            }
+        }
+        const mortalsc::ErrorInfo err = mortalsc::SaveAppConfig(cfg);
+        if (!err.Ok())
+        {
+            say(TrSource(L"保存失败：") + mortalsc::Utf8ToWide(err.message));
+            mortalsc::LogError("[assistant] settings page config save failed: " + err.message);
+            return;
+        }
+        mortalsc::MergeEditorOwnedAppConfigFields(m_config, cfg);
+        m_assistantPageStatus = cfg.assistantEnabled ? AssistantPageStatus::SavedEnabled : AssistantPageStatus::SavedDisabled;
+        mortalsc::LogInfo(std::string("[assistant] settings page saved provider=") + cfg.assistantProvider +
+            " enabled=" + (cfg.assistantEnabled ? "true" : "false"));
+        // An open editor re-reads the file and applies the bridge decision again.
+        if (m_timelineEditor)
+        {
+            m_timelineEditor->ReloadAssistantConfigFromDisk();
+        }
+        RefreshAssistantPageStatus();
+    }
+
+    void MainWindow::UpdateAssistantSaveStatusText()
+    {
+        // The save-status sentence is rebuilt from the page state (clean / dirty /
+        // saved) so a hot language switch covers it like every other derived text.
+        switch (m_assistantPageStatus)
+        {
+        case AssistantPageStatus::Dirty:
+            SettingsAssistantSaveStatusText().Text(TrSource(L"有未保存的更改：点击「保存本机配置」后生效"));
+            break;
+        case AssistantPageStatus::SavedEnabled:
+            SettingsAssistantSaveStatusText().Text(TrSource(L"已保存到本机配置并生效（密钥以 DPAPI 密文保存）"));
+            break;
+        case AssistantPageStatus::SavedDisabled:
+            SettingsAssistantSaveStatusText().Text(TrSource(L"已保存到本机配置；智能助手处于关闭状态（零后台开销）"));
+            break;
+        default:
+            SettingsAssistantSaveStatusText().Text(L"");
+            break;
+        }
+    }
+
+    void MainWindow::RefreshAssistantPageStatus()
+    {
+        // Derived texts of the page: badge, provider panels, status rows and the
+        // status sentence. Rebuilt from the dictionary so a hot switch covers them
+        // (the composite sentence is not resolvable by the XAML re-walk).
+        const bool enabled = SettingsAssistantEnabledToggle().IsOn();
+        int providerIndex = SettingsAssistantProviderCombo().SelectedIndex();
+        if (providerIndex < 0 || providerIndex > 2) providerIndex = 0;
+        SettingsAssistantStateBadge().Text(enabled ? TrSource(L"已启用") : TrSource(L"未启用"));
+        // The boxes follow the combo selection (pending or saved), like the editor.
+        SettingsAssistantCliPanel().Visibility(providerIndex == 1 ? Visibility::Visible : Visibility::Collapsed);
+        SettingsAssistantApiPanel().Visibility(providerIndex == 2 ? Visibility::Visible : Visibility::Collapsed);
+        // The CLI hint contains "{prompt}", which a XAML attribute cannot hold.
+        if (!SettingsAssistantCliHintText().Tag())
+        {
+            SettingsAssistantCliHintText().Text(mortalsc::ui::LocalizeAtCreation(
+                L"CLI 代理命令（建议省略 {prompt} 通过 stdin 传入指令以避免 shell 解释；若使用 {prompt} 将按 Windows 命令行规则安全转义）：",
+                SettingsAssistantCliHintText()));
+        }
+
+        static const wchar_t* const kProviderNames[] = {
+            L"内置演示脚本（无进程、无网络）",
+            L"本机 CLI 代理（经 mortalsc-mcp 本机桥接）",
+            L"兼容 Tool-Calling API（自备地址 / 模型 / 密钥）",
+        };
+        const StackPanel host = SettingsAssistantExtensionHost();
+        host.Children().Clear();
+        const Brush labelBrush = SettingsAutoStartStatusText().Foreground();
+        AppendSettingsRow(host, L"启用状态：", enabled ? TrSource(L"已启用") : TrSource(L"未启用"), labelBrush);
+        AppendSettingsRow(host, L"提供方：", TrSource(kProviderNames[providerIndex]), labelBrush);
+
+        std::wstring bridge = TrSource(L"未运行");
+        if (enabled && providerIndex == 1 && m_timelineEditor && m_timelineEditor->AssistantBridgeRunningForTest())
+        {
+            bridge = TrSource(L"运行中 · 管道：") + mortalsc::Utf8ToWide(m_timelineEditor->AssistantBridgePipeForTest());
+        }
+        AppendSettingsRow(host, L"MCP 桥接：", bridge, labelBrush);
+
+        std::wstring status;
+        if (!enabled)
+        {
+            // Same zero-cost guidance as the editor's configuration card.
+            status = TrSource(L"未启用。启用并保存后可选三种提供方；未启用时不启动任何后台进程、命名管道或网络连接。\n") +
+                     TrSource(L"· 内置演示脚本：无进程、无网络，走与真实提供方完全相同的工具事务路径；\n") +
+                     TrSource(L"· 本机 CLI 代理：例如 mortalsc-mcp.exe serve --bridge，经仅限当前用户的命名管道桥接；\n") +
+                     TrSource(L"· 兼容 Tool-Calling API：自备 Base URL / 模型 / 密钥（密钥仅以 DPAPI 密文保存）。");
+        }
+        else if (providerIndex == 0)
+        {
+            status = TrSource(L"已启用 · 提供方：内置演示脚本（无进程 / 无网络 / 无桥接）。");
+        }
+        else if (providerIndex == 1)
+        {
+            if (m_timelineEditor && m_timelineEditor->AssistantBridgeRunningForTest())
+            {
+                status = TrSource(L"已启用 · 提供方：本机 CLI 代理 · 桥接管道：") +
+                         mortalsc::Utf8ToWide(m_timelineEditor->AssistantBridgePipeForTest()) +
+                         TrSource(L"（仅当前用户可连接；端点文件 %USERPROFILE%\\.mortalsc\\mcp-bridge.json）");
+            }
+            else
+            {
+                status = TrSource(L"已启用 · 提供方：本机 CLI 代理 · 桥接未运行（需要已打开的工程，且编辑器不在关闭流程中）。");
+            }
+        }
+        else
+        {
+            const auto trim = [](const winrt::hstring& s)
+            {
+                std::wstring w(s.data(), s.size());
+                const auto notSpace = [](wchar_t c) { return !iswspace(c); };
+                const auto first = std::find_if(w.begin(), w.end(), notSpace);
+                const auto last = std::find_if(w.rbegin(), w.rend(), notSpace);
+                return (first < last.base()) ? std::wstring(first, last.base()) : std::wstring();
+            };
+            status = TrSource(L"已启用 · 提供方：兼容 Tool-Calling API（") +
+                     mortalsc::Utf8ToWide(mortalsc::SanitizeEndpointForDisplay(mortalsc::WideToUtf8(trim(SettingsAssistantApiUrlBox().Text())))) +
+                     L" / " + trim(SettingsAssistantApiModelBox().Text()) +
+                     TrSource(L"）。密钥仅以 DPAPI 密文保存在本机配置。");
+        }
+        SettingsAssistantBridgeStatusText().Text(status);
+        UpdateAssistantSaveStatusText();
+    }
+
+    void MainWindow::SettingsAssistantEnabledToggle_Toggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressSettingsEvents) return;
+        // Toggling only changes the page; "保存本机配置" applies it (same as the editor's card).
+        m_assistantPageStatus = AssistantPageStatus::Dirty;
+        RefreshAssistantPageStatus();
+    }
+
+    void MainWindow::SettingsAssistantProviderCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    {
+        if (m_suppressSettingsEvents) return;
+        m_assistantPageStatus = AssistantPageStatus::Dirty;
+        RefreshAssistantPageStatus();
+    }
+
+    void MainWindow::SettingsAssistant_Field_TextChanged(IInspectable const&, TextChangedEventArgs const&)
+    {
+        if (m_suppressSettingsEvents) return;
+        m_assistantPageStatus = AssistantPageStatus::Dirty;
+        RefreshAssistantPageStatus();
+    }
+
+    void MainWindow::SettingsAssistantApiKeyBox_PasswordChanged(IInspectable const&, RoutedEventArgs const&)
+    {
+        if (m_suppressSettingsEvents) return;
+        // The key is never displayed; only the save-status sentence depends on it.
+        m_assistantPageStatus = AssistantPageStatus::Dirty;
+        UpdateAssistantSaveStatusText();
+    }
+
+    void MainWindow::SettingsAssistantSaveButton_Click(IInspectable const&, RoutedEventArgs const&)
+    {
+        SaveAssistantPageToConfig();
     }
 
     void MainWindow::PopulateEditorShortcutCheatsheet()
@@ -15533,17 +15789,30 @@ namespace winrt::MortalSC::implementation
                 const bool comboEn = wide(SettingsLanguageCombo().Items().GetAt(1).as<ComboBoxItem>().Content().as<winrt::hstring>()) == enOf("settings.lang.zh");
                 const bool toggleEn = wide(SettingsAutoStartToggle().Header().as<winrt::hstring>()) == enOf("settings.autostart.toggle");
                 const bool headerEn = wide(SettingsAutoStartStatusText().Text()) == enOf("settings.autostart.status.off");
+                // v0.15 assistant page (v0.16 integration): static switch header, code-built
+                // status row label and the badge (dictionary string adopted by the re-walk).
+                const bool assistantToggleEn = wide(SettingsAssistantEnabledToggle().Header().as<winrt::hstring>()) == enOf("启用智能助手");
+                const bool assistantRowEn = SettingsAssistantExtensionHost().Children().Size() == 3 &&
+                    wide(SettingsAssistantExtensionHost().Children().GetAt(2).as<Grid>().Children().GetAt(0).as<TextBlock>().Text()) == enOf("MCP 桥接：");
+                const bool assistantBadgeEn = wide(SettingsAssistantStateBadge().Text()) == enOf("未启用");
+                const bool assistantHintEn = wide(SettingsAssistantCliHintText().Text()) == enOf("CLI 代理命令（建议省略 {prompt} 通过 stdin 传入指令以避免 shell 解释；若使用 {prompt} 将按 Windows 命令行规则安全转义）：");
                 mortalsc::SetCurrentAppLanguage(mortalsc::AppLanguage::ZhHans);
                 ApplyLanguageToUi();
                 const bool labelZh = wide(NavSettingsLabel().Text()) == zhOf("设置");
                 const bool startBtnZh = wide(StartRecordButtonText().Text()) == zhOf("开始录制");
                 const bool catZh = wide(SettingsCategoryList().Items().GetAt(0).as<ListViewItem>().Content().as<winrt::hstring>()) == zhOf("settings.cat.general");
                 const bool comboZh = wide(SettingsLanguageCombo().Items().GetAt(1).as<ComboBoxItem>().Content().as<winrt::hstring>()) == zhOf("settings.lang.zh");
+                const bool assistantRowZh = SettingsAssistantExtensionHost().Children().Size() == 3 &&
+                    wide(SettingsAssistantExtensionHost().Children().GetAt(2).as<Grid>().Children().GetAt(0).as<TextBlock>().Text()) == zhOf("MCP 桥接：");
                 const bool changed = zhLabel != enOf("设置");
-                const bool langOk = changed && labelEn && startBtnEn && catEn && comboEn && toggleEn && headerEn && labelZh && startBtnZh && catZh && comboZh;
+                const bool assistantEnOk = assistantToggleEn && assistantRowEn && assistantBadgeEn && assistantHintEn;
+                const bool langOk = changed && labelEn && startBtnEn && catEn && comboEn && toggleEn && headerEn && labelZh && startBtnZh && catZh && comboZh &&
+                    assistantEnOk && assistantRowZh;
                 logLine(std::string("SMOKE_V16_LANG ok=") + tf(langOk) + " label_en=" + tf(labelEn) + " start_btn_en=" + tf(startBtnEn) +
                     " categories_en=" + tf(catEn) + " combo_en=" + tf(comboEn) + " toggle_en=" + tf(toggleEn) + " status_en=" + tf(headerEn) +
-                    " back_zh=" + tf(labelZh && startBtnZh && catZh && comboZh));
+                    " back_zh=" + tf(labelZh && startBtnZh && catZh && comboZh) +
+                    " assistant_toggle_en=" + tf(assistantToggleEn) + " assistant_row_en=" + tf(assistantRowEn) +
+                    " assistant_badge_en=" + tf(assistantBadgeEn) + " assistant_hint_en=" + tf(assistantHintEn) + " assistant_row_zh=" + tf(assistantRowZh));
                 if (!langOk) { failNow("language_switch"); return; }
                 *st = 1;
                 return;
@@ -15567,15 +15836,91 @@ namespace winrt::MortalSC::implementation
                 ShowSettingsPage(L"hotkeys");
                 PopulateEditorShortcutCheatsheet();
                 const bool hotkeysOk = SettingsEditorShortcutHost().Children().Size() >= mortalsc::ui::kEditorShortcutRowCount;
+                // v0.15 assistant page: populated from config.json (isolated profile:
+                // disabled / local by default), provider combo reveals its panel,
+                // validation runs before anything is written, and the save is a
+                // load-modify-save round trip that leaves the defaults restored.
                 ShowSettingsPage(L"assistant");
-                PopulateAssistantPage();
-                const bool assistantOk = SettingsPageAssistant().Visibility() == Visibility::Visible && SettingsAssistantExtensionHost().Children().Size() == 0;
-                logLine(std::string("SMOKE_V16_SETTINGS ok=") + tf(defaultGeneral && aboutOk && envOk && hotkeysOk && assistantOk) +
+                LoadAssistantPageFromConfig();
+                const auto loadCfg = [] {
+                    mortalsc::AppConfig c = mortalsc::MakeDefaultAppConfig();
+                    if (auto r = mortalsc::LoadAppConfig(); r.Ok()) c = r.value;
+                    return c;
+                };
+                const bool assistantOk = SettingsPageAssistant().Visibility() == Visibility::Visible &&
+                    SettingsAssistantExtensionHost().Children().Size() == 3 &&
+                    !SettingsAssistantEnabledToggle().IsOn() &&
+                    SettingsAssistantProviderCombo().Items().Size() == 3 &&
+                    SettingsAssistantProviderCombo().SelectedIndex() == 0 &&
+                    wide(SettingsAssistantStateBadge().Text()) == zhOf("未启用") &&
+                    SettingsAssistantCliPanel().Visibility() == Visibility::Collapsed &&
+                    SettingsAssistantApiPanel().Visibility() == Visibility::Collapsed;
+                SettingsAssistantProviderCombo().SelectedIndex(1);
+                const bool cliPanelOk = SettingsAssistantCliPanel().Visibility() == Visibility::Visible &&
+                    SettingsAssistantApiPanel().Visibility() == Visibility::Collapsed &&
+                    wide(SettingsAssistantSaveStatusText().Text()) == zhOf("有未保存的更改：点击「保存本机配置」后生效");
+                SettingsAssistantCliCommandBox().Text(L"");
+                SettingsAssistantSaveButton_Click(nullptr, nullptr);
+                const bool cliEmptyRejected = wide(SettingsAssistantSaveStatusText().Text()) == zhOf("请填写 CLI 代理命令（例如 mortalsc-mcp.exe serve --bridge）") &&
+                    !loadCfg().assistantEnabled;
+                SettingsAssistantProviderCombo().SelectedIndex(2);
+                const bool apiPanelOk = SettingsAssistantApiPanel().Visibility() == Visibility::Visible &&
+                    SettingsAssistantCliPanel().Visibility() == Visibility::Collapsed;
+                SettingsAssistantApiUrlBox().Text(L"http://example.com/v1");
+                SettingsAssistantApiModelBox().Text(L"m");
+                SettingsAssistantApiKeyBox().Password(L"k");
+                SettingsAssistantSaveButton_Click(nullptr, nullptr);
+                const bool apiRejected = wide(SettingsAssistantSaveStatusText().Text()).rfind(zhOf("API 配置无效："), 0) == 0 &&
+                    loadCfg().assistantProvider == "local";
+                // Pending edits survive a language switch (dirty page) and are discarded
+                // by an explicit reload from disk.
+                mortalsc::SetCurrentAppLanguage(mortalsc::AppLanguage::English);
+                ApplyLanguageToUi();
+                const bool dirtyKept = SettingsAssistantProviderCombo().SelectedIndex() == 2 &&
+                    wide(SettingsAssistantSaveStatusText().Text()) == enOf("有未保存的更改：点击「保存本机配置」后生效");
+                mortalsc::SetCurrentAppLanguage(mortalsc::AppLanguage::ZhHans);
+                ApplyLanguageToUi();
+                LoadAssistantPageFromConfig();
+                const bool reloadOk = SettingsAssistantProviderCombo().SelectedIndex() == 0 && !AssistantPageDirty() &&
+                    wide(SettingsAssistantSaveStatusText().Text()).empty();
+                // Real save round trip (isolated profile): CLI provider with a command.
+                SettingsAssistantEnabledToggle().IsOn(true);
+                SettingsAssistantProviderCombo().SelectedIndex(1);
+                SettingsAssistantCliCommandBox().Text(L"mortalsc-mcp.exe serve --bridge");
+                SettingsAssistantProviderCombo().SelectedIndex(2);
+                SettingsAssistantApiUrlBox().Text(L"https://api.example.com/v1");
+                SettingsAssistantApiModelBox().Text(L"demo-model");
+                SettingsAssistantApiKeyBox().Password(L"secret");
+                SettingsAssistantSaveButton_Click(nullptr, nullptr);
+                const mortalsc::AppConfig saved = loadCfg();
+                const bool saveOk = wide(SettingsAssistantSaveStatusText().Text()) == zhOf("已保存到本机配置并生效（密钥以 DPAPI 密文保存）") &&
+                    !AssistantPageDirty() && saved.assistantEnabled && saved.assistantProvider == "api" &&
+                    saved.assistantApiBaseUrl == "https://api.example.com/v1" && saved.assistantApiModel == "demo-model" &&
+                    saved.assistantApiKey == "secret" && saved.assistantCliCommand == "mortalsc-mcp.exe serve --bridge" &&
+                    m_config.assistantEnabled && m_config.assistantProvider == "api" &&
+                    wide(SettingsAssistantStateBadge().Text()) == zhOf("已启用");
+                // Restore the defaults (and keep the other config fields).
+                SettingsAssistantEnabledToggle().IsOn(false);
+                SettingsAssistantProviderCombo().SelectedIndex(0);
+                SettingsAssistantCliCommandBox().Text(L"");
+                SettingsAssistantApiUrlBox().Text(L"");
+                SettingsAssistantApiModelBox().Text(L"");
+                SettingsAssistantApiKeyBox().Password(L"");
+                SettingsAssistantSaveButton_Click(nullptr, nullptr);
+                const mortalsc::AppConfig restored = loadCfg();
+                const bool restoreOk = wide(SettingsAssistantSaveStatusText().Text()) == zhOf("已保存到本机配置；智能助手处于关闭状态（零后台开销）") &&
+                    !restored.assistantEnabled && restored.assistantProvider == "local" && restored.assistantApiKey.empty() &&
+                    restored.assistantCliCommand.empty() && !m_config.assistantEnabled;
+                const bool assistantPageOk = assistantOk && cliPanelOk && cliEmptyRejected && apiPanelOk && apiRejected && dirtyKept && reloadOk && saveOk && restoreOk;
+                logLine(std::string("SMOKE_V16_SETTINGS ok=") + tf(defaultGeneral && aboutOk && envOk && hotkeysOk && assistantPageOk) +
                     " default_general=" + tf(defaultGeneral) + " about=" + tf(aboutOk) + " version=" + version +
                     " env_rows=" + std::to_string(SettingsEnvironmentHost().Children().Size()) +
                     " hotkey_rows=" + std::to_string(SettingsEditorShortcutHost().Children().Size()) + " env=" + tf(envOk) +
-                    " hotkeys=" + tf(hotkeysOk) + " assistant=" + tf(assistantOk));
-                if (!(defaultGeneral && aboutOk && envOk && hotkeysOk && assistantOk)) { failNow("settings_center"); return; }
+                    " hotkeys=" + tf(hotkeysOk) + " assistant=" + tf(assistantPageOk) +
+                    " page=" + tf(assistantOk) + " cli_panel=" + tf(cliPanelOk) + " cli_empty_rejected=" + tf(cliEmptyRejected) +
+                    " api_panel=" + tf(apiPanelOk) + " api_rejected=" + tf(apiRejected) + " dirty_kept=" + tf(dirtyKept) +
+                    " reload=" + tf(reloadOk) + " save=" + tf(saveOk) + " restore=" + tf(restoreOk));
+                if (!(defaultGeneral && aboutOk && envOk && hotkeysOk && assistantPageOk)) { failNow("settings_center"); return; }
                 *st = 2;
                 return;
             }

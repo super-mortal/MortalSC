@@ -1245,4 +1245,24 @@ ErrorInfo ValidateAssistantApiConfig(const std::string& baseUrl, const std::stri
     return ErrorInfo::Success();
 }
 
+void MergeEditorOwnedAppConfigFields(AppConfig& target, const AppConfig& disk) noexcept {
+    // v0.13 speech settings (subtitle workbench) and v0.15 editing assistant
+    // settings are owned by the timeline editor, which saves them through a
+    // load-modify-save cycle on the shared config.json. The main window's
+    // cached copy must take them from disk before it writes the file back.
+    target.speechChannel = disk.speechChannel;
+    target.speechLanguage = disk.speechLanguage;
+    target.speechApiEnabled = disk.speechApiEnabled;
+    target.speechApiEndpoint = disk.speechApiEndpoint;
+    target.speechApiKey = disk.speechApiKey;
+    target.speechApiModel = disk.speechApiModel;
+    target.assistantEnabled = disk.assistantEnabled;
+    target.assistantProvider = disk.assistantProvider;
+    target.assistantCliCommand = disk.assistantCliCommand;
+    target.assistantApiBaseUrl = disk.assistantApiBaseUrl;
+    target.assistantApiModel = disk.assistantApiModel;
+    target.assistantApiKey = disk.assistantApiKey;
+    target.assistantTimeoutMs = disk.assistantTimeoutMs;
+}
+
 } // namespace mortalsc
