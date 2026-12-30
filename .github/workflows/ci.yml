@@ -228,10 +228,10 @@ jobs:
           if ($v14Cases -lt 14) {
             throw "v0.14 HTML motion unit test case count regressed: $v14Cases < 14."
           }
-          if ($v14Passed -lt 2189) {
-            throw "v0.14 HTML motion unit assertion count regressed: $v14Passed < 2189."
+          if ($v14Passed -lt 2204) {
+            throw "v0.14 HTML motion unit assertion count regressed: $v14Passed < 2204."
           }
-          Write-Host "v0.14 HTML motion unit assertions PASSED: $v14Passed across $v14Cases cases (CI lower bound 2189 / 14 cases)"
+          Write-Host "v0.14 HTML motion unit assertions PASSED: $v14Passed across $v14Cases cases (CI lower bound 2204 / 14 cases)"
 
       - name: CLI help self-check
         shell: pwsh

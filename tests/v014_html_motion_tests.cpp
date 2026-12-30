@@ -2681,6 +2681,64 @@ void TestPrerenderRenderAndReuse(bool cliAvailable) {
     EXPECT_EQ(QueryPrerenderCacheStats().totalBytes, fs::file_size(PathFromUtf8(job.pathUtf8)));
     EXPECT_TRUE(LookupPrerenderSegment(lookup));
     EXPECT_EQ(lookup.cachedBytes, job.bytes);
+    // Grey code a frame of an export of this project shows: the code of the
+    // source frame the floor rule selects for the frame's output time on the
+    // project clock (range start + time since the export's own first frame;
+    // greatest source timestamp <= it, first source frame held before the
+    // first source timestamp). Source frame j shows code j (MakeScreen), and
+    // decoders deliver frames in display order, so this holds for any encoder:
+    // B-frame encoders (the software H.264 MFT on machines without a hardware
+    // one) start a stream one frame after zero, which moves the timestamps of
+    // source and export alike but never this relation.
+    DecodedVideo screen;
+    EXPECT_TRUE(DecodeMp4Frames(fx.screenMp4, screen));
+    const double kLumaTolerance = 2.0;
+    // Output times are read back from the decoded timestamps, which the
+    // container / decoder truncate to 100 ns units (by a few units on B-frame
+    // streams); half a frame of slack (30 fps) keeps an exact frame boundary
+    // from falling on the previous source frame -- the next one is a full
+    // frame away.
+    const int64_t kHalfFrame100ns = S(1.0 / 60.0);
+    auto floorRuleCode = [&screen](int64_t outputTime100ns) -> int {
+        if (screen.frames.empty()) return -1;
+        size_t j = 0;   // first source frame held
+        for (size_t k = 0; k < screen.frames.size(); ++k) {
+            if (screen.frames[k].ts100ns > outputTime100ns) break;
+            j = k;
+        }
+        return static_cast<int>(j % 60);
+    };
+    auto floorRuleCodes = [&](const DecodedVideo& out, int64_t rangeStart100ns) -> std::vector<int> {
+        std::vector<int> codes(out.frames.size(), -1);
+        if (out.frames.empty()) return codes;
+        const int64_t first = out.frames.front().ts100ns;
+        for (size_t i = 0; i < out.frames.size(); ++i) {
+            codes[i] = floorRuleCode(rangeStart100ns + (out.frames[i].ts100ns - first) + kHalfFrame100ns);
+        }
+        return codes;
+    };
+    // A B-frame between two different codes may blend them when the file is
+    // (re-)encoded by a B-frame encoder; such frames are not judged.
+    auto atCodeJump = [](const std::vector<int>& codes, size_t i) -> bool {
+        return i > 0 && i + 1 < codes.size() && codes[i - 1] != codes[i + 1];
+    };
+    // Number of frames of an export that do not show the floor-rule code; the
+    // first few are listed for the log.
+    auto countOffFrames = [&](const DecodedVideo& out, const char* label, int64_t rangeStart100ns) -> size_t {
+        if (!out.valid || out.frames.empty()) return out.frames.size() + 1u;
+        const std::vector<int> codes = floorRuleCodes(out, rangeStart100ns);
+        size_t off = 0;
+        for (size_t i = 0; i < out.frames.size(); ++i) {
+            if (codes[i] < 0 || atCodeJump(codes, i)) continue;
+            if (std::abs(out.frames[i].meanY - GreyCodeY(codes[i])) <= kLumaTolerance) continue;
+            if (off < 6) {
+                std::cerr << "[v0.14] " << label << " frame " << i << " ts=" << out.frames[i].ts100ns
+                          << " meanY=" << out.frames[i].meanY << " expected code " << codes[i] << std::endl;
+            }
+            ++off;
+        }
+        return off;
+    };
     // The chunk is a 360-frame video-only segment showing the grey codes
     {
         DecodedVideo dv;
@@ -2689,10 +2747,7 @@ void TestPrerenderRenderAndReuse(bool cliAvailable) {
         EXPECT_EQ(dv.width, 320u);
         EXPECT_EQ(dv.height, 180u);
         EXPECT_GE(dv.frames.size(), size_t(360));
-        if (dv.frames.size() > 300) {
-            EXPECT_NEAR(dv.frames[15].meanY, GreyCodeY(15), 2.0);
-            EXPECT_NEAR(dv.frames[300].meanY, GreyCodeY(0), 2.0);
-        }
+        EXPECT_EQ(countOffFrames(dv, "prerender chunk", 0), size_t(0));
         DecodedAudio da;
         EXPECT_FALSE(DecodeMp4Audio(PathFromUtf8(job.pathUtf8), da) && da.Frames() > 0);   // video only
     }
@@ -2724,6 +2779,35 @@ void TestPrerenderRenderAndReuse(bool cliAvailable) {
         EXPECT_EQ(rf.prerenderSegmentsUsed, 0u);
         EXPECT_EQ(rf.prerenderFrames, 0ull);
     }
+    // Live reference: the same options rendered without the cache
+    const fs::path outLive = fx.root / L"live.mp4";
+    TimelineExportOptions lo = eo;
+    lo.usePrerenderCache = false;
+    TimelineExportResult rl = ExportEditTimelineToMp4(pkg, tl, PathToUtf8(outLive), &lo);
+    EXPECT_TRUE(rl.success);
+    if (!rl.success) {
+        std::cerr << "[v0.14] live export failed: " << rl.error.message << "\n";
+        return;
+    }
+    EXPECT_FALSE(rl.usedFastPath);
+    EXPECT_EQ(rl.prerenderSegmentsUsed, 0u);
+    EXPECT_EQ(rl.videoFramesWritten, 360u);
+    DecodedVideo liveFull;
+    EXPECT_TRUE(DecodeMp4Frames(outLive, liveFull));
+    EXPECT_EQ(countOffFrames(liveFull, "live export", 0), size_t(0));
+    const std::vector<int> liveCodes = floorRuleCodes(liveFull, 0);
+    // Frames of an export against the live render of the same output times
+    // (the v0.14 contract: cache reuse never changes the picture)
+    auto countDifferingFrames = [&](const DecodedVideo& out, size_t liveIndex) -> size_t {
+        if (!out.valid || !liveFull.valid) return out.frames.size() + 1u;
+        const size_t n = std::min(out.frames.size(), liveFull.frames.size() > liveIndex ? liveFull.frames.size() - liveIndex : 0u);
+        size_t differ = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (atCodeJump(liveCodes, liveIndex + i)) continue;
+            if (std::abs(out.frames[i].meanY - liveFull.frames[liveIndex + i].meanY) > kLumaTolerance) ++differ;
+        }
+        return differ;
+    };
     const fs::path outReuse = fx.root / L"reuse.mp4";
     TimelineExportResult r1 = ExportEditTimelineToMp4(pkg, tl, PathToUtf8(outReuse), &eo);
     EXPECT_TRUE(r1.success);
@@ -2741,14 +2825,38 @@ void TestPrerenderRenderAndReuse(bool cliAvailable) {
         DecodedVideo dv;
         EXPECT_TRUE(DecodeMp4Frames(outReuse, dv));
         EXPECT_GE(dv.frames.size(), size_t(360));
-        if (dv.frames.size() > 300) {
-            EXPECT_NEAR(dv.frames[15].meanY, GreyCodeY(15), 2.0);
-            EXPECT_NEAR(dv.frames[300].meanY, GreyCodeY(0), 2.0);
+        // Cache reuse reproduces the live render frame for frame whichever
+        // encoder wrote the chunk: its frame grid is indexed from its first
+        // frame, so a stream that starts one frame after zero is read without
+        // a shift.
+        EXPECT_EQ(countOffFrames(dv, "reuse export", 0), size_t(0));
+        EXPECT_EQ(countDifferingFrames(dv, 0), size_t(0));
+        if (dv.valid && liveFull.valid && dv.frames.size() > 300 && liveFull.frames.size() > 300) {
+            EXPECT_NEAR(dv.frames[15].meanY, liveFull.frames[15].meanY, kLumaTolerance);
+            EXPECT_NEAR(dv.frames[300].meanY, liveFull.frames[300].meanY, kLumaTolerance);
         }
         DecodedAudio da;
         EXPECT_TRUE(DecodeMp4Audio(outReuse, da));
         EXPECT_TRUE(da.valid);
         EXPECT_GE(da.Frames(), 48000ull * 11ull);
+    }
+    // Range export starting inside the chunk (5 s .. 8 s): the chunk lookup
+    // seeks to frame 150 of the chunk and reproduces the live frames of that
+    // range
+    {
+        TimelineExportOptions ro = eo;
+        ro.rangeStart100ns = S(5.0);
+        ro.rangeEnd100ns = S(8.0);
+        const fs::path outRange = fx.root / L"reuse_range.mp4";
+        TimelineExportResult rr = ExportEditTimelineToMp4(pkg, tl, PathToUtf8(outRange), &ro);
+        EXPECT_TRUE(rr.success);
+        EXPECT_EQ(rr.videoFramesWritten, 90u);
+        EXPECT_EQ(rr.prerenderSegmentsUsed, 1u);
+        EXPECT_EQ(rr.prerenderFrames, 90ull);
+        DecodedVideo dv;
+        EXPECT_TRUE(DecodeMp4Frames(outRange, dv));
+        EXPECT_EQ(countOffFrames(dv, "range reuse export", ro.rangeStart100ns), size_t(0));
+        EXPECT_EQ(countDifferingFrames(dv, 150u), size_t(0));
     }
     // Audio-only tweak: same key -> still reused
     {

@@ -94,6 +94,33 @@ int64_t OutputSampleTime100ns(uint32_t sampleIndex, int64_t chunkStart100ns) {
         kOutAudioSampleRate);
 }
 
+// v0.14 pre-render chunk lookup by frame index. A chunk is written by this
+// exporter on the output frame grid, so its frame `frameIndex` carries the
+// timestamp firstFrameTs100ns + OutputFrameTimeStamp100ns(frameIndex). The
+// anchor is the chunk's first presentation timestamp rather than 0: encoders
+// that emit B-frames (the software H.264 MFT on machines without a hardware
+// encoder) start the stream one frame after zero and the MP4 sink stores no
+// edit list for that, so the floor rule applied from 0 would hand out frame
+// frameIndex - 1 (the first frame twice). Apart from the anchor the FrameAt
+// floor / seek / hold rules apply unchanged.
+const std::vector<uint8_t>* PrerenderChunkFrameAt(
+    SourceVideoReader& rd, int64_t firstFrameTs100ns, uint64_t frameIndex, uint32_t fps) {
+    const int64_t gridTs = OutputFrameTimeStamp100ns(frameIndex, fps);
+    const int64_t halfFrame = std::max<int64_t>(
+        1, (OutputFrameTimeStamp100ns(frameIndex + 1u, fps) - gridTs) / 2);
+    // Half a frame of slack on both sides: the frame nearest to the grid time
+    // is the one wanted, however the container rounded its timestamps.
+    const int64_t target = firstFrameTs100ns + gridTs + halfFrame;
+    if (rd.readerNeedsSeek || (rd.haveCurrent && target < rd.currentTs) ||
+        (rd.haveNext && rd.haveCurrent && target - rd.nextTs > export_detail::kVideoSeekGapThreshold100ns)) {
+        // FrameAt() would seek straight to `target` and reach the first sample
+        // at or after it (frameIndex + 1); seek half a frame early so the floor
+        // rule lands on frameIndex itself after decoding forward.
+        rd.Seek(std::max<int64_t>(0, firstFrameTs100ns + gridTs - halfFrame));
+    }
+    return rd.FrameAt(target);
+}
+
 std::string JoinErrors(const std::vector<ErrorInfo>& errors, size_t maxItems = 5) {
     std::string joined;
     for (size_t i = 0; i < errors.size() && i < maxItems; ++i) {
@@ -125,6 +152,9 @@ struct ExportSegment {
     bool prerendered = false;
     int prerenderIndex = -1;
     int64_t prerenderChunkStart100ns = 0;
+    // Presentation timestamp of the chunk's frame 0 (0 for most encoders, one
+    // frame later for B-frame encoders; see PrerenderChunkFrameAt).
+    int64_t prerenderChunkFirstFrameTs100ns = 0;
     std::string prerenderPathUtf8;
 };
 
@@ -907,6 +937,7 @@ TimelineExportResult ExportEditTimelineToMp4(
     // segment list is split into live / cached sub-segments; audio is still
     // mixed live (the chunks are video only).
     std::vector<std::unique_ptr<SourceVideoReader>> prerenderReaders;
+    std::vector<int64_t> prerenderFirstFrameTs100ns;   // per reader: first frame's timestamp
     uint32_t prerenderSegmentsUsed = 0;
     if (opts.usePrerenderCache) {
         // Same key inputs the idle scheduler / the CLI build (prerender_cache.h).
@@ -975,14 +1006,28 @@ TimelineExportResult ExportEditTimelineToMp4(
                 reader->sourceId = "prerender:" + seg.prerenderPathUtf8;
                 reader->path = PathFromUtf8(seg.prerenderPathUtf8);
                 reader->cancelFlag = opts.cancelFlag;
-                if (!reader->Open().Ok()) {
+                bool opened = reader->Open().Ok();
+                int64_t firstFrameTs = 0;
+                if (opened) {
+                    // Anchor of the chunk's frame grid (PrerenderChunkFrameAt):
+                    // decoded once here; the first lookup seeks back into place.
+                    opened = (reader->FrameAt(0) != nullptr);
+                    firstFrameTs = reader->currentTs;
+                    reader->readerNeedsSeek = true;
+                }
+                if (!opened) {
                     it = chunkIndex.emplace(seg.prerenderPathUtf8, -1).first;
                 } else {
                     it = chunkIndex.emplace(seg.prerenderPathUtf8, static_cast<int>(prerenderReaders.size())).first;
+                    prerenderFirstFrameTs100ns.push_back(firstFrameTs);
                     prerenderReaders.push_back(std::move(reader));
                 }
             }
             seg.prerenderIndex = it->second;
+            if (seg.prerenderIndex >= 0) {
+                seg.prerenderChunkFirstFrameTs100ns =
+                    prerenderFirstFrameTs100ns[static_cast<size_t>(seg.prerenderIndex)];
+            }
             if (seg.prerenderIndex < 0) {
                 seg.prerendered = false;
                 seg.srcStart100ns = MapOutputTimeToClipSource(*seg.clip, range.start100ns + seg.outStart100ns);
@@ -1293,13 +1338,15 @@ TimelineExportResult ExportEditTimelineToMp4(
 
         if (preComposited) {
             // v0.14 pre-render cache: the composed frame comes ready-made from
-            // the cached chunk (same frame grid as this export).
+            // the cached chunk (same frame grid as this export; indexed from
+            // the chunk's first frame, see PrerenderChunkFrameAt).
             SourceVideoReader* rd = prerenderReaders[static_cast<size_t>(seg.prerenderIndex)].get();
             rd->cancelFlag = opts.cancelFlag;
             const double relFrames = static_cast<double>(range.start100ns + outTs - seg.prerenderChunkStart100ns) *
                 static_cast<double>(opts.fps) / 1e7;
             const int64_t idx = std::max<int64_t>(0, static_cast<int64_t>(std::floor(relFrames + 1e-6)));
-            const std::vector<uint8_t>* srcFrame = rd->FrameAt(OutputFrameTimeStamp100ns(static_cast<uint64_t>(idx), opts.fps));
+            const std::vector<uint8_t>* srcFrame = PrerenderChunkFrameAt(
+                *rd, seg.prerenderChunkFirstFrameTs100ns, static_cast<uint64_t>(idx), opts.fps);
             if (!srcFrame) {
                 if (rd->lastError == "cancelled") return cancelExport();
                 return failExport(ErrorInfo::Make(
