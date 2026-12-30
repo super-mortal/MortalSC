@@ -30,7 +30,6 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
-#include <regex>
 #include <set>
 #include <string>
 #include <vector>
@@ -88,33 +87,74 @@ bool HasCjk(const std::string& s) {
     return false;
 }
 
+bool IsIdentChar(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// Linear O(N) XML entity decoder (avoids std::regex stack recursion across MSVC toolsets).
 std::string XmlUnescape(const std::string& s) {
-    static const std::regex entity(R"(&(#x[0-9A-Fa-f]+|#[0-9]+|amp|lt|gt|quot|apos);)");
     std::string out;
-    auto begin = std::sregex_iterator(s.begin(), s.end(), entity);
-    auto end = std::sregex_iterator();
-    size_t last = 0;
-    for (auto it = begin; it != end; ++it) {
-        const auto m = *it;
-        out += s.substr(last, static_cast<size_t>(m.position()) - last);
-        const std::string name = m[1].str();
-        if (name == "amp") out += "&";
-        else if (name == "lt") out += "<";
-        else if (name == "gt") out += ">";
-        else if (name == "quot") out += "\"";
-        else if (name == "apos") out += "'";
-        else {
-            const uint32_t cp = name[1] == 'x' || name[1] == 'X'
-                ? static_cast<uint32_t>(std::strtoul(name.c_str() + 2, nullptr, 16))
-                : static_cast<uint32_t>(std::strtoul(name.c_str() + 1, nullptr, 10));
-            if (cp < 0x80) out += static_cast<char>(cp);
-            else if (cp < 0x800) { out += static_cast<char>(0xC0 | (cp >> 6)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
-            else { out += static_cast<char>(0xE0 | (cp >> 12)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] == '&') {
+            const size_t semi = s.find(';', i + 1);
+            if (semi != std::string::npos && semi - i <= 12) {
+                const std::string name = s.substr(i + 1, semi - i - 1);
+                bool matched = true;
+                if (name == "amp") out += '&';
+                else if (name == "lt") out += '<';
+                else if (name == "gt") out += '>';
+                else if (name == "quot") out += '"';
+                else if (name == "apos") out += '\'';
+                else if (name.size() >= 2 && name[0] == '#') {
+                    const bool isHex = (name[1] == 'x' || name[1] == 'X');
+                    const char* start = name.c_str() + (isHex ? 2 : 1);
+                    char* endPtr = nullptr;
+                    const unsigned long cp = std::strtoul(start, &endPtr, isHex ? 16 : 10);
+                    if (endPtr && *endPtr == '\0' && endPtr != start) {
+                        if (cp < 0x80) out += static_cast<char>(cp);
+                        else if (cp < 0x800) {
+                            out += static_cast<char>(0xC0 | (cp >> 6));
+                            out += static_cast<char>(0x80 | (cp & 0x3F));
+                        } else {
+                            out += static_cast<char>(0xE0 | (cp >> 12));
+                            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                            out += static_cast<char>(0x80 | (cp & 0x3F));
+                        }
+                    } else {
+                        matched = false;
+                    }
+                } else {
+                    matched = false;
+                }
+                if (matched) {
+                    i = semi + 1;
+                    continue;
+                }
+            }
         }
-        last = static_cast<size_t>(m.position() + m.length());
+        out += s[i++];
     }
-    out += s.substr(last);
     return out;
+}
+
+// Reads a C string literal body starting right after the opening quote; advances
+// `pos` past the closing quote. Returns false on unterminated literal.
+bool ReadCStringBody(const std::string& text, size_t& pos, std::string& outBody) {
+    const size_t start = pos;
+    while (pos < text.size()) {
+        if (text[pos] == '\\' && pos + 1 < text.size()) {
+            pos += 2;
+            continue;
+        }
+        if (text[pos] == '"') {
+            outBody = text.substr(start, pos - start);
+            ++pos;
+            return true;
+        }
+        ++pos;
+    }
+    return false;
 }
 
 // Decodes the C escape sequences of a wide string literal body (\n, \t, \", \\).
@@ -222,9 +262,9 @@ void TestDictionarySourceScanCompleteness() {
     const fs::path appDir = root / "src" / "app";
     EXPECT_TRUE(fs::exists(appDir));
 
-    static const std::regex xamlAttr(
-        R"rex((?:Text|Content|ToolTipService\.ToolTip|Header|PlaceholderText|Title)="([^"]*)")rex");
-    static const std::regex trLiteral(R"rex(\b(Tr|TrSource)\(L"((?:[^"\\]|\\.)*)")rex");
+    static constexpr std::string_view kXamlAttrs[] = {
+        "Text=\"", "Content=\"", "ToolTipService.ToolTip=\"", "Header=\"", "PlaceholderText=\"", "Title=\""
+    };
 
     size_t xamlStrings = 0;
     size_t trStrings = 0;
@@ -237,39 +277,68 @@ void TestDictionarySourceScanCompleteness() {
         if (p.filename() == "UiLocalization.h") continue; // the helper itself (comment examples)
         const std::string text = ReadFileBytes(p);
         if (ext == ".xaml") {
-            auto begin = std::sregex_iterator(text.begin(), text.end(), xamlAttr);
-            for (auto it = begin; it != std::sregex_iterator(); ++it) {
-                const std::string raw = (*it)[1].str();
-                if (!HasCjk(raw) || raw.find('{') != std::string::npos) continue;
-                ++xamlStrings;
-                if (!FindLocalizationEntryByZh(raw) && !FindLocalizationEntryByZh(XmlUnescape(raw))) {
-                    missing.insert(p.filename().string() + ": " + raw);
+            for (size_t i = 0; i < text.size(); ++i) {
+                for (const std::string_view attr : kXamlAttrs) {
+                    if (i + attr.size() <= text.size() && text.compare(i, attr.size(), attr) == 0) {
+                        const size_t valStart = i + attr.size();
+                        const size_t valEnd = text.find('"', valStart);
+                        if (valEnd != std::string::npos) {
+                            const std::string raw = text.substr(valStart, valEnd - valStart);
+                            i = valEnd;
+                            if (!HasCjk(raw) || raw.find('{') != std::string::npos) break;
+                            ++xamlStrings;
+                            if (!FindLocalizationEntryByZh(raw) && !FindLocalizationEntryByZh(XmlUnescape(raw))) {
+                                missing.insert(p.filename().string() + ": " + raw);
+                            }
+                        }
+                        break;
+                    }
                 }
             }
         } else {
-            auto begin = std::sregex_iterator(text.begin(), text.end(), trLiteral);
-            for (auto it = begin; it != std::sregex_iterator(); ++it) {
-                const std::string fn = (*it)[1].str();
-                const std::string body = (*it)[2].str();
-                ++trStrings;
-                if (fn == "Tr") {
-                    if (!FindLocalizationEntryByKey(body)) missing.insert(p.filename().string() + ": Tr " + body);
+            // Linear scan for \b(Tr|TrSource)(L"...") without recursive regex backtracking.
+            for (size_t i = 0; i < text.size(); ++i) {
+                if (text[i] != 'T') continue;
+                if (i > 0 && IsIdentChar(text[i - 1])) continue;
+                std::string_view fn;
+                size_t litPos = 0;
+                if (text.compare(i, 11, "TrSource(L\"") == 0) {
+                    fn = "TrSource";
+                    litPos = i + 11;
+                } else if (text.compare(i, 5, "Tr(L\"") == 0) {
+                    fn = "Tr";
+                    litPos = i + 5;
                 } else {
-                    if (!FindLocalizationEntryByZh(WideToUtf8(CUnescapeWide(body)))) {
-                        missing.insert(p.filename().string() + ": TrSource " + body);
+                    continue;
+                }
+                std::string body;
+                if (ReadCStringBody(text, litPos, body)) {
+                    ++trStrings;
+                    if (fn == "Tr") {
+                        if (!FindLocalizationEntryByKey(body)) missing.insert(p.filename().string() + ": Tr " + body);
+                    } else {
+                        if (!FindLocalizationEntryByZh(WideToUtf8(CUnescapeWide(body)))) {
+                            missing.insert(p.filename().string() + ": TrSource " + body);
+                        }
                     }
+                    i = litPos > 0 ? litPos - 1 : i;
                 }
             }
             if (p.filename() == "EditorShortcutTable.h") {
                 // Shared cheatsheet table: raw zh wide literals localized through
                 // LocalizeAtCreation() at use time; key names without CJK stay as-is.
-                static const std::regex wideLiteral(R"rex(\bL"((?:[^"\\]|\\.)*)")rex");
-                for (auto it = std::sregex_iterator(text.begin(), text.end(), wideLiteral); it != std::sregex_iterator(); ++it) {
-                    const std::string body = (*it)[1].str();
-                    if (!HasCjk(body)) continue;
-                    ++tableStrings;
-                    if (!FindLocalizationEntryByZh(WideToUtf8(CUnescapeWide(body)))) {
-                        missing.insert(p.filename().string() + ": table " + body);
+                for (size_t i = 0; i + 1 < text.size(); ++i) {
+                    if (text[i] != 'L' || text[i + 1] != '"') continue;
+                    if (i > 0 && IsIdentChar(text[i - 1])) continue;
+                    size_t litPos = i + 2;
+                    std::string body;
+                    if (ReadCStringBody(text, litPos, body)) {
+                        i = litPos > 0 ? litPos - 1 : i;
+                        if (!HasCjk(body)) continue;
+                        ++tableStrings;
+                        if (!FindLocalizationEntryByZh(WideToUtf8(CUnescapeWide(body)))) {
+                            missing.insert(p.filename().string() + ": table " + body);
+                        }
                     }
                 }
             }
