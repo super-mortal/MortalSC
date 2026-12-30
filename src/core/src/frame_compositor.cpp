@@ -23,6 +23,7 @@
 #include <wrl/client.h>
 
 #include "nv12_normalize.h"
+#include "nv12_to_bgra.h"
 
 #include <algorithm>
 #include <chrono>
@@ -53,98 +54,6 @@ inline uint8_t ClampByte(int v) noexcept {
     if (v < 0) return 0;
     if (v > 255) return 255;
     return static_cast<uint8_t>(v);
-}
-
-// BT.709 limited-range NV12 -> BGRA32 conversion (fast integer math).
-void ConvertNv12ToBgraBt709(
-    const uint8_t* nv12,
-    uint32_t width,
-    uint32_t height,
-    std::vector<uint8_t>& outBgra)
-{
-    const size_t yBytes = static_cast<size_t>(width) * height;
-    const uint8_t* yPlane = nv12;
-    const uint8_t* uvPlane = nv12 + yBytes;
-    outBgra.resize(static_cast<size_t>(width) * height * 4u);
-    uint8_t* dst = outBgra.data();
-
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t* yRow = yPlane + static_cast<size_t>(y) * width;
-        const uint8_t* uvRow = uvPlane + static_cast<size_t>(y / 2) * width;
-        uint8_t* dstRow = dst + static_cast<size_t>(y) * width * 4u;
-        for (uint32_t x = 0; x < width; ++x) {
-            const int Y = static_cast<int>(yRow[x]) - 16;
-            const int U = static_cast<int>(uvRow[(x & ~1u)]) - 128;
-            const int V = static_cast<int>(uvRow[(x & ~1u) + 1u]) - 128;
-            // BT.709: R = 1.164*Y + 1.793*V; G = 1.164*Y - 0.213*U - 0.533*V; B = 1.164*Y + 2.112*U
-            const int c = Y * 298;
-            const int r = (c + 459 * V + 128) >> 8;
-            const int g = (c - 55 * U - 136 * V + 128) >> 8;
-            const int b = (c + 541 * U + 128) >> 8;
-            dstRow[x * 4u + 0u] = ClampByte(b);
-            dstRow[x * 4u + 1u] = ClampByte(g);
-            dstRow[x * 4u + 2u] = ClampByte(r);
-            dstRow[x * 4u + 3u] = 255;
-        }
-    }
-}
-
-// Preview-only variant of ConvertNv12ToBgraBt709 processing 2x2 pixel blocks so
-// each chroma pair is loaded and expanded once instead of four times. The
-// per-pixel integer math is identical, so the output is bit-identical to the
-// export conversion (asserted by the unit tests); only memory traffic differs.
-void ConvertNv12ToBgraBt709Paired(
-    const uint8_t* nv12,
-    uint32_t width,
-    uint32_t height,
-    std::vector<uint8_t>& outBgra)
-{
-    const size_t yBytes = static_cast<size_t>(width) * height;
-    const uint8_t* yPlane = nv12;
-    const uint8_t* uvPlane = nv12 + yBytes;
-    outBgra.resize(yBytes * 4u);
-    uint8_t* dst = outBgra.data();
-
-    for (uint32_t y = 0; y < height; y += 2) {
-        const bool lastRow = (y + 1u >= height);
-        const uint8_t* yRow0 = yPlane + static_cast<size_t>(y) * width;
-        const uint8_t* yRow1 = lastRow ? yRow0 : yRow0 + width;
-        const uint8_t* uvRow = uvPlane + static_cast<size_t>(y / 2) * width;
-        uint8_t* dstRow0 = dst + static_cast<size_t>(y) * width * 4u;
-        uint8_t* dstRow1 = lastRow ? dstRow0 : dstRow0 + static_cast<size_t>(width) * 4u;
-        uint32_t x = 0;
-        for (; x + 1u < width; x += 2) {
-            const int U = static_cast<int>(uvRow[x]) - 128;
-            const int V = static_cast<int>(uvRow[x + 1u]) - 128;
-            const int rv = 459 * V;
-            const int gu = -55 * U - 136 * V;
-            const int bu = 541 * U;
-            for (uint32_t k = 0; k < 4u; ++k) {
-                const uint8_t* ySrc = (k < 2u) ? yRow0 : yRow1;
-                uint8_t* d = ((k < 2u) ? dstRow0 : dstRow1) + (x + (k & 1u)) * 4u;
-                const int c = (static_cast<int>(ySrc[x + (k & 1u)]) - 16) * 298;
-                d[0] = ClampByte((c + bu + 128) >> 8);
-                d[1] = ClampByte((c + gu + 128) >> 8);
-                d[2] = ClampByte((c + rv + 128) >> 8);
-                d[3] = 255;
-            }
-        }
-        if (x < width) {
-            // Odd trailing column: scalar path for the last pixel of both rows.
-            for (uint32_t k = 0; k < 2u; ++k) {
-                const uint8_t* ySrc = (k == 0u) ? yRow0 : yRow1;
-                uint8_t* d = ((k == 0u) ? dstRow0 : dstRow1) + x * 4u;
-                const int Y = static_cast<int>(ySrc[x]) - 16;
-                const int U = static_cast<int>(uvRow[x & ~1u]) - 128;
-                const int V = static_cast<int>(uvRow[(x & ~1u) + 1u]) - 128;
-                const int c = Y * 298;
-                d[0] = ClampByte((c + 541 * U + 128) >> 8);
-                d[1] = ClampByte((c - 55 * U - 136 * V + 128) >> 8);
-                d[2] = ClampByte((c + 459 * V + 128) >> 8);
-                d[3] = 255;
-            }
-        }
-    }
 }
 
 // BT.709 limited-range BGRA32 -> NV12 conversion (2x2 chroma averaging).
@@ -953,7 +862,7 @@ public:
         uint64_t seeks = 0;          // SetCurrentPosition calls
         uint64_t framesDecoded = 0;  // samples pulled from the decoder
         uint64_t ringHits = 0;       // requests served from the recent-frame ring
-        uint64_t endBackOffs = 0;    // near-end retries (seek returned no sample)
+        uint64_t endBackOffs = 0;    // requests served after backing off from the end of the stream (per served request, not per attempt)
         uint64_t seekUs = 0;         // cumulative SetCurrentPosition + first-sample latency (microseconds)
         uint64_t readUs = 0;          // cumulative ReadSample time (steady_clock, microseconds)
         uint64_t normalizeUs = 0;    // cumulative NV12 de-stride/crop time (microseconds)
@@ -1027,6 +936,7 @@ private:
     std::vector<RingEntry> ring;  // circular buffer of contiguous recent frames
     size_t ringHead = 0;          // index of the oldest entry
     size_t ringCount = 0;
+    std::vector<uint8_t> scratch; // PushSample's normalize target, swapped into the slot on success
     Statistics stats{};
 
     using Clock = std::chrono::steady_clock;
@@ -1044,6 +954,7 @@ private:
     }
 
     bool InspectCurrentType();
+    void SizeRing();
     bool PushSample(IMFSample* sample, int64_t tsHns);
     ErrorInfo SeekTo(double sec);
     ReadResult ReadForward(LONGLONG selectFromHns, const std::atomic<bool>* cancelFlag, ErrorInfo& err);
@@ -1057,8 +968,12 @@ private:
     }
 };
 
-// Returns true when the normalized frame size changed (callers must drop any
-// frames decoded with the previous layout).
+// Returns true when the frame layout changed (normalized size, coded size,
+// stride or crop): frames read before the change must not be normalized with
+// the new layout, so the caller drops them and the ring is cleared here. A
+// size change also re-sizes the ring for the new frame size (Open sizes it
+// once; a stream that switches resolution mid-way would otherwise keep the
+// old capacity).
 bool Nv12ScrubDecoder::InspectCurrentType() {
     ComPtr<IMFMediaType> cur;
     if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) || !cur) return false;
@@ -1071,6 +986,8 @@ bool Nv12ScrubDecoder::InspectCurrentType() {
         fpsNum > 0 && fpsDen > 0) {
         frameIntervalHns = static_cast<LONGLONG>(static_cast<double>(kHnsPerSecond) * fpsDen / fpsNum);
     }
+    const bool layoutChanged =
+        cw != codedW || ch != codedH || st != stride || cx != cropX || cy != cropY || vw != visW || vh != visH;
     codedW = cw;
     codedH = ch;
     stride = st;
@@ -1080,16 +997,32 @@ bool Nv12ScrubDecoder::InspectCurrentType() {
     visH = vh;
     const uint32_t nw = vw & ~1u;
     const uint32_t nh = vh & ~1u;
-    if (nw == width && nh == height) return false;
+    const bool sizeChanged = nw != width || nh != height;
+    if (!layoutChanged && !sizeChanged) return false;
     width = nw;
     height = nh;
     for (auto& e : ring) e.nv12.clear();
     ClearRing();
+    if (sizeChanged) SizeRing();
     return true;
 }
 
+// Sizes the ring for the current frame size: kRingBudgetBytes worth of frames,
+// clamped to [kRingMinFrames, kRingMaxFrames]. The floor wins over the budget
+// for frames above 16 MiB (5K / 8K: up to 4 x 49.8 MB, documented in the README).
+void Nv12ScrubDecoder::SizeRing() {
+    const size_t frameBytes = static_cast<size_t>(width) * height * 3u / 2u;
+    size_t cap = kRingBudgetBytes / std::max<size_t>(1u, frameBytes);
+    cap = std::clamp(cap, kRingMinFrames, kRingMaxFrames);
+    ring.assign(cap, RingEntry{});
+    ClearRing();
+}
+
 // De-strides / crops one decoded sample into the newest ring slot (same layout
-// rules as the export path). On failure the ring state is left untouched.
+// rules as the export path). On failure the ring state is left untouched: the
+// sample is normalized into a scratch buffer that is swapped into the slot
+// only on success, so a slot the ring still counts as valid never holds a
+// half-written frame.
 bool Nv12ScrubDecoder::PushSample(IMFSample* sample, int64_t tsHns) {
     if (!sample || ring.empty() || width < 2 || height < 2) return false;
     ComPtr<IMFMediaBuffer> buf;
@@ -1098,15 +1031,18 @@ bool Nv12ScrubDecoder::PushSample(IMFSample* sample, int64_t tsHns) {
     DWORD len = 0;
     if (FAILED(buf->Lock(&data, nullptr, &len)) || !data) return false;
     const size_t total = static_cast<size_t>(width) * height * 3u / 2u;
-    RingEntry& slot = (ringCount < ring.size()) ? RingAt(ringCount) : RingAt(0);
-    if (slot.nv12.size() != total) slot.nv12.resize(total);
+    // Steady state: `scratch` holds the buffer swapped out last time, so the
+    // resize is a no-op and no allocation happens per frame.
+    if (scratch.size() != total) scratch.resize(total);
     const Clock::time_point tNorm = Clock::now();
     const bool ok = NormalizeNv12Buffer(
         data, static_cast<size_t>(len), width, height, codedW, codedH, stride, cropX, cropY,
-        slot.nv12.data(), total);
+        scratch.data(), total);
     stats.normalizeUs += ElapsedUs(tNorm, Clock::now());
     buf->Unlock();
     if (!ok) return false;
+    RingEntry& slot = (ringCount < ring.size()) ? RingAt(ringCount) : RingAt(0);
+    slot.nv12.swap(scratch);
     slot.tsHns = tsHns;
     if (ringCount < ring.size()) {
         ++ringCount;
@@ -1149,9 +1085,8 @@ Nv12ScrubDecoder::ReadResult Nv12ScrubDecoder::ReadForward(
 {
     std::vector<ComPtr<IMFSample>> recent;
     std::vector<int64_t> recentTs;
-    const size_t cap = ring.size();
-    recent.reserve(cap);
-    recentTs.reserve(cap);
+    recent.reserve(ring.size());
+    recentTs.reserve(ring.size());
     bool reached = false;
     bool eos = false;
     for (int guard = 0; guard < kMaxSequentialFrames && !reached && !eos; ++guard) {
@@ -1195,7 +1130,8 @@ Nv12ScrubDecoder::ReadResult Nv12ScrubDecoder::ReadForward(
         }
         if (sample) {
             ++stats.framesDecoded;
-            if (recent.size() >= cap) {
+            // Live capacity: InspectCurrentType may have re-sized the ring above.
+            if (recent.size() >= ring.size()) {
                 recent.erase(recent.begin());
                 recentTs.erase(recentTs.begin());
             }
@@ -1309,11 +1245,7 @@ ErrorInfo Nv12ScrubDecoder::Open(const std::filesystem::path& videoPath, const s
         return ErrorInfo::Make(ErrorCode::RuntimeError, "视频分辨率无效。");
     }
 
-    const size_t frameBytes = static_cast<size_t>(width) * height * 3u / 2u;
-    size_t cap = kRingBudgetBytes / std::max<size_t>(1u, frameBytes);
-    cap = std::clamp(cap, kRingMinFrames, kRingMaxFrames);
-    ring.assign(cap, RingEntry{});
-    ClearRing();
+    SizeRing();
     readerNeedsSeek = true;
     readerAtEos = false;
     firstSampleAfterSeek = false;
@@ -1323,6 +1255,8 @@ ErrorInfo Nv12ScrubDecoder::Open(const std::filesystem::path& videoPath, const s
 void Nv12ScrubDecoder::Close() {
     reader.Reset();
     ring.clear();
+    scratch.clear();
+    scratch.shrink_to_fit();
     ringHead = 0;
     ringCount = 0;
     width = 0;
@@ -1342,7 +1276,11 @@ void Nv12ScrubDecoder::Close() {
         mfStarted = false;
     }
     if (comInited) {
-        // CoUninitialize must run on the thread that initialized COM.
+        // CoUninitialize must run on the thread that initialized COM (the
+        // preview worker: Open / RenderFrame / Close share one thread, see
+        // ProjectPreviewSession). A Close() from another thread — library
+        // misuse — releases the reader above but leaves that thread's
+        // COM apartment initialized rather than uninitializing it here.
         if (std::this_thread::get_id() == comThread) {
             CoUninitialize();
         }
@@ -1414,6 +1352,8 @@ ErrorInfo Nv12ScrubDecoder::Decode(double timeSec, Frame& out, const std::atomic
         const ReadResult rr = ReadForward(selectFromHns, cancelFlag, err);
         if (rr == ReadResult::Failed) return err;
         if (rr == ReadResult::Found || ringCount > 0) {
+            // Diagnostics only: one per request that needed a back-off, however
+            // many steps it took (the loop above is the retry count).
             if (backOff > 0) ++stats.endBackOffs;
             out = ToFrame(RingNewest(), width, height);
             return ErrorInfo::Success();
@@ -4936,24 +4876,6 @@ ProjectPreviewFrameResult RenderProjectPreviewFrame(
     }
     return res;
 }
-
-namespace frame_compositor_test {
-
-bool Nv12ToBgraConversionsMatchForTest(
-    const uint8_t* nv12,
-    uint32_t width,
-    uint32_t height,
-    std::vector<uint8_t>& outReference)
-{
-    outReference.clear();
-    if (!nv12 || width < 2 || height < 2) return false;
-    std::vector<uint8_t> paired;
-    ConvertNv12ToBgraBt709(nv12, width, height, outReference);
-    ConvertNv12ToBgraBt709Paired(nv12, width, height, paired);
-    return outReference.size() == paired.size() && outReference == paired;
-}
-
-} // namespace frame_compositor_test
 
 void ConvertNv12FrameToBgra(
     const uint8_t* nv12,

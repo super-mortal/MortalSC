@@ -8774,7 +8774,17 @@ namespace winrt::MortalSC::implementation
             mortalsc::LogError("Preview worker loop terminated by an unexpected exception.");
         }
 
-        session.Close();
+        try
+        {
+            session.Close();
+        }
+        catch (...)
+        {
+            // Same rule as above for the teardown: Close() only releases
+            // resources, but a throwing destructor chain must not terminate
+            // the process from the worker thread either.
+            mortalsc::LogError("Preview worker loop: session close raised an unexpected exception.");
+        }
     }
 
     void MainWindow::RequestCompositedPreviewRender(bool cancelInFlight)

@@ -246,6 +246,7 @@ target_link_libraries(mortalsc-cli PRIVATE mortal_core)
 add_executable(mortal_core_tests
     tests/core_tests.cpp
     tests/media_synth.cpp
+    tests/frame_compositor_test_hooks.cpp
 )
 
 target_compile_definitions(mortal_core_tests PRIVATE
@@ -254,6 +255,10 @@ target_compile_definitions(mortal_core_tests PRIVATE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
 )
+
+# The test hook compiles the private NV12 -> BGRA helpers (src/core/src) so
+# nothing test-specific has to live in mortal_core itself.
+target_include_directories(mortal_core_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/core/src")
 
 if(MSVC)
     target_compile_options(mortal_core_tests PRIVATE
