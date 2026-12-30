@@ -45,12 +45,14 @@ enum class McpRpcErrorCode : int {
     ToolUnavailable = -32000,
 };
 
-// One entry of tools/list: name, human description and a JSON Schema object
-// describing the arguments (type=object, additionalProperties=false).
+// One entry of tools/list: name, human description, a JSON Schema object
+// describing the arguments (type=object, additionalProperties=false) and the
+// MCP annotation hint `readOnlyHint` (emitted as annotations.readOnlyHint).
 struct McpToolDefinition {
     std::string name;
     std::string description;
     JsonValue inputSchema = JsonValue::MakeObject();
+    bool readOnly = false;   // read-only per MCP annotations (never stages a write)
 };
 
 // Result of one tool execution, already MCP shaped.
@@ -102,14 +104,26 @@ public:
 
     bool Initialized() const noexcept { return initialized_; }
     // True once initialize has been answered; tools/* before that are refused.
-    void Reset() noexcept { initialized_ = false; }
+    // Also drops the cached tool list (the next tools/list or tools/call
+    // queries the host again).
+    void Reset() noexcept {
+        initialized_ = false;
+        toolsCached_ = false;
+        cachedTools_.clear();
+    }
 
     static std::vector<McpToolDefinition> BuiltinDefinitions();
 
 private:
+    // Returns the host's tool list, querying it at most once per session
+    // (tools/list refreshes it; tools/call validates against it).
+    const std::vector<McpToolDefinition>& Tools();
+
     ToolListFn listTools_;
     ToolCallFn callTool_;
     bool initialized_ = false;
+    bool toolsCached_ = false;
+    std::vector<McpToolDefinition> cachedTools_;
 };
 
 } // namespace mortalsc

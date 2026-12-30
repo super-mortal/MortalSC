@@ -93,15 +93,22 @@ std::string GetMcpSnapshotDirUtf8(const std::string& profileDirUtf8) {
     return PathToUtf8(PathFromUtf8(base) / "assistant" / "snapshots");
 }
 
-std::function<Result<McpSnapshotInfo>(const EditTimeline&, int64_t, const std::string&, uint32_t)>
+std::string McpSnapshotDefaultFileName(int64_t at100ns) {
+    return "snapshot_" + FormatSnapshotSeconds(at100ns) + "s.png";
+}
+
+std::function<Result<McpSnapshotInfo>(const EditTimeline&, int64_t, const std::string&, uint32_t,
+                                      const std::atomic<bool>*)>
 MakeMcpSnapshotRenderer(const std::string& packageDirUtf8, const std::string& profileDirUtf8) {
-    return [packageDirUtf8, profileDirUtf8](const EditTimeline& tl, int64_t at, const std::string& out, uint32_t maxW)
+    return [packageDirUtf8, profileDirUtf8](const EditTimeline& tl, int64_t at, const std::string& out, uint32_t maxW,
+                                            const std::atomic<bool>* cancel)
         -> Result<McpSnapshotInfo> {
         McpSnapshotOptions opt;
         opt.at100ns = at;
         opt.outPathUtf8 = out;
+        opt.profileDirUtf8 = profileDirUtf8;
         opt.maxWidth = maxW;
-        return RenderTimelineSnapshotPng(packageDirUtf8, tl, opt, nullptr);
+        return RenderTimelineSnapshotPng(packageDirUtf8, tl, opt, cancel);
     };
 }
 
@@ -153,8 +160,7 @@ Result<McpSnapshotInfo> RenderTimelineSnapshotPng(
     // 3. Write the PNG.
     std::string outPath = options.outPathUtf8;
     if (outPath.empty()) {
-        outPath = PathToUtf8(PathFromUtf8(GetMcpSnapshotDirUtf8(options.profileDirUtf8)) /
-                             ("snapshot_" + FormatSnapshotSeconds(frame.timeline100ns) + "s.png"));
+        outPath = PathToUtf8(PathFromUtf8(GetMcpSnapshotDirUtf8(options.profileDirUtf8)) / McpSnapshotDefaultFileName(frame.timeline100ns));
     }
     ErrorInfo saved = SaveBgraBufferToPng(pixels.data(), w, h, outPath);
     if (!saved.Ok()) {

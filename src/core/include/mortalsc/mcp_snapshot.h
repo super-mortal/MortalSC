@@ -34,14 +34,22 @@ struct McpSnapshotOptions {
 // Default snapshot directory: <profileDir>/assistant/snapshots (created on demand).
 std::string GetMcpSnapshotDirUtf8(const std::string& profileDirUtf8);
 
+// Default snapshot file name for an output position: "snapshot_1_25s.png"
+// (seconds with two decimals, "." written as "_" so the name is shell-safe).
+// Shared by the renderer's default path and canvas_snapshot so both agree.
+std::string McpSnapshotDefaultFileName(int64_t at100ns);
+
 Result<McpSnapshotInfo> RenderTimelineSnapshotPng(
     const std::string& packageDirUtf8,
     const EditTimeline& timeline,
     const McpSnapshotOptions& options,
     const std::atomic<bool>* cancelFlag = nullptr);
 
-// Builds the McpToolContext::renderSnapshot lambda for a host.
-std::function<Result<McpSnapshotInfo>(const EditTimeline&, int64_t, const std::string&, uint32_t)>
+// Builds the McpToolContext::renderSnapshot lambda for a host. The lambda
+// forwards the per-call cancel flag and uses `profileDirUtf8` for the default
+// output directory when the caller gives no explicit path.
+std::function<Result<McpSnapshotInfo>(const EditTimeline&, int64_t, const std::string&, uint32_t,
+                                      const std::atomic<bool>*)>
 MakeMcpSnapshotRenderer(const std::string& packageDirUtf8, const std::string& profileDirUtf8);
 
 } // namespace mortalsc

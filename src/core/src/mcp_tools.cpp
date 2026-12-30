@@ -3,6 +3,7 @@
 #include "mortalsc/cursor_motion.h"
 #include "mortalsc/json_lite.h"
 #include "mortalsc/logger.h"
+#include "mortalsc/mcp_snapshot.h"
 #include "mortalsc/project.h"
 #include "mortalsc/sound_synth.h"
 #include "mortalsc/timeline_export.h"
@@ -23,6 +24,27 @@ namespace mortalsc {
 namespace {
 
 constexpr int64_t kSec = 10'000'000LL;
+
+// Read-only tools never stage a write (shared by the registry definitions
+// and the public mcp::IsMcpReadTool).
+bool IsMcpReadToolName(const std::string& name) noexcept {
+    return name == mcp::kToolGetProjectSummary || name == mcp::kToolGetMainTrack || name == mcp::kToolSubtitleRead ||
+           name == mcp::kToolAnalyzeSpeech || name == mcp::kToolCanvasSnapshot || name == mcp::kToolEditHtmlMotion;
+}
+
+// True when `path` ends with `ext` (ASCII, case-insensitive).
+bool HasExtension(const std::string& path, const char* ext) {
+    const size_t n = std::strlen(ext);
+    if (path.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char a = path[path.size() - n + i];
+        char b = ext[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 // JSON helpers
@@ -271,6 +293,7 @@ McpToolDefinition Def(const char* name, const char* desc, JsonValue schema) {
     d.name = name;
     d.description = desc;
     d.inputSchema = std::move(schema);
+    d.readOnly = IsMcpReadToolName(name);
     return d;
 }
 
@@ -462,6 +485,7 @@ std::vector<McpToolDefinition> MakeDefinitions() {
         html.name = mcp::kToolEditHtmlMotion;
         html.description = "RESERVED for a later version (HTML motion track). Reports UNSUPPORTED so clients can probe for it.";
         html.inputSchema = SchemaBuilder{}.Add("revision", RevisionProp()).Build();
+        html.readOnly = true;
         out.push_back(std::move(html));
     }
     return out;
@@ -586,8 +610,7 @@ std::string BasenameUtf8(const std::string& pathUtf8) {
 namespace mcp {
 
 bool IsMcpReadTool(const std::string& name) noexcept {
-    return name == kToolGetProjectSummary || name == kToolGetMainTrack || name == kToolSubtitleRead ||
-           name == kToolAnalyzeSpeech || name == kToolCanvasSnapshot || name == kToolEditHtmlMotion;
+    return IsMcpReadToolName(name);
 }
 
 } // namespace mcp
@@ -810,19 +833,28 @@ McpToolResult ToolTimelineCut(const JsonValue& args, McpToolContext& ctx) {
         if (v && !v->IsNull()) { has = true; return a.GetTimelinePos(key, tl, out, true); }
         return true;
     };
+    // Reads a required position: a missing argument is INVALID_PARAMS with
+    // the tool's wording; a present but invalid one (beyond the timeline
+    // end, wrong type) keeps McpArgs' precise explanation instead of being
+    // masked by the generic "requires" message.
+    auto needAt = [&](const char* opName) {
+        if (!readPos("atSec", at, hasAt) || !hasAt)
+        {
+            return a.Failed() ? ArgError(a) : McpToolResult::Fail(mcp::kErrInvalidParams, std::string(opName) + " requires `atSec`");
+        }
+        return McpToolResult::Ok("");
+    };
     EditTrimSide trimSide = EditTrimSide::Before;
     Result<EditTimeline> r = Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "no op");
     std::vector<std::string> affected;
 
     if (op == "split") {
         if (clipId.empty()) return McpToolResult::Fail(mcp::kErrInvalidParams, "split requires `clipId`");
-        if (!readPos("atSec", at, hasAt) || !hasAt) return McpToolResult::Fail(mcp::kErrInvalidParams, "split requires `atSec`");
-        if (a.Failed()) return ArgError(a);
+        if (McpToolResult need = needAt("split"); !need.ok) return need;
         r = SplitClip(tl, clipId, at);
     } else if (op == "trim") {
         if (clipId.empty()) return McpToolResult::Fail(mcp::kErrInvalidParams, "trim requires `clipId`");
-        if (!readPos("atSec", at, hasAt) || !hasAt) return McpToolResult::Fail(mcp::kErrInvalidParams, "trim requires `atSec`");
-        if (a.Failed()) return ArgError(a);
+        if (McpToolResult need = needAt("trim"); !need.ok) return need;
         if (!ParseEditTrimSide(side, trimSide)) return McpToolResult::Fail(mcp::kErrInvalidParams, "side must be before|after");
         r = RippleTrimClip(tl, clipId, trimSide, at);
     } else if (op == "delete_clip") {
@@ -843,21 +875,19 @@ McpToolResult ToolTimelineCut(const JsonValue& args, McpToolContext& ctx) {
         size_t merged = 0;
         r = MergeAllAdjacentClips(tl, &merged);
     } else if (op == "insert_black") {
-        if (!readPos("atSec", at, hasAt) || !hasAt) return McpToolResult::Fail(mcp::kErrInvalidParams, "insert_black requires `atSec`");
+        if (McpToolResult need = needAt("insert_black"); !need.ok) return need;
         const JsonValue* dv = a.Find("durationSec");
         if (!dv) return McpToolResult::Fail(mcp::kErrInvalidParams, "insert_black requires `durationSec`");
         double dsec = 0.0;
         if (!a.GetDouble("durationSec", dsec, true, 0.001, 43200.0)) return ArgError(a);
         if (!SecTo100nsChecked(dsec, dur)) return McpToolResult::Fail(mcp::kErrOutOfRange, "durationSec is out of range");
-        if (a.Failed()) return ArgError(a);
         r = InsertBlack(tl, at, dur);
     } else if (op == "insert_freeze") {
         if (clipId.empty()) return McpToolResult::Fail(mcp::kErrInvalidParams, "insert_freeze requires `clipId`");
-        if (!readPos("atSec", at, hasAt) || !hasAt) return McpToolResult::Fail(mcp::kErrInvalidParams, "insert_freeze requires `atSec`");
+        if (McpToolResult need = needAt("insert_freeze"); !need.ok) return need;
         double dsec = 0.0;
         if (!a.GetDouble("durationSec", dsec, true, 0.001, 43200.0)) return ArgError(a);
         if (!SecTo100nsChecked(dsec, dur)) return McpToolResult::Fail(mcp::kErrOutOfRange, "durationSec is out of range");
-        if (a.Failed()) return ArgError(a);
         r = InsertFreezeFrame(tl, clipId, at, dur);
     } else if (op == "insert_source") {
         std::string sourceId;
@@ -887,8 +917,7 @@ McpToolResult ToolTimelineCut(const JsonValue& args, McpToolContext& ctx) {
         if (!a.GetString("label", label, true)) return ArgError(a);
         r = SetClipLabel(tl, clipId, label);
     } else if (op == "add_marker") {
-        if (!readPos("atSec", at, hasAt) || !hasAt) return McpToolResult::Fail(mcp::kErrInvalidParams, "add_marker requires `atSec`");
-        if (a.Failed()) return ArgError(a);
+        if (McpToolResult need = needAt("add_marker"); !need.ok) return need;
         r = AddMarker(tl, at, label, color);
     } else if (op == "remove_marker") {
         if (markerId.empty()) return McpToolResult::Fail(mcp::kErrInvalidParams, "remove_marker requires `markerId`");
@@ -943,6 +972,16 @@ McpToolResult ToolImportMedia(const JsonValue& args, McpToolContext& ctx) {
     std::string clipId = r.value.clipId;
     std::string stored = r.value.storedPathUtf8;
     bool copied = r.value.copied;
+    // Only a copy this call made is owned by the transaction: if the host
+    // rejects the staged write, ExecuteMcpToolCall removes it again so the
+    // package keeps no orphan media file.
+    if (r.value.createdNew)
+    {
+        const std::filesystem::path p = PathFromUtf8(stored);
+        const std::string absolute = p.is_absolute() ? PathToUtf8(p.lexically_normal())
+                                                     : PathToUtf8((PathFromUtf8(ctx.packageDirUtf8) / p).lexically_normal());
+        ctx.ownedPackageFilesUtf8.push_back(absolute);
+    }
     ErrorInfo staged = StageWrite(ctx, std::move(r.value.timeline), mcp::kToolImportMedia);
     if (!staged.Ok()) return McpToolResult::Fail(mcp::kErrInternal, staged.message);
     JsonValue s = JsonValue::MakeObject();
@@ -1209,6 +1248,9 @@ McpToolResult ToolSubtitleAlign(const JsonValue& args, McpToolContext& ctx) {
         if (a.Failed()) return ArgError(a);
         if (end <= start) return McpToolResult::Fail(mcp::kErrOutOfRange, "endSec must be greater than startSec");
         std::vector<SubtitleCue> cues = ctx.timeline.subtitles.cues;
+        // Order first, then weight: the weights index the cues in their new
+        // output order (sorting after weighting would misassign them).
+        std::sort(cues.begin(), cues.end(), [](const SubtitleCue& x, const SubtitleCue& y) { return x.start100ns < y.start100ns; });
         // Weight by visual length (CJK chars count double) with a 150 ms gap between cues.
         std::vector<double> weights(cues.size(), 1.0);
         double total = 0.0;
@@ -1220,11 +1262,19 @@ McpToolResult ToolSubtitleAlign(const JsonValue& args, McpToolContext& ctx) {
             weights[i] = std::max(1.0, static_cast<double>(units));
             total += weights[i];
         }
-        const int64_t gap = std::min<int64_t>(150 * 10'000, (end - start) / static_cast<int64_t>(cues.size() * 2 + 1));
-        const int64_t usable = (end - start) - gap * static_cast<int64_t>(cues.size() + 1);
+        const size_t n = cues.size();
+        const int64_t gap = std::min<int64_t>(150 * 10'000, (end - start) / static_cast<int64_t>(n * 2 + 1));
+        // Every cue must keep the minimum duration the track accepts: a range
+        // too short for n cues (plus their gaps) would otherwise have its
+        // tail cues clamped and silently dropped on commit.
+        const int64_t needed = static_cast<int64_t>(n) * kSubtitleMinCueDuration100ns + gap * static_cast<int64_t>(n + 1);
+        if (end - start < needed) {
+            return McpToolResult::Fail(mcp::kErrOutOfRange, "the range [" + FormatSecondsMcp(start) + " s, " + FormatSecondsMcp(end) +
+                " s] is too short for " + std::to_string(n) + " cues (needs at least " + FormatSecondsMcp(needed) + " s including gaps)");
+        }
+        const int64_t usable = (end - start) - gap * static_cast<int64_t>(n + 1);
         int64_t cursor = start + gap;
-        std::sort(cues.begin(), cues.end(), [](const SubtitleCue& x, const SubtitleCue& y) { return x.start100ns < y.start100ns; });
-        for (size_t i = 0; i < cues.size(); ++i) {
+        for (size_t i = 0; i < n; ++i) {
             const int64_t len = std::max<int64_t>(kSubtitleMinCueDuration100ns,
                 static_cast<int64_t>(std::llround(usable * weights[i] / total)));
             cues[i].start100ns = cursor;
@@ -1257,6 +1307,9 @@ McpToolResult ToolSubtitleAlign(const JsonValue& args, McpToolContext& ctx) {
     }
     if (op == "export_srt") {
         if (path.empty()) return McpToolResult::Fail(mcp::kErrInvalidParams, "export_srt requires `path`");
+        // The tool writes one .srt file and nothing else: refuse paths with
+        // another extension so a caller cannot target arbitrary files.
+        if (!HasExtension(path, ".srt")) return McpToolResult::Fail(mcp::kErrInvalidParams, "export_srt `path` must end with .srt");
         SrtSerializeOptions opt{};
         opt.slot = slot;
         ErrorInfo e = ExportSrtFile(ctx.timeline.subtitles.cues, path, opt);
@@ -1362,9 +1415,12 @@ McpToolResult ToolEditMotion(const JsonValue& args, McpToolContext& ctx) {
         if (const JsonValue* v = a.Find("pushZoom"); v && !v->IsNull()) {
             if (!a.GetDouble("pushZoom", target->pushZoom, false, 1.0, 1.5)) return ArgError(a);
         }
+        // easing / holdMode are partial-update fields: only an explicitly
+        // supplied (non-null) value replaces the clip's current setting.
+        // Both were already validated at the top of the tool.
+        if (const JsonValue* v = a.Find("easing"); v && !v->IsNull()) target->easing = easing;
+        if (const JsonValue* v = a.Find("holdMode"); v && !v->IsNull()) target->holdMode = holdMode;
         if (a.Failed()) return ArgError(a);
-        target->easing = easing;
-        target->holdMode = holdMode;
         target->automatic = false;
         work.motion.Sort();
         r = NormalizeEditTimeline(std::move(work));
@@ -1556,6 +1612,14 @@ McpToolResult ToolEditPrivacy(const JsonValue& args, McpToolContext& ctx) {
             bool createdNew = false;
             Result<std::string> copied = CopyStickerIntoPackage(ctx.packageDirUtf8, imagePath, &createdNew);
             if (!copied.Ok()) return McpToolResult::Fail(mcp::kErrIo, "sticker copy failed: " + copied.error.message);
+            if (createdNew)
+            {
+                // Owned by the transaction: removed again when the host
+                // rejects the staged write (no orphan image in the package).
+                const std::filesystem::path sp = PathFromUtf8(copied.value);
+                ctx.ownedPackageFilesUtf8.push_back(sp.is_absolute() ? PathToUtf8(sp.lexically_normal())
+                    : PathToUtf8((PathFromUtf8(ctx.packageDirUtf8) / sp).lexically_normal()));
+            }
             StickerClip c{};
             c.id = MakeUniqueVisualClipId(tl, VisualClipFamily::Sticker);
             c.start100ns = at;
@@ -1623,6 +1687,9 @@ McpToolResult ToolSynthSfx(const JsonValue& args, McpToolContext& ctx) {
         std::filesystem::remove(wavPath, ec);
         return McpToolResult::Fail(mcp::kErrIo, "writing " + PathToUtf8(wavPath) + " failed: " + (wrote.Ok() ? finalized.message : wrote.message));
     }
+    // The WAV exists before the host applies the staged write: hand it to the
+    // transaction so a rejected commit removes it (no orphan in <pkg>/audio).
+    ctx.ownedPackageFilesUtf8.push_back(PathToUtf8(wavPath));
     AudioImportRequest req{};
     req.packageDirUtf8 = ctx.packageDirUtf8;
     req.mediaPathUtf8 = PathToUtf8(wavPath);
@@ -1673,13 +1740,20 @@ McpToolResult ToolCanvasSnapshot(const JsonValue& args, McpToolContext& ctx) {
     if (!ctx.renderSnapshot) {
         return McpToolResult::Fail(mcp::kErrUnsupported, "canvas_snapshot is not available in this mode (no renderer attached)");
     }
-    if (outputPath.empty()) {
+    if (outputPath.empty())
+    {
         const std::string base = ctx.profileDirUtf8.empty() ? ctx.packageDirUtf8 : ctx.profileDirUtf8;
         if (base.empty()) return McpToolResult::Fail(mcp::kErrInvalidParams, "outputPath is required (no profile or package directory)");
-        outputPath = PathToUtf8(PathFromUtf8(base) / "assistant" / "snapshots" / ("snapshot_" + FormatSecondsMcp(at) + "s.png"));
+        outputPath = PathToUtf8(PathFromUtf8(base) / "assistant" / "snapshots" / McpSnapshotDefaultFileName(at));
+    }
+    else if (!HasExtension(outputPath, ".png"))
+    {
+        // The tool writes exactly one PNG: an explicit outputPath must name
+        // one, so a caller cannot target arbitrary files.
+        return McpToolResult::Fail(mcp::kErrInvalidParams, "outputPath must end with .png");
     }
     if (ctx.Cancelled()) return McpToolResult::Fail(mcp::kErrCancelled, "cancelled before rendering");
-    Result<McpSnapshotInfo> r = ctx.renderSnapshot(ctx.timeline, at, outputPath, static_cast<uint32_t>(maxWidth));
+    Result<McpSnapshotInfo> r = ctx.renderSnapshot(ctx.timeline, at, outputPath, static_cast<uint32_t>(maxWidth), ctx.cancelFlag);
     if (!r.Ok()) {
         if (r.error.code == ErrorCode::Cancelled) return McpToolResult::Fail(mcp::kErrCancelled, r.error.message);
         return McpToolResult::Fail(mcp::kErrInternal, "snapshot failed: " + r.error.message);
@@ -1758,6 +1832,7 @@ McpToolResult McpToolRegistry::Call(const std::string& name, const JsonValue& ar
         if (defs_[i].name == name) {
             ctx.hasStaged = false;
             ctx.staged = EditTimeline{};
+            ctx.ownedPackageFilesUtf8.clear();
             if (ctx.TimedOut()) return McpToolResult::Fail(mcp::kErrTimeout, "tool call exceeded its time budget before it started");
             return handlers_[i](args, ctx);
         }
@@ -1771,27 +1846,43 @@ McpToolResult ExecuteMcpToolCall(
     const JsonValue& args,
     McpToolContext& ctx,
     const McpApplyFn& apply) {
+    ctx.ownedPackageFilesUtf8.clear();
     McpToolResult r = registry.Call(name, args, ctx);
+    bool persisted = false;
     if (r.ok && ctx.hasStaged) {
         if (!apply) {
-            return McpToolResult::Fail(mcp::kErrUnsupported, "this server cannot persist writes (read-only mode)");
+            r = McpToolResult::Fail(mcp::kErrUnsupported, "this server cannot persist writes (read-only mode)");
         }
-        Result<EditTimeline> committed = apply(ctx.staged, name);
-        if (!committed.Ok()) {
-            const bool conflict = committed.error.message.rfind("REVISION_CONFLICT", 0) == 0;
-            ctx.hasStaged = false;
-            ctx.staged = EditTimeline{};
-            return McpToolResult::Fail(conflict ? mcp::kErrRevisionConflict : mcp::kErrIo,
-                                       "the write was not persisted: " + committed.error.message);
+        else {
+            Result<EditTimeline> committed = apply(ctx.staged, name);
+            if (!committed.Ok()) {
+                const bool conflict = committed.error.message.rfind("REVISION_CONFLICT", 0) == 0;
+                ctx.hasStaged = false;
+                ctx.staged = EditTimeline{};
+                r = McpToolResult::Fail(conflict ? mcp::kErrRevisionConflict : mcp::kErrIo,
+                                        "the write was not persisted: " + committed.error.message);
+            }
+            else {
+                persisted = true;
+                ctx.timeline = committed.value;
+                ctx.staged = committed.value;
+            }
         }
-        ctx.timeline = committed.value;
-        ctx.staged = committed.value;
-        if (r.structured.IsObject()) {
-            r.structured["persisted"] = JBool(true);
-        }
-    } else if (r.structured.IsObject()) {
-        r.structured["persisted"] = JBool(false);
     }
+    if (r.structured.IsObject()) {
+        r.structured["persisted"] = JBool(persisted);
+    }
+    if (!persisted && !ctx.ownedPackageFilesUtf8.empty()) {
+        // Package files the tool created for this write (media copy, sticker
+        // copy, synthesized WAV) belong to the transaction: when the write was
+        // not applied they are removed so the package keeps no orphan file
+        // that no clip references.
+        std::error_code ec;
+        for (const std::string& p : ctx.ownedPackageFilesUtf8) {
+            std::filesystem::remove(PathFromUtf8(p), ec);
+        }
+    }
+    ctx.ownedPackageFilesUtf8.clear();
     return r;
 }
 

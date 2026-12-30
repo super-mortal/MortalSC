@@ -7,6 +7,7 @@
 #include "mortalsc/app_config.h"
 #include "mortalsc/app_paths.h"
 #include "mortalsc/assistant_round.h"
+#include "mortalsc/cli_args.h"
 #include "mortalsc/edit_history.h"
 #include "mortalsc/edit_timeline.h"
 #include "mortalsc/json_lite.h"
@@ -42,6 +43,7 @@
 #endif
 #include <windows.h>
 #include <sddl.h>
+#include <shellapi.h>
 
 using namespace mortalsc;
 
@@ -1266,6 +1268,23 @@ void TestCanvasSnapshotPng() {
     // Beyond the timeline is clamped, not an error; negative positions are rejected by validation.
     McpToolResult clamp = ExecuteMcpToolCall(registry, mcp::kToolCanvasSnapshot, J(R"({"atSec":3.0,"maxWidth":160})"), ctx, nullptr);
     EXPECT_TRUE(clamp.ok);
+    // MakeMcpSnapshotRenderer honors its captured profileDirUtf8 when outPath is empty,
+    // and honors a pre-set cancelFlag.
+    {
+        const std::string isolatedProfile = PathToUtf8(root / "renderer_profile");
+        auto renderer = MakeMcpSnapshotRenderer(ctx.packageDirUtf8, isolatedProfile);
+        Result<McpSnapshotInfo> defSnap = renderer(ctx.timeline, 1250 * kMs, "", 160, nullptr);
+        EXPECT_TRUE(defSnap.Ok());
+        if (defSnap.Ok()) {
+            EXPECT_TRUE(defSnap.value.pathUtf8.find("renderer_profile") != std::string::npos);
+            EXPECT_TRUE(defSnap.value.pathUtf8.find("snapshot_1_25s.png") != std::string::npos);
+            EXPECT_TRUE(std::filesystem::is_regular_file(PathFromUtf8(defSnap.value.pathUtf8), ec));
+        }
+        std::atomic<bool> preCancel{true};
+        Result<McpSnapshotInfo> cancelled = renderer(ctx.timeline, 1000 * kMs, "", 160, &preCancel);
+        EXPECT_FALSE(cancelled.Ok());
+        EXPECT_EQ(cancelled.error.code, ErrorCode::Cancelled);
+    }
     std::filesystem::remove_all(root, ec);
 }
 
@@ -1376,6 +1395,1030 @@ void TestMcpExecutableStdio() {
     std::filesystem::remove_all(root, ec);
 }
 
+// Counts the regular files below `dir` (0 when it does not exist).
+size_t CountFiles(const std::filesystem::path& dir) {
+    std::error_code ec;
+    size_t n = 0;
+    for (std::filesystem::recursive_directory_iterator it(dir, ec), end; it != end; it.increment(ec)) {
+        if (it->is_regular_file(ec)) ++n;
+    }
+    return n;
+}
+
+// One bridge handler reply: a text result for the request's id.
+JsonValue BridgeTextReply(const JsonValue& msg, const std::string& text) {
+    JsonValue out = JsonValue::MakeObject();
+    out["jsonrpc"] = JsonValue::MakeString("2.0");
+    const JsonValue* id = msg.Find("id");
+    out["id"] = id ? *id : JsonValue::MakeNull();
+    JsonValue res = JsonValue::MakeObject();
+    res["content"] = JsonValue::MakeArray();
+    JsonValue item = JsonValue::MakeObject();
+    item["type"] = JsonValue::MakeString("text");
+    item["text"] = JsonValue::MakeString(text);
+    res["content"].Push(std::move(item));
+    out["result"] = std::move(res);
+    return out;
+}
+
+// A tools/call request line with a numeric id (any tool; the echo handlers
+// below never execute it).
+std::string BridgeCallLine(int id) {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
+           ",\"method\":\"tools/call\",\"params\":{\"name\":\"get_project_summary\",\"arguments\":{}}}";
+}
+
+// ---------------------------------------------------------------------------
+// 8. Protocol strictness: id types, non-object params / arguments, requests
+//    that only look like notifications, annotations.readOnlyHint, tool list
+//    fetched once per tools/list and reused by tools/call
+// ---------------------------------------------------------------------------
+void TestProtocolStrictnessAndAnnotations() {
+    ++g_cases;
+    McpToolRegistry registry = McpToolRegistry::Builtin();
+    std::atomic<int> listCalls{0};
+    std::atomic<int> toolCalls{0};
+    McpServerHandler server(
+        [&]() { ++listCalls; return registry.Definitions(); },
+        [&](const std::string& name, const JsonValue& args, const std::shared_ptr<std::atomic<bool>>&) {
+            ++toolCalls;
+            McpToolContext ctx;
+            ctx.timeline = MakePaperTimeline(6.0);
+            ctx.revision = 42;
+            return registry.Call(name, args, ctx);
+        });
+    server.HandleLine(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})");
+    EXPECT_TRUE(server.Initialized());
+
+    // "id": null and every non-scalar id are Invalid Request (-32600) with a
+    // null response id, decided before anything is dispatched.
+    for (const char* bad : {
+             R"({"jsonrpc":"2.0","id":null,"method":"ping"})",
+             R"({"jsonrpc":"2.0","id":true,"method":"ping"})",
+             R"({"jsonrpc":"2.0","id":{"a":1},"method":"ping"})",
+             R"({"jsonrpc":"2.0","id":[1],"method":"tools/list"})",
+             R"({"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"get_project_summary"}})",
+         }) {
+        McpServerHandler::Outcome o = server.HandleLine(bad);
+        EXPECT_EQ(o.kind, McpServerHandler::Outcome::Kind::Response);
+        const JsonValue* rid = o.response.Find("id");
+        EXPECT_TRUE(rid != nullptr && rid->IsNull());
+        const JsonValue* err = o.response.Find("error");
+        EXPECT_TRUE(err != nullptr);
+        if (err) EXPECT_EQ(err->GetInt("code", 0), static_cast<int64_t>(McpRpcErrorCode::InvalidRequest));
+    }
+    EXPECT_EQ(toolCalls.load(), 0);
+
+    // Without `id` the message is a notification: never answered, never
+    // dispatched, even when it carries a request-shaped params object.
+    {
+        McpServerHandler::Outcome o = server.HandleLine(R"({"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_project_summary"}})");
+        EXPECT_EQ(o.kind, McpServerHandler::Outcome::Kind::None);
+        o = server.HandleLine(R"({"jsonrpc":"2.0","method":"ping"})");
+        EXPECT_EQ(o.kind, McpServerHandler::Outcome::Kind::None);
+        o = server.HandleLine(R"({"jsonrpc":"2.0","method":"tools/list","params":[1,2]})");
+        EXPECT_EQ(o.kind, McpServerHandler::Outcome::Kind::None); // malformed params on a notification are ignored too
+        EXPECT_EQ(toolCalls.load(), 0);
+    }
+
+    // annotations.readOnlyHint mirrors the registry flag tool by tool.
+    McpServerHandler::Outcome list = server.HandleLine(R"({"jsonrpc":"2.0","id":5,"method":"tools/list"})");
+    EXPECT_EQ(listCalls.load(), 1);
+    const JsonValue* tools = list.response.Find("result") ? list.response.Find("result")->Find("tools") : nullptr;
+    EXPECT_TRUE(tools && tools->IsArray());
+    size_t readOnlyCount = 0;
+    bool sawSummary = false, sawCut = false;
+    if (tools) {
+        EXPECT_EQ(tools->arrayVal.size(), registry.Definitions().size());
+        for (const JsonValue& t : tools->arrayVal) {
+            const McpToolDefinition* def = nullptr;
+            for (const McpToolDefinition& d : registry.Definitions()) if (d.name == t.GetString("name")) def = &d;
+            EXPECT_TRUE(def != nullptr);
+            const JsonValue* ann = t.Find("annotations");
+            EXPECT_TRUE(ann && ann->IsObject());
+            const JsonValue* ro = ann ? ann->Find("readOnlyHint") : nullptr;
+            EXPECT_TRUE(ro && ro->IsBool());
+            if (!def || !ro) continue;
+            EXPECT_EQ(ro->boolVal, def->readOnly);
+            EXPECT_EQ(ro->boolVal, mcp::IsMcpReadTool(def->name));
+            if (ro->boolVal) ++readOnlyCount;
+            if (def->name == mcp::kToolGetProjectSummary) { sawSummary = true; EXPECT_TRUE(ro->boolVal); }
+            if (def->name == mcp::kToolTimelineCut) { sawCut = true; EXPECT_FALSE(ro->boolVal); }
+        }
+    }
+    EXPECT_TRUE(sawSummary && sawCut);
+    EXPECT_EQ(readOnlyCount, 6u);
+
+    // Non-object params / arguments -> -32602 with the request's id; nothing
+    // is dispatched. `null` means "absent" and is accepted.
+    {
+        McpServerHandler::Outcome o = server.HandleLine(R"({"jsonrpc":"2.0","id":"p1","method":"tools/list","params":[1]})");
+        EXPECT_EQ(o.kind, McpServerHandler::Outcome::Kind::Response);
+        EXPECT_EQ(o.response.GetString("id"), std::string("p1"));
+        EXPECT_EQ(o.response.Find("error")->GetInt("code", 0), static_cast<int64_t>(McpRpcErrorCode::InvalidParams));
+        o = server.HandleLine(R"({"jsonrpc":"2.0","id":"p2","method":"tools/call","params":{"name":"get_project_summary","arguments":"x"}})");
+        EXPECT_EQ(o.kind, McpServerHandler::Outcome::Kind::Response);
+        EXPECT_EQ(o.response.GetString("id"), std::string("p2"));
+        EXPECT_EQ(o.response.Find("error")->GetInt("code", 0), static_cast<int64_t>(McpRpcErrorCode::InvalidParams));
+        o = server.HandleLine(R"({"jsonrpc":"2.0","id":"p3","method":"tools/call","params":{"name":"get_project_summary","arguments":7}})");
+        EXPECT_EQ(o.response.Find("error")->GetInt("code", 0), static_cast<int64_t>(McpRpcErrorCode::InvalidParams));
+        o = server.HandleLine(R"({"jsonrpc":"2.0","id":"p4","method":"ping","params":"later"})");
+        EXPECT_EQ(o.response.Find("error")->GetInt("code", 0), static_cast<int64_t>(McpRpcErrorCode::InvalidParams));
+        EXPECT_EQ(toolCalls.load(), 0);
+        o = server.HandleLine(R"({"jsonrpc":"2.0","id":"p5","method":"tools/call","params":{"name":"get_project_summary","arguments":null}})");
+        EXPECT_EQ(o.kind, McpServerHandler::Outcome::Kind::Response);
+        EXPECT_TRUE(o.response.Find("result") != nullptr);
+        o = server.HandleLine(R"({"jsonrpc":"2.0","id":"p6","method":"ping","params":null})");
+        EXPECT_TRUE(o.response.Find("result") != nullptr);
+        EXPECT_EQ(toolCalls.load(), 1);
+    }
+    // The cached list served tools/call (known and unknown names) without a
+    // second fetch; the next tools/list refreshes it once.
+    EXPECT_EQ(server.HandleLine(R"({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nope"}})").response.Find("error")->GetInt("code", 0),
+              static_cast<int64_t>(McpRpcErrorCode::InvalidParams));
+    EXPECT_EQ(toolCalls.load(), 1);
+    EXPECT_EQ(listCalls.load(), 1);
+    server.HandleLine(R"({"jsonrpc":"2.0","id":8,"method":"tools/list"})");
+    EXPECT_EQ(listCalls.load(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Tool edge cases: partial update_zoom keeps easing / holdMode, a present
+//    but invalid atSec names the field (no generic "requires"), evenly_space
+//    orders the cues before it spreads them and refuses a range that is too
+//    short, export_srt / canvas_snapshot refuse foreign file extensions
+// ---------------------------------------------------------------------------
+void TestToolEdgeCases() {
+    ++g_cases;
+    McpToolRegistry registry = McpToolRegistry::Builtin();
+    const EditTimeline paper = MakePaperTimeline(6.0);
+    McpApplyFn accept = [](EditTimeline next, const std::string&) { return Result<EditTimeline>::Success(std::move(next)); };
+    auto call = [&](const char* tool, const std::string& json, McpToolContext& ctx) {
+        return ExecuteMcpToolCall(registry, tool, J(json), ctx, accept);
+    };
+
+    // update_zoom: only the supplied fields change.
+    {
+        McpToolContext ctx = PaperContext(paper, 7);
+        McpToolResult add = call(mcp::kToolEditMotion, R"({"revision":7,"op":"add_zoom","atSec":1.0,"durationSec":1.0,"zoom":2.0,"focusX":0.3,"focusY":0.6,"pushZoom":1.2,"easing":"cubic","holdMode":"slow_push"})", ctx);
+        EXPECT_TRUE(add.ok);
+        if (!add.ok) std::cerr << "  add_zoom: " << add.errorMessage << "\n";
+        EXPECT_EQ(ctx.timeline.motion.zooms.size(), 1u);
+        if (ctx.timeline.motion.zooms.size() == 1u) {
+            JsonValue upd = J(R"({"revision":7,"op":"update_zoom","zoom":3.0})");
+            upd["clipId"] = JsonValue::MakeString(ctx.timeline.motion.zooms[0].id);
+            McpToolResult up = ExecuteMcpToolCall(registry, mcp::kToolEditMotion, upd, ctx, accept);
+            EXPECT_TRUE(up.ok);
+            const ZoomClip& z = ctx.timeline.motion.zooms[0];
+            EXPECT_NEAR(z.zoom, 3.0, 1e-9);
+            EXPECT_NEAR(z.focusX, 0.3, 1e-9);
+            EXPECT_NEAR(z.focusY, 0.6, 1e-9);
+            EXPECT_NEAR(z.pushZoom, 1.2, 1e-9);
+            EXPECT_EQ(z.easing, MotionEasing::Cubic);
+            EXPECT_EQ(z.holdMode, ZoomHoldMode::SlowPush);
+            // An explicit easing / holdMode IS applied.
+            JsonValue upd2 = J(R"({"revision":7,"op":"update_zoom","easing":"spring","holdMode":"hold"})");
+            upd2["clipId"] = JsonValue::MakeString(z.id);
+            McpToolResult up2 = ExecuteMcpToolCall(registry, mcp::kToolEditMotion, upd2, ctx, accept);
+            EXPECT_TRUE(up2.ok);
+            EXPECT_EQ(ctx.timeline.motion.zooms[0].easing, MotionEasing::Spring);
+            EXPECT_EQ(ctx.timeline.motion.zooms[0].holdMode, ZoomHoldMode::Hold);
+            EXPECT_NEAR(ctx.timeline.motion.zooms[0].zoom, 3.0, 1e-9);
+        }
+    }
+
+    // A present but invalid atSec keeps McpArgs' precise explanation; only a
+    // missing atSec gets the tool's generic "requires" wording.
+    {
+        McpToolContext ctx = PaperContext(paper, 7);
+        struct V { const char* args; bool expectRequires; };
+        const V v[] = {
+            {R"({"revision":7,"op":"split","clipId":"clip-1","atSec":61.0})", false},   // beyond the end
+            {R"({"revision":7,"op":"split","clipId":"clip-1","atSec":-1.0})", false},   // out of the accepted range
+            {R"({"revision":7,"op":"split","clipId":"clip-1","atSec":"three"})", false}, // wrong type
+            {R"({"revision":7,"op":"split","clipId":"clip-1","atSec":null})", true},    // null = absent
+            {R"({"revision":7,"op":"split","clipId":"clip-1"})", true},                 // missing
+            {R"({"revision":7,"op":"add_marker","atSec":61.0})", false},
+            {R"({"revision":7,"op":"add_marker"})", true},
+            {R"({"revision":7,"op":"insert_freeze","clipId":"clip-1","durationSec":0.5,"atSec":61.0})", false},
+            {R"({"revision":7,"op":"insert_freeze","clipId":"clip-1","durationSec":0.5})", true},
+            {R"({"revision":7,"op":"insert_black","durationSec":0.5,"atSec":61.0})", false},
+            {R"({"revision":7,"op":"insert_black","durationSec":0.5})", true},
+        };
+        for (const V& c : v) {
+            McpToolResult r = call(mcp::kToolTimelineCut, c.args, ctx);
+            EXPECT_FALSE(r.ok);
+            EXPECT_EQ(r.errorCode, std::string(mcp::kErrInvalidParams));
+            EXPECT_TRUE(r.errorMessage.find("atSec") != std::string::npos);
+            const bool saysRequires = r.errorMessage.find("requires") != std::string::npos;
+            if (saysRequires != c.expectRequires) std::cerr << "  atSec wording: " << c.args << " -> " << r.errorMessage << "\n";
+            EXPECT_EQ(saysRequires, c.expectRequires);
+            EXPECT_FALSE(ctx.hasStaged);
+        }
+    }
+
+    // evenly_space: the cues are ordered by start BEFORE they are weighted
+    // and spread, so every cue keeps its own weight (text length) in its new
+    // position and all of them stay inside the requested range.
+    {
+        EditTimeline tl = paper;
+        tl.subtitles.cues.clear();
+        auto mk = [](const char* id, int64_t s, int64_t e, const char* text) {
+            SubtitleCue c{};
+            c.id = id;
+            c.start100ns = s;
+            c.end100ns = e;
+            c.primaryText = text;
+            return c;
+        };
+        // Deliberately out of order: late (longest text) first.
+        tl.subtitles.cues.push_back(mk("c-late", 4 * kSec, 5 * kSec, "ccc"));
+        tl.subtitles.cues.push_back(mk("c-early", 500 * kMs, 1 * kSec, "a"));
+        tl.subtitles.cues.push_back(mk("c-mid", 2 * kSec, 2500 * kMs, "bb"));
+        McpToolContext ctx = PaperContext(tl, 7);
+        McpToolResult spread = call(mcp::kToolSubtitleAlign, R"({"revision":7,"op":"evenly_space","startSec":0.0,"endSec":6.0})", ctx);
+        EXPECT_TRUE(spread.ok);
+        if (!spread.ok) std::cerr << "  evenly_space: " << spread.errorMessage << "\n";
+        EXPECT_EQ(ctx.timeline.subtitles.cues.size(), 3u);
+        EXPECT_EQ(spread.structured.GetInt("cueCount", 0), 3);
+        EXPECT_NEAR(spread.structured.GetNumber("rangeStartSec", -1.0), 0.0, 1e-9);
+        EXPECT_NEAR(spread.structured.GetNumber("rangeEndSec", -1.0), 6.0, 1e-9);
+        if (ctx.timeline.subtitles.cues.size() == 3u) {
+            const auto& cues = ctx.timeline.subtitles.cues;
+            EXPECT_EQ(cues[0].primaryText, std::string("a"));
+            EXPECT_EQ(cues[1].primaryText, std::string("bb"));
+            EXPECT_EQ(cues[2].primaryText, std::string("ccc"));
+            for (const SubtitleCue& c : cues) {
+                EXPECT_TRUE(c.start100ns >= 0 && c.end100ns <= 6 * kSec);
+                EXPECT_TRUE(c.end100ns - c.start100ns >= kSubtitleMinCueDuration100ns);
+            }
+            EXPECT_TRUE(cues[0].start100ns < cues[1].start100ns && cues[1].start100ns < cues[2].start100ns);
+            // The longest text gets the longest slot: the weights travelled
+            // with their cues while the order changed.
+            const int64_t d0 = cues[0].end100ns - cues[0].start100ns;
+            const int64_t d1 = cues[1].end100ns - cues[1].start100ns;
+            const int64_t d2 = cues[2].end100ns - cues[2].start100ns;
+            EXPECT_TRUE(d0 <= d1 && d1 <= d2);
+            EXPECT_TRUE(d2 > d0);
+        }
+        // The structured cue list is in timeline (start) order as well.
+        const JsonValue* out = spread.structured.Find("cues");
+        EXPECT_TRUE(out && out->IsArray() && out->arrayVal.size() == 3u);
+        if (out && out->arrayVal.size() == 3u) {
+            EXPECT_EQ(out->arrayVal[0].GetString("primary"), std::string("a"));
+            EXPECT_EQ(out->arrayVal[2].GetString("primary"), std::string("ccc"));
+        }
+        // 1.0 s .. 1.1 s cannot hold three cues of 50 ms plus their gaps: refused
+        // up front instead of silently dropping the tail cues on commit.
+        McpToolResult tight = call(mcp::kToolSubtitleAlign, R"({"revision":7,"op":"evenly_space","startSec":1.0,"endSec":1.1})", ctx);
+        EXPECT_FALSE(tight.ok);
+        EXPECT_EQ(tight.errorCode, std::string(mcp::kErrOutOfRange));
+        EXPECT_TRUE(tight.errorMessage.find("too short") != std::string::npos);
+        EXPECT_FALSE(ctx.hasStaged);
+        EXPECT_EQ(ctx.timeline.subtitles.cues.size(), 3u);
+    }
+
+    // export_srt writes one .srt and canvas_snapshot one .png: foreign
+    // extensions are refused before anything is written or rendered.
+    {
+        McpToolContext ctx = PaperContext(paper, 7);
+        int renders = 0;
+        std::string renderedPath;
+        ctx.renderSnapshot = [&](const EditTimeline&, int64_t, const std::string& out, uint32_t, const std::atomic<bool>*) {
+            ++renders;
+            renderedPath = out;
+            return Result<McpSnapshotInfo>::Success(McpSnapshotInfo{});
+        };
+        McpToolResult srt = call(mcp::kToolSubtitleAlign, R"({"op":"export_srt","path":"C:\\tmp\\out.txt"})", ctx);
+        EXPECT_FALSE(srt.ok);
+        EXPECT_EQ(srt.errorCode, std::string(mcp::kErrInvalidParams));
+        EXPECT_TRUE(srt.errorMessage.find(".srt") != std::string::npos);
+        McpToolResult jpg = call(mcp::kToolCanvasSnapshot, R"({"atSec":1.0,"outputPath":"C:\\tmp\\frame.jpg"})", ctx);
+        EXPECT_FALSE(jpg.ok);
+        EXPECT_EQ(jpg.errorCode, std::string(mcp::kErrInvalidParams));
+        EXPECT_TRUE(jpg.errorMessage.find(".png") != std::string::npos);
+        McpToolResult srtUpper = call(mcp::kToolSubtitleAlign, R"({"op":"export_srt","path":"C:\\tmp\\out.SRT"})", ctx);
+        EXPECT_TRUE(srtUpper.ok); // the extension check is ASCII case-insensitive
+        EXPECT_EQ(renders, 0);
+        // The default output name is the renderer's own and lives under
+        // <profile>/assistant/snapshots.
+        ctx.profileDirUtf8 = PathToUtf8(std::filesystem::temp_directory_path() / "mortalsc_v015_profile_snap");
+        McpToolResult png = call(mcp::kToolCanvasSnapshot, R"({"atSec":1.0})", ctx);
+        EXPECT_TRUE(png.ok);
+        EXPECT_EQ(renders, 1);
+        EXPECT_TRUE(renderedPath.rfind("snapshot_1_00s.png") == renderedPath.size() - 18);
+        EXPECT_TRUE(renderedPath.find("snapshots") != std::string::npos);
+        EXPECT_EQ(McpSnapshotDefaultFileName(1250 * kMs), std::string("snapshot_1_25s.png"));
+        EXPECT_EQ(McpSnapshotDefaultFileName(0), std::string("snapshot_0_00s.png"));
+        EXPECT_EQ(McpSnapshotDefaultFileName(3 * kSec), std::string("snapshot_3_00s.png"));
+        EXPECT_TRUE(GetMcpSnapshotDirUtf8(ctx.profileDirUtf8).rfind("assistant") != std::string::npos);
+        // Case-insensitive explicit .PNG is accepted.
+        McpToolResult pngUpper = call(mcp::kToolCanvasSnapshot, R"({"atSec":2.0,"outputPath":"C:\\tmp\\frame.PNG"})", ctx);
+        EXPECT_TRUE(pngUpper.ok);
+        EXPECT_EQ(renders, 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Package files a tool creates for a write (media copy, sticker copy,
+//     synthesized WAV) belong to the transaction: when the host rejects the
+//     staged write or cannot persist it, they are removed again so the
+//     package keeps no orphan file no clip references.
+// ---------------------------------------------------------------------------
+void TestOwnedPackageFileCleanup() {
+    ++g_cases;
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "mortalsc_v015_owned_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path pkg = MakePackageDir(root);
+    const std::filesystem::path audioDir = pkg / "audio";
+    const std::filesystem::path mediaDir = pkg / "media";
+    const std::filesystem::path stickerDir = pkg / "stickers";
+    McpToolRegistry registry = McpToolRegistry::Builtin();
+    const EditTimeline paper = MakePaperTimeline(6.0);
+    McpApplyFn reject = [](EditTimeline, const std::string&) {
+        return Result<EditTimeline>::Failure(ErrorCode::InvalidState, "REVISION_CONFLICT: test");
+    };
+    McpApplyFn accept = [](EditTimeline next, const std::string&) { return Result<EditTimeline>::Success(std::move(next)); };
+    const std::string pkgUtf8 = PathToUtf8(pkg);
+
+    // synth_sfx: <pkg>/audio/sfx_<kind>_<n>.wav, package-relative in the result.
+    {
+        McpToolContext ctx = PaperContext(paper, 7);
+        ctx.packageDirUtf8 = pkgUtf8;
+        McpToolResult ok = ExecuteMcpToolCall(registry, mcp::kToolSynthSfx,
+            J(R"({"revision":7,"kind":"click","variant":0,"atSec":1.0,"gainDb":-6.0})"), ctx, accept);
+        EXPECT_TRUE(ok.ok);
+        if (!ok.ok) std::cerr << "  synth_sfx: " << ok.errorMessage << "\n";
+        EXPECT_EQ(CountFiles(audioDir), 1u);
+        EXPECT_EQ(ctx.timeline.audio.clips.size(), 1u);
+        if (!ctx.timeline.audio.clips.empty()) EXPECT_NEAR(ctx.timeline.audio.clips[0].gainDb, -6.0, 1e-6);
+        const std::string stored = ok.structured.GetString("storedPath");
+        EXPECT_TRUE(stored.rfind("audio/", 0) == 0);
+        EXPECT_TRUE(stored.find(".wav") != std::string::npos);
+        EXPECT_TRUE(ok.structured.GetBool("persisted", false));
+        EXPECT_TRUE(ok.text.find(" -> revision") == std::string::npos); // only the host annotates the revision
+        EXPECT_TRUE(ctx.ownedPackageFilesUtf8.empty());
+        // Rejected apply: REVISION_CONFLICT, no second WAV, no audio clip.
+        McpToolContext ctx2 = PaperContext(paper, 7);
+        ctx2.packageDirUtf8 = pkgUtf8;
+        McpToolResult conflict = ExecuteMcpToolCall(registry, mcp::kToolSynthSfx,
+            J(R"({"revision":7,"kind":"whoosh","variant":0,"atSec":2.0})"), ctx2, reject);
+        EXPECT_FALSE(conflict.ok);
+        EXPECT_EQ(conflict.errorCode, std::string(mcp::kErrRevisionConflict));
+        EXPECT_EQ(CountFiles(audioDir), 1u);
+        EXPECT_EQ(ctx2.timeline.clips.size(), 1u);
+        EXPECT_FALSE(ctx2.hasStaged);
+        EXPECT_FALSE(conflict.structured.GetBool("persisted", true));
+        // No executor at all (read-only server): UNSUPPORTED, nothing kept.
+        McpToolContext ctx3 = PaperContext(paper, 7);
+        ctx3.packageDirUtf8 = pkgUtf8;
+        McpToolResult unsupported = ExecuteMcpToolCall(registry, mcp::kToolSynthSfx,
+            J(R"({"revision":7,"kind":"typing","variant":1,"atSec":2.0})"), ctx3, nullptr);
+        EXPECT_FALSE(unsupported.ok);
+        EXPECT_EQ(unsupported.errorCode, std::string(mcp::kErrUnsupported));
+        EXPECT_EQ(CountFiles(audioDir), 1u);
+        // A revision mismatch never reaches the synthesizer.
+        McpToolContext ctx4 = PaperContext(paper, 7);
+        ctx4.packageDirUtf8 = pkgUtf8;
+        McpToolResult stale = ExecuteMcpToolCall(registry, mcp::kToolSynthSfx,
+            J(R"({"revision":6,"kind":"click","variant":0,"atSec":2.0})"), ctx4, accept);
+        EXPECT_EQ(stale.errorCode, std::string(mcp::kErrRevisionConflict));
+        EXPECT_EQ(CountFiles(audioDir), 1u);
+    }
+
+    // import_media: the copy in <pkg>/media follows the transaction.
+    {
+        std::filesystem::create_directories(root / "external", ec);
+        mortalsc_test::SynthMp4Spec spec{};
+        spec.width = 320;
+        spec.height = 180;
+        spec.fps = 30;
+        spec.frameCount = 60;
+        spec.lumaCoded = false;
+        spec.flatLuma = 200;
+        std::string synthErr;
+        const std::filesystem::path clip = root / "external" / "clip.mp4";
+        EXPECT_TRUE(mortalsc_test::CreateSynthMp4(clip, spec, &synthErr));
+        EXPECT_EQ(CountFiles(mediaDir), 0u);
+        auto importArgs = [&]() {
+            JsonValue a = J(R"({"revision":7,"mode":"copy","atSec":-1})");
+            a["path"] = JsonValue::MakeString(PathToUtf8(clip));
+            return a;
+        };
+        McpToolContext ctx = PaperContext(paper, 7);
+        ctx.packageDirUtf8 = pkgUtf8;
+        McpToolResult conflict = ExecuteMcpToolCall(registry, mcp::kToolImportMedia, importArgs(), ctx, reject);
+        EXPECT_FALSE(conflict.ok);
+        if (conflict.errorCode != std::string(mcp::kErrRevisionConflict)) std::cerr << "  import reject: " << conflict.errorCode << " " << conflict.errorMessage << "\n";
+        EXPECT_EQ(conflict.errorCode, std::string(mcp::kErrRevisionConflict));
+        EXPECT_EQ(CountFiles(mediaDir), 0u);
+        EXPECT_EQ(ctx.timeline.clips.size(), 1u);
+        McpToolContext ctx2 = PaperContext(paper, 7);
+        ctx2.packageDirUtf8 = pkgUtf8;
+        McpToolResult unsupported = ExecuteMcpToolCall(registry, mcp::kToolImportMedia, importArgs(), ctx2, nullptr);
+        EXPECT_EQ(unsupported.errorCode, std::string(mcp::kErrUnsupported));
+        EXPECT_EQ(CountFiles(mediaDir), 0u);
+        McpToolContext ctx3 = PaperContext(paper, 7);
+        ctx3.packageDirUtf8 = pkgUtf8;
+        McpToolResult ok = ExecuteMcpToolCall(registry, mcp::kToolImportMedia, importArgs(), ctx3, accept);
+        EXPECT_TRUE(ok.ok);
+        if (!ok.ok) std::cerr << "  import: " << ok.errorMessage << "\n";
+        EXPECT_EQ(CountFiles(mediaDir), 1u);
+        EXPECT_EQ(ctx3.timeline.clips.size(), 2u);
+        EXPECT_EQ(ctx3.timeline.sources.size(), 2u);
+        const std::string stored = ok.structured.GetString("storedPath");
+        EXPECT_TRUE(stored.rfind("media/", 0) == 0);
+        EXPECT_TRUE(ok.structured.GetBool("copied", false));
+        EXPECT_TRUE(ok.structured.GetBool("persisted", false));
+        // Importing the already-stored package file references it in place
+        // (no duplicate, nothing owned by the second call), and a rejected
+        // import of that stored file never deletes the original copy.
+        auto inPlaceArgs = [&]() {
+            JsonValue a = J(R"({"revision":7,"mode":"copy","atSec":-1})");
+            a["path"] = JsonValue::MakeString(PathToUtf8((pkg / PathFromUtf8(stored)).lexically_normal()));
+            return a;
+        };
+        McpToolContext ctx4 = PaperContext(ctx3.timeline, 7);
+        ctx4.packageDirUtf8 = pkgUtf8;
+        McpToolResult again = ExecuteMcpToolCall(registry, mcp::kToolImportMedia, inPlaceArgs(), ctx4, accept);
+        EXPECT_TRUE(again.ok);
+        EXPECT_EQ(CountFiles(mediaDir), 1u);
+        EXPECT_EQ(ctx4.timeline.clips.size(), 3u);
+        McpToolContext ctx5 = PaperContext(ctx3.timeline, 7);
+        ctx5.packageDirUtf8 = pkgUtf8;
+        McpToolResult againRejected = ExecuteMcpToolCall(registry, mcp::kToolImportMedia, inPlaceArgs(), ctx5, reject);
+        EXPECT_EQ(againRejected.errorCode, std::string(mcp::kErrRevisionConflict));
+        EXPECT_EQ(CountFiles(mediaDir), 1u);
+        // A rejected copy of an external file removes only the newly created
+        // duplicate copy and leaves the existing file untouched.
+        McpToolContext ctx6 = PaperContext(ctx3.timeline, 7);
+        ctx6.packageDirUtf8 = pkgUtf8;
+        McpToolResult extRejected = ExecuteMcpToolCall(registry, mcp::kToolImportMedia, importArgs(), ctx6, reject);
+        EXPECT_EQ(extRejected.errorCode, std::string(mcp::kErrRevisionConflict));
+        EXPECT_EQ(CountFiles(mediaDir), 1u);
+    }
+
+    // edit_privacy add_sticker: the copy in <pkg>/stickers follows the same rule.
+    {
+        const std::filesystem::path sticker = root / "sticker.png";
+        {
+            std::ofstream ofs(sticker, std::ios::binary);
+            const unsigned char pngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+            ofs.write(reinterpret_cast<const char*>(pngSig), 8);
+            ofs << "placeholder"; // copied byte-for-byte, never decoded by the tool
+        }
+        const std::string args = R"({"revision":7,"op":"add_sticker","atSec":1.0,"durationSec":1.0,"x":0.1,"y":0.1,"w":0.2,"h":0.2,"imagePath":"__PATH__"})";
+        const size_t slot = args.find("__PATH__");
+        EXPECT_TRUE(slot != std::string::npos);
+        const std::string withPath = args.substr(0, slot) + PathToUtf8(sticker) + args.substr(slot + 8);
+        // (the path is injected as a JSON string: backslashes must be escaped)
+        std::string escaped;
+        for (char c : PathToUtf8(sticker)) { if (c == '\\') escaped += "\\\\"; else escaped += c; }
+        const std::string json = args.substr(0, slot) + escaped + args.substr(slot + 8);
+        EXPECT_EQ(CountFiles(stickerDir), 0u);
+        McpToolContext ctx = PaperContext(paper, 7);
+        ctx.packageDirUtf8 = pkgUtf8;
+        McpToolResult conflict = ExecuteMcpToolCall(registry, mcp::kToolEditPrivacy, J(json), ctx, reject);
+        EXPECT_EQ(conflict.errorCode, std::string(mcp::kErrRevisionConflict));
+        EXPECT_EQ(CountFiles(stickerDir), 0u);
+        McpToolContext ctx2 = PaperContext(paper, 7);
+        ctx2.packageDirUtf8 = pkgUtf8;
+        McpToolResult ok = ExecuteMcpToolCall(registry, mcp::kToolEditPrivacy, J(json), ctx2, accept);
+        EXPECT_TRUE(ok.ok);
+        if (!ok.ok) std::cerr << "  add_sticker: " << ok.errorMessage << "\n";
+        EXPECT_EQ(CountFiles(stickerDir), 1u);
+        EXPECT_EQ(ctx2.timeline.visual.stickers.size(), 1u);
+        if (!ctx2.timeline.visual.stickers.empty()) {
+            EXPECT_TRUE(ctx2.timeline.visual.stickers[0].imagePath.rfind("stickers", 0) == 0); // package-relative
+        }
+        (void)withPath;
+    }
+    std::filesystem::remove_all(root, ec);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Round lifetime vs. undoability: End() closes the coalescing window but
+//     the finished round stays undoable; a write while no round is active
+//     (an external MCP client through the bridge) becomes its own history
+//     step on top of it and only disables "撤销本轮" while that step is current.
+// ---------------------------------------------------------------------------
+void TestRoundEndSemantics() {
+    ++g_cases;
+    const EditTimeline base = MakePaperTimeline(6.0);
+    auto s0 = std::make_shared<const EditTimeline>(base);
+    EditHistory history(s0);
+    AssistantRoundTracker round;
+
+    // A finished round stays undoable after End().
+    round.Begin();
+    Result<EditTimeline> w1 = SplitClip(*history.Current(), "clip-1", 3 * kSec);
+    EXPECT_TRUE(w1.Ok());
+    auto st1 = std::make_shared<const EditTimeline>(w1.value);
+    round.OnAssistantCommit(history, st1);
+    EXPECT_TRUE(round.Active());
+    round.End();
+    EXPECT_FALSE(round.Active());
+    EXPECT_TRUE(round.Touched());
+    EXPECT_FALSE(round.Broken());
+    EXPECT_EQ(round.WriteCount(), 1u);
+    EXPECT_EQ(round.FinalState(), st1);
+    EXPECT_TRUE(round.CanUndoRound(history)); // "撤销本轮" is still offered
+    EXPECT_EQ(history.UndoDepth(), 1u);
+
+    // A bridge write while no round is active: pushed as its own step, not
+    // coalesced into the finished round, not counted, and the round is NOT
+    // broken: its snapshot simply sits underneath the new step.
+    Result<EditTimeline> bridgeWrite = AddMarker(*history.Current(), 500 * kMs, "bridge", "");
+    EXPECT_TRUE(bridgeWrite.Ok());
+    auto stBridge = std::make_shared<const EditTimeline>(bridgeWrite.value);
+    round.OnAssistantCommit(history, stBridge);
+    EXPECT_FALSE(round.Active());
+    EXPECT_EQ(history.UndoDepth(), 2u);
+    EXPECT_EQ(history.Current(), stBridge);
+    EXPECT_EQ(round.WriteCount(), 1u);
+    EXPECT_EQ(round.FinalState(), st1);
+    EXPECT_FALSE(round.Broken());
+    EXPECT_FALSE(round.CanUndoRound(history)); // the current state is no longer the round's final state
+    EXPECT_EQ(round.UndoRound(history), nullptr);
+    EXPECT_EQ(history.UndoDepth(), 2u);
+    // Ctrl+Z walks back step by step: the bridge write, then the finished round.
+    EXPECT_TRUE(history.Undo());
+    EXPECT_EQ(history.Current(), st1);
+    EXPECT_TRUE(round.CanUndoRound(history)); // back at the round's final state
+    EXPECT_TRUE(history.Undo());
+    EXPECT_EQ(history.Current(), s0);
+    EXPECT_FALSE(history.Undo());
+
+    // "撤销本轮" then restores the pre-round snapshot in one step.
+    EXPECT_TRUE(history.Redo());
+    EXPECT_TRUE(history.Redo());
+    EXPECT_EQ(history.Current(), stBridge);
+    EXPECT_FALSE(round.CanUndoRound(history));
+    EXPECT_TRUE(history.Undo());
+    EXPECT_EQ(round.UndoRound(history), s0);
+    EXPECT_FALSE(round.Touched());
+    EXPECT_FALSE(round.CanUndoRound(history));
+    EXPECT_EQ(history.UndoDepth(), 0u);
+
+    // Two standalone writes stack as two steps; a new Begin() opens a clean window.
+    history.Reset(s0);
+    round.OnAssistantCommit(history, st1);
+    round.OnAssistantCommit(history, stBridge);
+    EXPECT_EQ(history.UndoDepth(), 2u);
+    EXPECT_FALSE(round.CanUndoRound(history));
+    EXPECT_FALSE(round.Broken());
+    round.Begin();
+    EXPECT_FALSE(round.Touched());
+    EXPECT_EQ(round.FinalState(), nullptr);
+    EXPECT_FALSE(round.CanUndoRound(history));
+    auto st2 = std::make_shared<const EditTimeline>(AddMarker(*history.Current(), 100 * kMs, "r2", "").value);
+    round.OnAssistantCommit(history, st2);
+    EXPECT_EQ(history.UndoDepth(), 3u);
+    EXPECT_TRUE(round.CanUndoRound(history));
+    EXPECT_EQ(round.UndoRound(history), stBridge);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Assistant configuration: the compatible endpoint is validated with the
+//     same rules as the speech API, the key is stored as DPAPI ciphertext and
+//     round-trips, and the per-round timeout is read back and clamped.
+// ---------------------------------------------------------------------------
+void TestAssistantConfigValidation() {
+    ++g_cases;
+    struct Case { const char* url; const char* model; const char* key; bool ok; };
+    const Case cases[] = {
+        {"", "m", "", false},
+        {"   ", "m", "", false},
+        {"http://api.example.com/v1", "m", "", false},            // plain http off the loopback
+        {"https://api.example.com/v1", "m", "", true},
+        {"   https://api.example.com/v1   ", "m", "", true},     // padded: trimmed
+        {"http://localhost:8080/v1", "m", "", true},
+        {"http://127.0.0.1:11434/v1", "m", "", true},
+        {"http://[::1]:8080/v1", "m", "", true},
+        {"http://localhost.example.com/v1", "m", "", false},     // the loopback host must be exact
+        {"http://LOCALHOST:8080/v1", "m", "", true},             // host names are case-insensitive
+        {"https://user:pw@api.example.com/v1", "m", "", false},  // userinfo
+        {"ftp://api.example.com/v1", "m", "", false},
+        {"api.example.com/v1", "m", "", false},                  // no scheme
+        {"https://api.example.com/v1", "", "", false},           // empty model
+        {"https://api.example.com/v1", "  ", "", false},         // blank model
+        {"https://api.example.com/v1", "m", "sk-1\r\nX-Injected: 1", false}, // header injection
+        {"https://api.example.com/v1", "m", "sk 1", false},
+        {"https://api.example.com/v1 path", "m", "", false},     // space inside the URL
+        {"https://api.example.com/v1", "m", "sk-plain_123-ABC.def", true},
+    };
+    for (const Case& c : cases) {
+        ErrorInfo e = ValidateAssistantApiConfig(c.url, c.model, c.key);
+        if (e.Ok() != c.ok) std::cerr << "  validate(" << c.url << ") -> ok=" << e.Ok() << " " << e.message << "\n";
+        EXPECT_EQ(e.Ok(), c.ok);
+        if (!e.Ok()) {
+            EXPECT_EQ(e.code, ErrorCode::InvalidArgument);
+            EXPECT_TRUE(!e.message.empty());
+        }
+    }
+
+    // AppConfig round trip: provider, CLI template, endpoint, DPAPI key, timeout.
+    AppConfig cfg = MakeDefaultAppConfig();
+    EXPECT_FALSE(cfg.assistantEnabled); // off by default
+    EXPECT_EQ(cfg.assistantProvider, std::string("local"));
+    EXPECT_EQ(cfg.assistantTimeoutMs, kAssistantTimeoutDefaultMs);
+    cfg.assistantEnabled = true;
+    cfg.assistantProvider = "api";
+    cfg.assistantCliCommand = "my-agent --prompt \"{prompt}\" --json";
+    cfg.assistantApiBaseUrl = "https://api.example.com/v1";
+    cfg.assistantApiModel = "gpt-x";
+    cfg.assistantApiKey = "sk-test-123-secret";
+    cfg.assistantTimeoutMs = 300'000;
+    const std::string json = SerializeAppConfigToJson(cfg);
+    EXPECT_TRUE(json.find("sk-test-123-secret") == std::string::npos);                       // never plaintext
+    EXPECT_TRUE(json.find("\"assistantApiKeyProtected\": \"dpapi:") != std::string::npos);   // ciphertext only
+    EXPECT_TRUE(json.find("\"assistantTimeoutMs\": 300000") != std::string::npos);
+    EXPECT_TRUE(json.find("assistantApiKey\"") == std::string::npos);                        // no plaintext field at all
+    AppConfig back = ParseAppConfigFromJson(json);
+    EXPECT_TRUE(back.assistantEnabled);
+    EXPECT_EQ(back.assistantProvider, std::string("api"));
+    EXPECT_EQ(back.assistantCliCommand, std::string("my-agent --prompt \"{prompt}\" --json"));
+    EXPECT_EQ(back.assistantApiBaseUrl, std::string("https://api.example.com/v1"));
+    EXPECT_EQ(back.assistantApiModel, std::string("gpt-x"));
+    EXPECT_EQ(back.assistantApiKey, std::string("sk-test-123-secret"));
+    EXPECT_EQ(back.assistantTimeoutMs, 300'000u);
+    // An unknown provider falls back to the default instead of being taken literally.
+    {
+        const size_t at = json.find("\"assistantProvider\": \"api\"");
+        EXPECT_TRUE(at != std::string::npos);
+        AppConfig odd = ParseAppConfigFromJson(json.substr(0, at) + "\"assistantProvider\": \"cloud\"" + json.substr(at + 26));
+        EXPECT_EQ(odd.assistantProvider, std::string("local"));
+    }
+    // Out-of-range or missing timeouts fall back to the default; bounds are inclusive.
+    const std::string needle = "\"assistantTimeoutMs\": 300000";
+    const size_t at = json.find(needle);
+    EXPECT_TRUE(at != std::string::npos);
+    auto withTimeout = [&](const char* value) {
+        return json.substr(0, at) + "\"assistantTimeoutMs\": " + value + json.substr(at + needle.size());
+    };
+    EXPECT_EQ(ParseAppConfigFromJson(withTimeout("999999999")).assistantTimeoutMs, kAssistantTimeoutDefaultMs);
+    EXPECT_EQ(ParseAppConfigFromJson(withTimeout("1800001")).assistantTimeoutMs, kAssistantTimeoutDefaultMs);
+    EXPECT_EQ(ParseAppConfigFromJson(withTimeout("1")).assistantTimeoutMs, kAssistantTimeoutDefaultMs);
+    EXPECT_EQ(ParseAppConfigFromJson(withTimeout("4999")).assistantTimeoutMs, kAssistantTimeoutDefaultMs);
+    EXPECT_EQ(ParseAppConfigFromJson(withTimeout("-5")).assistantTimeoutMs, kAssistantTimeoutDefaultMs);
+    EXPECT_EQ(ParseAppConfigFromJson(withTimeout("5000")).assistantTimeoutMs, 5'000u);
+    EXPECT_EQ(ParseAppConfigFromJson(withTimeout("1800000")).assistantTimeoutMs, 1'800'000u);
+    EXPECT_EQ(ParseAppConfigFromJson(withTimeout("60000")).assistantTimeoutMs, 60'000u);
+    EXPECT_EQ(ParseAppConfigFromJson("{}").assistantTimeoutMs, kAssistantTimeoutDefaultMs);
+    EXPECT_EQ(ParseAppConfigFromJson("not json").assistantTimeoutMs, kAssistantTimeoutDefaultMs);
+    EXPECT_EQ(ParseAppConfigFromJson("{}").assistantProvider, std::string("local"));
+}
+
+// ---------------------------------------------------------------------------
+// 13. Bridge hardening: the client refuses a pipe served by a process other
+//     than the one the endpoint file names (before any token leaves), an
+//     oversized line is answered and the connection dropped without wedging
+//     the server, a late reply of a retired connection never reaches the next
+//     client, the server keeps serving after a request whose method is a
+//     notification name (always-reply handler), and Stop() flips the
+//     in-flight cancel flag and returns without waiting for the handler.
+// ---------------------------------------------------------------------------
+void TestBridgeHardening() {
+    ++g_cases;
+    auto echoHandler = [](const JsonValue& msg, const std::shared_ptr<std::atomic<bool>>&, const McpBridgeServer::Reply& reply) {
+        const JsonValue* id = msg.Find("id");
+        reply(McpSerializeRpcMessage(BridgeTextReply(msg, "ECHO-" + std::to_string(id && id->IsNumber() ? static_cast<int>(id->numberVal) : 0))));
+    };
+
+    // (a) PID mismatch: refused before the handshake (no rejection counted
+    //     as a bad token, no hello written).
+    {
+        McpBridgeServer server;
+        EXPECT_TRUE(server.Start(echoHandler, "demo").Ok());
+        Result<McpBridgeEndpoint> ep = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep.Ok());
+        McpBridgeEndpoint wrong = ep.value;
+        wrong.serverPid = 4; // the System process: never the editor
+        McpBridgeClient client;
+        Result<bool> c = client.Connect(wrong, 3000);
+        EXPECT_FALSE(c.Ok());
+        EXPECT_TRUE(c.error.message.rfind(kMcpBridgeErrUserMismatch, 0) == 0);
+        EXPECT_TRUE(c.error.message.find("not the editor (4)") != std::string::npos);
+        EXPECT_FALSE(client.Connected());
+        EXPECT_EQ(server.ConnectionsServed(), 0u);
+        // The same endpoint with the right PID still connects afterwards.
+        McpBridgeClient good;
+        Result<bool> g = good.Connect(ep.value, 5000);
+        EXPECT_TRUE(g.Ok());
+        if (!g.Ok()) std::cerr << "  (a) connect: " << g.error.message << "\n";
+        Result<std::string> r = good.Call(BridgeCallLine(1), 5000);
+        EXPECT_TRUE(r.Ok() && r.value.find("ECHO-1") != std::string::npos);
+        good.Close();
+        server.Stop();
+    }
+
+    // (b) A line over 8 MB: answered with -32600 and disconnected; the
+    //     server thread is not stuck behind the still-writing client.
+    {
+        McpBridgeServer server;
+        EXPECT_TRUE(server.Start(echoHandler).Ok());
+        Result<McpBridgeEndpoint> ep = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep.Ok());
+        McpBridgeClient client;
+        EXPECT_TRUE(client.Connect(ep.value, 3000).Ok());
+        JsonValue inner = JsonValue::MakeObject();
+        inner["pad"] = JsonValue::MakeString(std::string(McpBridgeServer::kMaxLineBytes + 2u * 1024u * 1024u, 'x'));
+        JsonValue params = JsonValue::MakeObject();
+        params["name"] = JsonValue::MakeString("get_project_summary");
+        params["arguments"] = std::move(inner);
+        JsonValue msg = JsonValue::MakeObject();
+        msg["jsonrpc"] = JsonValue::MakeString("2.0");
+        msg["id"] = JsonValue::MakeNumber(1);
+        msg["method"] = JsonValue::MakeString("tools/call");
+        msg["params"] = std::move(params);
+        client.SendNotification(msg); // returns when the server drops the connection
+        Result<std::string> first = client.Call(R"({"jsonrpc":"2.0","id":2,"method":"ping"})", 5000);
+        if (first.Ok()) std::cerr << "  (b) first reply: " << first.value << "\n";
+        else std::cerr << "  (b) first call: " << first.error.message << "\n";
+        EXPECT_TRUE(!first.Ok() || first.value.find("-32600") != std::string::npos);
+        if (!first.Ok()) EXPECT_TRUE(first.error.message.rfind(kMcpBridgeErrClosed, 0) == 0);
+        Result<std::string> second = client.Call(R"({"jsonrpc":"2.0","id":3,"method":"ping"})", 2000);
+        EXPECT_FALSE(second.Ok());
+        // The server is alive: it serves a fresh connection, and Stop() returns at once.
+        McpBridgeClient fresh;
+        Result<bool> fc = fresh.Connect(ep.value, 5000);
+        EXPECT_TRUE(fc.Ok());
+        if (!fc.Ok()) std::cerr << "  (b) fresh connect: " << fc.error.message << "\n";
+        else {
+            Result<std::string> r = fresh.Call(R"({"jsonrpc":"2.0","id":9,"method":"ping"})", 5000);
+            EXPECT_TRUE(r.Ok());
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        server.Stop();
+        EXPECT_TRUE(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+        EXPECT_FALSE(server.Running());
+    }
+
+    // (c) Stale connection: a reply captured for connection N is dropped
+    //     after that client vanished; the next client never receives it.
+    {
+        struct Stale { std::mutex m; std::condition_variable cv; bool release = false; std::atomic<bool> held{false}; };
+        auto st = std::make_shared<Stale>();
+        auto handler = [st](const JsonValue& msg, const std::shared_ptr<std::atomic<bool>>&, const McpBridgeServer::Reply& reply) {
+            std::thread([st, msg, reply]() {
+                const JsonValue* id = msg.Find("id");
+                const int n = (id && id->IsNumber()) ? static_cast<int>(id->numberVal) : 0;
+                std::string text = "FRESH-" + std::to_string(n);
+                if (n == 1) {
+                    std::unique_lock<std::mutex> lk(st->m);
+                    st->held.store(true);
+                    st->cv.wait(lk, [st] { return st->release; });
+                    text = "STALE-1";
+                }
+                reply(McpSerializeRpcMessage(BridgeTextReply(msg, text)));
+            }).detach();
+        };
+        McpBridgeServer server;
+        EXPECT_TRUE(server.Start(handler, "demo").Ok());
+        Result<McpBridgeEndpoint> ep = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep.Ok());
+        McpBridgeClient a;
+        EXPECT_TRUE(a.Connect(ep.value, 3000).Ok());
+        a.SendNotification(J(BridgeCallLine(1).c_str())); // written, never waited for
+        for (int i = 0; i < 200 && !st->held.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        EXPECT_TRUE(st->held.load());
+        a.Close(); // the client vanishes while its request is still held
+        McpBridgeClient b;
+        Result<bool> cb = b.Connect(ep.value, 5000);
+        EXPECT_TRUE(cb.Ok());
+        if (!cb.Ok()) std::cerr << "  (c) B connect: " << cb.error.message << "\n";
+        Result<std::string> r2 = b.Call(BridgeCallLine(2), 5000);
+        EXPECT_TRUE(r2.Ok() && r2.value.find("FRESH-2") != std::string::npos);
+        if (r2.Ok()) std::cerr << "  (c) B first: " << r2.value << "\n";
+        {
+            std::lock_guard<std::mutex> lk(st->m);
+            st->release = true;
+        }
+        st->cv.notify_all();
+        std::this_thread::sleep_for(std::chrono::milliseconds(250)); // the stale reply is issued here
+        Result<std::string> r3 = b.Call(BridgeCallLine(3), 5000);
+        EXPECT_TRUE(r3.Ok());
+        if (r3.Ok()) std::cerr << "  (c) B second: " << r3.value << "\n";
+        EXPECT_TRUE(r3.Ok() && r3.value.find("FRESH-3") != std::string::npos);
+        EXPECT_TRUE(!r3.Ok() || r3.value.find("STALE") == std::string::npos);
+        EXPECT_EQ(server.ConnectionsServed(), 2u);
+        b.Close();
+        server.Stop();
+    }
+
+    // (d) A request whose method is a notification name yields no response
+    //     from McpServerHandler; the always-reply handler pattern (reply("")
+    //     for non-responses) releases the in-flight slot, so the bridge keeps
+    //     serving instead of silently going dead after that request.
+    {
+        McpToolRegistry registry = McpToolRegistry::Builtin();
+        auto serverHandler = std::make_shared<McpServerHandler>(
+            [registry]() { return registry.Definitions(); },
+            [registry](const std::string& name, const JsonValue& args, const std::shared_ptr<std::atomic<bool>>& cf) {
+                McpToolContext ctx;
+                ctx.timeline = MakePaperTimeline(6.0);
+                ctx.revision = 11;
+                ctx.cancelFlag = cf.get();
+                return ExecuteMcpToolCall(registry, name, args, ctx, nullptr);
+            });
+        McpBridgeServer server;
+        auto handler = [serverHandler](const JsonValue& msg, const std::shared_ptr<std::atomic<bool>>& cancel, const McpBridgeServer::Reply& reply) {
+            std::thread([serverHandler, msg, cancel, reply]() mutable {
+                McpServerHandler::Outcome o = serverHandler->HandleMessage(msg, cancel);
+                if (o.kind == McpServerHandler::Outcome::Kind::Response) reply(McpSerializeRpcMessage(o.response));
+                else reply(""); // never leave the request slot occupied
+            }).detach();
+        };
+        EXPECT_TRUE(server.Start(handler, "demo").Ok());
+        Result<McpBridgeEndpoint> ep = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep.Ok());
+        McpBridgeClient c;
+        EXPECT_TRUE(c.Connect(ep.value, 3000).Ok());
+        EXPECT_TRUE(c.Call(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})", 5000).Ok());
+        Result<std::string> silent = c.Call(R"({"jsonrpc":"2.0","id":2,"method":"notifications/initialized"})", 500);
+        EXPECT_FALSE(silent.Ok());
+        EXPECT_TRUE(silent.error.message.rfind(kMcpBridgeErrTimeout, 0) == 0);
+        Result<std::string> ping = c.Call(R"({"jsonrpc":"2.0","id":3,"method":"ping"})", 5000);
+        EXPECT_TRUE(ping.Ok());
+        EXPECT_TRUE(ping.Ok() && ping.value.find("\"id\":3") != std::string::npos && ping.value.find("\"result\"") != std::string::npos);
+        // An exception-free executor is not required: a tools/call whose tool
+        // is refused still answers and releases the slot as well.
+        Result<std::string> unsupported = c.Call(R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_cut","arguments":{"revision":11,"op":"split","clipId":"clip-1","atSec":3.0}}})", 5000);
+        EXPECT_TRUE(unsupported.Ok());
+        EXPECT_TRUE(unsupported.Ok() && unsupported.value.find("isError") != std::string::npos);
+        Result<std::string> ping2 = c.Call(R"({"jsonrpc":"2.0","id":5,"method":"ping"})", 5000);
+        EXPECT_TRUE(ping2.Ok() && ping2.value.find("\"id\":5") != std::string::npos);
+        c.Close();
+        server.Stop();
+    }
+
+    // (e) Stop() while a handler is in flight: the cancel flag flips first,
+    //     Stop() returns without waiting for the handler, which then sees it.
+    {
+        struct InFlight { std::shared_ptr<std::atomic<bool>> started = std::make_shared<std::atomic<bool>>(false);
+                         std::shared_ptr<std::atomic<bool>> sawCancel = std::make_shared<std::atomic<bool>>(false);
+                         std::shared_ptr<std::atomic<bool>> finished = std::make_shared<std::atomic<bool>>(false); };
+        auto st = std::make_shared<InFlight>();
+        auto handler = [st](const JsonValue& msg, const std::shared_ptr<std::atomic<bool>>& cancel, const McpBridgeServer::Reply& reply) {
+            std::thread([st, msg, cancel, reply]() {
+                const JsonValue* id = msg.Find("id");
+                if (id && id->IsNumber() && id->numberVal == 1.0) {
+                    st->started->store(true);
+                    for (int i = 0; i < 2000 && !cancel->load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    st->sawCancel->store(cancel->load());
+                    reply("");
+                    st->finished->store(true);
+                    return;
+                }
+                reply(McpSerializeRpcMessage(BridgeTextReply(msg, "ok")));
+            }).detach();
+        };
+        McpBridgeServer server;
+        EXPECT_TRUE(server.Start(handler, "demo").Ok());
+        Result<McpBridgeEndpoint> ep = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep.Ok());
+        McpBridgeClient c;
+        EXPECT_TRUE(c.Connect(ep.value, 3000).Ok());
+        c.SendNotification(J(BridgeCallLine(1).c_str()));
+        for (int i = 0; i < 300 && !st->started->load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        EXPECT_TRUE(st->started->load());
+        const auto t0 = std::chrono::steady_clock::now();
+        server.Stop();
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        EXPECT_FALSE(server.Running());
+        EXPECT_TRUE(elapsed < std::chrono::seconds(2));
+        EXPECT_FALSE(ReadMcpBridgeFile().Ok());
+        for (int i = 0; i < 400 && !st->finished->load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        EXPECT_TRUE(st->sawCancel->load());
+        EXPECT_TRUE(st->finished->load());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. CLI argument quoting (CommandLineToArgvW round trip, prompt template
+//     substitution) and mortalsc-mcp.exe with a non-ASCII package path on
+//     the real command line
+// ---------------------------------------------------------------------------
+void TestCliArgsAndUnicodePackagePath() {
+    ++g_cases;
+    // Every tricky argument survives a round trip through the exact parser a
+    // child applies to CreateProcessW's command line.
+    auto roundTrip = [&](const std::string& argUtf8) {
+        const std::wstring cmd = L"prog.exe " + Utf8ToWide(EscapeWindowsCommandLineArg(argUtf8));
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(cmd.c_str(), &argc);
+        const bool ok = argv != nullptr && argc == 2 && std::wstring(argv[1]) == Utf8ToWide(argUtf8);
+        if (argv) LocalFree(argv);
+        if (!ok) std::cerr << "  round trip failed for: " << argUtf8 << "\n";
+        EXPECT_TRUE(ok);
+    };
+    roundTrip("");
+    roundTrip("plain");
+    roundTrip("a b");
+    roundTrip("say \"hi\"");
+    roundTrip("\"quoted whole\"");
+    roundTrip("a\\b");
+    roundTrip("a\\");
+    roundTrip("a\\\\b");
+    roundTrip("back\\\"slash");
+    roundTrip("trailing\\\\\\\"");
+    roundTrip("a\\\\\"b");          // 2 backslashes + quote
+    roundTrip("a\\\\\\\"b");        // 3 backslashes + quote
+    roundTrip("line1\nline2\ttab & | < > ^ %PATH% ; $(x) `x` '");
+    roundTrip("\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C"); // CJK
+    roundTrip("\xE2\x82\xAC \xC3\xA9 \xF0\x9F\x8E\xAC");                        // euro, e-acute, emoji
+    // Exact wire forms.
+    EXPECT_EQ(EscapeWindowsCommandLineArg(""), std::string("\"\""));
+    EXPECT_EQ(EscapeWindowsCommandLineArg("plain"), std::string("\"plain\""));
+    EXPECT_EQ(EscapeWindowsCommandLineArg("a b"), std::string("\"a b\""));
+    EXPECT_EQ(EscapeWindowsCommandLineArg("a\\b"), std::string("\"a\\b\""));
+    EXPECT_EQ(EscapeWindowsCommandLineArg("a\\"), std::string("\"a\\\\\""));
+    EXPECT_EQ(EscapeWindowsCommandLineArg("a\\\\") , std::string("\"a\\\\\\\\\""));
+    EXPECT_EQ(EscapeWindowsCommandLineArg("a\"b"), std::string("\"a\\\"b\""));
+    EXPECT_EQ(EscapeWindowsCommandLineArg("a\\\"b"), "\"a" + std::string(3, '\\') + "\"b\"");
+    EXPECT_EQ(EscapeWindowsCommandLineArg("a\\\\\"b"), "\"a" + std::string(5, '\\') + "\"b\"");
+    EXPECT_EQ(EscapeWindowsCommandLineArg("a\\\\\\\"b"), "\"a" + std::string(7, '\\') + "\"b\"");
+
+    // Template substitution: ONE quoted argument, single pass, stdin when
+    // there is no placeholder.
+    std::string out;
+    EXPECT_FALSE(SubstitutePromptTemplateArg("agent --read", "x", out));
+    EXPECT_EQ(out, std::string("agent --read"));
+    EXPECT_FALSE(SubstitutePromptTemplateArg("", "x", out));
+    EXPECT_TRUE(out.empty());
+    EXPECT_FALSE(SubstitutePromptTemplateArg("agent {promptx}", "x", out));
+    EXPECT_EQ(out, std::string("agent {promptx}"));
+    EXPECT_TRUE(SubstitutePromptTemplateArg("agent --prompt {prompt}", "a b", out));
+    EXPECT_EQ(out, std::string("agent --prompt \"a b\""));
+    EXPECT_TRUE(SubstitutePromptTemplateArg("agent --prompt \"{prompt}\" --json", "say \"hi\"", out));
+    EXPECT_EQ(out, std::string("agent --prompt " + EscapeWindowsCommandLineArg("say \"hi\"") + " --json"));
+    // A prompt that itself contains the placeholder is never substituted twice.
+    EXPECT_TRUE(SubstitutePromptTemplateArg("a {prompt} b", "{prompt}", out));
+    EXPECT_EQ(out, std::string("a \"{prompt}\" b"));
+    // Several placeholders, all replaced in one pass.
+    EXPECT_TRUE(SubstitutePromptTemplateArg("{prompt} \"{prompt}\"", "x\\", out));
+    EXPECT_EQ(out, std::string("\"x\\\\\" \"x\\\\\""));
+    // The quoted form wins over the bare one inside it (no double quoting).
+    EXPECT_TRUE(SubstitutePromptTemplateArg("\"{prompt}\"", "y", out));
+    EXPECT_EQ(out, std::string("\"y\""));
+    // The substituted command line parses back into the original prompt as ONE argument.
+    {
+        const std::string prompt = "cut at 3 s; then \"delete\" clip-1 \\\\ end {prompt} \xE4\xBD\xA0\xE5\xA5\xBD";
+        EXPECT_TRUE(SubstitutePromptTemplateArg("my-agent --prompt \"{prompt}\" --json", prompt, out));
+        const std::wstring cmd = Utf8ToWide(out);
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(cmd.c_str(), &argc);
+        const bool ok = argv != nullptr && argc == 4 && std::wstring(argv[0]) == L"my-agent" && std::wstring(argv[1]) == L"--prompt" &&
+                        std::wstring(argv[2]) == Utf8ToWide(prompt) && std::wstring(argv[3]) == L"--json";
+        if (argv) LocalFree(argv);
+        EXPECT_TRUE(ok);
+        // ... and an injected extra argument can never appear.
+        const std::string evil = "x\" --dangerous \"y";
+        EXPECT_TRUE(SubstitutePromptTemplateArg("my-agent {prompt}", evil, out));
+        const std::wstring cmd2 = Utf8ToWide(out);
+        int argc2 = 0;
+        LPWSTR* argv2 = CommandLineToArgvW(cmd2.c_str(), &argc2);
+        const bool ok2 = argv2 != nullptr && argc2 == 2 && std::wstring(argv2[1]) == Utf8ToWide(evil);
+        if (argv2) LocalFree(argv2);
+        EXPECT_TRUE(ok2);
+    }
+
+    // mortalsc-mcp.exe takes a non-ASCII package path from the real command
+    // line (wmain -> UTF-8), on any system locale.
+    const std::filesystem::path exe = PathFromUtf8(ExeDirUtf8()) / "mortalsc-mcp.exe";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(exe, ec)) {
+        std::cerr << "mortalsc-mcp.exe not found next to the test executable; skipping\n";
+        EXPECT_TRUE(false);
+        return;
+    }
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "mortalsc_v015_cjk_test";
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path pkg = MakePackageDir(root / PathFromUtf8("\xE4\xB8\xAD\xE6\x96\x87\xE5\xB7\xA5\xE7\xA8\x8B \xE7\x9B\xAE\xE5\xBD\x95"));
+    EXPECT_TRUE(PathToUtf8(pkg.filename()) == std::string("demo.mortalsc"));
+    const std::string pass1 = std::string("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n") +
+                              "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_project_summary\",\"arguments\":{}}}\n";
+    ProcessOutput p = RunProcess(exe, L" serve --package \"" + pkg.wstring() + L"\"", pass1);
+    if (p.exitCode != 0u) std::cerr << "  cjk exit=" << p.exitCode << " err=" << p.err << "\n";
+    EXPECT_EQ(p.exitCode, 0u);
+    const std::vector<std::string> lines = SplitLines(p.out);
+    EXPECT_EQ(lines.size(), 2u);
+    std::string err;
+    JsonValue summary;
+    EXPECT_TRUE(lines.size() == 2 && ParseJson(lines[1], summary, &err));
+    if (lines.size() == 2) {
+        EXPECT_EQ(summary.GetInt("id", 0), 2);
+        const JsonValue* sc = summary.Find("result") ? summary.Find("result")->Find("structuredContent") : nullptr;
+        EXPECT_TRUE(sc != nullptr);
+        if (sc) EXPECT_EQ(sc->GetInt("clipCount", 0), 1);
+    }
+    // A non-ASCII folder that does not exist is a clean usage error, not a crash.
+    ProcessOutput missing = RunProcess(exe, L" serve --package \"" + (root / PathFromUtf8("\xE4\xB8\x8D\xE5\xAD\x98\xE5\x9C\xA8")).wstring() + L"\"", pass1);
+    EXPECT_TRUE(missing.exitCode != 0u);
+    std::filesystem::remove_all(root, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1395,6 +2438,13 @@ int main() {
     TestToolValidationAndRange();
     TestCanvasSnapshotPng();
     TestMcpExecutableStdio();
+    TestProtocolStrictnessAndAnnotations();
+    TestToolEdgeCases();
+    TestOwnedPackageFileCleanup();
+    TestRoundEndSemantics();
+    TestAssistantConfigValidation();
+    TestBridgeHardening();
+    TestCliArgsAndUnicodePackagePath();
 
     std::filesystem::remove_all(root, ec);
     SetEnvironmentVariableW(L"MORTALSC_MCP_BRIDGE_FILE", nullptr);

@@ -138,8 +138,12 @@ public:
     void SendCancel(const JsonValue& requestId);
     // Writes a JSON-RPC notification (no id, never answered).
     void SendNotification(const JsonValue& notification);
+    // Closes the pipe. Synchronised with SendNotification / SendCancel on
+    // the pipe handle, so a cancellation written from the reader thread can
+    // never race a Close() on the main thread.
     void Close();
-    bool Connected() const noexcept;
+    // True while a connection is open (takes the same lock as Close()).
+    bool Connected() const;
 
 private:
     struct Impl;

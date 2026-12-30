@@ -157,7 +157,7 @@ int PrintToolList() {
         JsonValue t = JsonValue::MakeObject();
         t["name"] = JStr(def.name);
         t["description"] = JStr(def.description);
-        t["readOnly"] = JBool(mcp::IsMcpReadTool(def.name));
+        t["readOnly"] = JBool(def.readOnly);
         t["inputSchema"] = def.inputSchema;
         tools.Push(std::move(t));
     }
@@ -335,6 +335,8 @@ class BridgeExecutor : public ToolExecutor {
 public:
     std::vector<McpToolDefinition> ListTools() override {
         // The editor's registry is authoritative when a bridge is live.
+        // McpServerHandler queries this once per tools/list (and reuses that
+        // list for tools/call validation), so no extra round trip per call.
         JsonValue req = JsonValue::MakeObject();
         req["jsonrpc"] = JStr("2.0");
         req["id"] = JsonValue::MakeString("bridge-list");
@@ -354,6 +356,8 @@ public:
                         d.description = t.GetString("description");
                         const JsonValue* schema = t.Find("inputSchema");
                         d.inputSchema = (schema && schema->IsObject()) ? *schema : JsonValue::MakeObject();
+                        const JsonValue* annotations = t.Find("annotations");
+                        d.readOnly = annotations && annotations->GetBool("readOnlyHint", false);
                         if (!d.name.empty()) defs.push_back(std::move(d));
                     }
                     if (!defs.empty()) {
@@ -373,7 +377,7 @@ public:
         cancelFlag_ = cancelFlag;
         JsonValue req = JsonValue::MakeObject();
         req["jsonrpc"] = JStr("2.0");
-        req["id"] = JsonValue::MakeNumber(static_cast<double>(++nextId_));
+        req["id"] = JsonValue::MakeNumber(static_cast<double>(nextId_.fetch_add(1) + 1));
         req["method"] = JStr("tools/call");
         JsonValue params = JsonValue::MakeObject();
         params["name"] = JStr(name);
@@ -436,8 +440,10 @@ public:
     void Cancel(const JsonValue& requestId) override {
         (void)requestId;
         // Bridge requests carry their own numeric id; cancel the last one.
+        // nextId_ is atomic: the reader thread may land here while the main
+        // thread is already preparing the next request.
         if (client_.Connected()) {
-            JsonValue id = JsonValue::MakeNumber(static_cast<double>(nextId_));
+            JsonValue id = JsonValue::MakeNumber(static_cast<double>(nextId_.load()));
             client_.SendCancel(id);
         }
     }
@@ -489,7 +495,7 @@ private:
     McpBridgeClient client_;
     McpToolRegistry registry_ = McpToolRegistry::Builtin();
     std::shared_ptr<std::atomic<bool>> cancelFlag_;
-    uint64_t nextId_ = 0;
+    std::atomic<uint64_t> nextId_{ 0 };   // last bridge request id (reader thread reads it in Cancel)
     uint32_t callTimeoutMs_ = kMcpBridgeDefaultCallTimeoutMs;
     bool bridgeLive_ = false;
     std::string lastError_;
@@ -570,15 +576,30 @@ int Serve(Options& opts) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+// wmain: command-line arguments are taken from the wide-character CRT entry
+// point so a --package path outside the active code page (for example a
+// Chinese directory name on a non-Chinese system) survives into UTF-8 instead
+// of being replaced by '?' by the ANSI CRT. MSVC selects wmainCRTStartup
+// automatically for a console application defining wmain (UNICODE is set for
+// this target).
+int wmain(int argc, wchar_t** argv) {
     // Pure binary UTF-8 channels; nothing else ever touches stdout.
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
 
+    // argv[0] must stay present for ParseOptions' 1-based loop; keep the
+    // narrow copies alive until ParseOptions has returned.
+    std::vector<std::string> utf8Args;
+    utf8Args.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) utf8Args.push_back(WideArgToUtf8(argv[i]));
+    std::vector<char*> narrowArgv;
+    narrowArgv.reserve(utf8Args.size());
+    for (std::string& a : utf8Args) narrowArgv.push_back(a.empty() ? const_cast<char*>("") : &a[0]);
+
     Options opts;
     std::string error;
-    if (!ParseOptions(argc, argv, opts, error)) {
+    if (!ParseOptions(argc, narrowArgv.data(), opts, error)) {
         // Usage problems are reported on stderr: stdout stays reserved for JSON-RPC.
         (void)std::fputs(("mortalsc-mcp: " + error + "\n").c_str(), stderr);
         PrintHelp(stderr);

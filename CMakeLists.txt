@@ -24,6 +24,7 @@ add_library(mortal_core STATIC
     src/core/src/desktop_guard.cpp
     src/core/src/app_paths.cpp
     src/core/src/app_config.cpp
+    src/core/src/cli_args.cpp
     src/core/src/markers.cpp
     src/core/src/logger.cpp
     src/core/src/device_enumerator.cpp

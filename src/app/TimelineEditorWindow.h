@@ -48,6 +48,7 @@
 // v0.15 editing assistant: atomic rounds, the local MCP bridge (named pipe) and
 // the tool registry shared with mortalsc-mcp.exe.
 #include "mortalsc/assistant_round.h"
+#include "mortalsc/cli_args.h"
 #include "mortalsc/mcp_bridge.h"
 #include "mortalsc/mcp_snapshot.h"
 #include "mortalsc/mcp_tools.h"
@@ -59,6 +60,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cwchar>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -390,6 +392,9 @@ namespace mortalsc::ui
         // Whether the assistant tab shows the configuration guidance (nothing
         // is enabled yet) — the "zero background cost" state.
         bool AssistantUnconfiguredForTest() const noexcept;
+        // Exercises the provider combo box -> cliBox/apiBox visibility and UI
+        // validation/save flow (in automation mode; config.json untouched).
+        bool VerifyAssistantProviderUiForTest(std::string& detailOut);
 
         // ---- transport -----------------------------------------------------
         int64_t Playhead100ns() const noexcept { return m_playhead100ns; }
@@ -1309,6 +1314,28 @@ namespace mortalsc::ui
             std::string speechStatusHint;
             bool shuttingDown = false;
             std::vector<std::shared_ptr<std::atomic<bool>>> inFlight;   // cancel flags of running tool calls
+            // Bumped by the UI thread whenever another project is opened. A
+            // worker that started against an earlier generation drops its
+            // UI callbacks and refuses to commit, whatever revision it holds.
+            uint64_t sessionGen = 0;
+        };
+        // Bridge requests wait here for the dedicated bridge worker thread,
+        // so the pipe thread keeps reading (and can deliver
+        // notifications/cancelled) while a tool call is in flight.
+        struct AssistantBridgeQueue
+        {
+            struct Item
+            {
+                JsonValue message;
+                std::shared_ptr<std::atomic<bool>> cancel;
+                McpBridgeServer::Reply reply;
+            };
+            std::mutex mutex;
+            std::condition_variable cv;
+            std::deque<Item> items;
+            bool stop = false;                                   // no new work; pending items are discarded
+            std::atomic<bool> done{ false };                     // set by the worker when it has exited
+            std::shared_ptr<std::atomic<bool>> current;          // cancel flag of the item being executed (mutex)
         };
         struct AssistantPaneUi
         {
@@ -1372,6 +1399,10 @@ namespace mortalsc::ui
         void StartAssistantBridge();
         void StopAssistantBridge();
         void ShutdownAssistant();
+        // Bridge worker thread body: executes the queued requests (shared_ptr
+        // state only, never `this`).
+        static void AssistantBridgeWorkerLoop(const std::shared_ptr<AssistantBridgeQueue>& queue,
+            const std::shared_ptr<McpServerHandler>& handler);
         // UI thread: validates the optimistic lock (generation + snapshot identity)
         // and commits the staged write as ONE history entry of the round.
         Result<EditTimeline> CommitAssistantWriteOnUi(const std::shared_ptr<const EditTimeline>& snapshot, uint64_t revision,
@@ -1773,6 +1804,9 @@ namespace mortalsc::ui
         AssistantPaneUi m_ai;
         McpBridgeServer m_aiBridge;                      // named-pipe server, only while provider == cli
         std::shared_ptr<McpServerHandler> m_aiBridgeHandler;
+        std::thread m_aiBridgeThread;                    // executes bridge requests off the pipe thread
+        std::shared_ptr<AssistantBridgeQueue> m_aiBridgeQueue;
+        std::atomic<uint64_t> m_aiSessionGen{ 0 };       // project session generation (mirrored into AssistantSharedState)
         AssistantRoundTracker m_aiRound;
         std::thread m_aiThread;                         // one assistant round
         std::shared_ptr<std::atomic<bool>> m_aiRoundCancel;
@@ -1885,6 +1919,9 @@ namespace mortalsc::ui
         if (m_audioExportThread.joinable() && m_audioExportThread.get_id() != std::this_thread::get_id()) m_audioExportThread.join();
         // v0.15 assistant round thread (BeginShutdown already asked it to stop).
         if (m_aiThread.joinable() && m_aiThread.get_id() != std::this_thread::get_id()) m_aiThread.join();
+        // v0.15 bridge worker (BeginShutdown -> ShutdownAssistant -> StopAssistantBridge
+        // already stopped its queue; a detached one holds no reference to `this`).
+        if (m_aiBridgeThread.joinable() && m_aiBridgeThread.get_id() != std::this_thread::get_id()) m_aiBridgeThread.join();
         if (m_iconBig) { DestroyIcon(m_iconBig); m_iconBig = nullptr; }
         if (m_iconSmall) { DestroyIcon(m_iconSmall); m_iconSmall = nullptr; }
     }
@@ -3867,6 +3904,39 @@ namespace mortalsc::ui
         ++m_exportGen;   // stale completion callbacks of the old project are ignored
         // v0.11: stop the voice-over, the analysis and the .m4a export of the old project.
         ResetAudioForProjectChange();
+        // v0.15: a project switch retires everything the assistant was doing
+        // for the OLD project: bump the session generation FIRST so queued UI
+        // callbacks and in-flight commits for the old project are rejected
+        // immediately, cancel the round & bridge in-flight calls, reclaim the
+        // thread, and clear the inspection pointer.
+        {
+            const uint64_t sessionGen = m_aiSessionGen.fetch_add(1) + 1;
+            if (m_aiState)
+            {
+                std::lock_guard<std::mutex> lk(m_aiState->mutex);
+                m_aiState->sessionGen = sessionGen;
+                for (const auto& flag : m_aiState->inFlight) if (flag) flag->store(true);
+            }
+        }
+        if (m_aiRoundCancel) m_aiRoundCancel->store(true);
+        StopAssistantBridge();
+        if (m_aiThread.joinable() && m_aiThread.get_id() != std::this_thread::get_id())
+        {
+            bool aiDone = m_aiRoundDone && m_aiRoundDone->load();
+            for (int i = 0; i < 150 && !aiDone; ++i)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                aiDone = m_aiRoundDone && m_aiRoundDone->load();
+            }
+            if (aiDone) m_aiThread.join();
+            else m_aiThread.detach();   // never touches `this`; its posts are dropped by the session generation
+        }
+        m_aiRoundRunning.store(false);
+        m_aiRoundCancel.reset();
+        m_aiRoundDone.reset();
+        m_aiRound.End();
+        ClearAssistantSteps();
+        m_timelineCtl.ClearInspectionRange();
         if (m_bgJob) m_bgJob->cancel.store(true);
         if (m_bgThread.joinable() && m_bgThread.get_id() != std::this_thread::get_id()) m_bgThread.join();
         m_bgRunning.store(false);
@@ -3888,10 +3958,8 @@ namespace mortalsc::ui
         m_exportStripVisible = false;
         m_closed = false;
         m_closingStarted = false;
-        // v0.15: a project switch ends the current assistant round (the
-        // history was reset) and re-evaluates the bridge for the new package.
-        m_aiRound.End();
-        ClearAssistantSteps();
+        // v0.15: re-evaluate the bridge for the new package (the old round
+        // was retired above).
         LoadTimelineFromDisk(false);
         UpdateAssistantBridge();
         StartPreviewWorker();

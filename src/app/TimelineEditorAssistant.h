@@ -12,8 +12,10 @@
 //                 dereferences `this`. It reads the mutex-guarded
 //                 AssistantSharedState and posts every UI apply through the
 //                 DispatcherQueue, waiting on a promise (bounded, cancellable).
-//   pipe thread   McpBridgeServer's connection thread (CLI provider) uses the
-//                 very same CallAssistantToolOnWorker path.
+//   pipe thread   McpBridgeServer's connection thread (CLI provider) only
+//                 reads frames and hands each request to the bridge worker
+//                 (AssistantBridgeWorkerLoop), which runs the very same
+//                 CallAssistantToolOnWorker path.
 //
 // Transaction
 //   Every write tool call is validated against the published revision
@@ -90,6 +92,17 @@ namespace mortalsc::ui
                 pos += to.size();
             }
             return text;
+        }
+
+        // True while `state` still belongs to the project session a worker
+        // started against (the generation changes whenever a project is
+        // opened); false for a null state, which is treated as "no session".
+        template <typename State>
+        inline bool SessionMatches(const std::shared_ptr<State>& state, uint64_t sessionGen)
+        {
+            if (!state) return false;
+            std::lock_guard<std::mutex> lk(state->mutex);
+            return state->sessionGen == sessionGen;
         }
 
         // Derives the time range the UI inspection pointer should highlight for
@@ -365,6 +378,7 @@ namespace mortalsc::ui
 
         std::shared_ptr<const EditTimeline> snapshot;
         McpToolContext ctx;
+        uint64_t sessionGen = 0;
         {
             std::lock_guard<std::mutex> lk(state->mutex);
             if (state->shuttingDown) return finish(McpToolResult::Fail(mcp::kErrCancelled, "CANCELLED: the editor is shutting down"));
@@ -374,6 +388,7 @@ namespace mortalsc::ui
             ctx.speech = state->speech;
             ctx.speechConfigured = state->speechConfigured;
             ctx.speechStatusHint = state->speechStatusHint;
+            sessionGen = state->sessionGen;
             if (cancel) state->inFlight.push_back(cancel);
         }
         struct Unregister
@@ -391,6 +406,13 @@ namespace mortalsc::ui
                 }
             }
         } unregister{ state, cancel };
+        // The project session generation changes whenever another project is
+        // opened: a call that started against the previous project must never
+        // commit into the new one, whatever revision numbers it carries.
+        auto sessionChanged = [&]() {
+            std::lock_guard<std::mutex> lk(state->mutex);
+            return state->sessionGen != sessionGen;
+        };
 
         ctx.timeline = snapshot ? *snapshot : EditTimeline{};
         ctx.profileDirUtf8 = GetConfigDirUtf8();
@@ -404,6 +426,10 @@ namespace mortalsc::ui
             if (cancel && cancel->load())
             {
                 return Result<EditTimeline>::Failure(ErrorCode::Cancelled, "CANCELLED: the round was cancelled; nothing was persisted");
+            }
+            if (sessionChanged())
+            {
+                return Result<EditTimeline>::Failure(ErrorCode::Cancelled, "CANCELLED: another project was opened; nothing was persisted");
             }
             if (inlineOnUiThread)
             {
@@ -424,13 +450,23 @@ namespace mortalsc::ui
             bool posted = false;
             try
             {
-                posted = dq.TryEnqueue([weak, alive, promise, payload, snapshot, revision, toolName, cancel, abandoned]() {
+                posted = dq.TryEnqueue([weak, alive, promise, payload, snapshot, revision, toolName, cancel, abandoned, state, sessionGen]() {
                     Result<EditTimeline> r = Result<EditTimeline>::Failure(ErrorCode::Cancelled,
                         "CANCELLED: the editor closed; nothing was persisted");
+                    bool otherProject = false;
+                    {
+                        std::lock_guard<std::mutex> lk(state->mutex);
+                        otherProject = state->sessionGen != sessionGen;
+                    }
                     if (abandoned->load() || (cancel && cancel->load()))
                     {
                         r = Result<EditTimeline>::Failure(ErrorCode::Cancelled,
                             "CANCELLED: the round was cancelled; nothing was persisted");
+                    }
+                    else if (otherProject)
+                    {
+                        r = Result<EditTimeline>::Failure(ErrorCode::Cancelled,
+                            "CANCELLED: another project was opened; nothing was persisted");
                     }
                     else if (auto self = weak.lock(); self && alive->alive.load())
                     {
@@ -547,11 +583,18 @@ namespace mortalsc::ui
             if (!inlineOnUiThread) SwitchLeftPaneTab(2);
             return;
         }
-        if (cfg.provider == "api" && (ai_detail::TrimCopy(cfg.apiBaseUrl).empty() || ai_detail::TrimCopy(cfg.apiModel).empty()))
+        if (cfg.provider == "api")
         {
-            SetStatus("请先在本机配置中填写兼容 Tool-Calling API 的 Base URL 与模型名");
-            if (!inlineOnUiThread) SwitchLeftPaneTab(2);
-            return;
+            // Same security rules as the saved configuration (https only,
+            // loopback http, no userinfo / control characters): a stale or
+            // hand-edited config never sends the key to an invalid endpoint.
+            const ErrorInfo apiErr = ValidateAssistantApiConfig(cfg.apiBaseUrl, cfg.apiModel, cfg.apiKey);
+            if (!apiErr.Ok())
+            {
+                SetStatus("API 配置无效：" + apiErr.message + "（请在左侧「智能助手」页修正并保存本机配置）");
+                if (!inlineOnUiThread) SwitchLeftPaneTab(2);
+                return;
+            }
         }
         RefreshAssistantEnvironment();
         m_aiRound.Begin();
@@ -604,6 +647,9 @@ namespace mortalsc::ui
     {
         if (!m_aiRoundRunning.load()) return;
         m_aiRoundRunning.store(false);
+        // Close the coalescing window: a later bridge write is its own history
+        // entry. CanUndoRound keeps working until the timeline moves on.
+        m_aiRound.End();
         m_aiLastOk = ok;
         m_aiLastCancelled = cancelled;
         m_aiLastError = lastErrorCode;
@@ -715,17 +761,32 @@ namespace mortalsc::ui
         std::string lastError;
         bool ok = true;
         size_t writes = 0;
+        // Project session generation at round start: every UI callback posted
+        // by this worker is dropped once another project has been opened, so
+        // no step / status / finish of the old round reaches the new project.
+        uint64_t sessionGen = 0;
+        if (state) {
+            std::lock_guard<std::mutex> lk(state->mutex);
+            sessionGen = state->sessionGen;
+        }
+        auto staleSession = [&]() { return !ai_detail::SessionMatches(state, sessionGen); };
+        // Every text that may echo the API's own words goes through the same
+        // redaction as the v0.13 speech API before it reaches the UI / log.
+        auto redact = [&](const std::string& s) { return RedactSecretsInText(s, cfg.apiKey); };
 
         auto post = [&](std::function<void(TimelineEditorWindow&)> fn)
         {
             if (inlineOnUiThread)
             {
-                if (auto self = weak.lock(); self && alive->alive.load()) fn(*self);
+                if (auto self = weak.lock(); self && alive->alive.load() && !staleSession()) fn(*self);
                 return;
             }
-            dq.TryEnqueue([weak, alive, fn]()
+            dq.TryEnqueue([weak, alive, fn, state, sessionGen]()
             {
-                if (auto self = weak.lock(); self && alive->alive.load()) fn(*self);
+                auto self = weak.lock();
+                if (!self || !alive->alive.load()) return;
+                if (!ai_detail::SessionMatches(state, sessionGen)) return;
+                fn(*self);
             });
         };
         auto readRevision = [&]() {
@@ -919,7 +980,7 @@ namespace mortalsc::ui
                     if (!msg || !msg->IsObject())
                     {
                         ok = false;
-                        finalText = "API 返回缺少 choices[0].message：" + ai_detail::TruncateUtf8(resp, 300);
+                        finalText = "API 返回缺少 choices[0].message：" + ai_detail::TruncateUtf8(redact(resp), 300);
                         break;
                     }
                     const JsonValue* tcs = msg->Find("tool_calls");
@@ -985,9 +1046,10 @@ namespace mortalsc::ui
             ok = false;
             finalText = "本轮发生未知异常";
         }
-        const bool wasCancelled = (cancel && cancel->load()) || !alive->alive.load() || stopping();
+        const bool wasCancelled = (cancel && cancel->load()) || !alive->alive.load() || stopping() || staleSession();
         if (wasCancelled) ok = false;
-        if (!finalText.empty()) finalText = ai_detail::TruncateUtf8(finalText, 4000);
+        // Redact first, then truncate: a key cut in half would defeat redaction.
+        if (!finalText.empty()) finalText = ai_detail::TruncateUtf8(redact(finalText), 4000);
         post([ok, wasCancelled, finalText, lastError](TimelineEditorWindow& w)
         {
             w.FinishAssistantRound(ok, wasCancelled, finalText, lastError);
@@ -1002,6 +1064,18 @@ namespace mortalsc::ui
         const std::atomic<bool>& cancel, std::string& errorOut)
     {
         errorOut.clear();
+        // The v0.13 speech-API rules (https only, loopback http, no userinfo,
+        // no whitespace / control characters in URL or key) are enforced here
+        // as well as in the config dialog: a hand-edited config file never
+        // sends the key to an endpoint that fails them.
+        const ErrorInfo cfgErr = ValidateAssistantApiConfig(cfg.apiBaseUrl, cfg.apiModel, cfg.apiKey);
+        if (!cfgErr.Ok())
+        {
+            errorOut = cfgErr.message;
+            return {};
+        }
+        // Every error text may quote the server's response: scrub the key first.
+        auto redact = [&](const std::string& s) { return RedactSecretsInText(s, cfg.apiKey); };
         std::string url = ai_detail::TrimCopy(cfg.apiBaseUrl);
         while (url.size() > 1 && url.back() == '/') url.pop_back();
         if (url.empty())
@@ -1116,7 +1190,9 @@ namespace mortalsc::ui
         }
         if (status != 200)
         {
-            errorOut = "HTTP " + std::to_string(status) + "：" + ai_detail::TruncateUtf8(resp, 300);
+            // Some gateways echo the request's Authorization header in error bodies.
+            // Redact before truncating so a secret cut across the boundary is never leaked.
+            errorOut = "HTTP " + std::to_string(status) + "：" + ai_detail::TruncateUtf8(redact(resp), 300);
             return {};
         }
         return resp;
@@ -1138,12 +1214,13 @@ namespace mortalsc::ui
             errorOut = "CLI 代理命令为空";
             return {};
         }
-        const bool promptOnStdin = cmd.find("{prompt}") == std::string::npos;
-        if (!promptOnStdin)
-        {
-            cmd = ai_detail::ReplaceAllCopy(cmd, "\"{prompt}\"", "\"" + promptUtf8 + "\"");
-            cmd = ai_detail::ReplaceAllCopy(cmd, "{prompt}", promptUtf8);
-        }
+        // `{prompt}` in the template becomes ONE safely quoted command-line
+        // argument (CommandLineToArgvW rules), so quotes / backslashes in the
+        // prompt can neither split nor inject arguments; without the
+        // placeholder the prompt travels on stdin and no shell ever sees it.
+        std::string substituted;
+        const bool promptOnStdin = !SubstitutePromptTemplateArg(cmd, promptUtf8, substituted);
+        if (!promptOnStdin) cmd = substituted;
         struct Handle
         {
             HANDLE h{ nullptr };
@@ -1186,7 +1263,10 @@ namespace mortalsc::ui
         si.hStdOutput = outW.h;
         si.hStdError = errW.h;
         PROCESS_INFORMATION pi{};
-        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        // UTF-8 -> UTF-16 (never a byte-wise char copy, which would turn every
+        // non-ASCII character of a Chinese install / project path into U+FFxx).
+        std::wstring cmdText = Utf8ToWide(cmd);
+        std::vector<wchar_t> cmdBuf(cmdText.begin(), cmdText.end());
         cmdBuf.push_back(L'\0');
         wchar_t exePath[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -1211,11 +1291,22 @@ namespace mortalsc::ui
         {
             char tmp[4096];
             DWORD n = 0;
+            constexpr size_t kCap = 8u * 1024u * 1024u;
+            bool full = false;
             for (;;)
             {
                 if (!ReadFile(h, tmp, sizeof(tmp), &n, nullptr) || n == 0) break;
-                buf->append(tmp, n);
-                if (buf->size() > 8u * 1024u * 1024u) break;
+                if (!full)
+                {
+                    buf->append(tmp, n);
+                    if (buf->size() > kCap)
+                    {
+                        full = true;
+                        buf->resize(kCap);
+                    }
+                }
+                // Past the cap the pipe is still drained so the child never
+                // blocks on a full anonymous pipe (it ends by itself / timeout).
             }
             done->fetch_add(1);
         };
@@ -1291,30 +1382,52 @@ namespace mortalsc::ui
                 const std::shared_ptr<std::atomic<bool>>& cancelFlag) -> McpToolResult
             {
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg.timeoutMs);
+                // Capture the project session generation BEFORE running the tool
+                // so a project switch during the call drops the stale step card.
+                uint64_t sessionGen = 0;
+                if (state) { std::lock_guard<std::mutex> lk(state->mutex); sessionGen = state->sessionGen; }
                 AssistantStepRecord step;
                 McpToolResult r = CallAssistantToolOnWorker(state, dq, weak, alive, cancelFlag, name, args, deadline, false, step);
-                dq.TryEnqueue([weak, alive, step]()
+                dq.TryEnqueue([weak, alive, state, sessionGen, step]()
                 {
                     auto self = weak.lock();
-                    if (self && alive->alive.load()) self->AppendAssistantStep(step);
+                    if (!self || !alive->alive.load() || !ai_detail::SessionMatches(state, sessionGen)) return;
+                    self->AppendAssistantStep(step);
                 });
                 return r;
             });
         m_aiBridgeHandler = handler;
-        auto bridgeHandler = [handler](const JsonValue& message, const std::shared_ptr<std::atomic<bool>>& cancel,
+        // Requests are executed on a dedicated worker thread, never on the
+        // pipe thread: the pipe keeps reading while a tool call runs, so
+        // notifications/cancelled reaches the in-flight call immediately and
+        // Stop() never waits on a handler that itself waits for the UI thread.
+        auto queue = std::make_shared<AssistantBridgeQueue>();
+        m_aiBridgeQueue = queue;
+        auto bridgeHandler = [queue](const JsonValue& message, const std::shared_ptr<std::atomic<bool>>& cancel,
             const McpBridgeServer::Reply& reply)
         {
-            McpServerHandler::Outcome out = handler->HandleMessage(message, cancel);
-            if (out.kind == McpServerHandler::Outcome::Kind::Response) reply(McpSerializeRpcMessage(out.response));
+            {
+                std::lock_guard<std::mutex> lk(queue->mutex);
+                if (queue->stop)
+                {
+                    reply("");   // stopping: release the request without an answer
+                    return;
+                }
+                queue->items.push_back(AssistantBridgeQueue::Item{ message, cancel, reply });
+            }
+            queue->cv.notify_one();
         };
         ErrorInfo err = m_aiBridge.Start(bridgeHandler, m_projectName);
         if (!err.Ok())
         {
             LogError("[assistant] MCP bridge failed to start: " + err.message);
-            m_aiBridgeHandler.reset();
-            UpdateAssistantPane();
+            StopAssistantBridge();
             return;
         }
+        m_aiBridgeThread = std::thread([queue, handler]()
+        {
+            AssistantBridgeWorkerLoop(queue, handler);
+        });
         LogInfo("[assistant] MCP bridge listening on " + m_aiBridge.Endpoint().pipeName + " (current user only, project " +
                 m_projectName + ")");
         auto dacl = m_aiBridge.DescribeDacl();
@@ -1322,12 +1435,104 @@ namespace mortalsc::ui
         UpdateAssistantPane();
     }
 
+    // Static (touches no member of the window): executes the queued bridge
+    // requests one at a time and ALWAYS answers each one, so the server's
+    // bookkeeping (one in-flight request per connection) can never jam on a
+    // message that produced no response (e.g. a notification carrying an id).
+    inline void TimelineEditorWindow::AssistantBridgeWorkerLoop(const std::shared_ptr<AssistantBridgeQueue>& queue,
+        const std::shared_ptr<McpServerHandler>& handler)
+    {
+        struct DoneGuard
+        {
+            std::shared_ptr<AssistantBridgeQueue> queue;
+            ~DoneGuard() { queue->done.store(true); }
+        } doneGuard{ queue };
+        for (;;)
+        {
+            AssistantBridgeQueue::Item item;
+            bool stopping = false;
+            {
+                std::unique_lock<std::mutex> lk(queue->mutex);
+                queue->cv.wait(lk, [&] { return queue->stop || !queue->items.empty(); });
+                stopping = queue->stop;
+                if (!stopping)
+                {
+                    item = std::move(queue->items.front());
+                    queue->items.pop_front();
+                    queue->current = item.cancel;
+                }
+            }
+            if (stopping)
+            {
+                // Every request still waiting gets its (empty) reply so the
+                // server releases its in-flight slot and the connection
+                // retires cleanly; nothing new is executed.
+                std::deque<AssistantBridgeQueue::Item> dropped;
+                {
+                    std::lock_guard<std::mutex> lk(queue->mutex);
+                    dropped.swap(queue->items);
+                    queue->current.reset();
+                }
+                for (auto& d : dropped) d.reply("");
+                return;
+            }
+            McpServerHandler::Outcome out;
+            try
+            {
+                out = handler->HandleMessage(item.message, item.cancel);
+            }
+            catch (const std::exception& e)
+            {
+                LogError(std::string("[assistant] MCP bridge handler exception: ") + e.what());
+            }
+            catch (...)
+            {
+                LogError("[assistant] MCP bridge handler exception: unknown");
+            }
+            {
+                std::lock_guard<std::mutex> lk(queue->mutex);
+                queue->current.reset();
+            }
+            // Always answered: "" when the message produced no response.
+            item.reply(out.kind == McpServerHandler::Outcome::Kind::Response ? McpSerializeRpcMessage(out.response) : std::string());
+        }
+    }
+
     inline void TimelineEditorWindow::StopAssistantBridge()
     {
-        if (!m_aiBridge.Running()) return;
-        m_aiBridge.Stop();
+        if (m_aiBridgeQueue)
+        {
+            // 1. Cancel the request the bridge worker is executing right now
+            //    (tool calls poll their flag every 50 ms) so the join is short.
+            {
+                std::lock_guard<std::mutex> lk(m_aiBridgeQueue->mutex);
+                m_aiBridgeQueue->stop = true;
+                if (m_aiBridgeQueue->current) m_aiBridgeQueue->current->store(true);
+            }
+            m_aiBridgeQueue->cv.notify_all();
+            // 2. Bounded join. The loop holds only shared_ptr state (handler,
+            //    queue, the server's Impl via the reply closure), so a detach
+            //    after the bound is safe: it answers into a retired connection
+            //    and exits without touching the window.
+            if (m_aiBridgeThread.joinable() && m_aiBridgeThread.get_id() != std::this_thread::get_id())
+            {
+                for (int i = 0; i < 150 && !m_aiBridgeQueue->done.load(); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                if (m_aiBridgeQueue->done.load()) m_aiBridgeThread.join();
+                else
+                {
+                    m_aiBridgeThread.detach();
+                    LogWarn("[assistant] MCP bridge worker did not stop in time; detached");
+                }
+            }
+            m_aiBridgeQueue.reset();
+        }
+        if (m_aiBridge.Running())
+        {
+            m_aiBridge.Stop();
+            LogInfo("[assistant] MCP bridge stopped");
+        }
         m_aiBridgeHandler.reset();
-        LogInfo("[assistant] MCP bridge stopped");
         if (m_constructed) UpdateAssistantPane();
     }
 

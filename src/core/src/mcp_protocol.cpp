@@ -89,6 +89,14 @@ std::string McpSerializeRpcMessage(const JsonValue& message) {
 McpServerHandler::McpServerHandler(ToolListFn listTools, ToolCallFn callTool)
     : listTools_(std::move(listTools)), callTool_(std::move(callTool)) {}
 
+const std::vector<McpToolDefinition>& McpServerHandler::Tools() {
+    if (!toolsCached_) {
+        cachedTools_ = listTools_ ? listTools_() : std::vector<McpToolDefinition>{};
+        toolsCached_ = true;
+    }
+    return cachedTools_;
+}
+
 McpServerHandler::Outcome McpServerHandler::HandleMessage(
     const JsonValue& message,
     const std::shared_ptr<std::atomic<bool>>& cancelFlag) {
@@ -99,8 +107,18 @@ McpServerHandler::Outcome McpServerHandler::HandleMessage(
                                        "Invalid Request: a JSON-RPC message must be an object.");
         return out;
     }
+    // A request carries `id` (string / number); a notification omits it.
+    // MCP 2025-06-18 forbids "id": null and JSON-RPC forbids other id types.
     const JsonValue* id = message.Find("id");
-    const bool isNotification = (id == nullptr) || id->IsNull();
+    const bool hasId = (id != nullptr);
+    const bool validId = hasId && (id->IsNumber() || id->IsString());
+    if (hasId && !validId) {
+        out.kind = Outcome::Kind::Response;
+        out.response = McpMakeRpcError(JsonValue::MakeNull(), static_cast<int>(McpRpcErrorCode::InvalidRequest),
+                                       "Invalid Request: `id` must be a string or a number (null is not allowed in a request).");
+        return out;
+    }
+    const bool isNotification = !hasId;
     const JsonValue* methodVal = message.Find("method");
     const JsonValue* jsonrpc = message.Find("jsonrpc");
     if (!jsonrpc || !jsonrpc->IsString() || jsonrpc->stringVal != "2.0" || !methodVal || !methodVal->IsString()) {
@@ -113,6 +131,15 @@ McpServerHandler::Outcome McpServerHandler::HandleMessage(
     }
     const std::string& method = methodVal->stringVal;
     const JsonValue* params = message.Find("params");
+    if (params && !params->IsNull() && !params->IsObject()) {
+        // Malformed params on a notification are ignored like any other
+        // malformed notification; on a request they are an error.
+        if (isNotification) return out;
+        out.kind = Outcome::Kind::Response;
+        out.response = McpMakeRpcError(*id, static_cast<int>(McpRpcErrorCode::InvalidParams),
+                                       "Invalid params: `params` must be an object when present.");
+        return out;
+    }
     const JsonValue emptyObject = JsonValue::MakeObject();
     const JsonValue& args = (params && params->IsObject()) ? *params : emptyObject;
 
@@ -129,6 +156,11 @@ McpServerHandler::Outcome McpServerHandler::HandleMessage(
     }
     if (method.rfind("notifications/", 0) == 0) {
         return out; // unknown notifications are ignored per JSON-RPC
+    }
+    if (isNotification) {
+        // Non-notification methods require a request `id`; a message without
+        // `id` is a notification and must not dispatch request-only methods.
+        return out;
     }
 
     auto respondError = [&](int code, const std::string& message) {
@@ -173,11 +205,17 @@ McpServerHandler::Outcome McpServerHandler::HandleMessage(
     if (method == "tools/list") {
         JsonValue result = JsonValue::MakeObject();
         JsonValue tools = JsonValue::MakeArray();
-        for (const McpToolDefinition& def : listTools_ ? listTools_() : std::vector<McpToolDefinition>{}) {
+        toolsCached_ = false;   // the host's registry is authoritative: refresh
+        for (const McpToolDefinition& def : Tools()) {
             JsonValue t = JsonValue::MakeObject();
             t["name"] = JsonValue::MakeString(def.name);
             t["description"] = JsonValue::MakeString(def.description);
             t["inputSchema"] = def.inputSchema;
+            // MCP tool annotations: a read-only hint lets clients skip
+            // confirmation for tools that never stage a write.
+            JsonValue annotations = JsonValue::MakeObject();
+            annotations["readOnlyHint"] = JsonValue::MakeBool(def.readOnly);
+            t["annotations"] = std::move(annotations);
             tools.Push(std::move(t));
         }
         result["tools"] = std::move(tools);
@@ -189,17 +227,21 @@ McpServerHandler::Outcome McpServerHandler::HandleMessage(
             return respondError(static_cast<int>(McpRpcErrorCode::InvalidParams),
                                 "Invalid params: tools/call requires a string `name`.");
         }
+        // Validated against the cached list: in bridge mode a fresh
+        // listTools_() would cost a full tools/list round trip per call.
         bool known = false;
-        if (listTools_) {
-            for (const McpToolDefinition& def : listTools_()) {
-                if (def.name == name->stringVal) { known = true; break; }
-            }
+        for (const McpToolDefinition& def : Tools()) {
+            if (def.name == name->stringVal) { known = true; break; }
         }
         if (!known) {
             return respondError(static_cast<int>(McpRpcErrorCode::InvalidParams),
                                 "Unknown tool: " + name->stringVal);
         }
         const JsonValue* arguments = args.Find("arguments");
+        if (arguments && !arguments->IsNull() && !arguments->IsObject()) {
+            return respondError(static_cast<int>(McpRpcErrorCode::InvalidParams),
+                                "Invalid params: `arguments` must be an object when present.");
+        }
         McpToolResult toolResult = callTool_
             ? callTool_(name->stringVal, (arguments && arguments->IsObject()) ? *arguments : emptyObject, cancelFlag)
             : McpToolResult::Fail("TOOL_UNAVAILABLE", "No tool executor is attached to this server.");

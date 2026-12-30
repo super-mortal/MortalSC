@@ -92,7 +92,7 @@ namespace mortalsc::ui
 
         m_ai.cliBox = te::TeStack(c::Orientation::Vertical, 4);
         m_ai.cliBox.Children().Append(ai_ui::WrapText(m_theme,
-            L"CLI 代理命令（{prompt} 会替换为本轮指令；未写占位符时指令写入 stdin）：", 10.5, true));
+            L"CLI 代理命令（建议省略 {prompt} 通过 stdin 传入指令以避免 shell 解释；若使用 {prompt} 将按 Windows 命令行规则安全转义）：", 10.5, true));
         m_ai.cliBoxEdit = ai_ui::Box(L"例如：\"C:\\Program Files\\MortalSC\\mortalsc-mcp.exe\" serve --bridge");
         m_ai.cliBox.Children().Append(m_ai.cliBoxEdit);
         m_ai.cliHint = ai_ui::WrapText(m_theme,
@@ -195,7 +195,10 @@ namespace mortalsc::ui
         m_ai.providerCombo.SelectionChanged([weak, alive](te::wf::IInspectable const&, c::SelectionChangedEventArgs const&)
         {
             auto self = weak.lock();
-            if (self && alive->alive.load()) self->UpdateAssistantPane();
+            if (!self || !alive->alive.load()) return;
+            // Selecting only changes the UI; "保存本机配置" applies it (and starts / stops the bridge).
+            if (self->m_ai.saveStatusText) self->m_ai.saveStatusText.Text(winrt::hstring(L"有未保存的更改：点击「保存本机配置」后生效"));
+            self->UpdateAssistantPane();
         });
         m_ai.enabledCheck.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&)
         {
@@ -375,8 +378,14 @@ namespace mortalsc::ui
         }
         m_ai.statusText.Text(winrt::hstring(status));
 
-        const bool isCli = cfg.provider == "cli";
-        const bool isApi = cfg.provider == "api";
+        // The provider boxes follow the combo selection (pending or saved):
+        // a selection the user changed but did not save yet must reveal the
+        // matching input box, otherwise "api" cannot be configured from the
+        // "local" selection because no API fields are visible.
+        int providerIndex = 0;
+        if (m_ai.providerCombo) providerIndex = m_ai.providerCombo.SelectedIndex();
+        const bool isCli = providerIndex == 1;
+        const bool isApi = providerIndex == 2;
         if (m_ai.cliBox) m_ai.cliBox.Visibility(isCli ? x::Visibility::Visible : x::Visibility::Collapsed);
         if (m_ai.apiBox) m_ai.apiBox.Visibility(isApi ? x::Visibility::Visible : x::Visibility::Collapsed);
 
@@ -548,10 +557,17 @@ namespace mortalsc::ui
             say(L"请填写 CLI 代理命令（例如 mortalsc-mcp.exe serve --bridge）");
             return;
         }
-        if (cfg.assistantProvider == "api" && (cfg.assistantApiBaseUrl.empty() || cfg.assistantApiModel.empty()))
+        if (cfg.assistantProvider == "api")
         {
-            say(L"请填写 API Base URL 与模型名");
-            return;
+            // Same rules as the v0.13 speech API (https only, loopback http,
+            // no userinfo / whitespace): reject before anything is written so
+            // an invalid endpoint never reaches the saved configuration.
+            const ErrorInfo apiErr = ValidateAssistantApiConfig(cfg.assistantApiBaseUrl, cfg.assistantApiModel, cfg.assistantApiKey);
+            if (!apiErr.Ok())
+            {
+                say(L"API 配置无效：" + mortalsc::Utf8ToWide(apiErr.message));
+                return;
+            }
         }
         if (m_host.automation)
         {
@@ -575,5 +591,67 @@ namespace mortalsc::ui
         RefreshAssistantEnvironment();
         UpdateAssistantBridge();
         UpdateAssistantPane();
+    }
+
+    inline bool TimelineEditorWindow::VerifyAssistantProviderUiForTest(std::string& detailOut)
+    {
+        namespace x = te::xaml;
+        if (!m_ai.providerCombo || !m_ai.cliBox || !m_ai.apiBox || !m_ai.cliBoxEdit ||
+            !m_ai.apiUrlBox || !m_ai.apiModelBox || !m_ai.apiKeyBox || !m_ai.saveStatusText)
+        {
+            detailOut = "missing_controls";
+            return false;
+        }
+        auto vis = [](x::UIElement const& el) { return el.Visibility() == x::Visibility::Visible; };
+
+        // Start from default (local): both provider-specific boxes hidden.
+        m_ai.providerCombo.SelectedIndex(0);
+        UpdateAssistantPane();
+        const bool localOk = !vis(m_ai.cliBox) && !vis(m_ai.apiBox);
+
+        // Switching to CLI (without saving yet) reveals cliBox and hides apiBox.
+        m_ai.providerCombo.SelectedIndex(1);
+        UpdateAssistantPane();
+        const bool cliVisOk = vis(m_ai.cliBox) && !vis(m_ai.apiBox);
+        m_ai.cliBoxEdit.Text(winrt::hstring(L""));
+        SaveAssistantConfigFromUi();
+        const std::string cliEmptyMsg = mortalsc::WideToUtf8(m_ai.saveStatusText.Text());
+        const bool cliEmptyRejected = cliEmptyMsg.find("CLI") != std::string::npos;
+        m_ai.cliBoxEdit.Text(winrt::hstring(L"mortalsc-mcp.exe serve --bridge"));
+        SaveAssistantConfigFromUi();
+        const std::string cliSaveMsg = mortalsc::WideToUtf8(m_ai.saveStatusText.Text());
+        const bool cliValidAccepted = cliSaveMsg.find("\xE8\x87\xAA\xE5\x8A\xA8\xE5\x8C\x96\xE6\xA8\xA1\xE5\xBC\x8F") != std::string::npos;
+
+        // Switching to API (without saving yet) reveals apiBox and hides cliBox.
+        m_ai.providerCombo.SelectedIndex(2);
+        UpdateAssistantPane();
+        const bool apiVisOk = !vis(m_ai.cliBox) && vis(m_ai.apiBox);
+        // Plain HTTP remote endpoint must be rejected by UI validation.
+        m_ai.apiUrlBox.Text(winrt::hstring(L"http://api.example.com/v1"));
+        m_ai.apiModelBox.Text(winrt::hstring(L"demo-model"));
+        m_ai.apiKeyBox.Password(winrt::hstring(L"sk-smoke-test"));
+        SaveAssistantConfigFromUi();
+        const std::string apiBadMsg = mortalsc::WideToUtf8(m_ai.saveStatusText.Text());
+        const bool apiBadRejected = apiBadMsg.find("https://") != std::string::npos;
+        // Valid HTTPS endpoint passes validation (automation mode skips disk write).
+        m_ai.apiUrlBox.Text(winrt::hstring(L"https://api.example.com/v1"));
+        SaveAssistantConfigFromUi();
+        const std::string apiGoodMsg = mortalsc::WideToUtf8(m_ai.saveStatusText.Text());
+        const bool apiGoodAccepted = apiGoodMsg.find("\xE8\x87\xAA\xE5\x8A\xA8\xE5\x8C\x96\xE6\xA8\xA1\xE5\xBC\x8F") != std::string::npos;
+
+        // Restore UI controls to saved config state.
+        LoadAssistantConfigIntoUi();
+        UpdateAssistantPane();
+
+        const bool ok = localOk && cliVisOk && cliEmptyRejected && cliValidAccepted &&
+                        apiVisOk && apiBadRejected && apiGoodAccepted;
+        detailOut = std::string("local=") + (localOk ? "1" : "0") +
+                    " cli_vis=" + (cliVisOk ? "1" : "0") +
+                    " cli_empty_rej=" + (cliEmptyRejected ? "1" : "0") +
+                    " cli_ok=" + (cliValidAccepted ? "1" : "0") +
+                    " api_vis=" + (apiVisOk ? "1" : "0") +
+                    " api_bad_rej=" + (apiBadRejected ? "1" : "0") +
+                    " api_ok=" + (apiGoodAccepted ? "1" : "0");
+        return ok;
     }
 } // namespace mortalsc::ui

@@ -105,6 +105,7 @@ bool BuildCurrentUserOnlySecurity(SECURITY_DESCRIPTOR& sd, SECURITY_ATTRIBUTES& 
 }
 
 constexpr DWORD kPipeRejectRemoteClients = 0x00000008; // PIPE_REJECT_REMOTE_CLIENTS
+constexpr size_t kMaxLineBytes = McpBridgeServer::kMaxLineBytes; // one bridge line at most 8 MB
 
 // Overlapped line reader for byte-type pipes with a residual buffer and a
 // read that may stay pending across a timeout.
@@ -130,18 +131,33 @@ public:
 
     // Returns true when a complete line (without "\n") was placed in `line`.
     // timedOut = no line within timeoutMs; eof = pipe closed / error;
-    // stopped = the stop event fired (read may still be pending; it is kept).
+    // stopped = the stop event fired (read may still be pending; it is kept);
+    // oversized = the unfinished line exceeded kMaxLineBytes (caller must
+    // answer with an error and disconnect: an endless stream without a
+    // newline would otherwise grow `pending_` without bound).
     bool ReadLine(std::string& line, DWORD timeoutMs, HANDLE stopEvent, bool& timedOut, bool& eof, bool& stopped) {
         timedOut = false;
         eof = false;
         stopped = false;
+        oversized_ = false;
         for (;;) {
             const size_t nl = pending_.find('\n');
             if (nl != std::string::npos) {
+                if (nl > kMaxLineBytes) {
+                    pending_.clear();
+                    oversized_ = true;
+                    return false;
+                }
                 line = pending_.substr(0, nl);
                 pending_.erase(0, nl + 1);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 return true;
+            }
+            if (pending_.size() > kMaxLineBytes) {
+                // Drop the garbage so the next connection starts clean.
+                pending_.clear();
+                oversized_ = true;
+                return false;
             }
             if (!readPending_) {
                 ResetEvent(event_);
@@ -197,11 +213,16 @@ public:
         }
     }
 
+    // True after ReadLine returned false because the unfinished line exceeded
+    // McpBridgeServer::kMaxLineBytes (no newline within 8 MB).
+    bool Oversized() const noexcept { return oversized_; }
+
 private:
     HANDLE pipe_;
     HANDLE event_ = nullptr;
     OVERLAPPED ov_{};
     bool readPending_ = false;
+    bool oversized_ = false;
     std::string pending_;
     std::vector<char> buf_;
 };
@@ -426,6 +447,11 @@ struct McpBridgeServer::Impl : public std::enable_shared_from_this<McpBridgeServ
     JsonValue inFlightId = JsonValue::MakeNull();
     bool inFlight = false;
     HANDLE pipe = INVALID_HANDLE_VALUE;
+    // Monotonic per accepted connection. A reply captured for connection N
+    // is dropped when connection N is gone (the handler may still be
+    // running on its own thread after the client vanished), so a stale
+    // response can never be written into a newer client's pipe.
+    uint64_t connectionId = 0;
 
     // --- helpers (server thread only unless noted) ---
     bool WriteLine(const std::string& line) {
@@ -434,28 +460,50 @@ struct McpBridgeServer::Impl : public std::enable_shared_from_this<McpBridgeServ
         return WriteLineBlocking(pipe, line);
     }
 
+    // Marks the connection dead: flips the in-flight cancel flag and
+    // invalidates `pipe` BEFORE the caller disconnects/closes the handle, so
+    // no reply can write into a handle that is about to be reused.
+    void RetireConnectionLocked() {
+        if (inFlightCancel) inFlightCancel->store(true);
+        inFlight = false;
+        inFlightCancel.reset();
+        inFlightId = JsonValue::MakeNull();
+        pipe = INVALID_HANDLE_VALUE;
+        queue.clear();
+        ++connectionId;
+    }
+
     void DispatchNext() {
         std::shared_ptr<Impl> self = shared_from_this();
         JsonValue msg;
         std::shared_ptr<std::atomic<bool>> cancel;
+        uint64_t connId = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (inFlight || queue.empty() || !handler) return;
+            if (inFlight || queue.empty() || !handler || pipe == INVALID_HANDLE_VALUE) return;
             inFlight = true;
             msg = std::move(queue.front());
             queue.pop_front();
             inFlightId = MessageId(msg);
             cancel = std::make_shared<std::atomic<bool>>(false);
             inFlightCancel = cancel;
+            connId = connectionId;
         }
-        Reply reply = [self](const std::string& responseLine) {
+        const uint64_t myConnection = connId;
+        Reply reply = [self, myConnection](const std::string& responseLine) {
             {
                 std::lock_guard<std::mutex> lock(self->mutex);
+                // A reply of a retired connection is dropped completely: check
+                // connectionId AND write under the same lock so a newer
+                // connection can never receive a stale response.
+                if (myConnection != self->connectionId) return;
                 self->inFlight = false;
                 self->inFlightCancel.reset();
                 self->inFlightId = JsonValue::MakeNull();
+                if (!responseLine.empty() && !self->stop.load() && self->pipe != INVALID_HANDLE_VALUE) {
+                    WriteLineBlocking(self->pipe, responseLine);
+                }
             }
-            if (!responseLine.empty()) self->WriteLine(responseLine);
             self->DispatchNext();
         };
         if (stop.load()) {
@@ -467,8 +515,10 @@ struct McpBridgeServer::Impl : public std::enable_shared_from_this<McpBridgeServ
 
     // Verifies the client (same user SID, correct token, known protocol).
     // Counts the rejection BEFORE answering so it is observable as soon as the
-    // client reads the reply. Must be called on the server thread.
-    bool Authenticate(HANDLE h) {
+    // client reads the reply. Must be called on the server thread. `flush` is
+    // cleared when the client is still writing an oversized handshake line:
+    // FlushFileBuffers would then block until it reads, i.e. forever.
+    bool Authenticate(HANDLE h, bool& flush) {
         bool ok = false;
         do {
             ULONG clientPid = 0;
@@ -484,6 +534,11 @@ struct McpBridgeServer::Impl : public std::enable_shared_from_this<McpBridgeServ
             std::string line;
             bool timedOut = false, eof = false, stoppedFlag = false;
             if (!reader.ReadLine(line, kMcpBridgeHandshakeTimeoutMs, stopEvent, timedOut, eof, stoppedFlag) || line.empty()) break;
+            if (reader.Oversized()) {
+                LogWarn("[mcp-bridge] rejected a client whose handshake exceeded the line limit");
+                flush = false;
+                break;
+            }
             JsonValue hello;
             std::string err;
             if (!ParseJson(line, hello, &err) || !hello.IsObject()) break;
@@ -503,29 +558,39 @@ struct McpBridgeServer::Impl : public std::enable_shared_from_this<McpBridgeServ
         return ok;
     }
 
-    void ServeConnection(HANDLE h) {
+    // Serves one authenticated connection until it closes. Returns false
+    // when it ended because of an oversized line: such a client may still be
+    // writing (an endless stream without a newline never reads), and
+    // FlushFileBuffers would then block the server thread for good.
+    bool ServeConnection(HANDLE h) {
         LineReader reader(h);
         std::string line;
         for (;;) {
             bool timedOut = false, eof = false, stoppedFlag = false;
             if (!reader.ReadLine(line, 250, stopEvent, timedOut, eof, stoppedFlag)) {
                 if (timedOut) continue;
-                return;
+                if (reader.Oversized()) {
+                    LogWarn("[mcp-bridge] dropping a connection whose line exceeded " + std::to_string(kMaxLineBytes) + " bytes");
+                    WriteLine(McpSerializeRpcMessage(McpMakeRpcError(JsonValue::MakeNull(), static_cast<int>(McpRpcErrorCode::InvalidRequest),
+                        "Invalid Request: a bridge line exceeds " + std::to_string(kMaxLineBytes) + " bytes.")));
+                    return false;
+                }
+                return true;
             }
             if (line.empty()) continue;
             JsonValue msg;
             std::string err;
             if (!ParseJson(line, msg, &err)) {
-                WriteLineBlocking(h, McpSerializeRpcMessage(McpMakeRpcError(JsonValue::MakeNull(), static_cast<int>(McpRpcErrorCode::ParseError), "Parse error: " + err)));
+                WriteLine(McpSerializeRpcMessage(McpMakeRpcError(JsonValue::MakeNull(), static_cast<int>(McpRpcErrorCode::ParseError), "Parse error: " + err)));
                 continue;
             }
             if (!msg.IsObject()) {
-                WriteLineBlocking(h, McpSerializeRpcMessage(McpMakeRpcError(JsonValue::MakeNull(), static_cast<int>(McpRpcErrorCode::InvalidRequest), "Invalid Request")));
+                WriteLine(McpSerializeRpcMessage(McpMakeRpcError(JsonValue::MakeNull(), static_cast<int>(McpRpcErrorCode::InvalidRequest), "Invalid Request")));
                 continue;
             }
             const JsonValue* method = msg.Find("method");
             const JsonValue* id = msg.Find("id");
-            const bool isNotification = !id || id->IsNull();
+            const bool isNotification = (id == nullptr);
             if (method && method->IsString() && method->stringVal == "notifications/cancelled") {
                 const JsonValue* params = msg.Find("params");
                 const JsonValue* rid = params ? params->Find("requestId") : nullptr;
@@ -612,28 +677,42 @@ struct McpBridgeServer::Impl : public std::enable_shared_from_this<McpBridgeServ
                 }
             }
             CloseHandle(ov.hEvent);
-            if (stop.load()) { CloseHandle(h); break; }
+            if (stop.load()) {
+                std::lock_guard<std::mutex> lock(mutex);
+                RetireConnectionLocked();
+                CloseHandle(h);
+                break;
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 pipe = h;
                 queue.clear();
                 inFlight = false;
                 inFlightCancel.reset();
+                inFlightId = JsonValue::MakeNull();
             }
-            if (Authenticate(h)) {
+            bool flush = true;
+            if (Authenticate(h, flush)) {
                 connections.fetch_add(1);
                 LogInfo("[mcp-bridge] client connected (" + endpoint.pipeName + ")");
-                ServeConnection(h);
+                flush = ServeConnection(h);
             } else {
                 LogWarn("[mcp-bridge] rejected a client (handshake failed)");
             }
-            FlushFileBuffers(h);
-            DisconnectNamedPipe(h);
+            // Retire the connection FIRST (cancel + invalidate `pipe` under
+            // the lock) so a late reply from an asynchronous handler can
+            // never reach this handle; then tear the pipe down.
+            bool stopping = false;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                pipe = INVALID_HANDLE_VALUE;
-                queue.clear();
+                stopping = stop.load();
+                RetireConnectionLocked();
             }
+            // FlushFileBuffers blocks until the client has read everything;
+            // skip it while stopping so the UI thread's Stop() returns at
+            // once, and after an oversized line (that client never reads).
+            if (!stopping && flush) FlushFileBuffers(h);
+            DisconnectNamedPipe(h);
             CloseHandle(h);
         }
     }
@@ -673,6 +752,17 @@ ErrorInfo McpBridgeServer::Start(Handler handler, const std::string& projectName
     }
     if (!im.running.load()) {
         if (im.thread.joinable()) im.thread.join();
+        // The thread never got to serve: release the event and make sure a
+        // half-written endpoint is not left behind.
+        if (im.stopEvent) { CloseHandle(im.stopEvent); im.stopEvent = nullptr; }
+        {
+            std::lock_guard<std::mutex> lock(im.mutex);
+            im.pipe = INVALID_HANDLE_VALUE;
+            im.queue.clear();
+            im.inFlight = false;
+            im.inFlightCancel.reset();
+        }
+        RemoveMcpBridgeFile(im.endpoint);
         return BridgeError(kMcpBridgeErrUnavailable, im.startError);
     }
     ErrorInfo written = WriteMcpBridgeFile(im.endpoint);
@@ -688,10 +778,18 @@ void McpBridgeServer::Stop() {
     Impl& im = *impl_;
     if (!im.thread.joinable()) return;
     im.stop = true;
+    // Flip the in-flight cancel flag and retire the active connection BEFORE
+    // signalling the thread so an asynchronous handler releases immediately
+    // and can never write to a closing pipe.
+    {
+        std::lock_guard<std::mutex> lock(im.mutex);
+        im.RetireConnectionLocked();
+    }
     if (im.stopEvent) SetEvent(im.stopEvent);
     if (im.thread.joinable()) im.thread.join();
     {
         std::lock_guard<std::mutex> lock(im.mutex);
+        if (im.inFlightCancel) im.inFlightCancel->store(true);
         im.pipe = INVALID_HANDLE_VALUE;
         im.queue.clear();
         im.inFlight = false;
@@ -723,7 +821,7 @@ Result<std::string> McpBridgeServer::DescribeDacl() const {
 struct McpBridgeClient::Impl {
     HANDLE pipe = INVALID_HANDLE_VALUE;
     std::unique_ptr<LineReader> reader;
-    std::mutex writeMutex;
+    mutable std::mutex writeMutex;   // guards `pipe` against Close()/Connected()
 };
 
 McpBridgeClient::McpBridgeClient() : impl_(std::make_unique<Impl>()) {}
@@ -753,13 +851,26 @@ Result<bool> McpBridgeClient::Connect(const McpBridgeEndpoint& endpoint, uint32_
     }
     DWORD mode = PIPE_READMODE_BYTE | PIPE_WAIT;
     SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
-    // Verify the server process belongs to our own user before presenting the token.
+    // The endpoint names the editor's PID: a pipe served by a different
+    // process (stale endpoint file, name collision) is refused first, before
+    // any process is opened or token is presented.
     ULONG serverPid = 0;
-    std::string ownSid, serverSid;
-    std::vector<uint8_t> storage;
-    if (!GetNamedPipeServerProcessId(h, &serverPid) || !SidOfProcessUser(serverPid, serverSid, storage)) {
+    if (!GetNamedPipeServerProcessId(h, &serverPid)) {
         CloseHandle(h);
         return Result<bool>::Failure(BridgeError(kMcpBridgeErrUserMismatch, "cannot identify the bridge server process"));
+    }
+    if (endpoint.serverPid != 0 && serverPid != endpoint.serverPid) {
+        CloseHandle(h);
+        return Result<bool>::Failure(BridgeError(kMcpBridgeErrUserMismatch,
+            "the bridge pipe is served by process " + std::to_string(serverPid) + ", not the editor (" +
+            std::to_string(endpoint.serverPid) + ") announced in the endpoint file"));
+    }
+    // Verify the server process belongs to our own user before presenting the token.
+    std::string ownSid, serverSid;
+    std::vector<uint8_t> storage;
+    if (!SidOfProcessUser(serverPid, serverSid, storage)) {
+        CloseHandle(h);
+        return Result<bool>::Failure(BridgeError(kMcpBridgeErrUserMismatch, "cannot identify the bridge server process user"));
     }
     Result<std::string> own = CurrentUserSidString();
     if (!own.Ok() || own.value != serverSid) {
@@ -789,18 +900,24 @@ Result<bool> McpBridgeClient::Connect(const McpBridgeEndpoint& endpoint, uint32_
         CloseHandle(h);
         return Result<bool>::Failure(BridgeError(kMcpBridgeErrAuth, "token rejected by the editor (" + reply.GetString("code") + ")"));
     }
-    im.pipe = h;
-    im.reader = std::make_unique<LineReader>(h);
+    {
+        std::lock_guard<std::mutex> lock(im.writeMutex);
+        im.pipe = h;
+        im.reader = std::make_unique<LineReader>(h);
+    }
     return Result<bool>::Success(true);
 }
 
 Result<std::string> McpBridgeClient::Call(const std::string& requestLine, uint32_t timeoutMs) {
     Impl& im = *impl_;
-    if (im.pipe == INVALID_HANDLE_VALUE || !im.reader) {
-        return Result<std::string>::Failure(BridgeError(kMcpBridgeErrClosed, "not connected"));
-    }
+    // The handle is copied under the write lock so a concurrent Close() can
+    // never release it while WriteLineBlocking is using it. `reader` is only
+    // ever touched by the calling (main) thread.
     {
         std::lock_guard<std::mutex> lock(im.writeMutex);
+        if (im.pipe == INVALID_HANDLE_VALUE || !im.reader) {
+            return Result<std::string>::Failure(BridgeError(kMcpBridgeErrClosed, "not connected"));
+        }
         if (!WriteLineBlocking(im.pipe, requestLine)) {
             return Result<std::string>::Failure(BridgeErrorWin32(kMcpBridgeErrClosed, "bridge write"));
         }
@@ -829,20 +946,30 @@ void McpBridgeClient::SendCancel(const JsonValue& requestId) {
 
 void McpBridgeClient::SendNotification(const JsonValue& notification) {
     Impl& im = *impl_;
-    if (im.pipe == INVALID_HANDLE_VALUE) return;
     std::lock_guard<std::mutex> lock(im.writeMutex);
+    if (im.pipe == INVALID_HANDLE_VALUE) return;
     WriteLineBlocking(im.pipe, SerializeJson(notification, 0));
 }
 
 void McpBridgeClient::Close() {
     Impl& im = *impl_;
-    im.reader.reset();
-    if (im.pipe != INVALID_HANDLE_VALUE) {
-        CloseHandle(im.pipe);
+    // Take the handle away under the write lock (a SendCancel from the reader
+    // thread either completes before this or sees no handle), then finish
+    // the reader's pending I/O while the handle is still open, then close.
+    HANDLE h = INVALID_HANDLE_VALUE;
+    {
+        std::lock_guard<std::mutex> lock(im.writeMutex);
+        h = im.pipe;
         im.pipe = INVALID_HANDLE_VALUE;
     }
+    im.reader.reset();
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 }
 
-bool McpBridgeClient::Connected() const noexcept { return impl_->pipe != INVALID_HANDLE_VALUE; }
+bool McpBridgeClient::Connected() const {
+    Impl& im = *impl_;
+    std::lock_guard<std::mutex> lock(im.writeMutex);
+    return im.pipe != INVALID_HANDLE_VALUE;
+}
 
 } // namespace mortalsc

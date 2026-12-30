@@ -91,8 +91,10 @@ struct McpToolContext {
     EditTimeline staged;
     bool hasStaged = false;
     // Optional host services; empty = the tool reports UNSUPPORTED.
+    // `cancelFlag` lets a long render (canvas_snapshot) honour cancellation.
     std::function<Result<McpSnapshotInfo>(const EditTimeline& timeline, int64_t at100ns,
-                                          const std::string& outPathUtf8, uint32_t maxWidth)> renderSnapshot;
+                                          const std::string& outPathUtf8, uint32_t maxWidth,
+                                          const std::atomic<bool>* cancelFlag)> renderSnapshot;
     // Speech configuration of the host (v0.13 channels). `speechConfigured`
     // is decided by the host (API enabled, or the Windows language pack for
     // `speech.languageTag` is installed) so the tool can explain its status.
@@ -105,6 +107,11 @@ struct McpToolContext {
     std::chrono::steady_clock::time_point deadline{};
     // Snapshot output dir overrides via arguments (per call).
     std::string lastSnapshotPathUtf8;
+    // Package files this call created BEFORE the host applied the staged
+    // write (media copy, sticker copy, synthesized WAV). ExecuteMcpToolCall
+    // removes them again when the apply fails or is impossible, so a
+    // REVISION_CONFLICT never leaves orphan files in the package.
+    std::vector<std::string> ownedPackageFilesUtf8;
 
     bool Cancelled() const noexcept { return cancelFlag && cancelFlag->load(); }
     bool TimedOut() const noexcept {

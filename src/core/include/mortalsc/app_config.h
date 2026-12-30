@@ -151,6 +151,14 @@ struct AppConfig {
     uint32_t assistantTimeoutMs = kAssistantTimeoutDefaultMs;
 };
 
+// Validates the assistant's compatible Tool-Calling endpoint with the same
+// security rules as the v0.13 speech API (ValidateSpeechApiConfig): https://
+// only (plain http:// solely for the exact loopback hosts localhost /
+// 127.0.0.1 / ::1 / [::1]), no userinfo, no whitespace or control characters
+// in the URL or the key, a non-empty model name. Returns InvalidArgument
+// with an actionable (Chinese) message on the first violation.
+ErrorInfo ValidateAssistantApiConfig(const std::string& baseUrl, const std::string& model, const std::string& apiKey);
+
 // Encrypts / decrypts a local secret using current-user Windows DPAPI (CryptProtectData).
 // Encoded format: "dpapi:<base64>". Returns empty string on empty input or failure.
 std::string ProtectLocalSecretDpapi(const std::string& plaintext);

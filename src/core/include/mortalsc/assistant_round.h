@@ -22,6 +22,14 @@ namespace mortalsc {
 // is no longer the current one) while Ctrl+Z still undoes step by step.
 // Rejected writes (REVISION_CONFLICT etc.) never reach OnAssistantCommit, so
 // they never enter the history.
+//
+// Round lifetime vs. undoability
+//   Begin() opens the coalescing window, End() (when the round finishes)
+//   closes it: a later assistant write that arrives while no round is active
+//   (e.g. an external MCP client through the bridge) is pushed as its own
+//   history step instead of being merged into the finished round. The
+//   finished round stays undoable as a whole ("撤销本轮") for as long as its
+//   final state is still the current history state.
 // ---------------------------------------------------------------------------
 
 struct AssistantStepRecord {
@@ -62,13 +70,20 @@ public:
     // A manual edit between two assistant writes breaks the round: its final
     // state can no longer be undone as a whole, so CanUndoRound() is false
     // for the rest of the round (Ctrl+Z still undoes step by step).
+    // A write while NO round is active never coalesces and is not counted as
+    // a round write: it becomes its own history step, so the finished round
+    // keeps its own snapshot underneath it.
     void OnAssistantCommit(EditHistory& history, std::shared_ptr<const EditTimeline> next) {
         if (!next) return;
-        const bool coalesce = active_ && touched_ && finalState_ && history.Current() == finalState_;
+        if (!active_) {
+            history.Push(next);
+            return;
+        }
+        const bool coalesce = touched_ && finalState_ && history.Current() == finalState_;
         if (coalesce) {
             history.ReplaceCurrent(next);
         } else {
-            if (active_ && touched_) broken_ = true;
+            if (touched_) broken_ = true;
             history.Push(next);
             touched_ = true;
         }
@@ -78,9 +93,10 @@ public:
 
     // True when the round's final state is the current history state and no
     // manual edit interleaved, i.e. one Undo() restores exactly the pre-round
-    // snapshot.
+    // snapshot. Holds during and after the round (a later standalone write
+    // moves the current state away from finalState_ and disables it again).
     bool CanUndoRound(const EditHistory& history) const noexcept {
-        return active_ && touched_ && !broken_ && finalState_ && history.Current() == finalState_ && history.CanUndo();
+        return touched_ && !broken_ && finalState_ && history.Current() == finalState_ && history.CanUndo();
     }
 
     // Undoes the whole round; returns the restored snapshot or nullptr.

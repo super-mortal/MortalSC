@@ -1660,6 +1660,7 @@ Result<ImportMediaOutcome> ImportMedia(
     // Package-relative ("media/<name>") for copies, absolute for references.
     outcome.storedPathUtf8 = src.path;
     outcome.copied = !src.external;
+    outcome.createdNew = createdNewCopy;
     outcome.sourceId = src.id;
     outcome.clipId = clip.id;
     return Result<ImportMediaOutcome>::Success(std::move(outcome));

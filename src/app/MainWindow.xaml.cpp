@@ -12959,6 +12959,15 @@ namespace winrt::MortalSC::implementation
                     " tab=" + std::to_string(ed->LeftPaneTab()) + " tab_before=" + std::to_string(tabBefore) +
                     " bridge=" + tf(ed->AssistantBridgeRunningForTest()));
                 if (!st->unconfiguredOk) { failNow("unconfigured_state_failed"); return; }
+
+                // Provider UI switching (P0 regression): selecting CLI/API in the
+                // combo box reveals the matching inputs and enforces URL validation.
+                {
+                    std::string uiDetail;
+                    const bool providerUiOk = ed->VerifyAssistantProviderUiForTest(uiDetail);
+                    logLine(std::string("SMOKE_V15_PROVIDER_UI ok=") + tf(providerUiOk) + " " + uiDetail);
+                    if (!providerUiOk) { failNow("provider_ui_failed:" + uiDetail); return; }
+                }
                 ed->SwitchLeftPaneTab(tabBefore);
 
                 // Enable (in-memory override; config.json untouched) with the built-in demo provider.
