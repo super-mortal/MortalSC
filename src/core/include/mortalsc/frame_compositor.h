@@ -354,7 +354,7 @@ struct ProjectPreviewDecodeStats {
     uint64_t seeks = 0;           // SetCurrentPosition calls
     uint64_t framesDecoded = 0;   // samples pulled from the decoder
     uint64_t ringHits = 0;        // requests served from the recent-frame ring
-    uint64_t endBackOffs = 0;     // near-end retries (seek returned no sample)
+    uint64_t endBackOffs = 0;     // requests served after backing off from the end of the stream (counted per served request, not per attempt)
     uint64_t seekUs = 0;          // cumulative SetCurrentPosition + first-sample latency (microseconds)
     uint64_t readUs = 0;          // cumulative ReadSample time (microseconds)
     uint64_t normalizeUs = 0;     // cumulative NV12 de-stride/crop time (microseconds)
@@ -375,6 +375,11 @@ ProjectPreviewFrameResult RenderProjectPreviewFrame(
 // keeps a persistent NV12 scrub decoder (sequential steps + recent-frame ring),
 // caches the converted base frame at the current frame, raw mouse/key events,
 // bounded ZeroPhaseSpringTrack cache, and GPU SharedFrameCompositor resources.
+// Threading: Open, RenderFrame and Close must all run on the SAME thread (the
+// editor's preview worker). The scrub decoder initializes COM and Media
+// Foundation on that thread and only uninitializes COM when Close() is called
+// from it; a Close() from another thread releases the reader but leaves the
+// thread's COM apartment alone.
 class ProjectPreviewSession {
 public:
     ProjectPreviewSession();

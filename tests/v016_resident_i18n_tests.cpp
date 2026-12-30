@@ -963,6 +963,107 @@ void TestEditorOwnedConfigMerge() {
 }
 
 // ---------------------------------------------------------------------------
+// Settings centre XAML event bindings: every handler MainWindow.xaml names is
+// declared in MainWindow.xaml.h and defined in MainWindow.xaml.cpp, and every
+// input control of the assistant page carries the change event of its kind.
+// The "单轮超时" combo once had none, so a change left the page Clean and was
+// silently dropped on a page / language switch.
+// ---------------------------------------------------------------------------
+
+void TestSettingsXamlEventBindings() {
+    ++g_cases;
+    namespace fs = std::filesystem;
+    const fs::path root = FindRepoRoot();
+    EXPECT_FALSE(root.empty());
+    if (root.empty()) return;
+    const fs::path appDir = root / "src" / "app";
+    const std::string xaml = ReadFileBytes(appDir / "MainWindow.xaml");
+    const std::string header = ReadFileBytes(appDir / "MainWindow.xaml.h");
+    const std::string source = ReadFileBytes(appDir / "MainWindow.xaml.cpp");
+    EXPECT_FALSE(xaml.empty());
+    EXPECT_FALSE(header.empty());
+    EXPECT_FALSE(source.empty());
+    if (xaml.empty() || header.empty() || source.empty()) return;
+
+    // (a) Assistant page inputs: the opening tag carries the control's change event.
+    struct Input { const char* name; const char* type; const char* attr; };
+    static constexpr Input kAssistantInputs[] = {
+        {"SettingsAssistantEnabledToggle", "ToggleSwitch", "Toggled"},
+        {"SettingsAssistantProviderCombo", "ComboBox", "SelectionChanged"},
+        {"SettingsAssistantCliCommandBox", "TextBox", "TextChanged"},
+        {"SettingsAssistantApiUrlBox", "TextBox", "TextChanged"},
+        {"SettingsAssistantApiModelBox", "TextBox", "TextChanged"},
+        {"SettingsAssistantApiKeyBox", "PasswordBox", "PasswordChanged"},
+        {"SettingsAssistantTimeoutCombo", "ComboBox", "SelectionChanged"},
+    };
+    for (const Input& in : kAssistantInputs) {
+        const std::string openTag = "<" + std::string(in.type) + " x:Name=\"" + in.name + "\"";
+        const size_t at = xaml.find(openTag);
+        EXPECT_TRUE(at != std::string::npos);
+        if (at == std::string::npos) continue;
+        const size_t end = xaml.find('>', at);
+        EXPECT_TRUE(end != std::string::npos);
+        if (end == std::string::npos) continue;
+        const std::string tag = xaml.substr(at, end - at);
+        const std::string binding = std::string(in.attr) + "=\"";
+        const size_t b = tag.find(binding);
+        EXPECT_TRUE(b != std::string::npos);
+        if (b == std::string::npos) {
+            std::cerr << "   assistant input without " << in.attr << " binding: " << in.name << "\n";
+            continue;
+        }
+        const size_t nameStart = b + binding.size();
+        const size_t nameEnd = tag.find('"', nameStart);
+        const std::string handler = tag.substr(nameStart, nameEnd == std::string::npos ? std::string::npos : nameEnd - nameStart);
+        EXPECT_FALSE(handler.empty());
+        EXPECT_TRUE(header.find("void " + handler + "(") != std::string::npos);
+        EXPECT_TRUE(source.find("void MainWindow::" + handler + "(") != std::string::npos);
+    }
+
+    // (b) Every handler named by an event attribute in MainWindow.xaml is
+    //     declared in the header and defined in the source (the XAML compiler
+    //     only fails the build for a missing definition; a stale declaration
+    //     or a typo in the .h passes silently until the page is opened).
+    static constexpr std::string_view kEventAttrs[] = {
+        "Click=\"", "SelectionChanged=\"", "Toggled=\"", "TextChanged=\"", "PasswordChanged=\"", "ValueChanged=\""
+    };
+    std::set<std::string> handlers;
+    for (const std::string_view attr : kEventAttrs) {
+        size_t pos = 0;
+        while ((pos = xaml.find(attr, pos)) != std::string::npos) {
+            // A whole attribute (`Click="` must not match inside `ItemClick="`).
+            const bool whole = pos > 0 && (xaml[pos - 1] == ' ' || xaml[pos - 1] == '\t' || xaml[pos - 1] == '\n' || xaml[pos - 1] == '\r');
+            const size_t start = pos + attr.size();
+            const size_t close = xaml.find('"', start);
+            if (close == std::string::npos) break;
+            if (whole) {
+                const std::string name = xaml.substr(start, close - start);
+                if (!name.empty() && name.find('{') == std::string::npos && name.find(' ') == std::string::npos) handlers.insert(name);
+            }
+            pos = close;
+        }
+    }
+    size_t missingDecl = 0;
+    size_t missingDef = 0;
+    for (const std::string& h : handlers) {
+        if (header.find("void " + h + "(") == std::string::npos) {
+            ++missingDecl;
+            std::cerr << "   XAML handler not declared: " << h << "\n";
+        }
+        if (source.find("void MainWindow::" + h + "(") == std::string::npos) {
+            ++missingDef;
+            std::cerr << "   XAML handler not defined: " << h << "\n";
+        }
+    }
+    EXPECT_EQ(missingDecl, size_t(0));
+    EXPECT_EQ(missingDef, size_t(0));
+    // 166 unique handlers for 181 bindings when this scan was added; the floor
+    // only guards against the scan silently matching nothing.
+    EXPECT_TRUE(handlers.size() >= 160);
+    std::cout << "   MainWindow.xaml event handlers scanned: " << handlers.size() << "\n";
+}
+
+// ---------------------------------------------------------------------------
 // Environment report (smoke; device facts vary per machine)
 // ---------------------------------------------------------------------------
 
@@ -2146,6 +2247,7 @@ int main() {
         {"transport refuses plaintext", TestTransportRefusesPlaintext},
         {"config round-trip & legacy compat", TestConfigRoundTripAndLegacyCompat},
         {"editor-owned config merge", TestEditorOwnedConfigMerge},
+        {"settings xaml event bindings", TestSettingsXamlEventBindings},
         {"environment report shape", TestEnvironmentReportShape},
         // Regression coverage added for the independent v0.16.0 review
         {"semantic version strict grammar", TestSemanticVersionStrictGrammar},

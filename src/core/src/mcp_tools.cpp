@@ -501,7 +501,7 @@ std::vector<McpToolDefinition> MakeDefinitions() {
         s.Add("durationSec", PropNumber("Length (add_transition: required; add_overlay: template default; update: re-time an overlay).", 0.001, 43200.0));
         s.Add("track", PropInt("Overlay lane 0..1 (add_overlay: default = lowest free lane; update: move the card).", 0, kHtmlMotionMaxOverlayTracks - 1));
         s.Add("params", Prop("object", "Template parameter overrides name -> string (Lines / Code: '\\n' between rows). \"\" or the default value removes an override."));
-        s.Add("elements", Prop("array", "Element edits [{elementId (required), hidden, offsetX, offsetY, scale, rotation, color, fontWeight, imagePath}]; only the supplied fields change (color \"\" / fontWeight 0 restore the template)."));
+        s.Add("elements", Prop("array", "Element edits [{elementId (required), hidden, offsetX, offsetY, scale, rotation, color, fontWeight, imagePath}]; only the supplied fields change (color \"\" / fontWeight 0 restore the template). imagePath: PNG / JPEG / WebP / GIF up to 32 MiB, copied into <package>/html-motion."));
         s.Add("showCameraSlot", Prop("boolean", "Show / hide the embedded camera picture-in-picture slot."));
         s.Add("slotRect", Prop("object", "Camera slot rect {left, top, width, height}, canvas-normalized inside [0, 1]."));
         s.Add("slotCornerRadius", PropNumber("Camera slot corner radius 0..1 (0.5 = ellipse).", 0.0, 1.0));
@@ -514,8 +514,10 @@ std::vector<McpToolDefinition> MakeDefinitions() {
         out.push_back(Def(mcp::kToolEditHtmlMotion,
             "Edits the HTML motion track (v0.14): add an overlay card on a lane, insert a full-screen chapter "
             "transition on the main track (later clips shift), update the timing / lane / parameters / element "
-            "edits / camera slot / audio of a clip, or remove it. An imagePath is copied into the package "
-            "(<package>/html-motion). Writes through the transaction (revision required).", s.Build()));
+            "edits / camera slot / audio of a clip, or remove it. Every element imagePath is copied into "
+            "the package (<package>/html-motion) and reported in structuredContent.images "
+            "[{elementId, imagePath, copied}] (imagePath / imageCopied keep the last copied one). "
+            "Writes through the transaction (revision required).", s.Build()));
     }
     return out;
 }
@@ -2207,6 +2209,11 @@ McpToolResult ToolEditHtmlMotion(const JsonValue& args, McpToolContext& ctx) {
     // belongs to the transaction (ExecuteMcpToolCall removes it when nothing is persisted) ----
     std::string copiedImageRel;
     bool imageCopied = false;
+    // One entry per image edit ({elementId, imagePath (package-relative), copied})
+    // so a call with several images reports every element; `imagePath` in the
+    // result stays the last one (and only when something was copied) for
+    // compatibility with callers written against single-image calls.
+    JsonValue images = JsonValue::MakeArray();
     for (HtmlElementEditArgs& x : elements) {
         if (!x.imagePath || x.imagePath->empty()) continue;
         if (ctx.Cancelled()) return McpToolResult::Fail(mcp::kErrCancelled, "cancelled before copying the image");
@@ -2214,7 +2221,9 @@ McpToolResult ToolEditHtmlMotion(const JsonValue& args, McpToolContext& ctx) {
             return McpToolResult::Fail(mcp::kErrUnsupported, "no package is open; image replacements are stored inside the package");
         }
         bool createdNew = false;
-        Result<std::string> copied = CopyHtmlMotionImageIntoPackage(ctx.packageDirUtf8, *x.imagePath, &createdNew);
+        // The copy polls the cancellation flag between its 1 MiB chunks and
+        // removes the partial file when it fires.
+        Result<std::string> copied = CopyHtmlMotionImageIntoPackage(ctx.packageDirUtf8, *x.imagePath, &createdNew, ctx.cancelFlag);
         if (!copied.Ok()) return FailOf(copied.error);
         if (createdNew) {
             const std::filesystem::path abs = (PathFromUtf8(ctx.packageDirUtf8) / PathFromUtf8(copied.value)).lexically_normal();
@@ -2223,6 +2232,11 @@ McpToolResult ToolEditHtmlMotion(const JsonValue& args, McpToolContext& ctx) {
         }
         *x.imagePath = copied.value; // package-relative from here on
         copiedImageRel = copied.value;
+        JsonValue image = JsonValue::MakeObject();
+        image["elementId"] = JStr(x.elementId);
+        image["imagePath"] = JStr(copied.value);
+        image["copied"] = JBool(createdNew);
+        images.Push(std::move(image));
     }
 
     // ---- chain the pure operations on a copy ----
@@ -2378,6 +2392,7 @@ McpToolResult ToolEditHtmlMotion(const JsonValue& args, McpToolContext& ctx) {
         s["imagePath"] = JStr(copiedImageRel);
         s["imageCopied"] = JBool(true);
     }
+    if (!images.arrayVal.empty()) s["images"] = std::move(images);
     std::string text = "html motion " + op + " ok: " + kind + " " + clipIdOut + (isRemove ? std::string() : " (" + declaredBy + ")") +
                        ", " + std::to_string(ctx.staged.htmlMotion.overlays.size()) + " overlay(s), " +
                        std::to_string(HtmlMotionTransitionCount(ctx.staged)) + " transition(s)";

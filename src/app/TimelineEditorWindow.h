@@ -4188,6 +4188,9 @@ namespace mortalsc::ui
         m_timelineCtl.SetSnapTimes(te_detail::CollectSnapTimes(*m_timeline, m_playhead100ns));
         m_timelineCtl.SetMergeBoundaries(m_mergeBoundaries);
         // Drop selections that no longer exist, then honour a pending selection.
+        // The pending ids are honoured in lane order (main track, motion, camera
+        // motion, audio, visual, HTML); the first one that lands owns the selection
+        // (see DropOtherLaneSelections).
         if (!m_pendingSelection.empty())
         {
             m_selection.clear();
@@ -4323,31 +4326,15 @@ namespace mortalsc::ui
             if (te_html_ui::ClipExists(*m_timeline, m_pendingHtmlSelId))
             {
                 m_htmlSelId = m_pendingHtmlSelId;
+                // A freshly added card is neither inside an element edit nor a crop-drag gesture.
                 m_htmlSelElementId.clear();
                 m_htmlDragging = false;
                 m_htmlDragHandle = CropDragHandle::None;
-                m_motionSel.Clear();
-                m_camMotionSelId.clear();
-                m_pendingCamMotionSelId.clear();
-                m_pendingAudioSelId.clear();
-                m_audioSelId.clear();
-                m_visualSelId.clear();
-                // v0.13: exclusive with the subtitle cue selection as well.
-                if (!m_subSelId.empty())
-                {
-                    m_subSelId.clear();
-                    m_timelineCtl.SetSubtitleSelection(std::string());
-                }
+                // v0.13.x / v0.14: the pending HTML selection is exclusive with every
+                // other lane at window level too; the shared helper also resets the
+                // visual crop-drag flags exactly like the other pending branches.
+                DropOtherLaneSelections(LaneSelection::Html);
                 m_timelineCtl.SetHtmlSelection(m_htmlSelId);
-                m_timelineCtl.SetVisualSelection(std::string());
-                m_timelineCtl.SetCameraMotionSelection({});
-                m_timelineCtl.SetAudioSelection(std::string());
-                m_timelineCtl.SetMotionSelection(m_motionSel.kind, std::string());
-                if (!m_selection.empty())
-                {
-                    m_selection.clear();
-                    m_timelineCtl.SetSelection({});
-                }
                 m_playhead100ns = te_html_ui::StartOf(*m_timeline, m_htmlSelId);
             }
             m_pendingHtmlSelId.clear();
@@ -4389,6 +4376,11 @@ namespace mortalsc::ui
 
     inline void TimelineEditorWindow::DropOtherLaneSelections(LaneSelection keep)
     {
+        // Pending-selection rule: AfterTimelineChanged honours the pending ids in lane
+        // order (main track, motion, camera motion, audio, visual, HTML). The lane that
+        // lands drops every other lane's current selection AND its pending id, so when
+        // an operation ever sets two pending ids the earliest lane in that order wins.
+        // Every existing operation sets at most one pending id.
         // Subtitle first: the main-track SetSelection({}) below raises
         // OnTimelineSelectionChanged -> UpdateInspector, whose subtitle part
         // mirrors m_subSelId back into the control, so it must be gone by then.
@@ -4397,25 +4389,29 @@ namespace mortalsc::ui
             m_subSelId.clear();
             m_timelineCtl.SetSubtitleSelection(std::string());
         }
-        if (keep != LaneSelection::Motion && !m_motionSel.Empty())
+        if (keep != LaneSelection::Motion && (!m_motionSel.Empty() || !m_pendingMotionSel.Empty()))
         {
             m_motionSel.Clear();
+            m_pendingMotionSel.Clear();
             m_3dKeyframeIndex = 0;
             m_timelineCtl.SetMotionSelection(MotionClipKind::Zoom, std::string());
         }
-        if (keep != LaneSelection::CameraMotion && !m_camMotionSelId.empty())
+        if (keep != LaneSelection::CameraMotion && (!m_camMotionSelId.empty() || !m_pendingCamMotionSelId.empty()))
         {
             m_camMotionSelId.clear();
+            m_pendingCamMotionSelId.clear();
             m_timelineCtl.SetCameraMotionSelection(std::string());
         }
-        if (keep != LaneSelection::Audio && !m_audioSelId.empty())
+        if (keep != LaneSelection::Audio && (!m_audioSelId.empty() || !m_pendingAudioSelId.empty()))
         {
             m_audioSelId.clear();
+            m_pendingAudioSelId.clear();
             m_timelineCtl.SetAudioSelection(std::string());
         }
-        if (keep != LaneSelection::Visual && !m_visualSelId.empty())
+        if (keep != LaneSelection::Visual && (!m_visualSelId.empty() || !m_pendingVisualSelId.empty()))
         {
             m_visualSelId.clear();
+            m_pendingVisualSelId.clear();
             m_visualDragging = false;
             m_visualDragHandle = CropDragHandle::None;
             m_timelineCtl.SetVisualSelection(std::string());
@@ -4430,9 +4426,10 @@ namespace mortalsc::ui
             m_htmlDragHandle = CropDragHandle::None;
             m_timelineCtl.SetHtmlSelection(std::string());
         }
-        if (keep != LaneSelection::MainTrack && !m_selection.empty())
+        if (keep != LaneSelection::MainTrack && (!m_selection.empty() || !m_pendingSelection.empty()))
         {
             m_selection.clear();
+            m_pendingSelection.clear();
             m_timelineCtl.SetSelection({});
         }
     }

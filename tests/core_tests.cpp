@@ -16,7 +16,7 @@
 #include "mortalsc/feature_support.h"
 #include "mortalsc/file_uri.h"
 #include "mortalsc/frame_compositor.h"
-#include "mortalsc/frame_compositor_test_hooks.h"
+#include "frame_compositor_test_hooks.h"
 #include "mortalsc/prompter.h"
 #include "mortalsc/hotkeys.h"
 #include "mortalsc/logger.h"
@@ -8161,7 +8161,9 @@ void TestV07Nv12ToBgraPairedConversionBitIdentity() {
         {2, 2}, {4, 2}, {2, 4}, {16, 5}, {64, 64}, {320, 180}, {640, 360}, {1920, 1080},
     };
     for (const Size& s : sizes) {
-        std::vector<uint8_t> nv12(static_cast<size_t>(s.w) * s.h * 3u / 2u);
+        // NV12 with an odd height has ceil(h / 2) chroma rows: Y = w*h, UV = w*ceil(h/2).
+        // (w * h * 3 / 2 would be 8 bytes short for {16, 5}.)
+        std::vector<uint8_t> nv12(static_cast<size_t>(s.w) * s.h + static_cast<size_t>(s.w) * ((s.h + 1u) / 2u));
         for (auto& b : nv12) b = nextByte();
         std::vector<uint8_t> reference;
         const bool match = frame_compositor_test::Nv12ToBgraConversionsMatchForTest(nv12.data(), s.w, s.h, reference);

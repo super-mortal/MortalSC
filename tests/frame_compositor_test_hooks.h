@@ -1,5 +1,10 @@
 #pragma once
 
+// Test-only helper for mortal_core_tests: the bit-identity check between the
+// export NV12 -> BGRA conversion and the preview's 2x2-paired variant. It is
+// compiled into the test executable only (tests/frame_compositor_test_hooks.cpp),
+// never into mortal_core.
+
 #include <cstdint>
 #include <vector>
 

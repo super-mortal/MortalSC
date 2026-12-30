@@ -1147,6 +1147,53 @@ void TestValidation() {
         EXPECT_EQ(problems([&]{ EditTimeline x = addOk.value; x.htmlMotion.overlays.push_back(bullet); return x; }()), "");
         EXPECT_TRUE(AddHtmlMotionOverlay(longBase, bullet).Ok());
     }
+    // Main-track transitions get the same ceiling through the timeline
+    // validation itself, so a hand-edited file (ParseEditTimelineJson), a
+    // data swap (SetHtmlMotionClipData, i.e. the editor's template switch) and
+    // the direct validator all reject a transition longer than its template.
+    {
+        EditTimeline longBase = PaperTimeline(90.0);
+        Result<EditTimeline> ins = InsertHtmlMotionTransition(longBase, HtmlMotionTemplateId::BulletList, S(4.0), S(40.0));
+        EXPECT_TRUE(ins.Ok());
+        EXPECT_EQ(problems(ins.value), "");
+        const std::string motionId = [&] {
+            for (const auto& c : ins.value.clips) if (c.kind == EditClipKind::Motion) return c.id;
+            return std::string();
+        }();
+        EXPECT_FALSE(motionId.empty());
+        // The shared predicate: at the ceiling passes, above it fails, unknown templates pass
+        HtmlMotionClipData chapter = MakeHtmlMotionClipData(HtmlMotionTemplateId::ChapterOpener);   // max 30 s
+        EXPECT_TRUE(HtmlMotionTemplateMaxDurationProblem(chapter, S(30.0), "x").Ok());
+        const ErrorInfo over = HtmlMotionTemplateMaxDurationProblem(chapter, S(30.5), "x");
+        EXPECT_FALSE(over.Ok());
+        EXPECT_EQ(over.code, ErrorCode::InvalidArgument);
+        EXPECT_TRUE(Contains(over.message, "时长不能超过模板"));
+        EXPECT_TRUE(Contains(over.message, "30 s"));
+        HtmlMotionClipData unknown;
+        unknown.templateId = "nope";
+        EXPECT_TRUE(HtmlMotionTemplateMaxDurationProblem(unknown, S(1000.0), "x").Ok());
+        // A stretched Motion clip (what a hand-edited file carries) is reported against the clip
+        EditTimeline stretched = ins.value;
+        for (auto& c : stretched.clips) {
+            if (c.kind == EditClipKind::Motion) c.duration100ns = S(60.5);
+        }
+        const std::string stretchedMsg = problems(stretched);
+        EXPECT_TRUE(Contains(stretchedMsg, "时长不能超过模板"));
+        EXPECT_TRUE(Contains(stretchedMsg, "片段 " + motionId));
+        // Switching the 40 s bullet-list transition to chapter-opener (max 30 s) fails ...
+        Result<EditTimeline> sw = SetHtmlMotionClipData(ins.value, motionId, chapter);
+        EXPECT_FALSE(sw.Ok());
+        EXPECT_EQ(sw.error.code, ErrorCode::InvalidArgument);
+        EXPECT_TRUE(Contains(sw.error.message, "时长不能超过模板"));
+        EXPECT_TRUE(Contains(sw.error.message, motionId));
+        // ... while another 60 s template keeps the transition
+        Result<EditTimeline> swOk = SetHtmlMotionClipData(ins.value, motionId, MakeHtmlMotionClipData(HtmlMotionTemplateId::CodeExplainer));
+        EXPECT_TRUE(swOk.Ok());
+        EXPECT_EQ(problems(swOk.value), "");
+        EXPECT_EQ(HtmlMotionTransitionCount(swOk.value), size_t(1));
+        EXPECT_EQ(swOk.value.clips.size(), ins.value.clips.size());
+        EXPECT_TRUE(swOk.value.htmlMotion.overlays.empty());
+    }
     EXPECT_TRUE(Contains(with(MakeOverlay("clip-1", 1.0, 1.0)), "ID 重复：clip-1"));
     EXPECT_TRUE(Contains(with(MakeOverlay("", 1.0, 1.0)), "ID 不能为空"));
     {
@@ -1554,6 +1601,34 @@ void TestJsonPersistence() {
         const std::string fileText(file.begin(), file.end());
         EXPECT_TRUE(Contains(fileText, "\"htmlMotion\""));
         EXPECT_TRUE(Contains(fileText, "\"kind\": \"motion\""));
+    }
+
+    // A hand-edited file whose transition outruns its template (a 40 s
+    // bullet-list re-labelled chapter-opener, max 30 s) is rejected on load,
+    // and an over-ceiling transition is never written by save.
+    {
+        EditTimeline tl40 = InsertHtmlMotionTransition(PaperTimeline(90.0), HtmlMotionTemplateId::BulletList, S(4.0), S(40.0)).value;
+        const std::string js40 = SerializeEditTimelineJson(tl40);
+        EXPECT_TRUE(Contains(js40, "\"template\": \"bullet-list\""));
+        const std::string handEdited = ReplaceFirst(js40, "\"template\": \"bullet-list\"", "\"template\": \"chapter-opener\"");
+        EXPECT_NE(handEdited, js40);
+        Result<EditTimeline> rejected = ParseEditTimelineJson(handEdited);
+        EXPECT_FALSE(rejected.Ok());
+        EXPECT_EQ(rejected.error.code, ErrorCode::InvalidArgument);
+        EXPECT_TRUE(Contains(rejected.error.message, "edit_timeline.json 内容无效"));
+        EXPECT_TRUE(Contains(rejected.error.message, "时长不能超过模板"));
+        TempDir tmpCeiling(L"mortalsc_v014_json_ceiling");
+        const std::string pkgCeiling = PathToUtf8(tmpCeiling.dir / L"p.mortalsc");
+        EXPECT_TRUE(CreateProjectLayout(pkgCeiling).Ok());
+        EditTimeline stretched = tl40;
+        for (auto& c : stretched.clips) {
+            if (c.kind == EditClipKind::Motion) c.duration100ns = S(60.5);
+        }
+        const ErrorInfo saveErr = SaveEditTimeline(pkgCeiling, stretched, false);
+        EXPECT_FALSE(saveErr.Ok());
+        EXPECT_TRUE(Contains(saveErr.message, "时间线无效，拒绝保存"));
+        EXPECT_TRUE(Contains(saveErr.message, "时长不能超过模板"));
+        EXPECT_FALSE(HasEditTimelineFile(pkgCeiling));
     }
 
     // Schema 1..(current-1) upgrade: htmlMotion preserved when present, empty when absent; byte-identical re-save
@@ -2315,6 +2390,102 @@ void TestImageCopy() {
     {
         Result<std::string> dir = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(tmp.dir));
         EXPECT_FALSE(dir.Ok());
+    }
+    // Type / size / cancellation rules: the file header (not the extension) must be
+    // PNG / JPEG / WebP / GIF, the file may be at most kHtmlMotionImageMaxBytes, and a
+    // cancellation flag removes the partial copy. Dry runs (Resolve) apply the same
+    // type / size check so they report what the real copy would reject.
+    {
+        auto writeBytes = [](const fs::path& p, const std::vector<unsigned char>& bytes) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            if (!bytes.empty()) ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            return ofs.good();
+        };
+        // A text file named .png, an empty file and a truncated signature are rejected by both helpers; nothing is copied
+        const fs::path textPng = tmp.dir / L"text.png";
+        EXPECT_TRUE(writeBytes(textPng, {'n', 'o', 't', ' ', 'a', 'n', ' ', 'i', 'm', 'a', 'g', 'e'}));
+        const fs::path emptyPng = tmp.dir / L"empty.png";
+        EXPECT_TRUE(writeBytes(emptyPng, {}));
+        const fs::path shortPng = tmp.dir / L"short.png";
+        EXPECT_TRUE(writeBytes(shortPng, {0x89, 'P', 'N'}));
+        for (const fs::path& bad : {textPng, emptyPng, shortPng}) {
+            created = true;
+            Result<std::string> r = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(bad), &created);
+            EXPECT_FALSE(r.Ok());
+            EXPECT_FALSE(created);
+            Result<std::string> dry = ResolveHtmlMotionPackageImagePath(pkg, PathToUtf8(bad));
+            EXPECT_FALSE(dry.Ok());
+            if (bad == emptyPng) {
+                EXPECT_EQ(r.error.code, ErrorCode::InvalidArgument);
+                EXPECT_TRUE(Contains(r.error.message, "图片文件为空"));
+                EXPECT_TRUE(Contains(dry.error.message, "图片文件为空"));
+            } else {
+                EXPECT_EQ(r.error.code, ErrorCode::InvalidArgument);
+                EXPECT_TRUE(Contains(r.error.message, "不是受支持的图片"));
+                EXPECT_TRUE(Contains(dry.error.message, "不是受支持的图片"));
+            }
+        }
+        // Header-only JPEG / WebP / GIF files pass the sniff (the tool copies bytes, it never decodes)
+        struct Sig { const wchar_t* name; std::vector<unsigned char> bytes; };
+        const std::vector<Sig> signatures = {
+            {L"photo.jpg", {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01}},
+            {L"anim.webp", {'R', 'I', 'F', 'F', 0x10, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P'}},
+            {L"anim.gif", {'G', 'I', 'F', '8', '9', 'a', 0x01, 0x00}},
+        };
+        for (const Sig& sig : signatures) {
+            const fs::path f = tmp.dir / sig.name;
+            EXPECT_TRUE(writeBytes(f, sig.bytes));
+            created = false;
+            Result<std::string> r = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(f), &created);
+            EXPECT_TRUE(r.Ok());
+            EXPECT_TRUE(created);
+            EXPECT_EQ(r.value, std::string("html-motion/") + PathToUtf8(fs::path(sig.name).filename()));
+            std::vector<uint8_t> back;
+            EXPECT_TRUE(ReadFileBytes(tmp.dir / L"p.mortalsc" / L"html-motion" / fs::path(sig.name).filename(), back));
+            EXPECT_EQ(back.size(), sig.bytes.size());
+        }
+        // Exactly at the cap is accepted, one byte above is rejected (the header is a valid PNG)
+        {
+            std::vector<unsigned char> atCap(static_cast<size_t>(kHtmlMotionImageMaxBytes), 0x00);
+            const unsigned char pngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+            std::copy(pngSig, pngSig + 8, atCap.begin());
+            const fs::path atCapPng = tmp.dir / L"atcap.png";
+            EXPECT_TRUE(writeBytes(atCapPng, atCap));
+            Result<std::string> dry = ResolveHtmlMotionPackageImagePath(pkg, PathToUtf8(atCapPng));
+            EXPECT_TRUE(dry.Ok());
+            created = false;
+            Result<std::string> r = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(atCapPng), &created);
+            EXPECT_TRUE(r.Ok());
+            EXPECT_TRUE(created);
+            EXPECT_EQ(fs::file_size(tmp.dir / L"p.mortalsc" / L"html-motion" / L"atcap.png"), static_cast<uintmax_t>(kHtmlMotionImageMaxBytes));
+            atCap.push_back(0x00);
+            const fs::path overPng = tmp.dir / L"over.png";
+            EXPECT_TRUE(writeBytes(overPng, atCap));
+            created = true;
+            r = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(overPng), &created);
+            EXPECT_FALSE(r.Ok());
+            EXPECT_FALSE(created);
+            EXPECT_TRUE(Contains(r.error.message, "32 MiB"));
+            Result<std::string> dryOver = ResolveHtmlMotionPackageImagePath(pkg, PathToUtf8(overPng));
+            EXPECT_FALSE(dryOver.Ok());
+            EXPECT_TRUE(Contains(dryOver.error.message, "32 MiB"));
+            EXPECT_FALSE(fs::exists(tmp.dir / L"p.mortalsc" / L"html-motion" / L"over.png"));
+        }
+        // Cancellation: the flag is polled before the first chunk, the partial file is removed
+        {
+            std::atomic<bool> flag{true};
+            created = true;
+            Result<std::string> r = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(tmp.dir / L"anim.webp"), &created, &flag);
+            EXPECT_FALSE(r.Ok());
+            EXPECT_EQ(r.error.code, ErrorCode::Cancelled);
+            EXPECT_FALSE(created);
+            EXPECT_TRUE(Contains(r.error.message, "已取消"));
+            EXPECT_FALSE(fs::exists(tmp.dir / L"p.mortalsc" / L"html-motion" / L"anim_2.webp"));
+            // Without a flag the same copy succeeds (the API is backward compatible)
+            Result<std::string> ok = CopyHtmlMotionImageIntoPackage(pkg, PathToUtf8(tmp.dir / L"anim.webp"), &created);
+            EXPECT_TRUE(ok.Ok());
+            EXPECT_EQ(ok.value, std::string("html-motion/anim_2.webp"));
+        }
     }
 }
 

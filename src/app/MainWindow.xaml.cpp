@@ -8774,7 +8774,17 @@ namespace winrt::MortalSC::implementation
             mortalsc::LogError("Preview worker loop terminated by an unexpected exception.");
         }
 
-        session.Close();
+        try
+        {
+            session.Close();
+        }
+        catch (...)
+        {
+            // Same rule as above for the teardown: Close() only releases
+            // resources, but a throwing destructor chain must not terminate
+            // the process from the worker thread either.
+            mortalsc::LogError("Preview worker loop: session close raised an unexpected exception.");
+        }
     }
 
     void MainWindow::RequestCompositedPreviewRender(bool cancelInFlight)
@@ -14653,6 +14663,16 @@ namespace winrt::MortalSC::implementation
     void MainWindow::SettingsAssistantProviderCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
     {
         if (m_suppressSettingsEvents) return;
+        m_assistantPageStatus = AssistantPageStatus::Dirty;
+        RefreshAssistantPageStatus();
+    }
+
+    void MainWindow::SettingsAssistantTimeoutCombo_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    {
+        if (m_suppressSettingsEvents) return;
+        // Without this the timeout was the only assistant control that left
+        // the page Clean, so a language switch or page change reloaded the
+        // old value before "保存本机配置" was pressed.
         m_assistantPageStatus = AssistantPageStatus::Dirty;
         RefreshAssistantPageStatus();
     }
