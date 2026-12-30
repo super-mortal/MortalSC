@@ -537,13 +537,14 @@ void TestFillerFilteringAndSpeechRecognition() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Schema 6 Persistence, Backward Compatibility (1/2/3/4/5), Future Schema 7 Rejection,
+// 5. Subtitle Persistence (schema 6 since v0.13, saved at the current schema since v0.14),
+//    Backward Compatibility (1/2/3/4/5), Future Schema Rejection,
 //    Preservation of v0.11 audio & v0.12 visual blocks, and Ripple Remapping of Subtitle Cues
 // ---------------------------------------------------------------------------
 void TestTimelineSchemaPersistenceAndRippleRemap() {
     ++g_cases;
 
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 6);
+    EXPECT_TRUE(kCurrentEditTimelineSchemaVersion >= 6);   // v0.13 = 6 (subtitles), v0.14+ >= 6
 
     // Schema 1, 2, 3, 4, 5 all load cleanly with identity subtitle track
     for (int v : {1, 2, 3, 4, 5}) {
@@ -554,7 +555,7 @@ void TestTimelineSchemaPersistenceAndRippleRemap() {
         auto parsed = ParseEditTimelineJson(j);
         EXPECT_TRUE(parsed.Ok());
         if (parsed.Ok()) {
-            EXPECT_EQ(parsed.value.schemaVersion, 6);
+            EXPECT_EQ(parsed.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
             EXPECT_TRUE(IsAudioIdentity(parsed.value.audio));
             EXPECT_TRUE(IsVisualIdentity(parsed.value.visual));
             EXPECT_TRUE(IsSubtitleTrackIdentity(parsed.value.subtitles));
@@ -565,7 +566,7 @@ void TestTimelineSchemaPersistenceAndRippleRemap() {
         }
     }
 
-    // Schema 5 file carrying v0.11 audio + v0.12 visual preserves both blocks when normalized to schema 6
+    // Schema 5 file carrying v0.11 audio + v0.12 visual preserves both blocks when normalized to the current schema
     {
         EditTimeline combo = MakePaperTimeline(5.0);
         combo.audio.system.gainDb = -4.0;
@@ -576,15 +577,16 @@ void TestTimelineSchemaPersistenceAndRippleRemap() {
         br.rect = NormalizedRect2D{0.1, 0.1, 0.3, 0.3};
         combo.visual.blurRegions.push_back(br);
         std::string j5 = SerializeEditTimelineJson(combo);
-        const size_t pos = j5.find("\"schemaVersion\": 6");
+        const std::string currentKey = "\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion);
+        const size_t pos = j5.find(currentKey);
         EXPECT_TRUE(pos != std::string::npos);
         if (pos != std::string::npos) {
-            j5.replace(pos, std::string("\"schemaVersion\": 6").size(), "\"schemaVersion\": 5");
+            j5.replace(pos, currentKey.size(), "\"schemaVersion\": 5");
         }
         auto parsed5 = ParseEditTimelineJson(j5);
         EXPECT_TRUE(parsed5.Ok());
         if (parsed5.Ok()) {
-            EXPECT_EQ(parsed5.value.schemaVersion, 6);
+            EXPECT_EQ(parsed5.value.schemaVersion, kCurrentEditTimelineSchemaVersion);
             EXPECT_NEAR(parsed5.value.audio.system.gainDb, -4.0, 1e-9);
             EXPECT_EQ(parsed5.value.visual.blurRegions.size(), 1u);
             EXPECT_TRUE(IsSubtitleTrackIdentity(parsed5.value.subtitles));
@@ -592,10 +594,11 @@ void TestTimelineSchemaPersistenceAndRippleRemap() {
         }
     }
 
-    // Schema 7 rejected with SchemaUnsupported
-    auto p7 = ParseEditTimelineJson(R"({"schemaVersion": 7, "sources": [], "clips": [], "markers": []})");
-    EXPECT_FALSE(p7.Ok());
-    EXPECT_EQ(p7.error.code, ErrorCode::SchemaUnsupported);
+    // Future schema (current + 1) rejected with SchemaUnsupported
+    auto pFuture = ParseEditTimelineJson("{\"schemaVersion\": " + std::to_string(kCurrentEditTimelineSchemaVersion + 1) +
+        ", \"sources\": [], \"clips\": [], \"markers\": []}");
+    EXPECT_FALSE(pFuture.Ok());
+    EXPECT_EQ(pFuture.error.code, ErrorCode::SchemaUnsupported);
 
     // Round-trip non-identity subtitle track + ripple delete remapping
     EditTimeline tl = MakePaperTimeline(6.0);
@@ -1600,7 +1603,7 @@ void TestV011AudioMixAndCrossVersionIntegration() {
     auto normRes = NormalizeEditTimeline(tl);
     EXPECT_TRUE(normRes.Ok());
     tl = normRes.value;
-    EXPECT_EQ(tl.schemaVersion, 6);
+    EXPECT_EQ(tl.schemaVersion, kCurrentEditTimelineSchemaVersion);
     EXPECT_TRUE(SaveEditTimeline(PathToUtf8(pkg), tl).Ok());
 
     auto windowRms = [](const ExtractedMonoAudio& a, double startSec, double endSec) -> double {
@@ -1874,7 +1877,7 @@ void TestV011AudioMixAndCrossVersionIntegration() {
         EXPECT_TRUE(foundMidPause);
     }
 
-    // TIMELINE_INFO reports audio + visual + subtitle fields together on schema 6
+    // TIMELINE_INFO reports audio + visual + subtitle fields together on the current schema
     wchar_t exeBuf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
     const std::filesystem::path cliExe = std::filesystem::path(exeBuf).parent_path() / L"mortalsc-cli.exe";

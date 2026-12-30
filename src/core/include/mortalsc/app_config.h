@@ -21,6 +21,7 @@ struct EditorLayoutConfig {
     bool inspectorVisible = true;   // right pane (属性区)
     bool lowResPreview = true;      // 低分辨率流畅模式 (false = 原画模式)
     bool snapEnabled = true;        // playhead / marker snapping
+    bool prerenderCacheEnabled = true; // v0.14: idle pre-render + reuse of cached chunks on export
     int32_t windowX = -1;           // -1 = system default position
     int32_t windowY = -1;
     int32_t windowWidth = 0;        // 0 = default size (DIPs), else clamped [640, 16384]
