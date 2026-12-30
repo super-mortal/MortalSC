@@ -2438,6 +2438,69 @@ void TestBridgeHardening() {
         EXPECT_TRUE(st->sawCancel->load());
         EXPECT_TRUE(st->finished->load());
     }
+
+    // (f) Restart state machine. Start() on a running server refuses and
+    //     leaves it serving; a Start() that fails after the pipe came up (the
+    //     endpoint file cannot be written) tears the pipe down again and the
+    //     next Start() succeeds without an intervening Stop(); Stop() on a
+    //     stopped server is a no-op. Start() reaps a server thread that has
+    //     already exited, which is also the recovery path for a thread that
+    //     died on its own (Running() false, thread still joinable) — that
+    //     exit cannot be induced black-box, it only follows a pipe error.
+    {
+        McpBridgeServer server;
+        EXPECT_TRUE(server.Start(echoHandler, "demo").Ok());
+        ErrorInfo twice = server.Start(echoHandler, "demo");
+        EXPECT_FALSE(twice.Ok());
+        EXPECT_EQ(twice.code, ErrorCode::InvalidState);
+        EXPECT_TRUE(twice.message.find("already running") != std::string::npos);
+        EXPECT_TRUE(server.Running());
+        Result<McpBridgeEndpoint> ep = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep.Ok());
+        McpBridgeClient c;
+        EXPECT_TRUE(c.Connect(ep.value, 3000).Ok());
+        Result<std::string> r = c.Call(BridgeCallLine(1), 5000);
+        EXPECT_TRUE(r.Ok() && r.value.find("ECHO-1") != std::string::npos);
+        c.Close();
+        server.Stop();
+        EXPECT_FALSE(server.Running());
+        server.Stop(); // no-op on a stopped server
+        EXPECT_FALSE(server.Running());
+
+        // The endpoint file's parent is a regular file: the pipe comes up,
+        // WriteMcpBridgeFile fails and Start() stops the thread again.
+        const std::filesystem::path profile = std::filesystem::temp_directory_path() / "mortalsc_v015_profile";
+        const std::filesystem::path blocker = profile / "mcp-bridge-blocker";
+        const std::wstring goodFile = (profile / L"mcp-bridge.json").wstring();
+        {
+            std::ofstream ofs(blocker, std::ios::binary | std::ios::trunc);
+            ofs << "not a directory";
+        }
+        SetEnvironmentVariableW(L"MORTALSC_MCP_BRIDGE_FILE", (blocker / L"mcp-bridge.json").wstring().c_str());
+        ErrorInfo failed = server.Start(echoHandler, "demo");
+        SetEnvironmentVariableW(L"MORTALSC_MCP_BRIDGE_FILE", goodFile.c_str());
+        std::error_code fec;
+        std::filesystem::remove(blocker, fec);
+        EXPECT_FALSE(failed.Ok());
+        EXPECT_EQ(failed.code, ErrorCode::IoError);
+        EXPECT_FALSE(server.Running());
+        // Nothing is advertised: the stopped endpoint stays removed.
+        EXPECT_FALSE(ReadMcpBridgeFile().Ok());
+        // The same object starts again as if it had never run: fresh pipe
+        // name, serving, and the usual stop.
+        EXPECT_TRUE(server.Start(echoHandler, "demo").Ok());
+        EXPECT_TRUE(server.Running());
+        Result<McpBridgeEndpoint> ep2 = ReadMcpBridgeFile();
+        EXPECT_TRUE(ep2.Ok() && ep2.value.pipeName != ep.value.pipeName);
+        McpBridgeClient again;
+        EXPECT_TRUE(again.Connect(ep2.value, 3000).Ok());
+        Result<std::string> r2 = again.Call(BridgeCallLine(2), 5000);
+        EXPECT_TRUE(r2.Ok() && r2.value.find("ECHO-2") != std::string::npos);
+        again.Close();
+        server.Stop();
+        EXPECT_FALSE(server.Running());
+        EXPECT_FALSE(ReadMcpBridgeFile().Ok());
+    }
 }
 
 // ---------------------------------------------------------------------------

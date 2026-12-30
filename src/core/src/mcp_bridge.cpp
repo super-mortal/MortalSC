@@ -528,6 +528,10 @@ struct McpBridgeServer::Impl : public std::enable_shared_from_this<McpBridgeServ
     std::atomic<bool> stop{false};
     std::atomic<bool> running{false};
     std::atomic<bool> threadExited{true};   // false while the server thread runs (also after a detach)
+    // Set once Start() has returned success and cleared by the next Start() /
+    // Stop(): a server-thread exit while it is set (and `stop` is not) is a
+    // mid-life failure, which the thread reports on its way out.
+    std::atomic<bool> started{false};
     // Manual-reset, lives as long as Impl (the server thread and every reply
     // closure hold a shared_ptr to it), so a late reply may still wait on it
     // after Stop() returned. Start() resets it.
@@ -805,7 +809,19 @@ struct McpBridgeServer::Impl : public std::enable_shared_from_this<McpBridgeServ
     void ThreadMain(std::shared_ptr<Impl> self) {
         struct ExitedGuard {
             Impl& im;
-            ~ExitedGuard() { im.threadExited.store(true); }
+            ~ExitedGuard() {
+                // An unexpected pipe error after Start() returned leaves
+                // `running` false with the thread still joinable: report it
+                // (the owner only sees Running() flip) and withdraw the
+                // endpoint so no client dials a pipe that is gone. The thread
+                // itself is reaped by the next Stop() / Start().
+                if (im.started.load() && !im.stop.load()) {
+                    LogError("[mcp-bridge] server thread exited unexpectedly: " + im.startError +
+                             " (the bridge restarts on the next Start)");
+                    RemoveMcpBridgeFile(im.endpoint);
+                }
+                im.threadExited.store(true);
+            }
         } exitedGuard{ *this };
         bool firstInstance = true;
         while (!stop.load()) {
@@ -919,6 +935,16 @@ McpBridgeServer::~McpBridgeServer() { Stop(); }
 
 ErrorInfo McpBridgeServer::Start(Handler handler, const std::string& projectName) {
     Impl& im = *impl_;
+    // A server thread that exited on its own (an unexpected pipe error after a
+    // previous Start() returned) is still joinable: reap it here so the
+    // restart needs no intervening Stop(). A thread that is only detached
+    // (threadExited still false) keeps running and the server stays occupied.
+    if (im.thread.joinable() && im.threadExited.load()) {
+        im.thread.join();
+        im.running = false;
+        im.started = false;
+        RemoveMcpBridgeFile(im.endpoint);
+    }
     if (im.running.load() || im.thread.joinable() || !im.threadExited.load()) {
         return ErrorInfo::Make(ErrorCode::InvalidState, "MCP bridge server is already running");
     }
@@ -926,6 +952,7 @@ ErrorInfo McpBridgeServer::Start(Handler handler, const std::string& projectName
     im.handler = std::move(handler);
     im.stop = false;
     im.startError.clear();
+    im.started = false;
     Result<std::string> sid = CurrentUserSidString();
     if (!sid.Ok()) return sid.error;
     im.serverSid = sid.value;
@@ -960,6 +987,9 @@ ErrorInfo McpBridgeServer::Start(Handler handler, const std::string& projectName
         RemoveMcpBridgeFile(im.endpoint);
         return BridgeError(kMcpBridgeErrUnavailable, im.startError);
     }
+    // From here on the owner only learns of a thread exit through Running():
+    // the thread reports it itself (see ThreadMain's exit guard).
+    im.started = true;
     ErrorInfo written = WriteMcpBridgeFile(im.endpoint);
     if (!written.Ok()) {
         Stop();
@@ -1004,6 +1034,7 @@ void McpBridgeServer::Stop() {
         im.RetireConnectionLocked();
     }
     im.running = false;
+    im.started = false;
     RemoveMcpBridgeFile(im.endpoint);
 }
 

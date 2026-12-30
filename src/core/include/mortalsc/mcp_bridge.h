@@ -107,12 +107,19 @@ public:
     McpBridgeServer& operator=(const McpBridgeServer&) = delete;
 
     // Spawns the server thread, creates the pipe and writes the endpoint file.
+    // A server thread that exited on its own (unexpected pipe error after a
+    // previous Start()) is reaped first, so Start() is always the way to
+    // restart; only a thread that is still running refuses with "already
+    // running".
     ErrorInfo Start(Handler handler, const std::string& projectName = {});
     // Stops the thread, closes the pipe and removes the endpoint file. Safe
     // to call from any thread; never blocks on an in-flight tool call or on
     // a client that stopped reading (its I/O is cancelled before the join,
-    // and the join itself is bounded by kMcpBridgeStopJoinTimeoutMs).
+    // and the join itself is bounded by kMcpBridgeStopJoinTimeoutMs). It
+    // also reaps a thread that has already exited (Running() false).
     void Stop();
+    // False once the server thread exited, whether through Stop() or on its
+    // own (the latter is logged by the thread and withdraws the endpoint file).
     bool Running() const noexcept;
     const McpBridgeEndpoint& Endpoint() const noexcept;
     uint64_t ConnectionsServed() const noexcept;

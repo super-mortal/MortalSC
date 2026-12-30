@@ -1363,8 +1363,15 @@ namespace mortalsc::ui
     {
         const AssistantRoundConfig cfg = LoadAssistantConfig();
         const bool want = AssistantEnabled() && cfg.provider == "cli" && !m_packageDirUtf8.empty() && !m_closingStarted && !m_closed;
-        if (want && !m_aiBridge.Running()) StartAssistantBridge();
-        else if (!want && m_aiBridge.Running()) StopAssistantBridge();
+        if (want && !m_aiBridge.Running())
+        {
+            // Running() is also false after the server thread died on its own
+            // (unexpected pipe error): the queue worker of that bridge is
+            // still alive, so tear it down before starting a fresh one.
+            if (m_aiBridgeQueue) StopAssistantBridge();
+            StartAssistantBridge();
+        }
+        else if (!want && (m_aiBridge.Running() || m_aiBridgeQueue)) StopAssistantBridge();
     }
 
     inline void TimelineEditorWindow::StartAssistantBridge()
@@ -1433,6 +1440,11 @@ namespace mortalsc::ui
 
     inline void TimelineEditorWindow::StopAssistantBridge()
     {
+        // The queue exists iff this window started the bridge. Stop() must
+        // then run even when Running() is already false: a server thread that
+        // died on its own (unexpected pipe error) stays joinable until
+        // Stop() reaps it, and only Stop() clears the endpoint file.
+        const bool started = m_aiBridgeQueue != nullptr;
         if (m_aiBridgeQueue)
         {
             // 1. Cancel the request the bridge worker is executing right now
@@ -1451,7 +1463,7 @@ namespace mortalsc::ui
             }
             m_aiBridgeQueue.reset();
         }
-        if (m_aiBridge.Running())
+        if (started || m_aiBridge.Running())
         {
             m_aiBridge.Stop();
             LogInfo("[assistant] MCP bridge stopped");
