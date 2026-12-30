@@ -3,7 +3,7 @@
 ; Never modifies or deletes user configuration data in %USERPROFILE%\.mortalsc.
 
 #define MyAppName "MortalSC"
-#define MyAppVersion "0.13.0"
+#define MyAppVersion "0.16.0"
 #define MyAppPublisher "MortalSC"
 #define MyAppExeName "MortalSC.exe"
 #ifndef PayloadDir
@@ -329,4 +329,20 @@ begin
   Result :=
     '无法关闭正在运行的 MortalSC 进程（等待退出超时）。' +
     '请手动从系统托盘或任务管理器结束当前安装目录下的 MortalSC.exe 后重新运行安装程序。';
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  RunKey: string;
+begin
+  // Remove per-user HKCU Run autostart entry on uninstall; user configuration
+  // under %USERPROFILE%\.mortalsc is intentionally preserved.
+  if CurUninstallStep = usUninstall then
+  begin
+    RunKey := 'Software\Microsoft\Windows\CurrentVersion\Run';
+    if RegValueExists(HKEY_CURRENT_USER, RunKey, '{#MyAppName}') then
+    begin
+      RegDeleteValue(HKEY_CURRENT_USER, RunKey, '{#MyAppName}');
+    end;
+  end;
 end;

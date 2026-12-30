@@ -202,6 +202,34 @@ jobs:
           }
           Write-Host "v0.13 subtitle unit assertions PASSED: $v13Passed (CI lower bound 566)"
 
+      - name: Run v0.16 resident, i18n & update-check unit tests
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $profileRoot = Join-Path $env:RUNNER_TEMP "mortalsc-profile"
+          New-Item -ItemType Directory -Force -Path $profileRoot | Out-Null
+          $env:MORTALSC_PROFILE_ROOT = $profileRoot
+          $v16Exe = Join-Path $env:GITHUB_WORKSPACE "build\cmake\Release\mortal_v016_resident_i18n_tests.exe"
+          if (-not (Test-Path $v16Exe)) { throw "v0.16 resident/i18n test binary not found: $v16Exe" }
+          $v16Out = (& $v16Exe 2>&1)
+          $v16Exit = $LASTEXITCODE
+          $v16Out | ForEach-Object { Write-Host $_ }
+          if ($v16Exit -ne 0) { throw "mortal_v016_resident_i18n_tests failed with exit code $v16Exit" }
+          $v16Text = ($v16Out | Out-String)
+          if ($v16Text -notmatch 'Cases:\s+(\d+)\s*\|\s*Passed:\s+(\d+)\s*\|\s*Failed:\s*0') {
+            throw "Could not parse v0.16 resident/i18n unit test totals or failures detected."
+          }
+          $v16Cases = [int]$Matches[1]
+          $v16Passed = [int]$Matches[2]
+          if ($v16Cases -lt 12) {
+            throw "v0.16 resident/i18n unit test case count regressed: $v16Cases < 12."
+          }
+          if ($v16Passed -lt 4171) {
+            throw "v0.16 resident/i18n unit assertion count regressed: $v16Passed < 4171."
+          }
+          Write-Host "v0.16 resident/i18n unit assertions PASSED: $v16Passed across $v16Cases cases (CI lower bound 4171 / 12 cases)"
+
       - name: CLI help self-check
         shell: pwsh
         run: |
