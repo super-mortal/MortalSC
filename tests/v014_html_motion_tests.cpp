@@ -1147,6 +1147,53 @@ void TestValidation() {
         EXPECT_EQ(problems([&]{ EditTimeline x = addOk.value; x.htmlMotion.overlays.push_back(bullet); return x; }()), "");
         EXPECT_TRUE(AddHtmlMotionOverlay(longBase, bullet).Ok());
     }
+    // Main-track transitions get the same ceiling through the timeline
+    // validation itself, so a hand-edited file (ParseEditTimelineJson), a
+    // data swap (SetHtmlMotionClipData, i.e. the editor's template switch) and
+    // the direct validator all reject a transition longer than its template.
+    {
+        EditTimeline longBase = PaperTimeline(90.0);
+        Result<EditTimeline> ins = InsertHtmlMotionTransition(longBase, HtmlMotionTemplateId::BulletList, S(4.0), S(40.0));
+        EXPECT_TRUE(ins.Ok());
+        EXPECT_EQ(problems(ins.value), "");
+        const std::string motionId = [&] {
+            for (const auto& c : ins.value.clips) if (c.kind == EditClipKind::Motion) return c.id;
+            return std::string();
+        }();
+        EXPECT_FALSE(motionId.empty());
+        // The shared predicate: at the ceiling passes, above it fails, unknown templates pass
+        HtmlMotionClipData chapter = MakeHtmlMotionClipData(HtmlMotionTemplateId::ChapterOpener);   // max 30 s
+        EXPECT_TRUE(HtmlMotionTemplateMaxDurationProblem(chapter, S(30.0), "x").Ok());
+        const ErrorInfo over = HtmlMotionTemplateMaxDurationProblem(chapter, S(30.5), "x");
+        EXPECT_FALSE(over.Ok());
+        EXPECT_EQ(over.code, ErrorCode::InvalidArgument);
+        EXPECT_TRUE(Contains(over.message, "时长不能超过模板"));
+        EXPECT_TRUE(Contains(over.message, "30 s"));
+        HtmlMotionClipData unknown;
+        unknown.templateId = "nope";
+        EXPECT_TRUE(HtmlMotionTemplateMaxDurationProblem(unknown, S(1000.0), "x").Ok());
+        // A stretched Motion clip (what a hand-edited file carries) is reported against the clip
+        EditTimeline stretched = ins.value;
+        for (auto& c : stretched.clips) {
+            if (c.kind == EditClipKind::Motion) c.duration100ns = S(60.5);
+        }
+        const std::string stretchedMsg = problems(stretched);
+        EXPECT_TRUE(Contains(stretchedMsg, "时长不能超过模板"));
+        EXPECT_TRUE(Contains(stretchedMsg, "片段 " + motionId));
+        // Switching the 40 s bullet-list transition to chapter-opener (max 30 s) fails ...
+        Result<EditTimeline> sw = SetHtmlMotionClipData(ins.value, motionId, chapter);
+        EXPECT_FALSE(sw.Ok());
+        EXPECT_EQ(sw.error.code, ErrorCode::InvalidArgument);
+        EXPECT_TRUE(Contains(sw.error.message, "时长不能超过模板"));
+        EXPECT_TRUE(Contains(sw.error.message, motionId));
+        // ... while another 60 s template keeps the transition
+        Result<EditTimeline> swOk = SetHtmlMotionClipData(ins.value, motionId, MakeHtmlMotionClipData(HtmlMotionTemplateId::CodeExplainer));
+        EXPECT_TRUE(swOk.Ok());
+        EXPECT_EQ(problems(swOk.value), "");
+        EXPECT_EQ(HtmlMotionTransitionCount(swOk.value), size_t(1));
+        EXPECT_EQ(swOk.value.clips.size(), ins.value.clips.size());
+        EXPECT_TRUE(swOk.value.htmlMotion.overlays.empty());
+    }
     EXPECT_TRUE(Contains(with(MakeOverlay("clip-1", 1.0, 1.0)), "ID 重复：clip-1"));
     EXPECT_TRUE(Contains(with(MakeOverlay("", 1.0, 1.0)), "ID 不能为空"));
     {
@@ -1554,6 +1601,34 @@ void TestJsonPersistence() {
         const std::string fileText(file.begin(), file.end());
         EXPECT_TRUE(Contains(fileText, "\"htmlMotion\""));
         EXPECT_TRUE(Contains(fileText, "\"kind\": \"motion\""));
+    }
+
+    // A hand-edited file whose transition outruns its template (a 40 s
+    // bullet-list re-labelled chapter-opener, max 30 s) is rejected on load,
+    // and an over-ceiling transition is never written by save.
+    {
+        EditTimeline tl40 = InsertHtmlMotionTransition(PaperTimeline(90.0), HtmlMotionTemplateId::BulletList, S(4.0), S(40.0)).value;
+        const std::string js40 = SerializeEditTimelineJson(tl40);
+        EXPECT_TRUE(Contains(js40, "\"template\": \"bullet-list\""));
+        const std::string handEdited = ReplaceFirst(js40, "\"template\": \"bullet-list\"", "\"template\": \"chapter-opener\"");
+        EXPECT_NE(handEdited, js40);
+        Result<EditTimeline> rejected = ParseEditTimelineJson(handEdited);
+        EXPECT_FALSE(rejected.Ok());
+        EXPECT_EQ(rejected.error.code, ErrorCode::InvalidArgument);
+        EXPECT_TRUE(Contains(rejected.error.message, "edit_timeline.json 内容无效"));
+        EXPECT_TRUE(Contains(rejected.error.message, "时长不能超过模板"));
+        TempDir tmpCeiling(L"mortalsc_v014_json_ceiling");
+        const std::string pkgCeiling = PathToUtf8(tmpCeiling.dir / L"p.mortalsc");
+        EXPECT_TRUE(CreateProjectLayout(pkgCeiling).Ok());
+        EditTimeline stretched = tl40;
+        for (auto& c : stretched.clips) {
+            if (c.kind == EditClipKind::Motion) c.duration100ns = S(60.5);
+        }
+        const ErrorInfo saveErr = SaveEditTimeline(pkgCeiling, stretched, false);
+        EXPECT_FALSE(saveErr.Ok());
+        EXPECT_TRUE(Contains(saveErr.message, "时间线无效，拒绝保存"));
+        EXPECT_TRUE(Contains(saveErr.message, "时长不能超过模板"));
+        EXPECT_FALSE(HasEditTimelineFile(pkgCeiling));
     }
 
     // Schema 1..(current-1) upgrade: htmlMotion preserved when present, empty when absent; byte-identical re-save

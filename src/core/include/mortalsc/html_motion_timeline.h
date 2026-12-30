@@ -286,6 +286,12 @@ std::vector<ErrorInfo> ValidateHtmlMotionTrack(
     const HtmlMotionTrack& track,
     int64_t timelineDuration100ns,
     const std::vector<std::string>& reservedIds);
+// The template's duration ceiling (maxDurationSec) as a single problem: an
+// error when `duration100ns` exceeds the ceiling of `data.templateId` (unknown
+// templates and templates without a ceiling pass). Overlay cards and
+// main-track transitions share it, so the edit operations, the timeline
+// validation (JSON load / save) and the MCP tool apply the same rule.
+ErrorInfo HtmlMotionTemplateMaxDurationProblem(const HtmlMotionClipData& data, int64_t duration100ns, const std::string& tag);
 
 Result<HtmlMotionClipData> ParseHtmlMotionClipDataJson(const JsonValue& value, const char* what);
 JsonValue HtmlMotionClipDataToJson(const HtmlMotionClipData& data);

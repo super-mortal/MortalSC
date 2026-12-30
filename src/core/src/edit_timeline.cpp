@@ -708,6 +708,9 @@ std::vector<ErrorInfo> ValidateEditTimeline(const EditTimeline& timeline) {
             case EditClipKind::Motion:
                 if (!c.sourceId.empty()) add(tag + " HTML 动效片段不应引用媒体来源。");
                 for (const ErrorInfo& e : ValidateHtmlMotionClipData(c.htmlMotion, tag)) add(e.message);
+                // Same ceiling as the insert / CLI / overlay paths: a hand-edited file
+                // or an API data swap cannot leave a transition longer than its template.
+                if (ErrorInfo e = HtmlMotionTemplateMaxDurationProblem(c.htmlMotion, c.duration100ns, tag); !e.Ok()) add(e.message);
                 break;
         }
         if (i > 0) {
