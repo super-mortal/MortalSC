@@ -498,6 +498,7 @@ struct ImportMediaOutcome {
     EditTimeline timeline;
     std::string storedPathUtf8;   // package-relative for copies, absolute otherwise
     bool copied = false;
+    bool createdNew = false;      // this call copied a NEW file into the package (owned by the caller)
     std::string sourceId;
     std::string clipId;
 };

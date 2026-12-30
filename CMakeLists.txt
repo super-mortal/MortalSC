@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(MortalSC VERSION 0.14.0 LANGUAGES CXX)
+project(MortalSC VERSION 0.15.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -87,6 +87,7 @@ add_library(mortal_core STATIC
     src/core/src/desktop_guard.cpp
     src/core/src/app_paths.cpp
     src/core/src/app_config.cpp
+    src/core/src/cli_args.cpp
     src/core/src/markers.cpp
     src/core/src/logger.cpp
     src/core/src/device_enumerator.cpp
@@ -136,6 +137,11 @@ add_library(mortal_core STATIC
     src/core/src/html_motion_audio.cpp
     src/core/src/html_motion_engine.cpp
     src/core/src/prerender_cache.cpp
+    src/core/src/mcp_protocol.cpp
+    src/core/src/mcp_tools.cpp
+    src/core/src/mcp_document.cpp
+    src/core/src/mcp_snapshot.cpp
+    src/core/src/mcp_bridge.cpp
 )
 
 target_include_directories(mortal_core
@@ -192,6 +198,8 @@ target_link_libraries(mortal_core
         uiautomationcore
         winhttp
         crypt32
+        advapi32
+        bcrypt
 )
 
 if(MORTALSC_WEBVIEW2)
@@ -373,3 +381,60 @@ endif()
 target_link_libraries(mortal_v014_html_motion_tests PRIVATE mortal_core)
 
 add_test(NAME mortal_v014_html_motion_tests COMMAND mortal_v014_html_motion_tests)
+
+# ---------------------------------------------------------------------------
+# mortalsc-mcp: v0.15 local stdio MCP (JSON-RPC 2.0) server for AI editing
+# assistants; standalone on a package or bridged into the open editor
+# ---------------------------------------------------------------------------
+add_executable(mortalsc-mcp
+    src/mcp/main.cpp
+)
+
+target_compile_definitions(mortalsc-mcp PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(mortalsc-mcp PRIVATE
+        /W3
+        /EHsc
+        /utf-8
+        /permissive-
+        /Zc:__cplusplus
+    )
+endif()
+
+target_link_libraries(mortalsc-mcp PRIVATE mortal_core)
+
+# ---------------------------------------------------------------------------
+# mortal_v015_mcp_tests: Independent v0.15 MCP protocol, revision, round-undo
+# and bridge security unit tests
+# ---------------------------------------------------------------------------
+add_executable(mortal_v015_mcp_tests
+    tests/v015_mcp_tests.cpp
+    tests/media_synth.cpp
+)
+
+target_compile_definitions(mortal_v015_mcp_tests PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(mortal_v015_mcp_tests PRIVATE
+        /W3
+        /EHsc
+        /utf-8
+        /permissive-
+        /Zc:__cplusplus
+    )
+endif()
+
+target_link_libraries(mortal_v015_mcp_tests PRIVATE mortal_core)
+
+add_test(NAME mortal_v015_mcp_tests COMMAND mortal_v015_mcp_tests)

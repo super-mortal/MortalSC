@@ -48,6 +48,15 @@
 #include "mortalsc/prerender_cache.h"
 #include "mortalsc/project.h"
 #include "mortalsc/wav_writer.h"
+// v0.15 editing assistant: atomic rounds, the local MCP bridge (named pipe) and
+// the tool registry shared with mortalsc-mcp.exe.
+#include "mortalsc/assistant_round.h"
+#include "mortalsc/cli_args.h"
+#include "mortalsc/mcp_bridge.h"
+#include "mortalsc/mcp_bridge_queue.h"
+#include "mortalsc/mcp_snapshot.h"
+#include "mortalsc/mcp_tools.h"
+#include <winhttp.h>
 
 #include <algorithm>
 #include <chrono>
@@ -55,8 +64,10 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cwchar>
+#include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -333,6 +344,61 @@ namespace mortalsc::ui
             return m_subSelId == id;
         }
         std::string SelectedSubtitleCueId() const noexcept { return m_subSelId; }
+
+        // ---- v0.15 editing assistant public / automation APIs ---------------
+        // Optimistic-lock token of the committed timeline (EditHistory generation).
+        uint64_t RevisionForTest() const noexcept { return m_history.Generation(); }
+        struct AssistantRoundOutcome
+        {
+            bool ok = false;            // round completed without a fatal error
+            bool cancelled = false;
+            size_t steps = 0;
+            size_t writes = 0;
+            bool undoRoundAvailable = false;
+            std::string finalText;      // assistant reply / summary
+            std::string lastErrorCode;  // "" when every step succeeded
+        };
+        // Runs one assistant round synchronously on the calling (UI) thread with
+        // the saved provider and returns its outcome. Used by --smoke-v15: the
+        // worker code path is identical except that the UI apply step is
+        // executed directly instead of being posted through the queue.
+        AssistantRoundOutcome RunAssistantRoundForTest(const std::string& promptUtf8);
+        // Starts a round on the real worker thread (posted UI apply); poll
+        // AssistantRoundRunningForTest() and read AssistantRoundOutcomeForTest().
+        void StartAssistantRoundForTest(const std::string& promptUtf8);
+        bool AssistantRoundRunningForTest() const noexcept { return m_aiRoundRunning.load(); }
+        AssistantRoundOutcome AssistantRoundOutcomeForTest() const;
+        bool UndoAssistantRoundForTest();
+        bool CanUndoAssistantRoundForTest() const noexcept { return m_aiRound.CanUndoRound(m_history); }
+        size_t AssistantStepCountForTest() const noexcept { return m_aiRound.StepCount(); }
+        // Direct tool call through the same transaction path the bridge and
+        // the providers use (UI thread apply, revision check). Returns the
+        // stable error code ("" = ok); `persistedOut` tells whether the write
+        // entered the history.
+        std::string CallAssistantToolForTest(const std::string& toolName, const std::string& argsJsonUtf8,
+            bool* persistedOut = nullptr, std::string* textOut = nullptr);
+        // Enables / disables the assistant for automation without touching the
+        // on-disk config (the smoke must not rewrite the user's config.json).
+        void SetAssistantEnabledForTest(bool enabled);
+        // Overrides the provider for automation (smoke) without touching the on-disk config.
+        void SetAssistantProviderForTest(const std::string& provider);
+        bool AssistantBridgeRunningForTest() const noexcept { return m_aiBridge.Running(); }
+        std::string AssistantBridgePipeForTest() const noexcept { return m_aiBridge.Running() ? m_aiBridge.Endpoint().pipeName : std::string(); }
+        // Inspection pointer (blue range marker, never moves the playhead).
+        void SetInspectionRangeForTest(int64_t start100ns, int64_t end100ns) { m_timelineCtl.SetInspectionRange(start100ns, end100ns); }
+        void ClearInspectionRangeForTest() { m_timelineCtl.ClearInspectionRange(); }
+        bool HasInspectionRangeForTest() const noexcept { return m_timelineCtl.HasInspectionRange(); }
+        std::pair<int64_t, int64_t> InspectionRangeForTest() const noexcept
+        {
+            return { m_timelineCtl.InspectionStart100ns(), m_timelineCtl.InspectionEnd100ns() };
+        }
+        int64_t PlayheadForTest() const noexcept { return m_playhead100ns; }
+        // Whether the assistant tab shows the configuration guidance (nothing
+        // is enabled yet) — the "zero background cost" state.
+        bool AssistantUnconfiguredForTest() const noexcept;
+        // Exercises the provider combo box -> cliBox/apiBox visibility and UI
+        // validation/save flow (in automation mode; config.json untouched).
+        bool VerifyAssistantProviderUiForTest(std::string& detailOut);
 
         // ---- transport -----------------------------------------------------
         int64_t Playhead100ns() const noexcept { return m_playhead100ns; }
@@ -1369,6 +1435,122 @@ namespace mortalsc::ui
         void RunSpeechTranscribeUi();
         void HandleSubtitleTimelineDrag(const std::string& cueId, int64_t start100ns, int64_t duration100ns, bool finalCommit);
 
+        // ---- v0.15 editing assistant (defined in TimelineEditorAssistant.h / TimelineEditorAssistantUi.h)
+        // The only state worker threads may touch: a mutex-guarded copy of the
+        // committed timeline + revision token + environment, published by the
+        // UI thread (PublishAssistantSnapshot). Worker threads never dereference
+        // `this`; they post the UI apply through the DispatcherQueue.
+        struct AssistantSharedState
+        {
+            std::mutex mutex;
+            std::shared_ptr<const EditTimeline> timeline;   // last committed state
+            uint64_t revision = 0;                          // EditHistory::Generation() at that moment
+            std::string packageDirUtf8;
+            std::string projectName;
+            bool projectOpen = false;
+            SpeechTranscribeOptions speech{};
+            bool speechConfigured = false;
+            std::string speechStatusHint;
+            bool shuttingDown = false;
+            std::vector<std::shared_ptr<std::atomic<bool>>> inFlight;   // cancel flags of running tool calls
+            // Bumped by the UI thread whenever another project is opened. A
+            // worker that started against an earlier generation drops its
+            // UI callbacks and refuses to commit, whatever revision it holds.
+            uint64_t sessionGen = 0;
+        };
+        // Bridge requests wait here for the dedicated bridge worker thread,
+        // so the pipe thread keeps reading (and can deliver
+        // notifications/cancelled) while a tool call is in flight. The queue,
+        // the pipe handler and the worker loop live in the core header so the
+        // unit tests run the very same code (no UI dependency).
+        using AssistantBridgeQueue = mortalsc::McpBridgeQueue;
+        struct AssistantPaneUi
+        {
+            te::ctl::ScrollViewer scroll{ nullptr };
+            te::ctl::TextBlock statusText{ nullptr };
+            te::ctl::CheckBox enabledCheck{ nullptr };
+            te::ctl::ComboBox providerCombo{ nullptr };
+            te::ctl::StackPanel cliBox{ nullptr };
+            te::ctl::TextBox cliBoxEdit{ nullptr };
+            te::ctl::TextBlock cliHint{ nullptr };
+            te::ctl::StackPanel apiBox{ nullptr };
+            te::ctl::TextBox apiUrlBox{ nullptr };
+            te::ctl::TextBox apiModelBox{ nullptr };
+            te::ctl::PasswordBox apiKeyBox{ nullptr };
+            te::ctl::ComboBox timeoutCombo{ nullptr };
+            te::ctl::Button saveConfigBtn{ nullptr };
+            te::ctl::TextBlock saveStatusText{ nullptr };
+            te::ctl::TextBox promptBox{ nullptr };
+            te::ctl::Button runBtn{ nullptr };
+            te::ctl::Button cancelBtn{ nullptr };
+            te::ctl::Button undoRoundBtn{ nullptr };
+            te::ctl::Button clearInspectionBtn{ nullptr };
+            te::ctl::ProgressBar progress{ nullptr };
+            te::ctl::TextBlock roundText{ nullptr };
+            te::ctl::StackPanel stepsPanel{ nullptr };
+            te::ctl::Button toggleStepsBtn{ nullptr };
+            te::ctl::TextBlock resultText{ nullptr };
+            bool stepsExpanded = false;
+        };
+        // Configuration resolved for one round (copied on the UI thread).
+        struct AssistantRoundConfig
+        {
+            std::string provider = "local";   // local | cli | api
+            std::string cliCommand;
+            std::string apiBaseUrl;
+            std::string apiModel;
+            std::string apiKey;
+            uint32_t timeoutMs = kAssistantTimeoutDefaultMs;
+        };
+        void RefreshAssistantEnvironment();
+        void PublishAssistantSnapshot();
+        AssistantRoundConfig LoadAssistantConfig() const;
+        bool AssistantEnabled() const;
+        void BuildAssistantPane(te::ctl::Grid const& binLayout);
+        void BuildAssistantQuickBar();
+        void UpdateAssistantPane();
+        void UpdateAssistantSteps();
+        void SetAssistantQuickBarVisible(bool visible);
+        void SaveAssistantConfigFromUi();
+        void LoadAssistantConfigIntoUi();
+        void StartAssistantRound(const std::string& promptUtf8);
+        // inlineOnUiThread: the smoke runs the worker on the UI thread so the
+        // result is deterministic (the apply step then skips the queue hop).
+        void StartAssistantRoundInternal(const std::string& promptUtf8, bool inlineOnUiThread);
+        void CancelAssistantRound();
+        void FinishAssistantRound(bool ok, bool cancelled, const std::string& text, const std::string& lastErrorCode);
+        void UndoAssistantRound();
+        void AppendAssistantStep(AssistantStepRecord step);
+        void ClearAssistantSteps();
+        void UpdateAssistantBridge();
+        void StartAssistantBridge();
+        void StopAssistantBridge();
+        void ShutdownAssistant();
+        // UI thread: validates the optimistic lock (generation + snapshot identity)
+        // and commits the staged write as ONE history entry of the round.
+        Result<EditTimeline> CommitAssistantWriteOnUi(const std::shared_ptr<const EditTimeline>& snapshot, uint64_t revision,
+            EditTimeline next, const std::string& toolName);
+        // Worker threads (round thread / bridge pipe thread): runs one tool against
+        // the published snapshot; the apply step is posted to the UI thread
+        // (or executed directly when inlineOnUiThread — the caller IS the UI thread).
+        static McpToolResult CallAssistantToolOnWorker(const std::shared_ptr<AssistantSharedState>& state,
+            const te::dqns::DispatcherQueue& dq, const std::weak_ptr<TimelineEditorWindow>& weak,
+            const std::shared_ptr<te_detail::AliveToken>& alive, const std::shared_ptr<std::atomic<bool>>& cancel,
+            const std::string& name, const JsonValue& args, std::chrono::steady_clock::time_point deadline,
+            bool inlineOnUiThread, AssistantStepRecord& stepOut);
+        static void AssistantRoundWorker(std::weak_ptr<TimelineEditorWindow> weak, std::shared_ptr<te_detail::AliveToken> alive,
+            std::shared_ptr<AssistantSharedState> state, te::dqns::DispatcherQueue dq, std::shared_ptr<std::atomic<bool>> cancel,
+            AssistantRoundConfig cfg, std::string promptUtf8, std::string playheadLabelUtf8, bool inlineOnUiThread);
+        static McpToolResult AssistantCallWithStep(const std::shared_ptr<AssistantSharedState>& state,
+            const te::dqns::DispatcherQueue& dq, const std::weak_ptr<TimelineEditorWindow>& weak,
+            const std::shared_ptr<te_detail::AliveToken>& alive, const std::shared_ptr<std::atomic<bool>>& cancel,
+            const AssistantRoundConfig& cfg, const std::string& name, const JsonValue& args, AssistantStepRecord& stepOut,
+            std::chrono::steady_clock::time_point deadline, bool inlineOnUiThread);
+        static std::string AssistantApiChatTurn(const AssistantRoundConfig& cfg, const std::string& bodyJson,
+            const std::atomic<bool>& cancel, std::string& errorOut);
+        static std::string AssistantCliRun(const AssistantRoundConfig& cfg, const std::string& promptUtf8,
+            const std::atomic<bool>& cancel, std::string& errorOut, bool& timedOut);
+
     private:
         // identity / host
         std::string m_packageDirUtf8;
@@ -1771,6 +1953,34 @@ namespace mortalsc::ui
         std::thread m_subBgThread;
         std::atomic<bool> m_subBgRunning{ false };
 
+        // v0.15 editing assistant state (UI thread unless noted)
+        te::ctl::Button m_aiToolBtn{ nullptr };
+        std::shared_ptr<AssistantSharedState> m_aiState{ std::make_shared<AssistantSharedState>() };  // shared with worker threads
+        AssistantPaneUi m_ai;
+        McpBridgeServer m_aiBridge;                      // named-pipe server, only while provider == cli
+        std::shared_ptr<McpServerHandler> m_aiBridgeHandler;
+        std::thread m_aiBridgeThread;                    // executes bridge requests off the pipe thread
+        std::shared_ptr<AssistantBridgeQueue> m_aiBridgeQueue;
+        std::atomic<uint64_t> m_aiSessionGen{ 0 };       // project session generation (mirrored into AssistantSharedState)
+        AssistantRoundTracker m_aiRound;
+        std::thread m_aiThread;                         // one assistant round
+        std::shared_ptr<std::atomic<bool>> m_aiRoundCancel;
+        std::shared_ptr<std::atomic<bool>> m_aiRoundDone;   // set by the worker right before it posts the completion
+        std::atomic<bool> m_aiRoundRunning{ false };
+        bool m_aiLastOk = false;
+        bool m_aiLastCancelled = false;
+        std::string m_aiFinalText;
+        std::string m_aiLastError;
+        bool m_aiAutomationEnabled = false;             // SetAssistantEnabledForTest (smoke): override the saved flag
+        bool m_aiAutomationOverride = false;
+        std::string m_aiAutomationProvider;             // SetAssistantProviderForTest (smoke): "" = saved value
+        std::vector<te::ctl::TextBlock> m_aiStepDetails;
+        std::string m_aiStepsKey;                       // identity of the rendered step list (rebuild only on change)
+        bool m_aiQuickBarVisible = false;
+        te::ctl::Border m_aiQuickBar{ nullptr };
+        te::ctl::TextBox m_aiQuickBox{ nullptr };
+        te::ctl::TextBlock m_aiQuickHint{ nullptr };
+
         // v0.9 camera motion
         te::ctl::Button m_autoZoomBtn{ nullptr };
         te::ctl::Button m_addZoomBtn{ nullptr };
@@ -1862,6 +2072,11 @@ namespace mortalsc::ui
         if (m_audioThread.joinable() && m_audioThread.get_id() != std::this_thread::get_id()) m_audioThread.join();
         if (m_audioAnalysisThread.joinable() && m_audioAnalysisThread.get_id() != std::this_thread::get_id()) m_audioAnalysisThread.join();
         if (m_audioExportThread.joinable() && m_audioExportThread.get_id() != std::this_thread::get_id()) m_audioExportThread.join();
+        // v0.15 assistant round thread (BeginShutdown already asked it to stop).
+        if (m_aiThread.joinable() && m_aiThread.get_id() != std::this_thread::get_id()) m_aiThread.join();
+        // v0.15 bridge worker (BeginShutdown -> ShutdownAssistant -> StopAssistantBridge
+        // already stopped its queue; a detached one holds no reference to `this`).
+        if (m_aiBridgeThread.joinable() && m_aiBridgeThread.get_id() != std::this_thread::get_id()) m_aiBridgeThread.join();
         if (m_iconBig) { DestroyIcon(m_iconBig); m_iconBig = nullptr; }
         if (m_iconSmall) { DestroyIcon(m_iconSmall); m_iconSmall = nullptr; }
     }
@@ -1978,6 +2193,11 @@ namespace mortalsc::ui
         LoadTimelineFromDisk(true);
         ApplyLayoutToWindow(true);
         ApplyTheme();
+        // v0.15: the assistant pane reflects the saved config; the local MCP
+        // bridge only starts when the CLI provider is enabled (zero cost otherwise).
+        LoadAssistantConfigIntoUi();
+        UpdateAssistantPane();
+        UpdateAssistantBridge();
         UpdateToolbarState();
         UpdateInspector();
         UpdateMarkerList();
@@ -2138,6 +2358,10 @@ namespace mortalsc::ui
         BuildShortcutSheet();
         c::Grid::SetRowSpan(m_shortcutSheet, 7);
         m_rootGrid.Children().Append(m_shortcutSheet);
+        // v0.15: Ctrl+K quick-command bar (assistant), above everything else.
+        BuildAssistantQuickBar();
+        c::Grid::SetRowSpan(m_aiQuickBar, 7);
+        m_rootGrid.Children().Append(m_aiQuickBar);
 
         m_root.Content(m_rootGrid);
     }
@@ -2288,6 +2512,16 @@ namespace mortalsc::ui
                 if (self->m_subUi.section) self->m_subUi.section.StartBringIntoView();
             });
             bar.Children().Append(m_subtitleToolBtn);
+            // v0.15: the editing assistant tab (same left pane, third tab).
+            m_aiToolBtn = MakeToolButton(L"\uE995", L"助手", L"智能助手：Ctrl+K 快捷指令、本轮步骤记录与撤销本轮 (v0.15)");
+            hook(m_aiToolBtn, [weak, alive]()
+            {
+                auto self = weak.lock();
+                if (!self || !alive->alive.load() || self->m_closed || self->m_closingStarted) return;
+                self->SetMediaBinVisible(true);
+                self->SwitchLeftPaneTab(2);
+            });
+            bar.Children().Append(m_aiToolBtn);
         }
         // v0.11 audio mix: inspector section + voice-over recording toggle.
         m_audioSettingsBtn = MakeToolButton(L"\uE76F", L"音频", L"音频混音：系统声 / 麦克风、闪避、响度、限幅、合成音效、音频轨道与 .m4a 导出");
@@ -3246,6 +3480,8 @@ namespace mortalsc::ui
             { nullptr, L"Alt+X", L"\u5BFC\u51FA\u6240\u9009\u8303\u56F4" },
             { nullptr, L"Ctrl+S", L"\u4FDD\u5B58\u65F6\u95F4\u7EBF" },
             { nullptr, L"Ctrl+/", L"\u5FEB\u6377\u952E\u4E00\u89C8" },
+            { L"\u667A\u80FD\u52A9\u624B", L"Ctrl+K", L"\u5FEB\u6377\u6307\u4EE4\u680F\uFF1A\u8F93\u5165\u4E00\u53E5\u8BDD\uFF0C\u52A9\u624B\u5728\u540E\u53F0\u9010\u6B65\u6267\u884C\u5DE5\u5177\u5E76\u8BB0\u5F55\u6B65\u9AA4\uFF08v0.15\uFF09" },
+            { nullptr, L"\u672C\u8F6E\u8BB0\u5F55\u00B7\u64A4\u9500\u672C\u8F6E", L"\u4E00\u6B21\u52A9\u624B\u56DE\u5408 = \u4E00\u4E2A\u5386\u53F2\u5FEB\u7167\uFF0C\u4E00\u952E\u8FD8\u539F\uFF08Ctrl+Z \u4E5F\u53EA\u9700\u4E00\u6B21\uFF09" },
             { nullptr, L"Esc", L"\u5173\u95ED\u6D6E\u5C42" },
         };
         auto columns = c::Grid{};
@@ -3740,7 +3976,7 @@ namespace mortalsc::ui
     {
         if (m_shortcutSheetVisible == visible) return;
         m_shortcutSheetVisible = visible;
-        if (visible) m_exportPanelVisible = false;
+        if (visible) { m_exportPanelVisible = false; m_aiQuickBarVisible = false; }
         ShowOverlays();
         if (visible) FocusRoot();
     }
@@ -3751,6 +3987,7 @@ namespace mortalsc::ui
         {
             m_exportPanelVisible = true;
             m_shortcutSheetVisible = false;
+            m_aiQuickBarVisible = false;
             if (rangeOnly && m_expRangeSelectedRadio)
             {
                 m_expRangeSelectedRadio.IsChecked(true);
@@ -3772,6 +4009,7 @@ namespace mortalsc::ui
         namespace x = te::xaml;
         if (m_exportPanel) m_exportPanel.Visibility(m_exportPanelVisible ? x::Visibility::Visible : x::Visibility::Collapsed);
         if (m_shortcutSheet) m_shortcutSheet.Visibility(m_shortcutSheetVisible ? x::Visibility::Visible : x::Visibility::Collapsed);
+        if (m_aiQuickBar) m_aiQuickBar.Visibility(m_aiQuickBarVisible ? x::Visibility::Visible : x::Visibility::Collapsed);
     }
 // ---- from te_defs_B1.inc ----
 
@@ -3868,6 +4106,39 @@ namespace mortalsc::ui
         ++m_exportGen;   // stale completion callbacks of the old project are ignored
         // v0.11: stop the voice-over, the analysis and the .m4a export of the old project.
         ResetAudioForProjectChange();
+        // v0.15: a project switch retires everything the assistant was doing
+        // for the OLD project: bump the session generation FIRST so queued UI
+        // callbacks and in-flight commits for the old project are rejected
+        // immediately, cancel the round & bridge in-flight calls, reclaim the
+        // thread, and clear the inspection pointer.
+        {
+            const uint64_t sessionGen = m_aiSessionGen.fetch_add(1) + 1;
+            if (m_aiState)
+            {
+                std::lock_guard<std::mutex> lk(m_aiState->mutex);
+                m_aiState->sessionGen = sessionGen;
+                for (const auto& flag : m_aiState->inFlight) if (flag) flag->store(true);
+            }
+        }
+        if (m_aiRoundCancel) m_aiRoundCancel->store(true);
+        StopAssistantBridge();
+        if (m_aiThread.joinable() && m_aiThread.get_id() != std::this_thread::get_id())
+        {
+            bool aiDone = m_aiRoundDone && m_aiRoundDone->load();
+            for (int i = 0; i < 150 && !aiDone; ++i)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                aiDone = m_aiRoundDone && m_aiRoundDone->load();
+            }
+            if (aiDone) m_aiThread.join();
+            else m_aiThread.detach();   // never touches `this`; its posts are dropped by the session generation
+        }
+        m_aiRoundRunning.store(false);
+        m_aiRoundCancel.reset();
+        m_aiRoundDone.reset();
+        m_aiRound.End();
+        ClearAssistantSteps();
+        m_timelineCtl.ClearInspectionRange();
         if (m_bgJob) m_bgJob->cancel.store(true);
         if (m_bgThread.joinable() && m_bgThread.get_id() != std::this_thread::get_id()) m_bgThread.join();
         m_bgRunning.store(false);
@@ -3893,7 +4164,10 @@ namespace mortalsc::ui
         m_exportStripVisible = false;
         m_closed = false;
         m_closingStarted = false;
+        // v0.15: re-evaluate the bridge for the new package (the old round
+        // was retired above).
         LoadTimelineFromDisk(false);
+        UpdateAssistantBridge();
         StartPreviewWorker();
         RequestPreviewFrame(m_playhead100ns, true);
         m_window.Activate();
@@ -4130,6 +4404,9 @@ namespace mortalsc::ui
         UpdateFocusBoard();
         UpdateSceneOverlays();
         ComputePreviewSize();
+        // v0.15: the assistant (and the local MCP bridge) always read the
+        // freshly committed state; the revision token is the history generation.
+        PublishAssistantSnapshot();
         // Edits only rebind the preview session (SetTimeline); a real reopen is
         // requested by RebuildSourceList when the source set changed.
         RequestPreviewFrame(m_hover100ns >= 0 ? m_hover100ns : m_playhead100ns, false);
@@ -5063,6 +5340,8 @@ namespace mortalsc::ui
         CommitSceneLive();
         CommitSubtitleLive();
         CancelSubtitleBackgroundJob(true);
+        // v0.15: stop the bridge, cancel in-flight tool calls, join the round thread.
+        ShutdownAssistant();
         if (m_dirty) FlushSave();
         PersistLayout();
         if (m_saveTimer) m_saveTimer.Stop();
@@ -7317,6 +7596,14 @@ namespace mortalsc::ui
                 e.Handled(true);
                 return;
             }
+            // v0.15: Esc leaves the quick-command bar first when it is on top.
+            if (m_aiQuickBarVisible)
+            {
+                SetAssistantQuickBarVisible(false);
+                FocusRoot();
+                e.Handled(true);
+                return;
+            }
             if (m_shortcutSheetVisible)
             {
                 SetShortcutSheetVisible(false);
@@ -7369,6 +7656,10 @@ namespace mortalsc::ui
                 return true;
             case 'E':
                 SetExportPanelVisible(true, false);
+                return true;
+            case 'K':
+                // v0.15: quick-command bar of the editing assistant.
+                SetAssistantQuickBarVisible(!m_aiQuickBarVisible);
                 return true;
             case 'C':
                 CopyMotionClipSelected();
@@ -9422,3 +9713,7 @@ namespace mortalsc::ui
 #include "TimelineEditorSubtitleUi.h"
 #include "TimelineEditorHtmlMotionUi.h"
 #include "TimelineEditorPrerender.h"
+// v0.15 editing assistant: logic (snapshot / bridge / worker tool path /
+// providers) first, then the WinUI pane + quick bar built on top of it.
+#include "TimelineEditorAssistant.h"
+#include "TimelineEditorAssistantUi.h"

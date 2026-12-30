@@ -348,11 +348,12 @@ namespace winrt::MortalSC::implementation
         m_smokeV12Mode = (cmdLine.find(L"--smoke-v12") != std::wstring::npos);
         m_smokeV13Mode = (cmdLine.find(L"--smoke-v13") != std::wstring::npos);
         m_smokeV14Mode = (cmdLine.find(L"--smoke-v14") != std::wstring::npos);
+        m_smokeV15Mode = (cmdLine.find(L"--smoke-v15") != std::wstring::npos);
 
         // Load persistent config & ensure default folders exist (avoid mutating user files during smoke runs)
         auto cfgRes = mortalsc::LoadAppConfig();
         m_config = cfgRes.value;
-        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode && !m_smokeV13Mode)
+        if (!m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode && !m_smokeV13Mode && !m_smokeV15Mode)
         {
             mortalsc::EnsureDirectoryExists(mortalsc::GetConfigDirUtf8());
             mortalsc::EnsureDirectoryExists(mortalsc::GetLogsDirUtf8());
@@ -365,7 +366,7 @@ namespace winrt::MortalSC::implementation
         }
 
         // Crash recovery for the anti-distraction desktop guard (skipped in automated smoke runs).
-        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode && !m_smokeV13Mode)
+        if (!m_smokeMode && !m_smokeRecordMode && !m_smokeLibraryMode && !m_smokeOverlayMode && !m_smokeV06Mode && !m_smokeV07Mode && !m_smokeV08Mode && !m_smokeV09Mode && !m_smokeV10Mode && !m_smokeV11Mode && !m_smokeV12Mode && !m_smokeV13Mode && !m_smokeV15Mode)
         {
             if (m_desktopGuard.RecoverIfNeeded())
             {
@@ -684,6 +685,10 @@ namespace winrt::MortalSC::implementation
         else if (m_smokeV14Mode)
         {
             StartSmokeV14Mode(cmdLine);
+        }
+        else if (m_smokeV15Mode)
+        {
+            StartSmokeV15Mode(cmdLine);
         }
         else
         {
@@ -12670,6 +12675,546 @@ namespace winrt::MortalSC::implementation
                     " close=" + tf(st->closeOk) +
                     " all=" + tf(allOk));
                 finish(allOk, allOk ? "" : "v13_smoke_failed");
+                return;
+            }
+            default:
+                failNow("unknown_step");
+                return;
+            }
+        });
+        m_smokeTimer.Start();
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.15 AI editing assistant & local MCP bridge automation smoke (--smoke-v15)
+    // -----------------------------------------------------------------------
+    namespace
+    {
+        struct SmokeV15BridgeProbe
+        {
+            std::atomic<bool> done{ false };
+            std::atomic<bool> rejected{ false };     // wrong per-session token refused
+            std::atomic<bool> connected{ false };
+            std::atomic<bool> initialized{ false };
+            std::atomic<int> toolCount{ 0 };
+            std::atomic<bool> summaryOk{ false };
+            std::atomic<bool> conflictOk{ false };   // stale revision -> REVISION_CONFLICT, nothing persisted
+            std::atomic<bool> invalidParamsOk{ false }; // missing revision -> INVALID_PARAMS
+            std::atomic<bool> writeOk{ false };      // split through the bridge applied on the UI thread
+            std::atomic<bool> annotated{ false };    // result carries "-> revision <n>"
+            std::atomic<bool> unknownToolOk{ false };// unknown tool -> -32602
+            std::string error;
+        };
+
+        struct SmokeV15State
+        {
+            int step = 0;
+            int wait = 0;
+            std::filesystem::path workDir;
+            std::string projPath;
+            std::shared_ptr<mortalsc::ScreenRecorder> recorder;
+            std::chrono::steady_clock::time_point recStart{};
+            bool openOk = false;
+            bool unconfiguredOk = false;
+            bool roundOk = false;
+            bool conflictOk = false;
+            bool undoRoundOk = false;
+            bool threadRoundOk = false;
+            bool bridgeOk = false;
+            bool saveReopenOk = false;
+            bool closeOk = false;
+            std::shared_ptr<SmokeV15BridgeProbe> probe;
+            std::thread probeThread;
+            size_t clipsAfterBridge = 0;
+            size_t cuesAfterBridge = 0;
+            uint64_t revisionAfterBridge = 0;
+        };
+
+        // Runs on a plain worker thread: the bridge round trip is exercised from
+        // outside the UI thread exactly like mortalsc-mcp.exe would.
+        void SmokeV15BridgeProbeMain(const mortalsc::McpBridgeEndpoint& ep, const std::string& firstClipId,
+            double firstClipMidSec, std::shared_ptr<SmokeV15BridgeProbe> p)
+        {
+            auto bail = [&](const std::string& what, const std::string& why)
+            {
+                p->error = what + ": " + why;
+                p->done.store(true);
+            };
+            mortalsc::McpBridgeEndpoint wrong = ep;
+            wrong.token.assign(64, '0');
+            {
+                mortalsc::McpBridgeClient c;
+                const mortalsc::Result<bool> r = c.Connect(wrong, 3000);
+                p->rejected = (!r.Ok()) || (!r.value);
+            }
+            mortalsc::McpBridgeClient client;
+            const mortalsc::Result<bool> c = client.Connect(ep, 5000);
+            if (!c.Ok() || !c.value) { bail("connect", c.error.message); return; }
+            p->connected = true;
+            const mortalsc::Result<std::string> init = client.Call(
+                R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mortalsc-smoke","version":"0"}}})",
+                5000);
+            if (!init.Ok()) { bail("initialize", init.error.message); return; }
+            {
+                mortalsc::JsonValue j;
+                std::string perr;
+                const mortalsc::JsonValue* result = mortalsc::ParseJson(init.value, j, &perr) ? j.Find("result") : nullptr;
+                p->initialized = result && result->GetString("protocolVersion") == mortalsc::kMcpProtocolVersion &&
+                    result->Find("serverInfo") && result->Find("serverInfo")->GetString("name") == mortalsc::kMcpServerName &&
+                    j.Find("error") == nullptr;
+            }
+            const mortalsc::Result<std::string> list = client.Call(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})", 5000);
+            if (!list.Ok()) { bail("tools/list", list.error.message); return; }
+            {
+                mortalsc::JsonValue j;
+                std::string perr;
+                const mortalsc::JsonValue* tools = mortalsc::ParseJson(list.value, j, &perr) ? j.Find("result") : nullptr;
+                tools = tools ? tools->Find("tools") : nullptr;
+                p->toolCount = tools && tools->IsArray() ? static_cast<int>(tools->arrayVal.size()) : 0;
+            }
+            // Read: summary (carries the optimistic-lock revision).
+            const mortalsc::Result<std::string> sum = client.Call(
+                R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_project_summary","arguments":{"includeSources":false}}})", 15000);
+            if (!sum.Ok()) { bail("get_project_summary", sum.error.message); return; }
+            uint64_t revision = 0;
+            {
+                mortalsc::JsonValue j;
+                std::string perr;
+                if (!mortalsc::ParseJson(sum.value, j, &perr)) { bail("summary json", perr); return; }
+                const mortalsc::JsonValue* result = j.Find("result");
+                const mortalsc::JsonValue* sc = result ? result->Find("structuredContent") : nullptr;
+                p->summaryOk = sc && !result->GetBool("isError", false) && sc->GetInt("clipCount", 0) >= 1;
+                revision = sc ? static_cast<uint64_t>(sc->GetInt("revision", 0)) : 0;
+            }
+            // Stale revision: rejected, nothing persisted.
+            {
+                char buf[512]{};
+                snprintf(buf, sizeof(buf),
+                    R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_cut","arguments":{"revision":%llu,"op":"split","clipId":"%s","atSec":%.3f}}})",
+                    static_cast<unsigned long long>(revision + 7), firstClipId.c_str(), firstClipMidSec);
+                const mortalsc::Result<std::string> r = client.Call(buf, 15000);
+                if (!r.Ok()) { bail("stale timeline_cut", r.error.message); return; }
+                mortalsc::JsonValue j;
+                std::string perr;
+                const mortalsc::JsonValue* result = mortalsc::ParseJson(r.value, j, &perr) ? j.Find("result") : nullptr;
+                const mortalsc::JsonValue* sc = result ? result->Find("structuredContent") : nullptr;
+                const mortalsc::JsonValue* err = sc ? sc->Find("error") : nullptr;
+                p->conflictOk = result && result->GetBool("isError", false) && err &&
+                    err->GetString("code") == mortalsc::mcp::kErrRevisionConflict;
+            }
+            // Missing revision: INVALID_PARAMS.
+            {
+                char buf[512]{};
+                snprintf(buf, sizeof(buf),
+                    R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_cut","arguments":{"op":"split","clipId":"%s","atSec":%.3f}}})",
+                    firstClipId.c_str(), firstClipMidSec);
+                const mortalsc::Result<std::string> r = client.Call(buf, 15000);
+                if (!r.Ok()) { bail("invalid timeline_cut", r.error.message); return; }
+                mortalsc::JsonValue j;
+                std::string perr;
+                const mortalsc::JsonValue* result = mortalsc::ParseJson(r.value, j, &perr) ? j.Find("result") : nullptr;
+                const mortalsc::JsonValue* sc = result ? result->Find("structuredContent") : nullptr;
+                const mortalsc::JsonValue* err = sc ? sc->Find("error") : nullptr;
+                p->invalidParamsOk = result && result->GetBool("isError", false) && err &&
+                    err->GetString("code") == mortalsc::mcp::kErrInvalidParams;
+            }
+            // Unknown tool: JSON-RPC -32602.
+            {
+                const mortalsc::Result<std::string> r = client.Call(
+                    R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}})", 15000);
+                if (!r.Ok()) { bail("unknown tool", r.error.message); return; }
+                mortalsc::JsonValue j;
+                std::string perr;
+                p->unknownToolOk = mortalsc::ParseJson(r.value, j, &perr) && j.Find("error") &&
+                    j.Find("error")->GetInt("code", 0) == -32602;
+            }
+            // Valid write: applied on the UI thread through the dispatcher queue, annotated with the new revision.
+            {
+                char buf[512]{};
+                snprintf(buf, sizeof(buf),
+                    R"({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_cut","arguments":{"revision":%llu,"op":"split","clipId":"%s","atSec":%.3f}}})",
+                    static_cast<unsigned long long>(revision), firstClipId.c_str(), firstClipMidSec);
+                const mortalsc::Result<std::string> r = client.Call(buf, 20000);
+                if (!r.Ok()) { bail("timeline_cut", r.error.message); return; }
+                mortalsc::JsonValue j;
+                std::string perr;
+                const mortalsc::JsonValue* result = mortalsc::ParseJson(r.value, j, &perr) ? j.Find("result") : nullptr;
+                const mortalsc::JsonValue* sc = result ? result->Find("structuredContent") : nullptr;
+                p->writeOk = sc && !result->GetBool("isError", false) && sc->GetBool("persisted", false) &&
+                    sc->GetInt("revision", 0) == static_cast<int64_t>(revision + 1);
+                p->annotated = r.value.find("-> revision " + std::to_string(revision + 1)) != std::string::npos;
+            }
+            client.Close();
+            p->done.store(true);
+        }
+    }
+
+    void MainWindow::StartSmokeV15Mode(const std::wstring&)
+    {
+        using Editor = mortalsc::ui::TimelineEditorWindow;
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        const auto logPath = std::filesystem::path(exePath).parent_path() / L"mortalsc_smoke_v15.log";
+        {
+            std::ofstream log(logPath, std::ios::trunc);
+            log << "SMOKE_V15_START\n";
+        }
+        auto logLine = [logPath](const std::string& line)
+        {
+            std::ofstream log(logPath, std::ios::app);
+            log << line << "\n";
+            log.flush();
+        };
+        const auto tf = [](bool v) { return v ? "true" : "false"; };
+        const auto n2s = [](size_t n) { return std::to_string(n); };
+
+        auto st = std::make_shared<SmokeV15State>();
+        st->workDir = mortalsc::PathFromUtf8(mortalsc::GetConfigDirUtf8()) / L"smoke_v15_work";
+        st->probe = std::make_shared<SmokeV15BridgeProbe>();
+
+        auto finish = [this, logLine, st](bool ok, const std::string& reason)
+        {
+            if (m_smokeTimer) m_smokeTimer.Stop();
+            if (st->probeThread.joinable()) st->probeThread.join();
+            if (m_timelineEditor)
+            {
+                m_timelineEditor->Close(true);
+                m_timelineEditor.reset();
+            }
+            if (!ok)
+            {
+                logLine("SMOKE_V15_FAILED reason=" + reason);
+                App::SetExitCode(1);
+            }
+            else
+            {
+                logLine("SMOKE_V15_DONE");
+                App::SetExitCode(0);
+            }
+            std::error_code ec;
+            std::filesystem::remove_all(st->workDir, ec);
+            m_allowTrueClose = true;
+            Close();
+        };
+
+        m_smokeTimer = DispatcherQueue().CreateTimer();
+        m_smokeTimer.Interval(std::chrono::milliseconds(200));
+        m_smokeTimer.IsRepeating(true);
+        m_smokeTimer.Tick([this, logLine, st, finish, tf, n2s](auto&&, auto&&)
+        {
+            const std::shared_ptr<Editor> ed = m_timelineEditor;
+            const bool alive = ed && !ed->IsClosed();
+            auto failNow = [&](const std::string& reason)
+            {
+                finish(false, reason + " step=" + std::to_string(st->step));
+            };
+            auto clipCount = [&]() -> size_t
+            {
+                auto tl = ed->Timeline();
+                return tl ? tl->clips.size() : 0u;
+            };
+            auto cueCount = [&]() -> size_t
+            {
+                auto tl = ed->Timeline();
+                return tl ? tl->subtitles.cues.size() : 0u;
+            };
+            std::error_code ec;
+            switch (st->step)
+            {
+            case 0:
+            {
+                if (!st->recorder)
+                {
+                    std::filesystem::remove_all(st->workDir, ec);
+                    std::filesystem::create_directories(st->workDir, ec);
+                    st->projPath = mortalsc::PathToUtf8(st->workDir / L"demo_v15.mortalsc");
+
+                    mortalsc::RecordingConfig recCfg{};
+                    recCfg.mode = mortalsc::CaptureMode::Region;
+                    recCfg.region = mortalsc::RegionRect{ 100, 100, 640, 360 };
+                    recCfg.fps = 30;
+                    recCfg.resolutionPreset = mortalsc::ResolutionPreset::Original;
+                    recCfg.codec = mortalsc::VideoCodec::H264;
+                    recCfg.quality = mortalsc::QualityPreset::Medium;
+                    recCfg.enableSystemAudio = false;
+                    recCfg.enableMicrophone = false;
+                    recCfg.projectMode = true;
+                    recCfg.minimalMode = false;
+                    recCfg.recordMouseEvents = false;
+                    recCfg.recordKeysAndHints = false;
+                    recCfg.outputPath = st->projPath;
+
+                    st->recorder = std::make_shared<mortalsc::ScreenRecorder>();
+                    auto startErr = st->recorder->Start(recCfg);
+                    if (!startErr.Ok()) { st->recorder.reset(); failNow("recorder_start_failed:" + startErr.message); return; }
+                    st->recStart = std::chrono::steady_clock::now();
+                    st->wait = 0;
+                    return;
+                }
+                if (std::chrono::steady_clock::now() - st->recStart < std::chrono::milliseconds(2400))
+                {
+                    if (++st->wait > 60) { (void)st->recorder->Stop(); st->recorder.reset(); failNow("recorder_timeout"); return; }
+                    return;
+                }
+                auto recRes = st->recorder->Stop();
+                st->recorder.reset();
+                if (!recRes.success) { failNow("recorder_stop_failed:" + recRes.error.message); return; }
+
+                OpenTimelineEditorForProject(st->projPath);
+                if (!m_timelineEditor) { failNow("editor_create_failed"); return; }
+                st->step = 1;
+                st->wait = 0;
+                return;
+            }
+            case 1:
+            {
+                if (!alive) { failNow("editor_lost"); return; }
+                if (ed->FramesRendered() == 0)
+                {
+                    if (++st->wait > 60) { failNow("preview_timeout"); return; }
+                    return;
+                }
+                auto tl = ed->Timeline();
+                st->openOk = tl && tl->schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion && tl->clips.size() == 1;
+                logLine(std::string("SMOKE_V15_OPEN ok=") + tf(st->openOk) +
+                    " schema=" + (tl ? std::to_string(tl->schemaVersion) : "0") +
+                    " clips=" + n2s(clipCount()));
+                if (!st->openOk) { failNow("open_failed"); return; }
+
+                // Zero-cost state: nothing enabled -> no bridge, no round, guidance shown.
+                const int tabBefore = ed->LeftPaneTab();
+                ed->SwitchLeftPaneTab(2);
+                st->unconfiguredOk = ed->AssistantUnconfiguredForTest() && !ed->AssistantBridgeRunningForTest() &&
+                    ed->AssistantBridgePipeForTest().empty() && !ed->AssistantRoundRunningForTest() &&
+                    ed->LeftPaneTab() == 2 && ed->AssistantStepCountForTest() == 0;
+                logLine(std::string("SMOKE_V15_UNCONFIGURED ok=") + tf(st->unconfiguredOk) +
+                    " tab=" + std::to_string(ed->LeftPaneTab()) + " tab_before=" + std::to_string(tabBefore) +
+                    " bridge=" + tf(ed->AssistantBridgeRunningForTest()));
+                if (!st->unconfiguredOk) { failNow("unconfigured_state_failed"); return; }
+
+                // Provider UI switching (P0 regression): selecting CLI/API in the
+                // combo box reveals the matching inputs and enforces URL validation.
+                {
+                    std::string uiDetail;
+                    const bool providerUiOk = ed->VerifyAssistantProviderUiForTest(uiDetail);
+                    logLine(std::string("SMOKE_V15_PROVIDER_UI ok=") + tf(providerUiOk) + " " + uiDetail);
+                    if (!providerUiOk) { failNow("provider_ui_failed:" + uiDetail); return; }
+                }
+                ed->SwitchLeftPaneTab(tabBefore);
+
+                // Enable (in-memory override; config.json untouched) with the built-in demo provider.
+                ed->SetAssistantEnabledForTest(true);
+                const uint64_t rev0 = ed->RevisionForTest();
+                const int64_t playhead0 = ed->PlayheadForTest();
+                const Editor::AssistantRoundOutcome out = ed->RunAssistantRoundForTest(
+                    "\xE5\x9C\xA8\xE9\xA6\x96\xE4\xB8\xAA\xE7\x89\x87\xE6\xAE\xB5\xE4\xB8\xAD\xE7\x82\xB9\xE5\x88\x86\xE5\x89\xB2\xE5\xB9\xB6\xE6\xB7\xBB\xE5\x8A\xA0\xE5\xAD\x97\xE5\xB9\x95\xEF\xBC\x8C\xE7\x84\xB6\xE5\x90\x8E\xE8\xBE\x93\xE5\x87\xBA\xE7\x94\xBB\xE9\x9D\xA2\xE5\xBF\xAB\xE7\x85\xA7");
+                const uint64_t rev1 = ed->RevisionForTest();
+                const bool clipSplit = clipCount() == 2;
+                const bool cueAdded = cueCount() == 1;
+                const bool playheadUntouched = ed->PlayheadForTest() == playhead0;
+                const bool inspectionShown = ed->HasInspectionRangeForTest();
+                const bool stepsLogged = out.steps == 4 && ed->AssistantStepCountForTest() == 4;
+                st->roundOk = out.ok && !out.cancelled && out.writes == 2 && out.undoRoundAvailable && clipSplit && cueAdded &&
+                    playheadUntouched && inspectionShown && stepsLogged && rev1 == rev0 + 2 && !ed->AssistantRoundRunningForTest();
+                logLine(std::string("SMOKE_V15_ROUND ok=") + tf(st->roundOk) +
+                    " round_ok=" + tf(out.ok) + " steps=" + n2s(out.steps) + " writes=" + n2s(out.writes) +
+                    " clips=" + n2s(clipCount()) + " cues=" + n2s(cueCount()) +
+                    " revision=" + std::to_string(rev0) + "->" + std::to_string(rev1) +
+                    " playhead_untouched=" + tf(playheadUntouched) + " inspection=" + tf(inspectionShown) +
+                    " undo_round_available=" + tf(out.undoRoundAvailable) +
+                    " last_error=" + (out.lastErrorCode.empty() ? "-" : out.lastErrorCode));
+                if (!st->roundOk) { failNow("round_failed"); return; }
+
+                // Optimistic lock: a stale token is rejected without touching the history.
+                {
+                    const std::string firstId = ed->Timeline()->clips.front().id;
+                    bool persisted = true;
+                    std::string text;
+                    const std::string code = ed->CallAssistantToolForTest("timeline_cut",
+                        R"({"revision":)" + std::to_string(rev1 + 1) + R"(,"op":"split","clipId":")" + firstId + R"(","atSec":0.4})",
+                        &persisted, &text);
+                    const std::string codeMissing = ed->CallAssistantToolForTest("timeline_cut",
+                        R"({"op":"split","clipId":")" + firstId + R"(","atSec":0.4})", &persisted);
+                    const std::string codeUnknown = ed->CallAssistantToolForTest("no_such_tool", R"({})", &persisted);
+                    st->conflictOk = code == mortalsc::mcp::kErrRevisionConflict && !persisted &&
+                        text.find("REVISION_CONFLICT") != std::string::npos &&
+                        codeMissing == mortalsc::mcp::kErrInvalidParams && codeUnknown == mortalsc::mcp::kErrInvalidParams &&
+                        ed->RevisionForTest() == rev1 && clipCount() == 2 && cueCount() == 1 &&
+                        ed->Timeline()->clips.front().id == firstId && ed->CanUndoAssistantRoundForTest();
+                    logLine(std::string("SMOKE_V15_CONFLICT ok=") + tf(st->conflictOk) +
+                        " code=" + (code.empty() ? "-" : code) + " missing=" + (codeMissing.empty() ? "-" : codeMissing) +
+                        " unknown=" + (codeUnknown.empty() ? "-" : codeUnknown) +
+                        " persisted=" + tf(persisted) + " revision_unchanged=" + tf(ed->RevisionForTest() == rev1) +
+                        " clips=" + n2s(clipCount()) + " cues=" + n2s(cueCount()));
+                    if (!st->conflictOk) { failNow("conflict_rejection_failed"); return; }
+                }
+
+                // One round == one history snapshot: "undo round" restores the pre-round state in one step.
+                ed->UndoAssistantRoundForTest();
+                const uint64_t rev2 = ed->RevisionForTest();
+                st->undoRoundOk = clipCount() == 1 && cueCount() == 0 && rev2 == rev1 + 1 && !ed->CanUndoAssistantRoundForTest() &&
+                    !ed->HasInspectionRangeForTest();
+                ed->Redo();
+                const bool redoOk = clipCount() == 2 && cueCount() == 1 && ed->CanUndoAssistantRoundForTest();
+                ed->Undo();
+                st->undoRoundOk = st->undoRoundOk && redoOk && clipCount() == 1 && cueCount() == 0;
+                logLine(std::string("SMOKE_V15_UNDO_ROUND ok=") + tf(st->undoRoundOk) +
+                    " clips=" + n2s(clipCount()) + " cues=" + n2s(cueCount()) +
+                    " revision=" + std::to_string(rev1) + "->" + std::to_string(rev2) + " redo=" + tf(redoOk) +
+                    " undo_round_available=" + tf(ed->CanUndoAssistantRoundForTest()));
+                if (!st->undoRoundOk) { failNow("undo_round_failed"); return; }
+
+                // The real worker-thread path (posted UI apply through the dispatcher queue).
+                const uint64_t rev3 = ed->RevisionForTest();
+                ed->StartAssistantRoundForTest("\xE5\x88\x86\xE5\x89\xB2\xE9\xA6\x96\xE4\xB8\xAA\xE7\x89\x87\xE6\xAE\xB5\xE5\xB9\xB6\xE6\xB7\xBB\xE5\x8A\xA0\xE5\xAD\x97\xE5\xB9\x95");
+                if (!ed->AssistantRoundRunningForTest()) { failNow("thread_round_did_not_start"); return; }
+                st->revisionAfterBridge = rev3;
+                st->step = 2;
+                st->wait = 0;
+                return;
+            }
+            case 2:
+            {
+                if (!alive) { failNow("editor_lost_thread_round"); return; }
+                if (ed->AssistantRoundRunningForTest())
+                {
+                    if (++st->wait > 100) { failNow("thread_round_timeout"); return; }
+                    return;
+                }
+                const Editor::AssistantRoundOutcome out = ed->AssistantRoundOutcomeForTest();
+                const uint64_t rev4 = ed->RevisionForTest();
+                st->threadRoundOk = out.ok && !out.cancelled && out.writes == 2 && out.steps == 3 && clipCount() == 2 && cueCount() == 1 &&
+                    rev4 == st->revisionAfterBridge + 2 && out.undoRoundAvailable;
+                logLine(std::string("SMOKE_V15_THREAD_ROUND ok=") + tf(st->threadRoundOk) +
+                    " ok=" + tf(out.ok) + " steps=" + n2s(out.steps) + " writes=" + n2s(out.writes) +
+                    " clips=" + n2s(clipCount()) + " cues=" + n2s(cueCount()) +
+                    " revision=" + std::to_string(st->revisionAfterBridge) + "->" + std::to_string(rev4) +
+                    " last_error=" + (out.lastErrorCode.empty() ? "-" : out.lastErrorCode));
+                if (!st->threadRoundOk) { failNow("thread_round_failed"); return; }
+                ed->UndoAssistantRoundForTest();
+                if (clipCount() != 1 || cueCount() != 0) { failNow("thread_round_undo_failed"); return; }
+
+                // Bridge: provider cli -> named-pipe server for the current user only.
+                ed->SetAssistantProviderForTest("cli");
+                const std::string pipe = ed->AssistantBridgePipeForTest();
+                const mortalsc::Result<mortalsc::McpBridgeEndpoint> epRes = mortalsc::ReadMcpBridgeFile();
+                if (!ed->AssistantBridgeRunningForTest() || pipe.empty() || !epRes.Ok())
+                {
+                    logLine(std::string("SMOKE_V15_BRIDGE ok=false running=") + tf(ed->AssistantBridgeRunningForTest()) +
+                        " pipe=" + (pipe.empty() ? "-" : pipe) + " endpoint_file=" + tf(epRes.Ok()));
+                    failNow("bridge_start_failed"); return;
+                }
+                const mortalsc::McpBridgeEndpoint ep = epRes.value;
+                const mortalsc::EditClip& first = ed->Timeline()->clips.front();
+                const double midSec = (static_cast<double>(first.timelineStart100ns) + static_cast<double>(first.duration100ns) / 2.0) / 1.0e7;
+                st->clipsAfterBridge = clipCount();
+                st->cuesAfterBridge = cueCount();
+                st->revisionAfterBridge = ed->RevisionForTest();
+                st->probeThread = std::thread(&SmokeV15BridgeProbeMain, ep, first.id, midSec, st->probe);
+                st->step = 3;
+                st->wait = 0;
+                return;
+            }
+            case 3:
+            {
+                if (!alive) { failNow("editor_lost_bridge"); return; }
+                if (!st->probe->done.load())
+                {
+                    if (++st->wait > 150) { failNow("bridge_probe_timeout"); return; }
+                    return;
+                }
+                if (st->wait >= 0)
+                {
+                    // One extra tick so the step records the bridge posted to the UI queue are rendered.
+                    st->wait = -1;
+                    return;
+                }
+                if (st->probeThread.joinable()) st->probeThread.join();
+                const SmokeV15BridgeProbe& p = *st->probe;
+                const bool applied = clipCount() == st->clipsAfterBridge + 1 && cueCount() == st->cuesAfterBridge &&
+                    ed->RevisionForTest() == st->revisionAfterBridge + 1 && ed->AssistantStepCountForTest() > 0;
+                st->bridgeOk = p.connected && p.rejected && p.initialized && p.toolCount == 14 && p.summaryOk && p.conflictOk &&
+                    p.invalidParamsOk && p.unknownToolOk && p.writeOk && p.annotated && applied && p.error.empty();
+                logLine(std::string("SMOKE_V15_BRIDGE ok=") + tf(st->bridgeOk) +
+                    " running=" + tf(ed->AssistantBridgeRunningForTest()) + " connected=" + tf(p.connected) +
+                    " rejected=" + tf(p.rejected) + " initialized=" + tf(p.initialized) +
+                    " tools=" + std::to_string(p.toolCount) + " summary=" + tf(p.summaryOk) +
+                    " conflict=" + tf(p.conflictOk) + " invalid_params=" + tf(p.invalidParamsOk) +
+                    " unknown_tool=" + tf(p.unknownToolOk) + " write=" + tf(p.writeOk) + " annotated=" + tf(p.annotated) +
+                    " applied=" + tf(applied) + " clips=" + n2s(clipCount()) +
+                    " steps=" + n2s(ed->AssistantStepCountForTest()) +
+                    (p.error.empty() ? std::string() : " error=" + p.error));
+                if (!st->bridgeOk) { failNow("bridge_round_trip_failed"); return; }
+                // Back to the demo provider: the pipe and the endpoint file go away (zero background cost).
+                ed->SetAssistantProviderForTest("local");
+                const bool stopped = !ed->AssistantBridgeRunningForTest() && ed->AssistantBridgePipeForTest().empty() &&
+                    !mortalsc::ReadMcpBridgeFile().Ok();
+                logLine(std::string("SMOKE_V15_BRIDGE_STOP ok=") + tf(stopped) +
+                    " endpoint_file=" + tf(mortalsc::ReadMcpBridgeFile().Ok()));
+                if (!stopped) { failNow("bridge_stop_failed"); return; }
+                ed->SetAssistantEnabledForTest(false);
+                if (!ed->AssistantUnconfiguredForTest()) { failNow("disabled_state_failed"); return; }
+
+                ed->SaveNow();
+                ed->Close(true);
+                st->step = 4;
+                st->wait = 0;
+                return;
+            }
+            case 4:
+            {
+                if (m_timelineEditor)
+                {
+                    if (++st->wait > 40) { failNow("close_before_reopen_timeout"); return; }
+                    return;
+                }
+                OpenTimelineEditorForProject(st->projPath);
+                if (!m_timelineEditor) { failNow("reopen_failed"); return; }
+                st->step = 5;
+                st->wait = 0;
+                return;
+            }
+            case 5:
+            {
+                if (!alive) { failNow("editor_lost_reopen"); return; }
+                if (ed->FramesRendered() == 0)
+                {
+                    if (++st->wait > 60) { failNow("reopen_preview_timeout"); return; }
+                    return;
+                }
+                auto tl = ed->Timeline();
+                st->saveReopenOk = tl && tl->schemaVersion == mortalsc::kCurrentEditTimelineSchemaVersion &&
+                    tl->clips.size() == st->clipsAfterBridge + 1 && tl->subtitles.cues.size() == st->cuesAfterBridge &&
+                    ed->AssistantUnconfiguredForTest() && ed->RevisionForTest() > 0;
+                logLine(std::string("SMOKE_V15_SAVE_REOPEN ok=") + tf(st->saveReopenOk) +
+                    " schema=" + (tl ? std::to_string(tl->schemaVersion) : "0") +
+                    " clips=" + n2s(clipCount()) + " cues=" + n2s(cueCount()) +
+                    " revision=" + std::to_string(ed->RevisionForTest()) +
+                    " unconfigured=" + tf(ed->AssistantUnconfiguredForTest()));
+                if (!st->saveReopenOk) { failNow("save_reopen_failed"); return; }
+                ed->Close(true);
+                st->step = 6;
+                st->wait = 0;
+                return;
+            }
+            case 6:
+            {
+                if (m_timelineEditor)
+                {
+                    if (++st->wait > 40) { failNow("final_close_timeout"); return; }
+                    return;
+                }
+                st->closeOk = !m_timelineEditor && !(ed && ed->ExportThreadRunning());
+                logLine(std::string("SMOKE_V15_FINAL_CLOSE ok=") + tf(st->closeOk));
+                const bool allOk = st->openOk && st->unconfiguredOk && st->roundOk && st->conflictOk && st->undoRoundOk &&
+                    st->threadRoundOk && st->bridgeOk && st->saveReopenOk && st->closeOk;
+                logLine(std::string("SMOKE_V15_SUMMARY open=") + tf(st->openOk) +
+                    " unconfigured=" + tf(st->unconfiguredOk) + " round=" + tf(st->roundOk) +
+                    " conflict=" + tf(st->conflictOk) + " undo_round=" + tf(st->undoRoundOk) +
+                    " thread_round=" + tf(st->threadRoundOk) + " bridge=" + tf(st->bridgeOk) +
+                    " save_reopen=" + tf(st->saveReopenOk) + " close=" + tf(st->closeOk) +
+                    " all=" + tf(allOk));
+                finish(allOk, allOk ? "" : "v15_smoke_failed");
                 return;
             }
             default:
