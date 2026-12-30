@@ -167,6 +167,46 @@ std::string ReadImageDataUrl(const std::filesystem::path& p) {
     return std::string("data:") + ImageMimeFromPath(PathToUtf8(p)) + ";base64," + Base64Encode(bytes.data(), bytes.size());
 }
 
+// Lower-cased copy of a URI (ASCII letters; schemes and the host are ASCII).
+std::wstring LowerAscii(std::wstring s) {
+    for (auto& ch : s) {
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch + 32);
+    }
+    return s;
+}
+
+// The offline document may load exactly two things: itself (about:blank,
+// set through NavigateToString) and inline data: images. Everything else --
+// http(s), ws(s), file, blob, custom schemes, in any letter case -- is
+// blocked.
+bool IsAllowedOfflineUri(const std::wstring& uri) {
+    const std::wstring u = LowerAscii(uri);
+    return u == L"about:blank" ||
+           u.rfind(L"about:blank#", 0) == 0 ||
+           u.rfind(L"about:blank?", 0) == 0 ||
+           u.rfind(L"data:", 0) == 0;
+}
+
+// Canonical form of a path: weakly canonical when the existing prefix allows
+// it (reparse points, 8.3 names, casing), else the lexically normal path.
+std::filesystem::path CanonicalPath(const std::filesystem::path& p) {
+    std::error_code ec;
+    std::filesystem::path c = std::filesystem::weakly_canonical(p, ec);
+    return ec ? p.lexically_normal() : c;
+}
+
+// True when `file` lies inside `dir` (lexical comparison of the canonical
+// forms; a file that is the directory itself or reaches it through ".." is
+// not inside).
+bool IsInsideDir(const std::filesystem::path& file, const std::filesystem::path& dir) {
+    const std::filesystem::path rel = CanonicalPath(file).lexically_relative(CanonicalPath(dir));
+    if (rel.empty() || rel.is_absolute() || rel == L".") return false;
+    for (const auto& part : rel) {
+        if (part == L"..") return false;
+    }
+    return true;
+}
+
 struct ScopedComInit {
     HRESULT hr;
     bool inited;
@@ -605,9 +645,10 @@ struct HtmlMotionEngine::Impl {
                 settings4->put_IsGeneralAutofillEnabled(FALSE);
             }
         }
-        // No network: answer every http(s)/ws(s) request with an empty 403
-        // response, cancel navigations off the document, deny permissions,
-        // block popups and downloads.
+        // No network: a white list of about:blank (the document) and inline
+        // data: images; every other request gets an empty 403 response and
+        // every other navigation is cancelled. Permissions, popups and
+        // downloads are denied as well.
         web->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
         web->add_WebResourceRequested(Callback<ICoreWebView2WebResourceRequestedEventHandler>(
             [this](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* e) -> HRESULT {
@@ -618,7 +659,7 @@ struct HtmlMotionEngine::Impl {
                     if (SUCCEEDED(req->get_Uri(&uri)) && uri) {
                         const std::wstring u = uri;
                         CoTaskMemFree(uri);
-                        if (u.rfind(L"http:", 0) == 0 || u.rfind(L"https:", 0) == 0 || u.rfind(L"ws:", 0) == 0 || u.rfind(L"wss:", 0) == 0) {
+                        if (!IsAllowedOfflineUri(u)) {
                             ComPtr<ICoreWebView2WebResourceResponse> blocked;
                             if (SUCCEEDED(env->CreateWebResourceResponse(nullptr, 403, L"Blocked", L"", &blocked)) && blocked) {
                                 e->put_Response(blocked.Get());
@@ -635,7 +676,7 @@ struct HtmlMotionEngine::Impl {
                 if (SUCCEEDED(e->get_Uri(&uri)) && uri) {
                     const std::wstring u = uri;
                     CoTaskMemFree(uri);
-                    if (u.rfind(L"http:", 0) == 0 || u.rfind(L"https:", 0) == 0) e->put_Cancel(TRUE);
+                    if (!IsAllowedOfflineUri(u)) e->put_Cancel(TRUE);
                 }
                 return S_OK;
             }).Get(), nullptr);
@@ -933,13 +974,18 @@ bool HtmlMotionEngine::Impl::BuildFrameInputs(
     FrameInputs& out,
     std::string* errorOut)
 {
-    // Image slots must resolve to an existing package file: a missing file is
-    // a clear request error, never a silently empty placeholder.
+    // Image slots must resolve to an existing file inside the package: a
+    // missing file is a clear request error, never a silently empty
+    // placeholder. The timeline validation already rejects paths that leave
+    // the package; the engine re-checks the canonical path (reparse points,
+    // 8.3 names, casing) so a direct caller cannot read outside it.
+    const std::filesystem::path packageRoot = PathFromUtf8(req.packageDirUtf8);
     for (const auto& e : req.edits) {
         if (e.imagePath.empty()) continue;
         std::error_code ec;
-        const std::filesystem::path p = PathFromUtf8(req.packageDirUtf8) / PathFromUtf8(e.imagePath);
-        if (req.packageDirUtf8.empty() || !std::filesystem::is_regular_file(p, ec)) {
+        const std::filesystem::path p = packageRoot / PathFromUtf8(e.imagePath);
+        if (req.packageDirUtf8.empty() || !std::filesystem::is_regular_file(p, ec) ||
+            !IsInsideDir(p, packageRoot)) {
             if (errorOut) *errorOut = "图片不存在：" + e.imagePath;
             return false;
         }

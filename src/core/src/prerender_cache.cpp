@@ -384,6 +384,12 @@ std::string ComputePrerenderSegmentKey(
             HashFileStats(fnv, PathToUtf8(PathFromUtf8(inputs.packageDirUtf8) / PathFromUtf8(st.imagePath)));
         }
     }
+    // v0.13 subtitles are burned into the picture: cue text, timing and
+    // style all change the cached frames. An identity track (no cues,
+    // default style) draws nothing and keeps the key.
+    if (!IsSubtitleTrackIdentity(timeline.subtitles)) {
+        fnv.Text(SerializeJson(SubtitleTrackToJson(timeline.subtitles), 0));
+    }
     if (!IsHtmlMotionIdentity(timeline)) {
         fnv.Text(SerializeJson(HtmlMotionTrackToJson(timeline.htmlMotion), 0));
         for (const HtmlMotionClip& o : timeline.htmlMotion.overlays) {

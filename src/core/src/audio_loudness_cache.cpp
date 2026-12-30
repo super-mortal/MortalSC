@@ -218,6 +218,40 @@ std::string BuildTimelineLoudnessCacheKey(
         fnv.I64(ov.fadeIn100ns);
         fnv.I64(ov.fadeOut100ns);
     }
+    // v0.14 HTML motion clips carry a procedural sound design (template
+    // beats + per-clip gain / mute), independent of the synth switch: main-track
+    // Motion clips (timing already hashed with the clip layout above) and
+    // overlay cards (timing hashed here). The params are hashed whole: the
+    // line-driven templates derive their beat count from them.
+    {
+        auto hashHtmlMotionAudio = [&fnv](const HtmlMotionClipData& d) {
+            fnv.Text(d.templateId);
+            fnv.Bool(d.audioMuted);
+            fnv.Num(d.audioGain);
+            fnv.U64(static_cast<uint64_t>(d.params.size()));
+            for (const auto& kv : d.params) {
+                fnv.Text(kv.first);
+                fnv.Text(kv.second);
+            }
+        };
+        size_t motionClips = 0;
+        for (const EditClip& c : timeline.clips) {
+            if (c.kind == EditClipKind::Motion) ++motionClips;
+        }
+        fnv.U64(static_cast<uint64_t>(motionClips));
+        for (const EditClip& c : timeline.clips) {
+            if (c.kind != EditClipKind::Motion) continue;
+            fnv.Text(c.id);
+            hashHtmlMotionAudio(c.htmlMotion);
+        }
+        fnv.U64(static_cast<uint64_t>(timeline.htmlMotion.overlays.size()));
+        for (const HtmlMotionClip& o : timeline.htmlMotion.overlays) {
+            fnv.Text(o.id);
+            fnv.I64(o.start100ns);
+            fnv.I64(o.duration100ns);
+            hashHtmlMotionAudio(o.data);
+        }
+    }
     for (const std::string& f : extraFilesUtf8) HashFileStats(fnv, f);
     return fnv.Hex();
 }

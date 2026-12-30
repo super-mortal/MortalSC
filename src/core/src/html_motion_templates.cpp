@@ -152,12 +152,34 @@ img[data-msc-image]{display:none;width:100%;height:100%;object-fit:cover}
 
 const char* kCommonTail = "\n</body></html>\n";
 
+// Determinism guard carried by every document ahead of the template's own
+// code (HtmlMotionDeterminismGuardCss / -Script): CSS animations and
+// transitions are switched off, and reading a clock or a random source or
+// scheduling a timer yields a constant / a no-op instead of a real value, so
+// the same t always renders the same pixels. Frame callbacks and promises are
+// left alone: the engine's own seek waits for them.
+const char* kGuardCss = "*,*::before,*::after{animation:none!important;transition:none!important}\n";
+const char* kGuardJs = R"MOTION((function () {
+  'use strict';
+  var zero = function () { return 0; };
+  Date.now = zero;
+  if (window.performance && performance.now) performance.now = zero;
+  Math.random = function () { return 0.5; };
+  var noop = function () { return 0; };
+  window.setTimeout = noop;
+  window.setInterval = noop;
+})();
+)MOTION";
+
 std::string AssembleDocument(const std::string& css, const std::string& body, const std::string& manifestJson, const std::string& templateJs) {
     std::string doc;
     doc.reserve(8192 + css.size() + body.size() + manifestJson.size() + templateJs.size());
     doc += kCommonHead;
+    doc += kGuardCss;
     doc += css;
-    doc += "</style></head><body>\n";
+    doc += "</style><script>\n";
+    doc += kGuardJs;
+    doc += "</script></head><body>\n";
     doc += body;
     doc += "\n<script type=\"application/json\" id=\"mortalsc-manifest\">";
     doc += manifestJson;
@@ -554,6 +576,15 @@ const TemplateDoc* FindDoc(const std::string& templateId) {
 
 const std::string& HtmlMotionRuntimeScript() {
     static const std::string script(kRuntimeJs);
+    return script;
+}
+
+const char* HtmlMotionDeterminismGuardCss() {
+    return kGuardCss;
+}
+
+const std::string& HtmlMotionDeterminismGuardScript() {
+    static const std::string script(kGuardJs);
     return script;
 }
 

@@ -20,6 +20,7 @@
 #include "mortalsc/html_motion_engine.h"
 #include "mortalsc/html_motion_templates.h"
 #include "mortalsc/html_motion_audio.h"
+#include "mortalsc/audio_loudness_cache.h"
 #include "mortalsc/prerender_cache.h"
 #include "mortalsc/edit_timeline.h"
 #include "mortalsc/edit_history.h"
@@ -500,10 +501,28 @@ void TestTemplateCatalogue() {
         EXPECT_TRUE(doc.find("window.__mscTemplate = {") < doc.find("window.mortalsc = {}"));
         EXPECT_TRUE(doc.find("id=\"mortalsc-manifest\"") < doc.find("window.__mscTemplate = {"));
         EXPECT_TRUE(Contains(doc, "background:transparent"));
+        // Determinism guard ahead of the template's own code (CSS rule in the
+        // style sheet, script before the manifest / template script)
+        const std::string guardCss(HtmlMotionDeterminismGuardCss());
+        EXPECT_TRUE(Contains(doc, guardCss));
+        EXPECT_TRUE(Contains(doc, HtmlMotionDeterminismGuardScript()));
+        if (Contains(doc, guardCss)) EXPECT_LT(doc.find(guardCss), doc.find("</style>"));
+        if (Contains(doc, HtmlMotionDeterminismGuardScript())) {
+            EXPECT_LT(doc.find(HtmlMotionDeterminismGuardScript()), doc.find("id=\"mortalsc-manifest\""));
+        }
+        // The guard names the forbidden APIs on purpose (it neutralizes them):
+        // scan the template's own code without it, each guard exactly once
+        std::string authored = doc;
+        for (const std::string* g : { &guardCss, &HtmlMotionDeterminismGuardScript() }) {
+            const size_t gp = authored.find(*g);
+            EXPECT_NE(gp, std::string::npos);
+            if (gp != std::string::npos) authored.erase(gp, g->size());
+            EXPECT_FALSE(Contains(authored, *g));
+        }
         // No external references, no clocks, no CSS animations / transitions
         for (const char* bad : forbidden) {
-            if (Contains(doc, bad)) std::cerr << "[v0.14] template " << id << " contains forbidden token: " << bad << "\n";
-            EXPECT_FALSE(Contains(doc, bad));
+            if (Contains(authored, bad)) std::cerr << "[v0.14] template " << id << " contains forbidden token: " << bad << "\n";
+            EXPECT_FALSE(Contains(authored, bad));
         }
         // Font families are system fonts only
         {
@@ -692,6 +711,18 @@ void TestClipDataAndEdits() {
     EXPECT_EQ(r1.value.htmlMotion.overlays[0].id, std::string("hclip-1"));
     EXPECT_EQ(r1.value.htmlMotion.overlays[0].track, 0);
     EXPECT_EQ(MakeUniqueHtmlMotionClipId(r1.value), std::string("hclip-2"));
+    {
+        // v0.13 subtitle cue ids are reserved like every other clip id
+        EditTimeline t = r1.value;
+        SubtitleCue cue{};
+        cue.id = "hclip-2";
+        cue.start100ns = S(1.0);
+        cue.end100ns = S(2.0);
+        cue.primaryText = "cue";
+        t.subtitles.cues.push_back(cue);
+        t.subtitles.Sort();
+        EXPECT_EQ(MakeUniqueHtmlMotionClipId(t), std::string("hclip-3"));
+    }
     HtmlMotionClip second = MakeOverlay("", 0.0, 3.0, -1);
     second.data.templateId.clear();   // empty template -> chapter-opener default
     Result<EditTimeline> r2 = AddHtmlMotionOverlay(r1.value, second);
@@ -952,6 +983,77 @@ void TestClipDataAndEdits() {
         EXPECT_EQ(evs[0].time100ns, S(1.0));
         EXPECT_EQ(evs[3].time100ns, S(5.0));
     }
+    // The v0.11 loudness cache key covers the sound design of the HTML motion
+    // clips (overlay cards and main-track transitions): template, timing,
+    // mute, gain and the params that set the beat count invalidate an entry,
+    // picture-only edits of the same clips do not.
+    {
+        const std::vector<std::string> noFiles;
+        auto key = [&](const EditTimeline& t) { return BuildTimelineLoudnessCacheKey(t, ".", noFiles); };
+        const std::string k0 = key(base);
+        EXPECT_EQ(k0.size(), size_t(16));
+        EXPECT_EQ(key(base), k0);
+        auto differsFrom = [&](const EditTimeline& t2, const std::string& k, const char* what) {
+            const std::string kk = key(t2);
+            if (kk == k) std::cerr << "[v0.14] loudness key did not change after: " << what << "\n";
+            EXPECT_NE(kk, k);
+        };
+        EditTimeline t = AddHtmlMotionOverlay(base, MakeOverlay("hclip-1", 1.0, 2.0)).value;
+        const std::string kOverlay = key(t);
+        EXPECT_NE(kOverlay, k0);
+        EXPECT_EQ(key(t), kOverlay);
+        EditTimeline t2 = t;
+        t2.htmlMotion.overlays[0].data.audioMuted = true;
+        differsFrom(t2, kOverlay, "overlay audioMuted");
+        t2 = t;
+        t2.htmlMotion.overlays[0].data.audioGain = 0.5;
+        differsFrom(t2, kOverlay, "overlay audioGain");
+        t2 = t;
+        t2.htmlMotion.overlays[0].start100ns = S(2.0);
+        differsFrom(t2, kOverlay, "overlay start");
+        t2 = t;
+        t2.htmlMotion.overlays[0].duration100ns = S(1.5);
+        differsFrom(t2, kOverlay, "overlay duration");
+        t2 = t;
+        t2.htmlMotion.overlays[0].data.templateId = ToString(HtmlMotionTemplateId::ChapterOpener);
+        differsFrom(t2, kOverlay, "overlay template");
+        t2 = t;
+        t2.htmlMotion.overlays[0].data.params["items"] = "a\nb\nc\nd";   // the beat count follows the line count
+        differsFrom(t2, kOverlay, "overlay line count");
+        // Picture-only edits keep the key
+        t2 = t;
+        t2.htmlMotion.overlays[0].opacity = 0.5;
+        t2.htmlMotion.overlays[0].fadeOut100ns = S(0.2);
+        t2.htmlMotion.overlays[0].track = 1;
+        t2.htmlMotion.Sort();
+        t2.htmlMotion.overlays[0].data.showCameraSlot = true;
+        MotionElementEdit hidden{};
+        hidden.elementId = "title";
+        hidden.hidden = true;
+        t2.htmlMotion.overlays[0].data.edits.push_back(hidden);
+        EXPECT_EQ(key(t2), kOverlay);
+        // Main-track transition: its clip timing is part of the layout hash
+        EditTimeline tm = InsertHtmlMotionTransition(base, HtmlMotionTemplateId::ChapterOpener, S(4.0), S(1.5)).value;
+        const std::string kTransition = key(tm);
+        EXPECT_NE(kTransition, k0);
+        size_t mi = 0;
+        while (mi < tm.clips.size() && tm.clips[mi].kind != EditClipKind::Motion) ++mi;
+        EXPECT_LT(mi, tm.clips.size());
+        if (mi < tm.clips.size()) {
+            EditTimeline tm2 = tm;
+            tm2.clips[mi].htmlMotion.audioMuted = true;
+            differsFrom(tm2, kTransition, "transition audioMuted");
+            tm2 = tm;
+            tm2.clips[mi].htmlMotion.audioGain = 2.0;
+            differsFrom(tm2, kTransition, "transition audioGain");
+            tm2 = tm;
+            tm2.clips[mi].htmlMotion.params["title"] = "x";
+            differsFrom(tm2, kTransition, "transition params");
+            tm2 = tm;
+            tm2.clips[mi].htmlMotion.edits.push_back(hidden);
+            EXPECT_EQ(key(tm2), kTransition);
+        }
+    }
 
     // Template integrity: table and documents untouched
     EXPECT_EQ(tableBefore.size(), HtmlMotionTemplates().size());
@@ -1015,6 +1117,35 @@ void TestValidation() {
         c.duration100ns = S(1.0);
         c.start100ns = -1;
         EXPECT_TRUE(Contains(with(c), "起点不能为负数"));
+    }
+    // The template's maxDurationSec bounds overlay cards the same way as
+    // transitions: validation, Add and Update all reject a longer card
+    {
+        EditTimeline longBase = PaperTimeline(90.0);
+        EXPECT_EQ(problems(longBase), "");
+        auto withIn = [&](const EditTimeline& t, HtmlMotionClip c) {
+            EditTimeline x = t;
+            x.htmlMotion.overlays.push_back(c);
+            return problems(x);
+        };
+        HtmlMotionClip c = MakeOverlay("hclip-1", 0.0, 31.0, 0, HtmlMotionTemplateId::ChapterOpener);   // max 30 s
+        EXPECT_TRUE(Contains(withIn(longBase, c), "时长不能超过模板"));
+        Result<EditTimeline> add = AddHtmlMotionOverlay(longBase, c);
+        EXPECT_FALSE(add.Ok());
+        EXPECT_TRUE(Contains(add.error.message, "时长不能超过模板"));
+        c.duration100ns = S(30.0);
+        Result<EditTimeline> addOk = AddHtmlMotionOverlay(longBase, c);
+        EXPECT_TRUE(addOk.Ok());
+        EXPECT_EQ(problems(addOk.value), "");
+        HtmlMotionClip longer = addOk.value.htmlMotion.overlays[0];
+        longer.duration100ns = S(30.5);
+        EXPECT_TRUE(Contains(withIn(longBase, longer), "时长不能超过模板"));
+        Result<EditTimeline> upd = UpdateHtmlMotionOverlay(addOk.value, longer);
+        EXPECT_FALSE(upd.Ok());
+        EXPECT_TRUE(Contains(upd.error.message, "时长不能超过模板"));
+        HtmlMotionClip bullet = MakeOverlay("hclip-2", 0.0, 31.0, 1, HtmlMotionTemplateId::BulletList);   // max 60 s
+        EXPECT_EQ(problems([&]{ EditTimeline x = addOk.value; x.htmlMotion.overlays.push_back(bullet); return x; }()), "");
+        EXPECT_TRUE(AddHtmlMotionOverlay(longBase, bullet).Ok());
     }
     EXPECT_TRUE(Contains(with(MakeOverlay("clip-1", 1.0, 1.0)), "ID 重复：clip-1"));
     EXPECT_TRUE(Contains(with(MakeOverlay("", 1.0, 1.0)), "ID 不能为空"));
@@ -1589,6 +1720,35 @@ void TestJsonPersistence() {
             item["opacity"] = JsonValue::MakeString("x");
             root["htmlMotion"] = std::move(o);
             expectFail("字段 'opacity' 必须为有限数值");
+        }
+        // start / duration: strict integers, never a silent 0 or silent negative clamp
+        {
+            JsonValue o = overlaysWith("hclip-9", bulletData());
+            JsonValue& item = o.FindMutable("overlays")->arrayVal[0];
+            item["start100ns"] = JsonValue::MakeString("x");
+            root["htmlMotion"] = std::move(o);
+            expectFail("字段 'start100ns' 必须为整数");
+        }
+        {
+            JsonValue o = overlaysWith("hclip-9", bulletData());
+            JsonValue& item = o.FindMutable("overlays")->arrayVal[0];
+            item["duration100ns"] = JsonValue::MakeNumber(1.5);
+            root["htmlMotion"] = std::move(o);
+            expectFail("字段 'duration100ns' 必须为整数");
+        }
+        {
+            JsonValue o = overlaysWith("hclip-9", bulletData());
+            JsonValue& item = o.FindMutable("overlays")->arrayVal[0];
+            item["start100ns"] = JsonValue::MakeNumber(-1000000.0);
+            root["htmlMotion"] = std::move(o);
+            expectFail("起点不能为负数");
+        }
+        {
+            JsonValue o = overlaysWith("hclip-9", bulletData());
+            JsonValue& item = o.FindMutable("overlays")->arrayVal[0];
+            item["duration100ns"] = JsonValue::MakeNumber(-1000000.0);
+            root["htmlMotion"] = std::move(o);
+            expectFail("时长无效");
         }
         // data not an object / missing template / unknown template
         root["htmlMotion"] = overlaysWith("hclip-9", JsonValue::MakeString("bullet-list"));
@@ -2261,15 +2421,21 @@ void TestPrerenderPlanAndKeys() {
     EXPECT_EQ(key0.size(), size_t(16));
     EXPECT_TRUE(Contains(key0, "0") || Contains(key0, "1") || Contains(key0, "2") || Contains(key0, "3") || Contains(key0, "4") || Contains(key0, "5") || Contains(key0, "6") || Contains(key0, "7") || Contains(key0, "8") || Contains(key0, "9") || Contains(key0, "a") || Contains(key0, "b") || Contains(key0, "c") || Contains(key0, "d") || Contains(key0, "e") || Contains(key0, "f"));
     EXPECT_EQ(ComputePrerenderSegmentKey(tl, inputs, start, dur), key0);   // deterministic
+    // Every comparison below is relative to the key of the untouched
+    // timeline with the untouched inputs, computed at call time: the
+    // file-stamps block rewrites mouse.jsonl and the key follows the file.
+    auto refKey = [&]() { return ComputePrerenderSegmentKey(tl, inputs, start, dur); };
     auto differs = [&](const EditTimeline& t, const PrerenderKeyInputs& in, const char* what) {
         const std::string k = ComputePrerenderSegmentKey(t, in, start, dur);
-        if (k == key0) std::cerr << "[v0.14] key did not change after: " << what << "\n";
-        EXPECT_NE(k, key0);
+        const std::string r = refKey();
+        if (k == r) std::cerr << "[v0.14] key did not change after: " << what << "\n";
+        EXPECT_NE(k, r);
     };
     auto sameAs = [&](const EditTimeline& t, const PrerenderKeyInputs& in, const char* what) {
         const std::string k = ComputePrerenderSegmentKey(t, in, start, dur);
-        if (k != key0) std::cerr << "[v0.14] key changed after: " << what << "\n";
-        EXPECT_EQ(k, key0);
+        const std::string r = refKey();
+        if (k != r) std::cerr << "[v0.14] key changed after: " << what << "\n";
+        EXPECT_EQ(k, r);
     };
     // Audio-only edits keep the key
     {
@@ -2387,9 +2553,46 @@ void TestPrerenderPlanAndKeys() {
         t.audio.system.gainDb = -6.0;
         EXPECT_EQ(ComputePrerenderSegmentKey(t, inputs, start, dur), kh);
     }
+    // v0.13 subtitles are burned into the chunk: cues, their timing and the
+    // style are part of the key; an identity track (no cues) is not
+    {
+        EditTimeline t = tl;
+        EXPECT_TRUE(IsSubtitleTrackIdentity(t.subtitles));
+        sameAs(t, inputs, "identity subtitle track");
+        SubtitleCue cue{};
+        cue.id = "cue-1";
+        cue.start100ns = S(0.5);
+        cue.end100ns = S(1.5);
+        cue.primaryText = "缓存键字幕";
+        Result<EditTimeline> added = AddTimelineSubtitleCue(t, cue);
+        EXPECT_TRUE(added.Ok());
+        if (added.Ok()) {
+            t = added.value;
+            differs(t, inputs, "subtitle cue");
+            const std::string kc = ComputePrerenderSegmentKey(t, inputs, start, dur);
+            EditTimeline t2 = t;
+            t2.subtitles.cues[0].primaryText = "changed";
+            EXPECT_NE(ComputePrerenderSegmentKey(t2, inputs, start, dur), kc);
+            t2 = t;
+            t2.subtitles.cues[0].start100ns = S(0.6);
+            t2.subtitles.cues[0].end100ns = S(1.6);
+            EXPECT_NE(ComputePrerenderSegmentKey(t2, inputs, start, dur), kc);
+            t2 = t;
+            t2.subtitles.style.fontSizeScale = 1.25;
+            EXPECT_NE(ComputePrerenderSegmentKey(t2, inputs, start, dur), kc);
+            t2 = t;
+            t2.subtitles.cues[0].start100ns = S(10.0);   // outside the chunk: hashed whole (conservative)
+            t2.subtitles.cues[0].end100ns = S(11.0);
+            EXPECT_NE(ComputePrerenderSegmentKey(t2, inputs, start, dur), kc);
+            t2 = t;
+            t2.subtitles.cues.clear();
+            sameAs(t2, inputs, "subtitles removed again");
+        }
+    }
     // Different chunk -> different key
-    EXPECT_NE(ComputePrerenderSegmentKey(tl, inputs, S(1.0), dur), key0);
-    EXPECT_NE(ComputePrerenderSegmentKey(tl, inputs, start, S(3.0)), key0);
+    const std::string kRef = refKey();
+    EXPECT_NE(ComputePrerenderSegmentKey(tl, inputs, S(1.0), dur), kRef);
+    EXPECT_NE(ComputePrerenderSegmentKey(tl, inputs, start, S(3.0)), kRef);
     // Format version constant is part of the key material
     EXPECT_EQ(std::string(kPrerenderCacheFormatVersion), std::string("1"));
     EXPECT_EQ(kPrerenderCacheDefaultQuotaBytes, 2ull * 1024ull * 1024ull * 1024ull);
@@ -2901,7 +3104,162 @@ void TestPrerenderRenderAndReuse(bool cliAvailable) {
         EXPECT_EQ(r5.prerenderFrames, 90ull);
         EXPECT_EQ(r5.videoFramesWritten, 90u);
     }
+    // v0.13 subtitles on a cached project: the chunk carries them, so the key
+    // covers the subtitle track (the chunk rendered without subtitles does
+    // not serve a subtitled timeline, a cue edit invalidates), and a chunk
+    // rendered with subtitles is reused without drawing them again: its
+    // export shows the subtitle exactly once, like the live render.
+    {
+        EditTimeline ts = tl;
+        SubtitleCue cue{};
+        cue.id = "cue-1";
+        cue.start100ns = S(0.5);
+        cue.end100ns = S(11.5);
+        cue.primaryText = "预渲染字幕缓存复用测试";
+        cue.secondaryText = "Cached subtitle";
+        // Red text at double size. Two measures per frame, both taken from the
+        // same decoded picture: the red excess (R - B) of the subtitle band
+        // (the grey picture has R == B, so this tells "text drawn" whatever
+        // the grey level behind it) and the band's luma footprint, i.e. its
+        // luma minus that of a patch of the same frame the subtitle never
+        // covers (the backdrop darkens the band in proportion to the grey
+        // level; a second backdrop pass would darken it by a further third
+        // of it, 8 luma levels and more on this picture). A frame whose patch
+        // differs from the live one was coded as "unchanged" by the final
+        // encoder although the source moved on by one grey code (a rate
+        // control decision the live export is free to take differently); it
+        // is counted and left out of the footprint comparison.
+        ts.subtitles.style.fontSizeScale = 2.0;
+        ts.subtitles.style.primaryColorHex = "#FF0000";
+        ts.subtitles.style.secondaryColorHex = "#FF0000";
+        Result<EditTimeline> added = AddTimelineSubtitleCue(ts, cue);
+        EXPECT_TRUE(added.Ok());
+        if (!added.Ok()) {
+            std::cerr << "[v0.14] add subtitle cue failed: " << added.error.message << "\n";
+            return;
+        }
+        ts = added.value;
+        // Chunk without subtitles + subtitled timeline: not reused (rendered live, with subtitles)
+        TimelineExportResult rs0 = ExportEditTimelineToMp4(pkg, ts, PathToUtf8(fx.root / L"sub_before.mp4"), &eo);
+        EXPECT_TRUE(rs0.success);
+        EXPECT_EQ(rs0.prerenderSegmentsUsed, 0u);
+        EXPECT_EQ(rs0.prerenderFrames, 0ull);
+        EXPECT_TRUE(rs0.subtitlesApplied);
+        EXPECT_GT(rs0.subtitleFrames, 300u);
+        // Subtitled chunk; live reference and reuse of the same timeline
+        PrerenderSegment subSeg = seg;
+        subSeg.key = ComputePrerenderSegmentKey(ts, inputs, subSeg.start100ns, subSeg.duration100ns);
+        EXPECT_NE(subSeg.key, seg.key);
+        PrerenderJobResult jobSub = RenderPrerenderSegment(pkg, ts, inputs, subSeg, nullptr);
+        EXPECT_TRUE(jobSub.success);
+        if (!jobSub.success) {
+            std::cerr << "[v0.14] subtitled prerender failed: " << jobSub.error.message << "\n";
+            return;
+        }
+        EXPECT_GE(QueryPrerenderCacheStats().entryCount, size_t(2));
+        TimelineExportOptions liveSubOpts = eo;
+        liveSubOpts.usePrerenderCache = false;
+        const fs::path outSubLive = fx.root / L"sub_live.mp4";
+        const fs::path outSubReuse = fx.root / L"sub_reuse.mp4";
+        TimelineExportResult rsLive = ExportEditTimelineToMp4(pkg, ts, PathToUtf8(outSubLive), &liveSubOpts);
+        TimelineExportResult rsReuse = ExportEditTimelineToMp4(pkg, ts, PathToUtf8(outSubReuse), &eo);
+        EXPECT_TRUE(rsLive.success);
+        EXPECT_TRUE(rsReuse.success);
+        EXPECT_EQ(rsReuse.prerenderSegmentsUsed, 1u);
+        EXPECT_EQ(rsReuse.prerenderFrames, 360ull);
+        EXPECT_TRUE(rsReuse.subtitlesApplied);
+        struct SubProbe { double bandY = 0.0; double greyY = 0.0; double redExcess = 0.0; };
+        using SubProbes = std::vector<SubProbe>;
+        const LumaProbeRect subBand{60, 122, 260, 172};    // the subtitle box (centred, above the bottom margin)
+        const LumaProbeRect greyPatch{80, 20, 240, 100};   // same frames, never covered by the subtitle
+        auto decodeSubProbes = [&](const fs::path& p, SubProbes& out) {
+            out = SubProbes{};
+            DecodedVideo band, patch;
+            EXPECT_TRUE(DecodeMp4Frames(p, band, 0, &subBand));
+            EXPECT_TRUE(DecodeMp4Frames(p, patch, 0, &greyPatch));
+            if (!band.valid || !patch.valid || band.frames.size() != patch.frames.size()) return false;
+            out.reserve(band.frames.size());
+            for (size_t i = 0; i < band.frames.size(); ++i) {
+                SubProbe f;
+                f.bandY = band.frames[i].probeMeanY;
+                f.greyY = patch.frames[i].probeMeanY;
+                f.redExcess = band.frames[i].probeMeanR - band.frames[i].probeMeanB;
+                out.push_back(f);
+            }
+            return true;
+        };
+        SubProbes plain, liveSub, reuseSub;
+        EXPECT_TRUE(decodeSubProbes(outLive, plain));
+        EXPECT_TRUE(decodeSubProbes(outSubLive, liveSub));
+        EXPECT_TRUE(decodeSubProbes(outSubReuse, reuseSub));
+        const size_t n = std::min({plain.size(), liveSub.size(), reuseSub.size()});
+        EXPECT_GE(n, size_t(360));
+        const double kDrawnRedExcess = 6.0;      // R - B above this: the red text is in the band
+        const double kMaxPictureRb = 2.0;        // |R - B| of the unsubtitled grey picture
+        const double kBrightBandMinY = 80.0;     // frames bright enough for the dark backdrop to darken the band
+        const double kMinBandDarkening = 10.0;   // on bright frames, the backdrop darkens the band by at least this
+        const double kMaxGreyDiff = 1.0;         // patch luma difference taken for an encoder skip frame
+        const double kFootprintTolerance = 4.0;  // band footprint (band - patch): live vs 2nd-gen H.264 reuse (a 2nd backdrop pass shifts by ~25-35)
+        size_t liveDrawn = 0, brightFrames = 0, brightDarkened = 0, reuseDrawn = 0, skipped = 0, judged = 0, footprintOff = 0;
+        double minLiveRed = 1e9, minReuseRed = 1e9, maxPlainRb = 0.0, maxRedDiff = 0.0;
+        double maxLiveDarkening = 0.0, maxFootprintDiff = 0.0, sumFootprintDiff = 0.0;
+        for (size_t i = 30; i < 345u && i < n; ++i) {   // inside the cue, past its fade-in
+            maxPlainRb = std::max(maxPlainRb, std::abs(plain[i].redExcess));
+            const bool liveHasText = liveSub[i].redExcess > kDrawnRedExcess;
+            const bool reuseHasText = reuseSub[i].redExcess > kDrawnRedExcess;
+            if (liveHasText) ++liveDrawn;
+            if (reuseHasText) ++reuseDrawn;
+            minLiveRed = std::min(minLiveRed, liveSub[i].redExcess);
+            minReuseRed = std::min(minReuseRed, reuseSub[i].redExcess);
+            maxRedDiff = std::max(maxRedDiff, std::abs(reuseSub[i].redExcess - liveSub[i].redExcess));
+            const double darkening = plain[i].bandY - liveSub[i].bandY;
+            maxLiveDarkening = std::max(maxLiveDarkening, darkening);
+            if (plain[i].bandY >= kBrightBandMinY) {
+                ++brightFrames;
+                if (liveHasText && darkening > kMinBandDarkening) ++brightDarkened;
+            }
+            if (std::abs(reuseSub[i].greyY - liveSub[i].greyY) > kMaxGreyDiff) { ++skipped; continue; }
+            const double d = std::abs((reuseSub[i].bandY - reuseSub[i].greyY) - (liveSub[i].bandY - liveSub[i].greyY));
+            maxFootprintDiff = std::max(maxFootprintDiff, d);
+            sumFootprintDiff += d;
+            if (d > kFootprintTolerance) ++footprintOff;
+            ++judged;
+        }
+        const double meanFootprintDiff = judged > 0 ? (sumFootprintDiff / static_cast<double>(judged)) : 999.0;
+        // (1) the subtitle is in the live picture: red text on every frame inside
+        //     the cue and dark backdrop darkening every bright frame (the
+        //     unsubtitled export has no colour at all);
+        // (2) the reused chunk carries it just the same (the chunk drew it);
+        // (3) nothing was drawn a second time: the luma footprint of the
+        //     backdrop in the reuse export matches the live one frame for frame
+        //     within 2nd-gen compact H.264 quantization (well below a second
+        //     backdrop pass).
+        EXPECT_LT(maxPlainRb, kMaxPictureRb);
+        EXPECT_GT(liveDrawn, size_t(300));
+        EXPECT_GT(brightFrames, size_t(150));
+        EXPECT_EQ(brightDarkened, brightFrames);
+        EXPECT_EQ(reuseDrawn, liveDrawn);
+        EXPECT_LT(skipped, size_t(15));
+        EXPECT_GT(judged, size_t(300));
+        EXPECT_EQ(footprintOff, size_t(0));
+        EXPECT_LT(meanFootprintDiff, 1.5);
+        std::cerr << "[v0.14] subtitle reuse: red excess > " << kDrawnRedExcess << " on " << liveDrawn << " live / "
+                  << reuseDrawn << " reuse frames of 315 (min " << minLiveRed << " / " << minReuseRed << ", max diff "
+                  << maxRedDiff << ", bright darkened " << brightDarkened << "/" << brightFrames << ", max band darkening "
+                  << maxLiveDarkening << ", unsubtitled max |R-B| " << maxPlainRb << "), encoder skip frames " << skipped
+                  << ", backdrop footprint live vs reuse mean " << meanFootprintDiff << " max " << maxFootprintDiff
+                  << " over " << judged << " frames" << std::endl;
+        // Editing the cue text invalidates the subtitled chunk
+        EditTimeline ts2 = ts;
+        ts2.subtitles.cues[0].primaryText = "改过的字幕";
+        TimelineExportResult rs2 = ExportEditTimelineToMp4(pkg, ts2, PathToUtf8(fx.root / L"sub_changed.mp4"), &eo);
+        EXPECT_TRUE(rs2.success);
+        EXPECT_EQ(rs2.prerenderSegmentsUsed, 0u);
+        EXPECT_EQ(rs2.prerenderFrames, 0ull);
+        EXPECT_TRUE(rs2.subtitlesApplied);
+    }
     // Corrupted cache entry (unreadable segment) falls back to a live render
+    // of the same clip: the decoded picture is the live one (never black)
     {
         PrerenderSegment l = seg;
         EXPECT_TRUE(LookupPrerenderSegment(l));
@@ -2909,7 +3267,29 @@ void TestPrerenderRenderAndReuse(bool cliAvailable) {
         TimelineExportResult r6 = ExportEditTimelineToMp4(pkg, tl, PathToUtf8(fx.root / L"fallback.mp4"), &eo);
         EXPECT_TRUE(r6.success);
         EXPECT_EQ(r6.prerenderSegmentsUsed, 0u);
+        EXPECT_EQ(r6.prerenderFrames, 0ull);
         EXPECT_EQ(r6.videoFramesWritten, 360u);
+        DecodedVideo dv;
+        EXPECT_TRUE(DecodeMp4Frames(fx.root / L"fallback.mp4", dv));
+        EXPECT_GE(dv.frames.size(), size_t(360));
+        EXPECT_EQ(countOffFrames(dv, "fallback export", 0), size_t(0));
+        EXPECT_EQ(countDifferingFrames(dv, 0), size_t(0));
+        // Beyond the code-grid helpers (which skip B-frames at code jumps):
+        // every frame is the live frame (same encoder on both sides) and
+        // none is black -- the grey codes are at 24..201, black at 16.
+        const size_t nf = std::min(dv.frames.size(), liveFull.frames.size());
+        EXPECT_GE(nf, size_t(360));
+        size_t dark = 0, differLive = 0;
+        double maxDiff = 0.0;
+        for (size_t i = 0; i < nf; ++i) {
+            if (dv.frames[i].meanY < 20.0) ++dark;
+            const double d = std::abs(dv.frames[i].meanY - liveFull.frames[i].meanY);
+            maxDiff = std::max(maxDiff, d);
+            if (d > kLumaTolerance) ++differLive;
+        }
+        EXPECT_EQ(dark, size_t(0));
+        EXPECT_EQ(differLive, size_t(0));
+        std::cerr << "[v0.14] fallback export vs live: max diff " << maxDiff << " over " << nf << " frames" << std::endl;
     }
     // Cache reuse off -> nothing used (High quality takes the v0.7 fast path as before)
     {
@@ -3101,6 +3481,33 @@ void TestEngine() {
         ErrorInfo e = engine.RenderFrame(bad, bm, nullptr);
         EXPECT_FALSE(e.Ok());
         EXPECT_EQ(e.code, ErrorCode::InvalidArgument);
+    }
+    // An image slot that leaves the package is rejected by the engine itself
+    // (canonical path re-check), although the file exists right next to it
+    if (canRender) {
+        TempDir tmp(L"mortalsc_v014_escape");
+        fs::create_directories(tmp.dir / L"pkg" / L"html-motion");
+        const std::string pkgDir = PathToUtf8(tmp.dir / L"pkg");
+        std::vector<uint8_t> px(8 * 8 * 4, 200);
+        EXPECT_TRUE(SaveBgraBufferToPng(px.data(), 8, 8, PathToUtf8(tmp.dir / L"outside.png")).Ok());
+        EXPECT_TRUE(SaveBgraBufferToPng(px.data(), 8, 8, pkgDir + "/html-motion/inside.png").Ok());
+        HtmlMotionClipData d = MakeHtmlMotionClipData(HtmlMotionTemplateId::CodeExplainer);
+        MotionElementEdit img{};
+        img.elementId = "image";
+        img.imagePath = "html-motion/inside.png";
+        d.edits = {img};
+        HtmlMotionBitmap bmImg;
+        EXPECT_TRUE(engine.RenderFrame(MakeHtmlMotionRenderRequest(d, 0.5, 320, 180, false, false, pkgDir), bmImg, nullptr).Ok());
+        img.imagePath = "../outside.png";
+        d.edits = {img};
+        ErrorInfo esc = engine.RenderFrame(MakeHtmlMotionRenderRequest(d, 0.5, 320, 180, false, false, pkgDir), bmImg, nullptr);
+        EXPECT_FALSE(esc.Ok());
+        EXPECT_EQ(esc.code, ErrorCode::InvalidArgument);
+        EXPECT_TRUE(Contains(esc.message, "图片不存在"));
+        d.edits.clear();
+        img.imagePath = "html-motion/../../outside.png";
+        d.edits = {img};
+        EXPECT_FALSE(engine.RenderFrame(MakeHtmlMotionRenderRequest(d, 0.5, 320, 180, false, false, pkgDir), bmImg, nullptr).Ok());
     }
 
     HtmlMotionBitmap bm;
@@ -3918,6 +4325,21 @@ void TestCli(bool canRender) {
     runFail({thm, pkg, "--html-add", "--template", "bullet-list", "--duration", "abc"}, {"Invalid --duration"});
     runFail({thm, pkg, "--html-add", "--template", "bullet-list", "--at-sec", "abc"}, {"Invalid --at-sec"});
     runFail({thm, pkg, "--html-transition", "chapter-opener", "--at-sec", "1", "--duration", "31"}, {"Invalid --duration for chapter-opener (the transition may last at most 30 s)."});
+    // A transition is a main-track clip: the overlay-only options are rejected
+    // like for the update of a transition, before anything is written
+    runFail({thm, pkg, "--html-transition", "chapter-opener", "--at-sec", "1", "--duration", "1", "--html-opacity", "0.5"}, {"--html-opacity is only valid for overlay clips"});
+    runFail({thm, pkg, "--html-transition", "chapter-opener", "--at-sec", "1", "--duration", "1", "--html-fade-in", "0.1"}, {"--html-fade-in is only valid for overlay clips"});
+    runFail({thm, pkg, "--html-transition", "chapter-opener", "--at-sec", "1", "--duration", "1", "--html-fade-out", "0.1"}, {"--html-fade-out is only valid for overlay clips"});
+    runFail({thm, pkg, "--html-transition", "chapter-opener", "--at-sec", "1", "--duration", "1", "--html-track", "0"}, {"--html-track is only valid for overlay clips"});
+    // The template's ceiling bounds overlay cards and transitions the same way,
+    // and the check precedes the image copy: nothing is left in the package
+    runFail({thm, pkg, "--html-add", "--template", "ending-follow", "--at-sec", "0", "--duration", "31", "--html-element", "avatar", "--html-image", PathToUtf8(avatarPng)},
+            {"Invalid --duration for ending-follow (an overlay card may last at most 30 s)."});
+    runFail({thm, pkg, "--html-transition", "ending-follow", "--at-sec", "1", "--duration", "31", "--html-element", "avatar", "--html-image", PathToUtf8(avatarPng)},
+            {"Invalid --duration for ending-follow (the transition may last at most 30 s)."});
+    runFail({thm, pkg, "--html-update", "hclip-2", "--duration", "31"}, {"Invalid --duration for ending-follow (an overlay card may last at most 30 s)."});
+    runFail({thm, pkg, "--html-update", "hclip-1", "--duration", "61"}, {"Invalid --duration for bullet-list (an overlay card may last at most 60 s)."});
+    EXPECT_FALSE(fs::exists(fx.pkg / L"html-motion" / L"avatar_3.png"));
     runFail({thm, pkg, "--html-transition", "chapter-opener", "--at-sec", "20", "--duration", "1"}, {"HTML motion edit (--html-transition) failed"});
     runFail({thm, pkg, "--html-param", "title", "x"}, {"requires one operation"});
     // Exclusivity with the other command families

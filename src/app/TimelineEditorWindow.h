@@ -795,7 +795,7 @@ namespace mortalsc::ui
         // (state, the visual crop-drag flags and the control mirrors; no UI
         // refresh, the caller refreshes once at the end). Pending requests of the
         // other lanes are left alone, so a later pending lane still wins as before.
-        enum class LaneSelection : uint8_t { MainTrack, Motion, CameraMotion, Audio, Visual, Subtitle };
+        enum class LaneSelection : uint8_t { MainTrack, Motion, CameraMotion, Audio, Visual, Subtitle, Html };
         void DropOtherLaneSelections(LaneSelection keep);
         void RecomputeMergeBoundaries();
         void CommitLiveSpeed();
@@ -4083,6 +4083,12 @@ namespace mortalsc::ui
                 m_pendingAudioSelId.clear();
                 m_audioSelId.clear();
                 m_visualSelId.clear();
+                // v0.13: exclusive with the subtitle cue selection as well.
+                if (!m_subSelId.empty())
+                {
+                    m_subSelId.clear();
+                    m_timelineCtl.SetSubtitleSelection(std::string());
+                }
                 m_timelineCtl.SetHtmlSelection(m_htmlSelId);
                 m_timelineCtl.SetVisualSelection(std::string());
                 m_timelineCtl.SetCameraMotionSelection({});
@@ -4161,6 +4167,16 @@ namespace mortalsc::ui
             m_visualDragging = false;
             m_visualDragHandle = CropDragHandle::None;
             m_timelineCtl.SetVisualSelection(std::string());
+        }
+        // v0.14: the HTML motion clip selection (a pending one included).
+        if (keep != LaneSelection::Html && (!m_htmlSelId.empty() || !m_pendingHtmlSelId.empty()))
+        {
+            m_htmlSelId.clear();
+            m_pendingHtmlSelId.clear();
+            m_htmlSelElementId.clear();
+            m_htmlDragging = false;
+            m_htmlDragHandle = CropDragHandle::None;
+            m_timelineCtl.SetHtmlSelection(std::string());
         }
         if (keep != LaneSelection::MainTrack && !m_selection.empty())
         {

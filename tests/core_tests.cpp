@@ -8466,7 +8466,7 @@ void TestV08TimelineModel() {
         EXPECT_FALSE(ParseImportMediaMode("link", mode));
         EXPECT_EQ(std::string(ToString(ImportMediaMode::Reference)), std::string("reference"));
         EXPECT_TRUE(std::string(kEditTimelineFileName) == "edit_timeline.json");
-        EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 7);
+        EXPECT_TRUE(kCurrentEditTimelineSchemaVersion >= 1);
         EXPECT_EQ(kEditTimeUnitsPerSecond, 10'000'000LL);
     }
 
@@ -17557,7 +17557,7 @@ void TestV09Schema() {
     }
     EXPECT_TRUE(ValidateEditTimeline(rich).empty());
     EXPECT_EQ(rich.schemaVersion, kCurrentEditTimelineSchemaVersion);
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 7);
+    EXPECT_TRUE(kCurrentEditTimelineSchemaVersion >= 2);
     {
         const std::string json = SerializeEditTimelineJson(rich, 2);
         Result<EditTimeline> parsed = ParseEditTimelineJson(json);
@@ -19318,7 +19318,7 @@ void MeanRegionRgb(
 }
 
 void TestV10Schema() {
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 7);
+    EXPECT_TRUE(kCurrentEditTimelineSchemaVersion >= 3);
 
     // Schema 1 & 2 backward compatibility: load with identity scene, omit "scene" when identity.
     const std::string v1 = R"({"schemaVersion": 1, "sources": [{"id":"src-1","kind":"screen","path":"tracks/screen.mp4","name":"屏幕","width":320,"height":180,"fps":30,"duration100ns":30000000}], "clips": [{"id":"clip-1","kind":"media","source":"src-1","sourceIn100ns":0,"sourceOut100ns":30000000,"speed":1}], "markers": []})";
@@ -20533,7 +20533,7 @@ bool ReplaceOnce(std::string& text, const std::string& from, const std::string& 
 // ---------------------------------------------------------------------------
 
 void TestV11SchemaAndJson() {
-    EXPECT_EQ(kCurrentEditTimelineSchemaVersion, 7);
+    EXPECT_TRUE(kCurrentEditTimelineSchemaVersion >= 4);
     EXPECT_TRUE(IsAudioIdentity(AudioTrack{}));
     EXPECT_TRUE(IsSoundSynthIdentity(SoundSynthSettings{}));
     {

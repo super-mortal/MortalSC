@@ -558,10 +558,10 @@ Result<std::string> CopyMediaIntoPackage(
 // - schemaVersion > kCurrentEditTimelineSchemaVersion -> SchemaUnsupported
 // - schemaVersion < 1 -> InvalidArgument
 // The result is normalized; inconsistent/invalid fields are rejected. The
-// optional `motion`, `scene`, `audio`, `visual` and `htmlMotion` objects are
-// parsed strictly (present keys must have the expected type; absent keys keep
-// their defaults) and validated. Schema 1..5 files are normalized to the
-// current version.
+// optional `motion`, `scene`, `audio`, `visual`, `subtitles` and `htmlMotion`
+// objects are parsed strictly (present keys must have the expected type;
+// absent keys keep their defaults) and validated. Schema 1..6 files are
+// normalized to the current version.
 Result<EditTimeline> ParseEditTimelineJson(const std::string& jsonText);
 
 // Deterministic serialization (stable key order, stable number formatting).

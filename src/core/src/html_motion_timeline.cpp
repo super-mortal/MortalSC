@@ -671,12 +671,26 @@ std::string MakeUniqueHtmlMotionClipId(const EditTimeline& timeline) {
     for (const auto& ov : timeline.visual.overlays) note(ov.id);
     for (const auto& st : timeline.visual.stickers) note(st.id);
     for (const auto& h : timeline.htmlMotion.overlays) note(h.id);
+    for (const auto& cue : timeline.subtitles.cues) note(cue.id);
     for (size_t n = 1;; ++n) {
         if (n >= used.size() || !used[n]) return "hclip-" + std::to_string(n);
     }
 }
 
 namespace {
+
+// The template's duration ceiling (maxDurationSec) applies to overlay cards
+// the same way as to transitions: the editor clamps new cards to it, the
+// edit operations and the file validation reject longer ones.
+ErrorInfo TemplateMaxDurationProblem(const HtmlMotionClipData& data, int64_t duration100ns, const std::string& tag) {
+    const HtmlMotionTemplateInfo* info = FindHtmlMotionTemplate(data.templateId);
+    if (!info || !(info->maxDurationSec > 0.0)) return ErrorInfo::Success();
+    const int64_t maxDur = static_cast<int64_t>(std::llround(info->maxDurationSec * 1e7));
+    if (duration100ns <= maxDur) return ErrorInfo::Success();
+    return ErrorInfo::Make(
+        ErrorCode::InvalidArgument,
+        tag + " 时长不能超过模板「" + info->name + "」的上限 " + std::to_string(static_cast<long long>(info->maxDurationSec)) + " s。");
+}
 
 Result<EditTimeline> FinishHtmlMotion(EditTimeline next) {
     next.htmlMotion.Sort();
@@ -711,6 +725,9 @@ Result<EditTimeline> AddHtmlMotionOverlay(const EditTimeline& timeline, HtmlMoti
     if (next.htmlMotion.Find(clip.id) || next.FindClip(clip.id)) {
         return Result<EditTimeline>::Failure(ErrorCode::InvalidArgument, "ID 已存在：" + clip.id);
     }
+    if (ErrorInfo e = TemplateMaxDurationProblem(clip.data, clip.duration100ns, "HTML 动效叠加"); !e.Ok()) {
+        return Result<EditTimeline>::Failure(e);
+    }
     if (clip.track < 0) clip.track = LowestFreeTrack(next.htmlMotion, clip.start100ns, clip.End100ns(), "");
     next.htmlMotion.overlays.push_back(std::move(clip));
     return FinishHtmlMotion(std::move(next));
@@ -724,6 +741,9 @@ Result<EditTimeline> UpdateHtmlMotionOverlay(const EditTimeline& timeline, const
     }
     HtmlMotionClip copy = clip;
     DropIdentityEdits(copy.data.edits);
+    if (ErrorInfo e = TemplateMaxDurationProblem(copy.data, copy.duration100ns, "HTML 动效叠加"); !e.Ok()) {
+        return Result<EditTimeline>::Failure(e);
+    }
     *found = std::move(copy);
     return FinishHtmlMotion(std::move(next));
 }
@@ -1098,6 +1118,9 @@ std::vector<ErrorInfo> ValidateHtmlMotionTrack(
         }
         if (c.duration100ns < kHtmlMotionClipMinDuration100ns || c.duration100ns > kHtmlMotionClipMaxDuration100ns) {
             problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, tag + " 时长无效。"));
+        } else if (ErrorInfo e = TemplateMaxDurationProblem(c.data, c.duration100ns, tag); !e.Ok()) {
+            // Known template: its maxDurationSec bounds overlay cards too (same rule as Add / Update).
+            problems.push_back(e);
         }
         if (total <= 0) {
             problems.push_back(ErrorInfo::Make(ErrorCode::InvalidArgument, tag + " 所在时间线为空，无法包含 HTML 动效片段。"));
@@ -1238,9 +1261,18 @@ JsonValue ClipTimingJson(const HtmlMotionClip& c) {
 
 ErrorInfo ParseClipTimingJson(const JsonValue& item, HtmlMotionClip& c) {
     c.id = item.GetString("id");
-    c.start100ns = std::max<int64_t>(0, item.GetInt("start100ns"));
-    c.duration100ns = std::max<int64_t>(0, item.GetInt("duration100ns"));
-    ErrorInfo err = ReadOptInt(item, "track", c.track);
+    // Strict: a start / duration that is present but not an integral number is
+    // an error, never a silent 0; negative integers are preserved so
+    // ValidateHtmlMotionTrack rejects them instead of clamping to 0.
+    int64_t v = 0;
+    ErrorInfo err = ReadOptInt64(item, "start100ns", v);
+    if (!err.Ok()) return err;
+    c.start100ns = v;
+    v = 0;
+    err = ReadOptInt64(item, "duration100ns", v);
+    if (!err.Ok()) return err;
+    c.duration100ns = v;
+    err = ReadOptInt(item, "track", c.track);
     if (!err.Ok()) return err;
     err = ReadOptDouble(item, "opacity", c.opacity);
     if (!err.Ok()) return err;

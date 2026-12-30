@@ -41,6 +41,35 @@ else()
     message(STATUS "WebView2 SDK not found in the local NuGet cache - HTML motion engine builds its fallback path")
 endif()
 
+# Export the resolved SDK directory to MSBuild (src/app/MortalSC.vcxproj) so the
+# desktop app links the exact WebView2LoaderStatic.lib version that mortal_core.lib
+# was compiled against (or none when MORTALSC_WEBVIEW2 is OFF). Only rewrite when
+# content changes so incremental MSBuild builds stay clean.
+set(_wv2_native_dir "")
+if(MORTALSC_WEBVIEW2)
+    file(TO_NATIVE_PATH "${MORTALSC_WEBVIEW2_SDK_DIR}" _wv2_native_dir)
+endif()
+set(_wv2_props_path "${CMAKE_BINARY_DIR}/MortalSC.WebView2.props")
+set(_wv2_props_content
+"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+"<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\">\n"
+"  <PropertyGroup>\n"
+"    <MortalScWebView2PropsLoaded>true</MortalScWebView2PropsLoaded>\n"
+"    <MortalScWebView2SdkDir>${_wv2_native_dir}</MortalScWebView2SdkDir>\n"
+"  </PropertyGroup>\n"
+"</Project>\n")
+string(CONCAT _wv2_props_text ${_wv2_props_content})
+set(_wv2_props_write TRUE)
+if(EXISTS "${_wv2_props_path}")
+    file(READ "${_wv2_props_path}" _wv2_props_existing)
+    if(_wv2_props_existing STREQUAL _wv2_props_text)
+        set(_wv2_props_write FALSE)
+    endif()
+endif()
+if(_wv2_props_write)
+    file(WRITE "${_wv2_props_path}" "${_wv2_props_text}")
+endif()
+
 # ---------------------------------------------------------------------------
 # mortal_core: Native Windows recording static library (no UI dependencies)
 # ---------------------------------------------------------------------------

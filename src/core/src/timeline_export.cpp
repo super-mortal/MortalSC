@@ -140,7 +140,7 @@ std::string JoinErrors(const std::vector<ErrorInfo>& errors, size_t maxItems = 5
 
 struct ExportSegment {
     int clipIndex = -1;
-    int sourceIndex = -1; // index into plan.sources (-1 for Black / Motion / prerendered)
+    int sourceIndex = -1; // index into plan.sources (-1 for Black / Motion)
     EditClipKind kind = EditClipKind::Black;
     int64_t outStart100ns = 0;
     int64_t outEnd100ns = 0;
@@ -148,7 +148,9 @@ struct ExportSegment {
     const EditClip* clip = nullptr;
     // v0.14 pre-render cache: frames of this sub-segment come ready-made
     // from a cached chunk (index into the prerender readers, chunk start on
-    // the output clock); nothing is composed for them.
+    // the output clock); nothing is composed for them. sourceIndex stays
+    // the live source so a chunk that fails to open falls back to a live
+    // render of the same clip.
     bool prerendered = false;
     int prerenderIndex = -1;
     int64_t prerenderChunkStart100ns = 0;
@@ -982,8 +984,7 @@ TimelineExportResult ExportEditTimelineToMp4(
                 const int64_t a = std::max(ps->start100ns, absStart);
                 const int64_t b = std::min(ps->End100ns(), absEnd);
                 pushLive(cursor, a);
-                ExportSegment cached = seg;
-                cached.sourceIndex = -1;
+                ExportSegment cached = seg;    // sourceIndex kept: see ExportSegment
                 cached.outStart100ns = a - range.start100ns;
                 cached.outEnd100ns = b - range.start100ns;
                 cached.prerendered = true;
@@ -1330,7 +1331,7 @@ TimelineExportResult ExportEditTimelineToMp4(
         bool primarySegment = false;
         const EditMediaSource* segSource = (seg.sourceIndex >= 0) ? planSources[static_cast<size_t>(seg.sourceIndex)] : nullptr;
         const bool isBlack = (seg.kind == EditClipKind::Black) || !segSource;
-        const bool preComposited = seg.prerendered;   // v0.14 cache chunk: nothing to compose
+        const bool preComposited = seg.prerendered;   // v0.14 cache chunk: picture complete, never composed again
         bool havePicture = false;
         const std::vector<uint8_t>* rawSceneSrcFrame = nullptr;
         uint32_t rawSceneSrcW = outW;
@@ -1446,7 +1447,7 @@ TimelineExportResult ExportEditTimelineToMp4(
 
         // Camera PiP: apply ±10s multi-anchor sync offset when v0.10 scene is active.
         EvaluatedSceneFrameState prelimScene{};
-        if (scenePath) {
+        if (scenePath && !preComposited) {
             prelimScene = EvaluateSceneFrame(
                 timeline, absTimelineT, outW, outH,
                 cameraReader.width > 0 ? cameraReader.width : 1920u,
@@ -1674,7 +1675,10 @@ TimelineExportResult ExportEditTimelineToMp4(
             if (req.capturePoster) posterCaptured = true;
             if (drawPip) ++cameraPipFrames;
             ++motionFrames;
-        } else {
+        } else if (!preComposited) {
+            // A pre-rendered frame arrives complete (cursor, camera, motion,
+            // scene, HTML layers and v0.13 subtitles are baked into the chunk):
+            // composing here again would draw the subtitles twice.
             if (cameraFrameReady) {
                 const bool composed = export_detail::CompositeCameraPipNv12Checked(
                     frame.data(), frameBytes, outW, outH, cameraReader.latest, camPip, camMirror);

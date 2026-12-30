@@ -537,6 +537,8 @@ namespace mortalsc::ui
         m_timelineCtl.SetCameraMotionSelection(std::string());
         if (!m_audioSelId.empty()) ClearAudioSelection();
         if (!m_visualSelId.empty()) ClearVisualSelection();
+        // v0.13: exclusive with the subtitle cue selection as well.
+        if (!m_subSelId.empty()) ClearSubtitleSelection();
         m_timelineCtl.SetHtmlSelection(id);
         const int64_t start = te_html_ui::StartOf(*m_timeline, id);
         const int64_t end = start + te_html_ui::DurationOf(*m_timeline, id);

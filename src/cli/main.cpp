@@ -3976,6 +3976,14 @@ int RunTimelineHtmlMotionCommand(
             return 1;
         }
     }
+    if (ha.op == "transition") {
+        // A transition is a main-track clip: the overlay-only properties are
+        // rejected here, before anything is written to the package.
+        for (const std::string& p : ha.overlayOnlyProps) {
+            if (!require(false, "--html-" + p + " is only valid for overlay clips (--html-add).")) return 1;
+        }
+        if (!require(ha.track < 0, "--html-track is only valid for overlay clips (--html-add).")) return 1;
+    }
 
     // Parameters / elements are declared by the template of the clip being edited.
     std::string declaredBy = templateId;
@@ -3984,6 +3992,18 @@ int RunTimelineHtmlMotionCommand(
     }
     const HtmlMotionTemplateInfo* tpl = FindHtmlMotionTemplate(declaredBy);
     if (!require(tpl != nullptr, "unknown HTML motion template: " + declaredBy)) return 1;
+    if (hasDurationArg) {
+        // The template's ceiling holds for new clips and for a re-timed
+        // overlay alike; checked before the image copy so a rejected request
+        // leaves nothing behind in the package.
+        const int64_t max100ns = static_cast<int64_t>(std::llround(tpl->maxDurationSec * 1e7));
+        const char* what = ha.op == "transition" ? "the transition" : "an overlay card";
+        if (!require(duration100ns <= max100ns,
+                     "Invalid --duration for " + declaredBy + " (" + std::string(what) +
+                         " may last at most " + FormatNum(tpl->maxDurationSec) + " s).")) {
+            return 1;
+        }
+    }
     for (const auto& [name, value] : ha.params) {
         const MotionParamDecl* decl = FindMotionParamDecl(*tpl, name);
         if (!require(decl != nullptr,
@@ -4113,17 +4133,13 @@ int RunTimelineHtmlMotionCommand(
     } else if (ha.op == "transition") {
         HtmlMotionTemplateId tplId{};
         ParseHtmlMotionTemplateId(templateId, tplId);
-        const int64_t max100ns = static_cast<int64_t>(std::llround(tpl->maxDurationSec * 1e7));
-        if (!require(duration100ns <= max100ns,
-                     "Invalid --duration for " + templateId + " (the transition may last at most " + FormatNum(tpl->maxDurationSec) + " s).")) {
-            return 1;
-        }
         Result<EditTimeline> r = InsertHtmlMotionTransition(
             result, tplId, at100ns, duration100ns, MakeHtmlMotionClipData(tplId));
         if (!r.Ok()) { cleanupImage(); return fail(r); }
         result = r.value;
         const EditClip* inserted = result.ClipAt(at100ns);
         if (!require(inserted != nullptr && inserted->kind == EditClipKind::Motion, "the transition was not found after insertion.")) {
+            cleanupImage();
             return 1;
         }
         clipId = inserted->id;
@@ -4160,7 +4176,7 @@ int RunTimelineHtmlMotionCommand(
         clipId = ha.targetId;
         Result<EditTimeline> r = targetIsTransition ? RippleDeleteClip(result, ha.targetId)
                                                     : RemoveHtmlMotionOverlay(result, ha.targetId);
-        if (!r.Ok()) return fail(r);
+        if (!r.Ok()) { cleanupImage(); return fail(r); }
         result = r.value;
     }
 

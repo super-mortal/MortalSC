@@ -35,15 +35,16 @@ struct EditClip;
 //     template itself is never modified.
 //
 // Persistence: an optional `htmlMotion` object in edit_timeline.json (schema
-// 6, after the v0.12 `visual` object) for overlay clips, plus "kind": "motion"
-// clips with an inline `htmlMotion` object on the main track. Schema 1..5
-// files load with an empty html motion track; both keys are omitted when
-// unused so older projects stay byte-identical apart from the version number.
+// 7, after the v0.12 `visual` and v0.13 `subtitles` objects) for overlay
+// clips, plus "kind": "motion" clips with an inline `htmlMotion` object on
+// the main track. Schema 1..6 files load with an empty html motion track;
+// both keys are omitted when unused so older projects stay byte-identical
+// apart from the version number.
 // ---------------------------------------------------------------------------
 
 constexpr int kHtmlMotionMaxOverlayTracks = 2;                           // overlay lanes
 constexpr int64_t kHtmlMotionClipMinDuration100ns = 10'000LL;             // 1 ms
-constexpr int64_t kHtmlMotionClipMaxDuration100ns = 12LL * 3600LL * 10'000'000LL;
+constexpr int64_t kHtmlMotionClipMaxDuration100ns = 12LL * 3600LL * 10'000'000LL;   // overlay cards / transitions
 constexpr double kHtmlMotionDefaultDurationSec = 5.0;
 constexpr int64_t kHtmlMotionDefaultFade100ns = 300LL * 10'000LL;         // 300 ms
 constexpr int64_t kHtmlMotionMaxFade100ns = 5LL * 10'000'000LL;           // 5 s
@@ -92,6 +93,10 @@ struct HtmlMotionTemplateInfo {
     std::string name;              // display name
     std::string description;
     double defaultDurationSec = kHtmlMotionDefaultDurationSec;
+    // Upper bound for every clip built from this template: a main-track
+    // transition (InsertHtmlMotionTransition) and overlay cards alike (Add /
+    // Update / Validate apply it; the editor clamps to it). The CLI checks
+    // --duration against it before touching the package.
     double maxDurationSec = 60.0;
     bool opaqueBackground = false; // paints the full canvas (transition hides the main track)
     bool hasAudio = true;          // embedded procedural beat / SFX events

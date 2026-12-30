@@ -202,9 +202,10 @@ jobs:
           }
           Write-Host "v0.13 subtitle unit assertions PASSED: $v13Passed (CI lower bound 566)"
 
-      # The runner has no WebView2 SDK / runtime: the v0.14 suite then takes the same
-      # RuntimeMissing degradation path as a user machine without the runtime, so its lower
-      # bound is the assertion count of that path (locally, with the runtime, more assertions run).
+      # windows-2022 ships with the WebView2 runtime, so the suite runs the full assertion set
+      # when the WebView2 SDK is present in the local NuGet cache; on a cold cache or a build
+      # without the SDK/runtime it takes the RuntimeMissing degradation path, whose measured
+      # assertion count sets the CI lower bound.
       - name: Run v0.14 HTML motion & prerender cache unit tests
         if: always() && !cancelled()
         shell: pwsh

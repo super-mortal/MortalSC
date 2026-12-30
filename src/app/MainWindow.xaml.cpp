@@ -12968,9 +12968,63 @@ namespace winrt::MortalSC::implementation
                 // The sibling card is untouched by the edits of the first one.
                 const mortalsc::HtmlMotionClip* eb = tlE ? tlE->htmlMotion.Find(st->ovl2Id) : nullptr;
                 const bool siblingUntouched = eb && eb->data.IsDefault() && eb->track == 1;
+                // v0.13 <-> v0.14 lane exclusivity: selecting the cue drops the
+                // HTML clip selection and vice versa, a newly added card takes the
+                // selection from the cue, and Delete routes to the selected lane
+                // (with the card selected it removes the card and the cue survives,
+                // with the cue selected it removes the cue and the cards survive).
+                // The probe cue is undone LIFO so the later steps see the same
+                // timeline (2 overlays, 1 transition, no cues).
+                const bool htmlSelectedBefore = ed->SelectedHtmlClipId() == st->ovlId && ed->SelectedSubtitleCueId().empty();
+                mortalsc::SubtitleCue probeCue{};
+                probeCue.start100ns = sec(0.3);
+                probeCue.end100ns = sec(1.2);
+                probeCue.primaryText = "v0.14 lane exclusivity probe";
+                auto rProbeCue = mortalsc::AddTimelineSubtitleCue(*ed->Timeline(), probeCue);
+                if (rProbeCue.Ok()) ed->ApplySubtitleEditForTest(rProbeCue.value, "add");
+                const std::string probeCueId = rProbeCue.Ok() && ed->SubtitleCueCount() == 1 ? ed->Timeline()->subtitles.cues.front().id : std::string();
+                const bool cueDropsHtml = !probeCueId.empty() && ed->SelectSubtitleCueForTest(probeCueId) &&
+                    ed->SelectedSubtitleCueId() == probeCueId && ed->SelectedHtmlClipId().empty() && ed->SelectedHtmlElementId().empty();
+                const bool htmlDropsCue = cueDropsHtml && ed->SelectHtmlClip(st->ovlId) && ed->SelectedHtmlClipId() == st->ovlId &&
+                    ed->SelectedSubtitleCueId().empty() && ed->SubtitleCueCount() == 1;
+                const bool deleteTakesCard = htmlDropsCue && ed->ProcessAccelerator(VK_DELETE, false, false, false) &&
+                    ed->HtmlClipCount() == 1 && ed->SubtitleCueCount() == 1 && ed->SelectedHtmlClipId().empty();
+                bool cardDeleteUndone = htmlDropsCue;
+                if (deleteTakesCard)
+                {
+                    ed->Undo();
+                    cardDeleteUndone = ed->HtmlClipCount() == 2;
+                }
+                const bool cueSelectedForAdd = cardDeleteUndone && ed->SelectSubtitleCueForTest(probeCueId) && ed->SelectedSubtitleCueId() == probeCueId;
+                std::string probeCardId;
+                const bool newCardTakesSelection = cueSelectedForAdd && ed->AddHtmlOverlayAt(sec(3.0), 0.5, "ending-follow", &probeCardId) &&
+                    ed->SelectedHtmlClipId() == probeCardId && ed->SelectedSubtitleCueId().empty() && ed->HtmlClipCount() == 3;
+                bool cardAddUndone = cueSelectedForAdd;
+                if (newCardTakesSelection)
+                {
+                    ed->Undo();
+                    cardAddUndone = ed->HtmlClipCount() == 2;
+                }
+                const bool deleteTakesCue = cardAddUndone && ed->SelectSubtitleCueForTest(probeCueId) &&
+                    ed->ProcessAccelerator(VK_DELETE, false, false, false) && ed->SubtitleCueCount() == 0 && ed->HtmlClipCount() == 2 &&
+                    ed->HtmlTransitionCount() == 1;
+                bool cueDeleteUndone = cardAddUndone;
+                if (deleteTakesCue)
+                {
+                    ed->Undo();
+                    cueDeleteUndone = ed->SubtitleCueCount() == 1;
+                }
+                bool probeCueUndone = false;
+                if (cueDeleteUndone)
+                {
+                    ed->Undo();
+                    probeCueUndone = ed->SubtitleCueCount() == 0 && ed->HtmlClipCount() == 2 &&
+                        ed->HtmlTransitionCount() == 1 && ed->SelectedSubtitleCueId().empty();
+                }
+                const bool laneExclOk = htmlSelectedBefore && deleteTakesCard && newCardTakesSelection && deleteTakesCue && probeCueUndone;
                 st->editOk = selExclusive && p1 && p2 && p3 && !badParam && !badColor && !badLines && e1 && e2 &&
                     !badElem && !badScale && gainOk && lane1 && lane0 && !laneBad && templateUntouched && paramsOk &&
-                    editsOk && siblingUntouched;
+                    editsOk && siblingUntouched && laneExclOk;
                 logLine(std::string("SMOKE_V14_EDIT ok=") + tf(st->editOk) +
                     " select=" + tf(selExclusive) + " params=" + tf(p1 && p2 && p3) +
                     " rejected=" + tf(!badParam && !badColor && !badLines) + " element=" + tf(e1 && e2) +
@@ -12978,7 +13032,11 @@ namespace winrt::MortalSC::implementation
                     " gain_value=" + std::to_string(gain) + " lanes=" + tf(lane1 && lane0 && !laneBad) +
                     " template_untouched=" + tf(templateUntouched) + " overrides=" + tf(paramsOk) +
                     " edits=" + tf(editsOk) + " sibling=" + tf(siblingUntouched) +
-                    " edit_count=" + (td ? std::to_string(td->edits.size()) : "?"));
+                    " edit_count=" + (td ? std::to_string(td->edits.size()) : "?") +
+                    " lane_exclusive=" + tf(laneExclOk) +
+                    " cue_drops_html=" + tf(cueDropsHtml) + " html_drops_cue=" + tf(htmlDropsCue) +
+                    " new_card_takes_selection=" + tf(newCardTakesSelection) +
+                    " delete_card_keeps_cue=" + tf(deleteTakesCard) + " delete_cue_keeps_cards=" + tf(deleteTakesCue));
                 if (!st->editOk) { failNow("edit_html_failed"); return; }
                 ed->SetPlayhead100ns(sec(0.8));
                 st->framesMarker = ed->FramesRendered();
