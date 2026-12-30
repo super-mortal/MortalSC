@@ -320,6 +320,16 @@ namespace mortalsc::ui
             ApplySubtitleLive(std::move(next), status);
         }
         bool IsSubtitleLivePending() const noexcept { return m_subLive; }
+        // v0.13.x selection-exclusivity smoke probes (--smoke-v11 step 3): select
+        // a cue the way the workbench list does (without moving the playhead)
+        // and read back the window-level cue selection.
+        bool SelectSubtitleCueForTest(const std::string& id)
+        {
+            if (!m_timeline || !m_timeline->subtitles.FindCue(id)) return false;
+            SelectSubtitleCue(id, false);
+            return m_subSelId == id;
+        }
+        std::string SelectedSubtitleCueId() const noexcept { return m_subSelId; }
 
         // ---- transport -----------------------------------------------------
         int64_t Playhead100ns() const noexcept { return m_playhead100ns; }
@@ -3781,6 +3791,19 @@ namespace mortalsc::ui
                 m_timelineCtl.SetSelection({});
                 m_timelineCtl.SetMotionSelection(MotionClipKind::Zoom, std::string());
                 m_timelineCtl.SetCameraMotionSelection(std::string());
+                // v0.13.x: the pending audio selection is exclusive with the visual
+                // and subtitle selections at window level too (the control already
+                // drops its mirror in SetAudioSelection): otherwise a split / placed
+                // audio clip keeps a stale visual highlight with live crop-drag state
+                // or a subtitle card beside it, and Delete/D routes by the stale id.
+                if (!m_visualSelId.empty())
+                {
+                    m_visualSelId.clear();
+                    m_visualDragging = false;
+                    m_visualDragHandle = CropDragHandle::None;
+                    m_timelineCtl.SetVisualSelection(std::string());
+                }
+                if (!m_subSelId.empty()) ClearSubtitleSelection();
                 m_timelineCtl.SetAudioSelection(m_audioSelId);
                 if (const AudioClip* placed = m_timeline->audio.FindClip(m_audioSelId))
                 {
@@ -3813,6 +3836,17 @@ namespace mortalsc::ui
                     m_selection.clear();
                     m_timelineCtl.SetSelection({});
                 }
+                // v0.13.x: the pending visual selection is exclusive with the audio
+                // and subtitle selections at window level too (the control already
+                // drops its mirror in SetVisualSelection): a newly added blur /
+                // sticker / overlay must not keep the previously selected audio
+                // clip highlighted or a subtitle card in the inspector.
+                if (!m_audioSelId.empty())
+                {
+                    m_audioSelId.clear();
+                    m_timelineCtl.SetAudioSelection(std::string());
+                }
+                if (!m_subSelId.empty()) ClearSubtitleSelection();
                 m_playhead100ns = te_visual_ui::StartOf(*m_timeline, m_visualSelId);
             }
             m_pendingVisualSelId.clear();

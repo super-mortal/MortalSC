@@ -6016,6 +6016,15 @@ int wmain(int argc, wchar_t* argv[]) {
         subtitleArgs.dryRun = dryRunSeen;
         return RunSubtitleCommand(subtitleArgs, pauseArgs);
     }
+    // --timeline-visual is a package command of its own: --timeline-info (dispatched
+    // right below) would silently drop the visual edit, and --timeline-export would
+    // be silently dropped by the visual dispatch. Refuse both before anything runs.
+    if (!visualArgs.packagePath.empty() && (!timelineExportPath.empty() || !timelineInfoPath.empty())) {
+        std::cerr << "Error: --timeline-visual cannot be combined with "
+                  << (!timelineInfoPath.empty() ? "--timeline-info" : "--timeline-export")
+                  << "; run them as separate invocations.\n";
+        return 1;
+    }
     if (!timelineInfoPath.empty()) return RunTimelineInfoCommand(timelineInfoPath);
     if (!visualArgs.packagePath.empty()) {
         // --timeline-visual edits one package on its own: mixing it with another
@@ -6030,7 +6039,8 @@ int wmain(int argc, wchar_t* argv[]) {
             else if (!scenePresetArgs.op.empty()) other = "a --scene-preset-* command";
             // (The v0.11 --timeline-audio* / --export-audio-m4a / --sound-synth-render
             // exclusivity checks above already cover --timeline-visual through
-            // otherTimelineEdit and run first.)
+            // otherTimelineEdit and run first; --timeline-info / --timeline-export are
+            // refused by the check right before the --timeline-info dispatch.)
             if (other) {
                 std::cerr << "Error: --timeline-visual cannot be combined with " << other << "; run them as separate invocations.\n";
                 return 1;

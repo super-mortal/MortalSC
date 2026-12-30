@@ -258,7 +258,13 @@ struct SourceVideoReader {
         for (;;) {
             if (!DecodeForward(srcTime100ns)) return nullptr;
             if (haveCurrent || haveNext || !readerAtEos || seekPos100ns <= 0) break;
-            backoff100ns = backoff100ns > 0 ? std::min(backoff100ns * 2, seekPos100ns) : kVideoSeekFallbackStep100ns;
+            // Same as std::min(backoff100ns * 2, seekPos100ns) without the signed
+            // overflow once backoff100ns exceeds INT64_MAX / 2 (seekPos100ns > 0
+            // here: the loop breaks at 0). Doubling is only safe while it cannot
+            // pass the seek position; afterwards the step is capped at it.
+            backoff100ns = backoff100ns > 0
+                ? (backoff100ns <= seekPos100ns / 2 ? backoff100ns * 2 : seekPos100ns)
+                : kVideoSeekFallbackStep100ns;
             Seek(std::max<int64_t>(0, seekPos100ns - backoff100ns));
         }
         if (!haveCurrent && haveNext) {

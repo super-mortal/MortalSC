@@ -10771,6 +10771,7 @@ namespace winrt::MortalSC::implementation
             bool settingsOk = false;
             bool importOk = false;
             bool editOk = false;
+            bool selExclusiveOk = false;
             bool analysisOk = false;
             bool exportOk = false;
             bool saveReopenOk = false;
@@ -11548,6 +11549,91 @@ namespace winrt::MortalSC::implementation
                     " compact=" + tf(compacted) + " clips=" + std::to_string(ed->AudioClipCount()) +
                     " lanes=" + std::to_string(ed->Timeline()->audio.UsedLaneCount()));
                 if (!st->editOk) { failNow("edit_failed"); return; }
+
+                // v0.13.x: a *pending* selection — the head of an audio split or a
+                // newly added visual clip — must replace the other lane selections at
+                // window level exactly like a click does; otherwise the lane keeps a
+                // stale highlight, the inspector a second card and Delete/D routes by
+                // the stale id. Every case is synchronous and reverted with Undo (one
+                // history entry per edit, LIFO) so the step-4+ facts (2 clips / 2
+                // sources / byte-stable reopen, music clip restored bit-exactly) hold.
+                std::string musicTailId;
+                int64_t tailStart = 0;
+                int64_t tailEnd = 0;
+                for (const auto& c : ed->Timeline()->audio.clips)
+                {
+                    if (c.kind == mortalsc::AudioClipKind::Music)
+                    {
+                        musicTailId = c.id;
+                        tailStart = c.start100ns;
+                        tailEnd = c.End100ns();
+                    }
+                }
+                const int64_t tailMid = tailStart + (tailEnd - tailStart) / 2;
+                auto undoOne = [&]() { return ed->CanUndo() && (ed->Undo(), true); };
+                auto musicRestored = [&]() {
+                    const auto* clip = ed->Timeline()->audio.FindClip(musicTailId);
+                    return clip && clip->start100ns == tailStart && clip->End100ns() == tailEnd;
+                };
+                // A: blur selected -> pending audio (split head) drops the visual selection
+                std::string blurA;
+                const bool aAdd = !musicTailId.empty() && ed->AddBlurAt(sec(0.2), 0.4, &blurA) &&
+                    ed->SelectedVisualClipId() == blurA && !ed->AudioClipSelected();
+                const bool aSplit = aAdd && ed->SplitAudioClipAt(musicTailId, tailMid);
+                const bool caseA = aSplit && ed->SelectedAudioClipId() == musicTailId && ed->SelectedVisualClipId().empty();
+                const bool aClean = aSplit ? (undoOne() && ed->AudioClipCount() == 2 && musicRestored()) : aAdd;
+                const bool aBlurGone = aAdd ? (aClean && undoOne() && ed->VisualClipCount() == 0) : true;
+                // B: audio selected -> newly added blur drops the audio selection
+                const bool bSel = aAdd && aBlurGone && ed->SelectAudioClip(musicTailId) && ed->SelectedAudioClipId() == musicTailId;
+                std::string blurB;
+                const bool bAdd = bSel && ed->AddBlurAt(sec(0.6), 0.4, &blurB);
+                const bool caseB = bAdd && ed->SelectedVisualClipId() == blurB && !ed->AudioClipSelected();
+                const bool bClean = bAdd ? (undoOne() && ed->VisualClipCount() == 0) : bSel;
+                // C: cue selected -> pending audio (split head) drops the cue selection
+                bool caseC = false;
+                bool cUndone = false;
+                std::string cueId;
+                if (bSel && bClean)
+                {
+                    mortalsc::SubtitleCue cue{};
+                    cue.start100ns = 1'000'000LL;
+                    cue.end100ns = std::min<int64_t>(ed->Duration100ns(), 18'000'000LL);
+                    cue.primaryText = "v0.13.x selection exclusivity probe";
+                    auto rAdd = mortalsc::AddTimelineSubtitleCue(*ed->Timeline(), cue);
+                    if (rAdd.Ok()) ed->ApplySubtitleEditForTest(rAdd.value, "add");
+                    cueId = ed->SubtitleCueCount() == 1 ? ed->Timeline()->subtitles.cues.front().id : std::string();
+                    const bool cSel = !cueId.empty() && ed->SelectSubtitleCueForTest(cueId) &&
+                        ed->SelectedSubtitleCueId() == cueId && !ed->AudioClipSelected();
+                    const bool cSplit = cSel && ed->SplitAudioClipAt(musicTailId, tailMid);
+                    caseC = cSplit && ed->SelectedAudioClipId() == musicTailId && ed->SelectedSubtitleCueId().empty();
+                    cUndone = cSplit ? (undoOne() && ed->AudioClipCount() == 2 && musicRestored()) : cSel;
+                }
+                // D: cue selected -> newly added blur drops the cue selection
+                bool caseD = false;
+                bool dUndone = false;
+                if (cUndone)
+                {
+                    const bool dSel = ed->SelectSubtitleCueForTest(cueId) && ed->SelectedSubtitleCueId() == cueId && !ed->AudioClipSelected();
+                    std::string blurD;
+                    const bool dAdd = dSel && ed->AddBlurAt(sec(0.8), 0.4, &blurD);
+                    caseD = dAdd && ed->SelectedVisualClipId() == blurD && ed->SelectedSubtitleCueId().empty() && !ed->AudioClipSelected();
+                    dUndone = dAdd ? (undoOne() && ed->VisualClipCount() == 0) : dSel;
+                }
+                // Revert the probe's first edit of the cue: the cue add itself.
+                const bool cueGone = !cueId.empty() && dUndone && undoOne() && ed->SubtitleCueCount() == 0 && ed->SelectedSubtitleCueId().empty();
+                const bool clean = aAdd && aBlurGone && bClean && cUndone && dUndone && cueGone &&
+                    ed->AudioClipCount() == 2 && ed->Timeline()->audio.UsedLaneCount() == 2 && musicRestored() &&
+                    !ed->AudioClipSelected() && ed->SelectedVisualClipId().empty() && ed->SelectedSubtitleCueId().empty() &&
+                    ed->SelectedClipIds().empty();
+                st->selExclusiveOk = caseA && caseB && caseC && caseD && clean;
+                logLine(std::string("SMOKE_V11_SEL_EXCLUSIVE ok=") + tf(st->selExclusiveOk) +
+                    " audio_clears_visual=" + tf(caseA) + " visual_clears_audio=" + tf(caseB) +
+                    " audio_clears_cue=" + tf(caseC) + " visual_clears_cue=" + tf(caseD) +
+                    " clean=" + tf(clean) + " clips=" + std::to_string(ed->AudioClipCount()) +
+                    " visuals=" + std::to_string(ed->VisualClipCount()) + " cues=" + std::to_string(ed->SubtitleCueCount()) +
+                    " lanes=" + std::to_string(ed->Timeline()->audio.UsedLaneCount()) +
+                    " music_restored=" + tf(musicRestored()));
+                if (!st->selExclusiveOk) { failNow("selection_exclusive_failed"); return; }
                 st->step = 4;
                 st->wait = 0;
                 return;
@@ -11675,8 +11761,8 @@ namespace winrt::MortalSC::implementation
                 logLine(std::string("SMOKE_V11_FINAL_CLOSE ok=") + tf(st->closeOk) +
                     " host_released=" + tf(!m_timelineEditor) +
                     " export_thread_running=" + tf(ed && ed->AudioExportThreadRunning()));
-                const bool allOk = st->openOk && st->settingsOk && st->importOk && st->editOk && st->analysisOk &&
-                    st->exportOk && st->saveReopenOk && st->closeOk;
+                const bool allOk = st->openOk && st->settingsOk && st->importOk && st->editOk && st->selExclusiveOk &&
+                    st->analysisOk && st->exportOk && st->saveReopenOk && st->closeOk;
                 logLine(std::string("SMOKE_V11_SUMMARY open=") + tf(st->openOk) +
                     " settings=" + tf(st->settingsOk) +
                     " import=" + tf(st->importOk) +
@@ -11685,7 +11771,8 @@ namespace winrt::MortalSC::implementation
                     " export=" + tf(st->exportOk) +
                     " save_reopen=" + tf(st->saveReopenOk) +
                     " close=" + tf(st->closeOk) +
-                    " all=" + tf(allOk));
+                    " all=" + tf(allOk) +
+                    " sel_exclusive=" + tf(st->selExclusiveOk));
                 finish(allOk, allOk ? "" : "v11_smoke_check_failed");
                 return;
             }

@@ -184,11 +184,22 @@ std::vector<ErrorInfo> ValidateEditTimeline(const EditTimeline& timeline);
 // when the input is structurally invalid.
 Result<EditTimeline> NormalizeEditTimeline(EditTimeline timeline);
 
-// Checks that every referenced source file exists. Returns one error per
-// missing/invalid source (empty when all resolve).
+// Which parts of a timeline a source-file check covers. `All` checks every
+// referenced file (MP4 export, --timeline-info). `AudioMix` only covers what the
+// audio mix actually reads: main-track and B-Roll video sources (their audio
+// tracks are mixed) — sticker images are never decoded for a .m4a export, so a
+// missing PNG must not block it.
+enum class EditSourceFileScope {
+    All,
+    AudioMix,
+};
+
+// Checks that every referenced source file exists within `scope`. Returns one
+// error per missing/invalid source (empty when all resolve).
 std::vector<ErrorInfo> ValidateEditSourceFiles(
     const EditTimeline& timeline,
-    const std::string& packageDirUtf8);
+    const std::string& packageDirUtf8,
+    EditSourceFileScope scope = EditSourceFileScope::All);
 
 // Absolute UTF-8 path of a source's media file.
 Result<std::string> ResolveEditSourcePathUtf8(

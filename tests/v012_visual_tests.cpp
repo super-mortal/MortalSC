@@ -3233,6 +3233,46 @@ void TestExportVisuals() {
             t.visual.overlays[0].sourceId = "src-nowhere";
             EXPECT_TRUE(Contains(JoinMessages(ValidateEditSourceFiles(t, pkg)), "引用了不存在的媒体来源 src-nowhere"));
         }
+
+        // v0.13.x: the audio-only export never decodes sticker images, so the
+        // AudioMix scope of ValidateEditSourceFiles skips them while still checking
+        // the B-Roll video sources (their audio is part of the mix). A missing
+        // sticker PNG therefore still refuses the MP4 export up front but no
+        // longer blocks the .m4a.
+        {
+            EditTimeline t = back.value;
+            t.visual.stickers[0].imagePath = "stickers/gone.png";
+            EXPECT_TRUE(JoinMessages(ValidateEditSourceFiles(t, pkg, EditSourceFileScope::AudioMix)) == "");
+            EXPECT_TRUE(Contains(JoinMessages(ValidateEditSourceFiles(t, pkg)), "贴纸图片不存在"));
+            EXPECT_TRUE(Contains(JoinMessages(ValidateEditSourceFiles(t, pkg, EditSourceFileScope::All)), "贴纸图片不存在"));
+            EditTimeline t2 = back.value;
+            for (auto& src : t2.sources) {
+                if (src.id == "src-broll") src.path = PathToUtf8(fx.root / L"moved-away.mp4");
+            }
+            const std::string ovlAudioScope = JoinMessages(ValidateEditSourceFiles(t2, pkg, EditSourceFileScope::AudioMix));
+            EXPECT_TRUE(Contains(ovlAudioScope, "媒体文件不存在"));
+            EXPECT_TRUE(Contains(ovlAudioScope, "moved-away.mp4"));
+            EditTimeline t3 = back.value;
+            t3.visual.stickers[0].imagePath.clear();
+            EXPECT_TRUE(JoinMessages(ValidateEditSourceFiles(t3, pkg, EditSourceFileScope::AudioMix)) == "");
+            EXPECT_TRUE(Contains(JoinMessages(ValidateEditSourceFiles(t3, pkg)), "贴纸 stk-1 缺少图片路径"));
+
+            // MP4: refused before an encoder is created, nothing written.
+            const fs::path refusedMp4 = fx.root / L"sticker_gone.mp4";
+            TimelineExportResult mp4 = exportWith(t, refusedMp4);
+            EXPECT_FALSE(mp4.success);
+            EXPECT_TRUE(Contains(mp4.error.message, "贴纸图片不存在"));
+            EXPECT_FALSE(fs::exists(refusedMp4));
+
+            // .m4a: the mix does not need the image, the export succeeds.
+            const fs::path goneM4a = fx.root / L"sticker_gone.m4a";
+            const TimelineAudioExportResult au = ExportEditTimelineToM4a(pkg, t, PathToUtf8(goneM4a), nullptr);
+            EXPECT_TRUE(au.success);
+            if (!au.success) std::cerr << "[v0.12] m4a export with a missing sticker failed: " << au.error.message << "\n";
+            EXPECT_TRUE(fs::exists(goneM4a));
+            EXPECT_TRUE(au.fileSizeBytes > 1000);
+            EXPECT_FALSE(fs::exists(fx.root / L"sticker_gone.m4a.partial.m4a"));
+        }
     }
 
     // (n) Preview == export: same frame at 0.5 s (and at low resolution)
@@ -3495,6 +3535,20 @@ void TestCliVisual() {
             {"--export-audio-m4a cannot be combined with other --timeline-*"});
     runFail({tv, pkg, "--visual-organize", "--sound-synth-render", PathToUtf8(fx.root / L"mix.wav")},
             {"--sound-synth-render cannot be combined with timeline commands"});
+    // ... and with --timeline-info / --timeline-export: --timeline-info used to be
+    // dispatched first (silently dropping the visual edit) and --timeline-export used
+    // to be silently dropped by the visual dispatch. Both are refused up front in
+    // either argument order; no export file is created.
+    const std::string neverMp4 = PathToUtf8(fx.root / L"never_written.mp4");
+    runFail({tv, pkg, "--visual-organize", "--timeline-info", pkg},
+            {"--timeline-visual cannot be combined with --timeline-info; run them as separate invocations."});
+    runFail({"--timeline-info", pkg, tv, pkg, "--visual-organize"},
+            {"--timeline-visual cannot be combined with --timeline-info; run them as separate invocations."});
+    runFail({tv, pkg, "--visual-organize", "--timeline-export", pkg, neverMp4, "--estimate-only"},
+            {"--timeline-visual cannot be combined with --timeline-export; run them as separate invocations."});
+    runFail({"--timeline-export", pkg, neverMp4, "--estimate-only", tv, pkg, "--visual-organize"},
+            {"--timeline-visual cannot be combined with --timeline-export; run them as separate invocations."});
+    EXPECT_FALSE(fs::exists(fx.root / L"never_written.mp4"));
     // Orphans and conflicts with the other command families
     // Orphan options: reported before the command runs (so pair them with --timeline-info)
     runFail({"--timeline-info", pkg, "--visual-blur-add"}, {"--visual-blur-add requires --timeline-visual."});
