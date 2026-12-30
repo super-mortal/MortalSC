@@ -49,21 +49,28 @@ namespace mortalsc::ui
 
     inline void TimelineEditorWindow::SwitchLeftPaneTab(int tabIndex)
     {
-        m_leftPaneTab = (tabIndex == 1) ? 1 : 0;
+        // v0.15: 0 = 媒体区, 1 = 字幕校对, 2 = 智能助手
+        m_leftPaneTab = (tabIndex == 1 || tabIndex == 2) ? tabIndex : 0;
         if (!m_subWorkbench.mediaScroll || !m_subWorkbench.subScroll) return;
         const bool showSub = (m_leftPaneTab == 1);
-        m_subWorkbench.mediaScroll.Visibility(showSub ? te::xaml::Visibility::Collapsed : te::xaml::Visibility::Visible);
+        const bool showAi = (m_leftPaneTab == 2);
+        m_subWorkbench.mediaScroll.Visibility(showSub || showAi ? te::xaml::Visibility::Collapsed : te::xaml::Visibility::Visible);
         m_subWorkbench.subScroll.Visibility(showSub ? te::xaml::Visibility::Visible : te::xaml::Visibility::Collapsed);
+        if (m_ai.scroll)
+        {
+            m_ai.scroll.Visibility(showAi ? te::xaml::Visibility::Visible : te::xaml::Visibility::Collapsed);
+        }
         if (m_binHeader)
         {
-            m_binHeader.Visibility(showSub ? te::xaml::Visibility::Collapsed : te::xaml::Visibility::Visible);
+            m_binHeader.Visibility(showSub || showAi ? te::xaml::Visibility::Collapsed : te::xaml::Visibility::Visible);
         }
-        if (m_subWorkbench.tabMediaBtn && m_subWorkbench.tabSubBtn)
+        if (m_subWorkbench.tabMediaBtn && m_subWorkbench.tabSubBtn && m_subWorkbench.tabAiBtn)
         {
             if (m_theme.secondaryStyle && m_theme.ghostStyle)
             {
-                m_subWorkbench.tabMediaBtn.Style(showSub ? m_theme.ghostStyle : m_theme.secondaryStyle);
+                m_subWorkbench.tabMediaBtn.Style(!showSub && !showAi ? m_theme.secondaryStyle : m_theme.ghostStyle);
                 m_subWorkbench.tabSubBtn.Style(showSub ? m_theme.secondaryStyle : m_theme.ghostStyle);
+                m_subWorkbench.tabAiBtn.Style(showAi ? m_theme.secondaryStyle : m_theme.ghostStyle);
             }
         }
         if (showSub)
@@ -71,6 +78,7 @@ namespace mortalsc::ui
             UpdateSubtitleWorkbench();
             UpdateSubtitleInspector();
         }
+        if (showAi) UpdateAssistantPane();
     }
 
     inline void TimelineEditorWindow::BuildSubtitleWorkbench(te::ctl::Grid const& binLayout, te::ctl::ScrollViewer const& mediaScroll)
@@ -82,8 +90,9 @@ namespace mortalsc::ui
 
         m_subWorkbench.mediaScroll = mediaScroll;
 
-        // Top segmented tab switcher ("媒体区" | "字幕校对") inserted into row 0
+        // Top segmented tab switcher ("媒体区" | "字幕校对" | "智能助手") inserted into row 0
         auto tabBar = c::Grid{};
+        tabBar.ColumnDefinitions().Append(te::TeColumnStar());
         tabBar.ColumnDefinitions().Append(te::TeColumnStar());
         tabBar.ColumnDefinitions().Append(te::TeColumnStar());
         tabBar.Padding(x::Thickness{ 8, 6, 8, 4 });
@@ -93,10 +102,14 @@ namespace mortalsc::ui
         m_subWorkbench.tabMediaBtn.HorizontalAlignment(x::HorizontalAlignment::Stretch);
         m_subWorkbench.tabSubBtn = te::TeButton(m_theme, L"字幕校对", m_theme.ghostStyle, 11.5);
         m_subWorkbench.tabSubBtn.HorizontalAlignment(x::HorizontalAlignment::Stretch);
+        m_subWorkbench.tabAiBtn = te::TeButton(m_theme, L"智能助手", m_theme.ghostStyle, 11.5);
+        m_subWorkbench.tabAiBtn.HorizontalAlignment(x::HorizontalAlignment::Stretch);
         c::Grid::SetColumn(m_subWorkbench.tabMediaBtn, 0);
         c::Grid::SetColumn(m_subWorkbench.tabSubBtn, 1);
+        c::Grid::SetColumn(m_subWorkbench.tabAiBtn, 2);
         tabBar.Children().Append(m_subWorkbench.tabMediaBtn);
         tabBar.Children().Append(m_subWorkbench.tabSubBtn);
+        tabBar.Children().Append(m_subWorkbench.tabAiBtn);
 
         // Shift existing binHeader (row 0 -> 1) and mediaScroll (row 1 -> 2)
         binLayout.RowDefinitions().Clear();
@@ -315,6 +328,8 @@ namespace mortalsc::ui
         m_subWorkbench.subScroll.Visibility(x::Visibility::Collapsed);
         c::Grid::SetRow(m_subWorkbench.subScroll, 2);
         binLayout.Children().Append(m_subWorkbench.subScroll);
+        // v0.15: third tab content (智能助手), collapsed until selected.
+        BuildAssistantPane(binLayout);
 
         // Event wiring
         m_subWorkbench.tabMediaBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
@@ -322,6 +337,9 @@ namespace mortalsc::ui
         });
         m_subWorkbench.tabSubBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
             if (auto self = weak.lock(); self && alive->alive.load()) self->SwitchLeftPaneTab(1);
+        });
+        m_subWorkbench.tabAiBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
+            if (auto self = weak.lock(); self && alive->alive.load()) self->SwitchLeftPaneTab(2);
         });
         m_subWorkbench.analyzePausesBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
             if (auto self = weak.lock(); self && alive->alive.load()) self->AnalyzeTimelinePausesUi();

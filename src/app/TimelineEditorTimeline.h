@@ -116,6 +116,14 @@ namespace mortalsc::ui
         void SetSnapEnabled(bool enabled) noexcept { m_snapEnabled = enabled; }
         void SetTrackHeight(double px);
         void SetInsertGhost(int64_t time100ns, int64_t duration100ns);
+        // v0.15 assistant inspection pointer: an independent blue range marker
+        // (band + edge lines) that highlights what the assistant is looking at.
+        // It never moves the playhead and is not hit-testable.
+        void SetInspectionRange(int64_t start100ns, int64_t end100ns);
+        void ClearInspectionRange();
+        bool HasInspectionRange() const noexcept { return m_inspectStart100ns >= 0; }
+        int64_t InspectionStart100ns() const noexcept { return m_inspectStart100ns; }
+        int64_t InspectionEnd100ns() const noexcept { return m_inspectEnd100ns; }
         void SetDragPayload(const TimelineEditorDragPayload* payload) noexcept { m_dragPayload = payload; }
         void Fit();
         void ZoomBy(double factor);
@@ -204,6 +212,7 @@ namespace mortalsc::ui
         void Rebuild();
         void UpdatePlayheadVisual();
         void UpdateHoverVisual(int64_t time100ns);
+        void UpdateInspectionVisual();
         void UpdateGhostVisual();
         void UpdateMotionGhostVisual();
         void UpdateMergeBadge(double pointerX);
@@ -337,6 +346,11 @@ namespace mortalsc::ui
         te::shp::Rectangle m_playhead{ nullptr };
         te::shp::Polygon m_playheadHead{ nullptr };
         te::shp::Rectangle m_hoverLine{ nullptr };
+        te::shp::Rectangle m_inspectBand{ nullptr };
+        te::shp::Rectangle m_inspectStartLine{ nullptr };
+        te::shp::Rectangle m_inspectEndLine{ nullptr };
+        int64_t m_inspectStart100ns = -1;
+        int64_t m_inspectEnd100ns = -1;
         te::ctl::Border m_hoverTag{ nullptr };
         te::ctl::TextBlock m_hoverTagText{ nullptr };
         te::shp::Line m_ghostLine{ nullptr };
@@ -382,6 +396,21 @@ namespace mortalsc::ui
         m_hoverLine.Width(1);
         m_hoverLine.Fill(te::TeBrush(te::TeWithAlpha(m_theme.playheadHover, 150)));
         m_hoverLine.IsHitTestVisible(false);
+        // v0.15 inspection pointer (blue, independent of the orange playhead).
+        m_inspectBand = s::Rectangle{};
+        m_inspectBand.Fill(te::TeBrush(te::TeArgb(38, 96, 165, 250)));
+        m_inspectBand.IsHitTestVisible(false);
+        m_inspectBand.Visibility(x::Visibility::Collapsed);
+        m_inspectStartLine = s::Rectangle{};
+        m_inspectStartLine.Width(2);
+        m_inspectStartLine.Fill(te::TeBrush(te::TeArgb(230, 96, 165, 250)));
+        m_inspectStartLine.IsHitTestVisible(false);
+        m_inspectStartLine.Visibility(x::Visibility::Collapsed);
+        m_inspectEndLine = s::Rectangle{};
+        m_inspectEndLine.Width(2);
+        m_inspectEndLine.Fill(te::TeBrush(te::TeArgb(230, 96, 165, 250)));
+        m_inspectEndLine.IsHitTestVisible(false);
+        m_inspectEndLine.Visibility(x::Visibility::Collapsed);
         m_hoverTag = c::Border{};
         m_hoverTag.Background(m_theme.card);
         m_hoverTag.BorderBrush(m_theme.border);
@@ -1689,6 +1718,9 @@ namespace mortalsc::ui
             BuildAudioLanes(tl, width);
         }
         // Overlay stack.
+        m_canvas.Children().Append(m_inspectBand);
+        m_canvas.Children().Append(m_inspectStartLine);
+        m_canvas.Children().Append(m_inspectEndLine);
         m_canvas.Children().Append(m_hoverLine);
         m_canvas.Children().Append(m_ghostRect);
         m_canvas.Children().Append(m_ghostLine);
@@ -1700,6 +1732,7 @@ namespace mortalsc::ui
         m_rebuilding = false;
         UpdatePlayheadVisual();
         UpdateHoverVisual(m_hover100ns);
+        UpdateInspectionVisual();
         UpdateGhostVisual();
         UpdateMotionGhostVisual();
         UpdateScrollBar();
@@ -1713,6 +1746,7 @@ namespace mortalsc::ui
             m_hitBackdrop.Height(FullHeight());
             UpdatePlayheadVisual();
             UpdateHoverVisual(m_hover100ns);
+            UpdateInspectionVisual();
             UpdateGhostVisual();
             UpdateMotionGhostVisual();
             if (callbacks.onVisualLanesChanged) callbacks.onVisualLanesChanged(block);
@@ -2604,6 +2638,54 @@ namespace mortalsc::ui
         te::ctl::Canvas::SetLeft(m_hoverTag, std::max(0.0, tagX));
         te::ctl::Canvas::SetTop(m_hoverTag, te::kTeRulerHeight - 20.0);
         te::ctl::Canvas::SetZIndex(m_hoverTag, 60);
+    }
+
+    inline void TimelineEditorTimelineControl::UpdateInspectionVisual()
+    {
+        if (!m_canvas || !m_inspectBand) return;
+        if (m_inspectStart100ns < 0)
+        {
+            m_inspectBand.Visibility(te::xaml::Visibility::Collapsed);
+            m_inspectStartLine.Visibility(te::xaml::Visibility::Collapsed);
+            m_inspectEndLine.Visibility(te::xaml::Visibility::Collapsed);
+            return;
+        }
+        const double h = FullHeight();
+        const double x0 = TimeToX(m_inspectStart100ns);
+        const double x1 = TimeToX(std::max(m_inspectEnd100ns, m_inspectStart100ns));
+        const double w = std::max(2.0, x1 - x0);
+        m_inspectBand.Height(h);
+        te::ctl::Canvas::SetLeft(m_inspectBand, x0);
+        te::ctl::Canvas::SetTop(m_inspectBand, 0.0);
+        te::ctl::Canvas::SetZIndex(m_inspectBand, 33);
+        te::ctl::Canvas::SetLeft(m_inspectStartLine, x0 - 1.0);
+        te::ctl::Canvas::SetTop(m_inspectStartLine, 0.0);
+        m_inspectStartLine.Height(h);
+        te::ctl::Canvas::SetZIndex(m_inspectStartLine, 34);
+        te::ctl::Canvas::SetLeft(m_inspectEndLine, x0 + w - 1.0);
+        te::ctl::Canvas::SetTop(m_inspectEndLine, 0.0);
+        m_inspectEndLine.Height(h);
+        te::ctl::Canvas::SetZIndex(m_inspectEndLine, 34);
+        m_inspectBand.Width(w);
+        m_inspectBand.Visibility(te::xaml::Visibility::Visible);
+        m_inspectStartLine.Visibility(te::xaml::Visibility::Visible);
+        m_inspectEndLine.Visibility(te::xaml::Visibility::Visible);
+    }
+
+    inline void TimelineEditorTimelineControl::SetInspectionRange(int64_t start100ns, int64_t end100ns)
+    {
+        if (start100ns < 0) { ClearInspectionRange(); return; }
+        if (end100ns < start100ns) std::swap(start100ns, end100ns);
+        m_inspectStart100ns = start100ns;
+        m_inspectEnd100ns = end100ns;
+        UpdateInspectionVisual();
+    }
+
+    inline void TimelineEditorTimelineControl::ClearInspectionRange()
+    {
+        m_inspectStart100ns = -1;
+        m_inspectEnd100ns = -1;
+        UpdateInspectionVisual();
     }
 
     inline void TimelineEditorTimelineControl::UpdateGhostVisual()
