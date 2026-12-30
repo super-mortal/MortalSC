@@ -41,6 +41,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <sddl.h>
 
 using namespace mortalsc;
 
@@ -647,6 +648,39 @@ void TestRoundUndoAndInterleaving() {
 // 4. Bridge: current-user-only pipe, token handshake, round trips, cancel,
 //    zero background when unconfigured
 // ---------------------------------------------------------------------------
+// String SIDs of every ACE in the DACL of an SDDL security descriptor. SDDL
+// text abbreviates well-known SIDs ("LA" for S-1-5-32-544, "WD" for Everyone),
+// so security assertions compare SIDs, never the SDDL text itself.
+std::vector<std::string> AceSidsOfSddl(const std::string& sddl) {
+    std::vector<std::string> out;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(Utf8ToWide(sddl).c_str(), SDDL_REVISION_1, &sd, nullptr) || !sd) {
+        return out;
+    }
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    PACL acl = nullptr;
+    if (GetSecurityDescriptorDacl(sd, &present, &acl, &defaulted) && present && acl) {
+        for (WORD i = 0; i < acl->AceCount; ++i) {
+            void* ace = nullptr;
+            if (!GetAce(acl, i, &ace) || !ace) continue;
+            const auto* header = static_cast<const ACE_HEADER*>(ace);
+            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+                out.emplace_back("<non-access-allowed-ace>");
+                continue;
+            }
+            PSID aceSid = const_cast<DWORD*>(&static_cast<ACCESS_ALLOWED_ACE*>(ace)->SidStart);
+            LPWSTR str = nullptr;
+            if (ConvertSidToStringSidW(aceSid, &str) && str) {
+                out.push_back(WideToUtf8(str));
+                LocalFree(str);
+            }
+        }
+    }
+    LocalFree(sd);
+    return out;
+}
+
 void TestBridgeSecurityAndRoundTrip() {
     ++g_cases;
     // Pure policy: bridge only while a project is open AND the assistant is configured.
@@ -746,9 +780,16 @@ void TestBridgeSecurityAndRoundTrip() {
         EXPECT_TRUE(dacl.value.rfind("D:P", 0) == 0);
         EXPECT_EQ(std::count(dacl.value.begin(), dacl.value.end(), '('), 1);
         EXPECT_EQ(std::count(dacl.value.begin(), dacl.value.end(), ')'), 1);
-        EXPECT_TRUE(dacl.value.find(sid.value) != std::string::npos);
-        EXPECT_TRUE(dacl.value.find(";;;;S-1-1-0") == std::string::npos); // no Everyone / World ACE
-        EXPECT_TRUE(dacl.value.find("IU") == std::string::npos);           // no INTERACTIVE group
+        // The single ACE must be the current user's SID (compared as SIDs: some CI images
+        // run under a token whose user SID is well-known and SDDL prints it abbreviated).
+        const std::vector<std::string> aceSids = AceSidsOfSddl(dacl.value);
+        EXPECT_EQ(aceSids.size(), 1u);
+        if (aceSids.size() == 1) {
+            EXPECT_EQ(aceSids[0], sid.value);
+            EXPECT_TRUE(aceSids[0] != std::string("S-1-1-0"));  // Everyone / World
+            EXPECT_TRUE(aceSids[0] != std::string("S-1-5-4"));  // INTERACTIVE
+            EXPECT_TRUE(aceSids[0] != std::string("S-1-5-11")); // Authenticated Users
+        }
     }
 
     // Bad token -> rejected with MCP_AUTH_FAILED, counted.
