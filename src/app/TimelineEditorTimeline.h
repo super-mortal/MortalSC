@@ -580,7 +580,8 @@ namespace mortalsc::ui
                 const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 if (hit >= 0)
                 {
-                    const MotionHitRect& hr = m_motionHitRects[static_cast<size_t>(hit)];
+                    // Copy first: the Set*Selection calls below rebuild the hit rects.
+                    const MotionHitRect hr = m_motionHitRects[static_cast<size_t>(hit)];
                     if (hr.isSubtitle)
                     {
                         SetSubtitleSelection(hr.id);
@@ -636,7 +637,9 @@ namespace mortalsc::ui
                 const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 if (hit >= 0)
                 {
-                    const AudioHitRect& hr = m_audioHitRects[static_cast<size_t>(hit)];
+                    // Copy first: the window's click handler rebuilds the lanes
+                    // (SetSelection / Set*Selection) while still using the id.
+                    const AudioHitRect hr = m_audioHitRects[static_cast<size_t>(hit)];
                     if (alt)
                     {
                         if (callbacks.onAudioSplitAt) callbacks.onAudioSplitAt(SecTo100(XToSec(x)), hr.id);

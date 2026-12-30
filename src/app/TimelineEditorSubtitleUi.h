@@ -1192,18 +1192,10 @@ namespace mortalsc::ui
         });
         m_subUi.deleteCueBtn.Click([weak, alive](te::wf::IInspectable const&, x::RoutedEventArgs const&) {
             auto self = weak.lock();
-            if (!self || !alive->alive.load() || !self->m_timeline || self->m_subSelId.empty()) return;
-            const std::string cid = self->m_subSelId;
-            auto r = RemoveTimelineSubtitleCue(*self->m_timeline, cid);
-            if (r.Ok())
-            {
-                self->m_subSelId.clear();
-                self->CommitTimelineEdit(std::move(r.value), "已删除字幕");
-            }
-            else
-            {
-                self->SetStatus("删除字幕失败：" + r.error.message);
-            }
+            if (!self || !alive->alive.load() || self->m_updatingUi) return;
+            // Same path as the Delete / D key route (one place for the status
+            // line, the lane highlight and the recorded edit).
+            self->RemoveSubtitleCueSelected();
         });
     }
 

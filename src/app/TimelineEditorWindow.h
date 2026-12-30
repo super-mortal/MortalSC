@@ -744,6 +744,15 @@ namespace mortalsc::ui
         void LoadTimelineFromDisk(bool keepPlayhead);
         void ApplyTimeline(std::shared_ptr<const EditTimeline> next, bool record, const char* status);
         void AfterTimelineChanged(bool structureChanged);
+        // The window-level lane selections (main track / motion / camera motion /
+        // audio / visual / subtitle) are mutually exclusive: one inspector card and
+        // one Delete/D target. A pending selection honoured by AfterTimelineChanged
+        // drops the realised selection of every other lane through this helper
+        // (state, the visual crop-drag flags and the control mirrors; no UI
+        // refresh, the caller refreshes once at the end). Pending requests of the
+        // other lanes are left alone, so a later pending lane still wins as before.
+        enum class LaneSelection : uint8_t { MainTrack, Motion, CameraMotion, Audio, Visual, Subtitle };
+        void DropOtherLaneSelections(LaneSelection keep);
         void RecomputeMergeBoundaries();
         void CommitLiveSpeed();
         void ScheduleSave();
@@ -3718,6 +3727,9 @@ namespace mortalsc::ui
                 }
             }
             m_pendingSelection.clear();
+            // v0.13.x: a newly created / restored main-track clip takes the
+            // selection on its own, exactly like clicking it does.
+            if (!m_selection.empty()) DropOtherLaneSelections(LaneSelection::MainTrack);
             m_timelineCtl.SetSelection(m_selection);
         }
         else
@@ -3740,15 +3752,13 @@ namespace mortalsc::ui
             if (te_motion::ClipExists(*m_timeline, m_pendingMotionSel.kind, m_pendingMotionSel.id))
             {
                 m_motionSel = m_pendingMotionSel;
-                m_timelineCtl.SetMotionSelection(m_motionSel.kind, m_motionSel.id);
                 m_3dKeyframeIndex = 0;
                 // The main-track selection and the motion selection are
-                // exclusive (the inspector shows exactly one of them).
-                if (!m_selection.empty())
-                {
-                    m_selection.clear();
-                    m_timelineCtl.SetSelection({});
-                }
+                // exclusive (the inspector shows exactly one of them); v0.13.x:
+                // so are the camera-motion, audio, visual and subtitle selections
+                // (window level included, not only the control mirrors).
+                DropOtherLaneSelections(LaneSelection::Motion);
+                m_timelineCtl.SetMotionSelection(m_motionSel.kind, m_motionSel.id);
                 // Bring the playhead into the newly selected clip so the
                 // monitor / focus board show it.
                 int64_t start = 0;
@@ -3768,7 +3778,11 @@ namespace mortalsc::ui
             if (te_scene::FindCameraMotion(*m_timeline, m_pendingCamMotionSelId))
             {
                 m_camMotionSelId = m_pendingCamMotionSelId;
-                m_motionSel.Clear();
+                // v0.13.x: a newly added camera motion clip is exclusive with the
+                // main-track, motion, audio, visual and subtitle selections at
+                // window level too (the control only drops its own mirrors in
+                // SetCameraMotionSelection).
+                DropOtherLaneSelections(LaneSelection::CameraMotion);
                 m_timelineCtl.SetCameraMotionSelection(m_camMotionSelId);
             }
             m_pendingCamMotionSelId.clear();
@@ -3784,26 +3798,12 @@ namespace mortalsc::ui
             if (m_timeline->audio.FindClip(m_pendingAudioSelId))
             {
                 m_audioSelId = m_pendingAudioSelId;
-                m_selection.clear();
-                m_pendingSelection.clear();
-                m_motionSel.Clear();
-                m_camMotionSelId.clear();
-                m_timelineCtl.SetSelection({});
-                m_timelineCtl.SetMotionSelection(MotionClipKind::Zoom, std::string());
-                m_timelineCtl.SetCameraMotionSelection(std::string());
-                // v0.13.x: the pending audio selection is exclusive with the visual
-                // and subtitle selections at window level too (the control already
-                // drops its mirror in SetAudioSelection): otherwise a split / placed
-                // audio clip keeps a stale visual highlight with live crop-drag state
-                // or a subtitle card beside it, and Delete/D routes by the stale id.
-                if (!m_visualSelId.empty())
-                {
-                    m_visualSelId.clear();
-                    m_visualDragging = false;
-                    m_visualDragHandle = CropDragHandle::None;
-                    m_timelineCtl.SetVisualSelection(std::string());
-                }
-                if (!m_subSelId.empty()) ClearSubtitleSelection();
+                // v0.13.x: the pending audio selection (the head of a split, a
+                // placed / restored clip) is exclusive with every other lane at
+                // window level too, so no stale highlight, visual crop-drag state
+                // or subtitle card survives beside it and Delete/D routes by its
+                // id alone.
+                DropOtherLaneSelections(LaneSelection::Audio);
                 m_timelineCtl.SetAudioSelection(m_audioSelId);
                 if (const AudioClip* placed = m_timeline->audio.FindClip(m_audioSelId))
                 {
@@ -3826,27 +3826,14 @@ namespace mortalsc::ui
             if (te_visual_ui::ClipExists(*m_timeline, m_pendingVisualSelId))
             {
                 m_visualSelId = m_pendingVisualSelId;
-                m_motionSel.Clear();
-                m_camMotionSelId.clear();
+                // A freshly added clip is not inside a crop-drag gesture.
+                m_visualDragging = false;
+                m_visualDragHandle = CropDragHandle::None;
+                // v0.13.x: the pending visual selection (a newly added blur /
+                // spotlight / overlay / sticker) is exclusive with every other
+                // lane at window level too.
+                DropOtherLaneSelections(LaneSelection::Visual);
                 m_timelineCtl.SetVisualSelection(m_visualSelId);
-                m_timelineCtl.SetCameraMotionSelection({});
-                m_timelineCtl.SetMotionSelection(m_motionSel.kind, std::string());
-                if (!m_selection.empty())
-                {
-                    m_selection.clear();
-                    m_timelineCtl.SetSelection({});
-                }
-                // v0.13.x: the pending visual selection is exclusive with the audio
-                // and subtitle selections at window level too (the control already
-                // drops its mirror in SetVisualSelection): a newly added blur /
-                // sticker / overlay must not keep the previously selected audio
-                // clip highlighted or a subtitle card in the inspector.
-                if (!m_audioSelId.empty())
-                {
-                    m_audioSelId.clear();
-                    m_timelineCtl.SetAudioSelection(std::string());
-                }
-                if (!m_subSelId.empty()) ClearSubtitleSelection();
                 m_playhead100ns = te_visual_ui::StartOf(*m_timeline, m_visualSelId);
             }
             m_pendingVisualSelId.clear();
@@ -3854,6 +3841,8 @@ namespace mortalsc::ui
         else if (!m_visualSelId.empty() && !te_visual_ui::ClipExists(*m_timeline, m_visualSelId))
         {
             m_visualSelId.clear();
+            m_visualDragging = false;
+            m_visualDragHandle = CropDragHandle::None;
             m_timelineCtl.SetVisualSelection({});
         }
         m_timelineCtl.SetPlayhead(m_playhead100ns);
@@ -3874,6 +3863,46 @@ namespace mortalsc::ui
         // Edits only rebind the preview session (SetTimeline); a real reopen is
         // requested by RebuildSourceList when the source set changed.
         RequestPreviewFrame(m_hover100ns >= 0 ? m_hover100ns : m_playhead100ns, false);
+    }
+
+    inline void TimelineEditorWindow::DropOtherLaneSelections(LaneSelection keep)
+    {
+        // Subtitle first: the main-track SetSelection({}) below raises
+        // OnTimelineSelectionChanged -> UpdateInspector, whose subtitle part
+        // mirrors m_subSelId back into the control, so it must be gone by then.
+        if (keep != LaneSelection::Subtitle && !m_subSelId.empty())
+        {
+            m_subSelId.clear();
+            m_timelineCtl.SetSubtitleSelection(std::string());
+        }
+        if (keep != LaneSelection::Motion && !m_motionSel.Empty())
+        {
+            m_motionSel.Clear();
+            m_3dKeyframeIndex = 0;
+            m_timelineCtl.SetMotionSelection(MotionClipKind::Zoom, std::string());
+        }
+        if (keep != LaneSelection::CameraMotion && !m_camMotionSelId.empty())
+        {
+            m_camMotionSelId.clear();
+            m_timelineCtl.SetCameraMotionSelection(std::string());
+        }
+        if (keep != LaneSelection::Audio && !m_audioSelId.empty())
+        {
+            m_audioSelId.clear();
+            m_timelineCtl.SetAudioSelection(std::string());
+        }
+        if (keep != LaneSelection::Visual && !m_visualSelId.empty())
+        {
+            m_visualSelId.clear();
+            m_visualDragging = false;
+            m_visualDragHandle = CropDragHandle::None;
+            m_timelineCtl.SetVisualSelection(std::string());
+        }
+        if (keep != LaneSelection::MainTrack && !m_selection.empty())
+        {
+            m_selection.clear();
+            m_timelineCtl.SetSelection({});
+        }
     }
 
     inline void TimelineEditorWindow::RecomputeMergeBoundaries()
