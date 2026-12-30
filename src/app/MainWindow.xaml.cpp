@@ -11551,12 +11551,13 @@ namespace winrt::MortalSC::implementation
                 if (!st->editOk) { failNow("edit_failed"); return; }
 
                 // v0.13.x: a *pending* selection — the head of an audio split or a
-                // newly added visual clip — must replace the other lane selections at
-                // window level exactly like a click does; otherwise the lane keeps a
-                // stale highlight, the inspector a second card and Delete/D routes by
-                // the stale id. Every case is synchronous and reverted with Undo (one
-                // history entry per edit, LIFO) so the step-4+ facts (2 clips / 2
-                // sources / byte-stable reopen, music clip restored bit-exactly) hold.
+                // newly added visual / zoom / camera-motion clip — must replace the
+                // other lane selections at window level exactly like a click does;
+                // otherwise the lane keeps a stale highlight, the inspector a second
+                // card and Delete/D routes by the stale id. Every case is synchronous
+                // and reverted with Undo (one history entry per edit, LIFO) so the
+                // step-4+ facts (2 clips / 2 sources / byte-stable reopen, music clip
+                // restored bit-exactly) hold.
                 std::string musicTailId;
                 int64_t tailStart = 0;
                 int64_t tailEnd = 0;
@@ -11619,20 +11620,103 @@ namespace winrt::MortalSC::implementation
                     caseD = dAdd && ed->SelectedVisualClipId() == blurD && ed->SelectedSubtitleCueId().empty() && !ed->AudioClipSelected();
                     dUndone = dAdd ? (undoOne() && ed->VisualClipCount() == 0) : dSel;
                 }
+                bool caseE = false, eUndone = false, eDelete = false;
+                bool caseF = false, fUndone = false, fDelete = false;
+                bool caseG = false, gUndone = false, gDelete = false;
+                bool caseH = false, hUndone = false, hDelete = false;
+                // E-F: the pending *motion* (new zoom clip) and *camera-motion* (new
+                // camera segment) selections replace the cue selection too; the Delete
+                // route then removes the new clip and the cue survives. G: a new zoom
+                // clip replaces the visual selection; H: a new camera segment replaces
+                // the audio selection. Every edit is undone LIFO so the step-4+ facts
+                // (2 clips / 2 sources / music clip restored) hold; the lane selections
+                // are empty again after each case.
+                const int zoomsBefore = ed->MotionClipCount(mortalsc::MotionClipKind::Zoom);
+                const int camsBefore = ed->CameraMotionClipCount();
+                auto laneClean = [&]() {
+                    return !ed->MotionClipSelected() && ed->SelectedCameraMotionId().empty() &&
+                        !ed->AudioClipSelected() && ed->SelectedVisualClipId().empty() &&
+                        ed->SelectedSubtitleCueId().empty() && ed->SelectedClipIds().empty();
+                };
+                auto undoEntries = [&](int entries) {
+                    bool ok = true;
+                    for (int i = 0; ok && i < entries; ++i) ok = undoOne();
+                    return ok;
+                };
+                // E: cue selected -> newly added zoom clip drops the cue selection
+                if (dUndone)
+                {
+                    const bool eSel = ed->SelectSubtitleCueForTest(cueId) && ed->SelectedSubtitleCueId() == cueId;
+                    const std::string zoomE = eSel ? ed->AddZoomClipAtId(sec(0.2), 0.4) : std::string();
+                    caseE = !zoomE.empty() && ed->MotionClipSelected() && ed->SelectedMotionClipId() == zoomE &&
+                        ed->SelectedSubtitleCueId().empty() && ed->SubtitleCueCount() == 1;
+                    eDelete = caseE && ed->ProcessAccelerator(VK_DELETE, false, false, false) &&
+                        ed->MotionClipCount(mortalsc::MotionClipKind::Zoom) == zoomsBefore && ed->SubtitleCueCount() == 1 && laneClean();
+                    eUndone = zoomE.empty() ? eSel
+                        : (undoEntries(eDelete ? 2 : 1) && ed->MotionClipCount(mortalsc::MotionClipKind::Zoom) == zoomsBefore &&
+                           ed->SubtitleCueCount() == 1 && laneClean());
+                }
+                // F: cue selected -> newly added camera segment drops the cue selection
+                if (eUndone)
+                {
+                    const bool fSel = ed->SelectSubtitleCueForTest(cueId) && ed->SelectedSubtitleCueId() == cueId;
+                    std::string camF;
+                    const bool fAdd = fSel && ed->AddCameraMotionClipAt(sec(0.6), 0.4, mortalsc::CameraShapePreset::FullScreen, &camF);
+                    caseF = fAdd && ed->SelectedCameraMotionId() == camF && ed->SelectedSubtitleCueId().empty() && ed->SubtitleCueCount() == 1;
+                    fDelete = caseF && ed->ProcessAccelerator(VK_DELETE, false, false, false) &&
+                        ed->CameraMotionClipCount() == camsBefore && ed->SubtitleCueCount() == 1 && laneClean();
+                    fUndone = fAdd
+                        ? (undoEntries(fDelete ? 2 : 1) && ed->CameraMotionClipCount() == camsBefore &&
+                           ed->SubtitleCueCount() == 1 && laneClean())
+                        : fSel;
+                }
                 // Revert the probe's first edit of the cue: the cue add itself.
-                const bool cueGone = !cueId.empty() && dUndone && undoOne() && ed->SubtitleCueCount() == 0 && ed->SelectedSubtitleCueId().empty();
-                const bool clean = aAdd && aBlurGone && bClean && cUndone && dUndone && cueGone &&
+                const bool cueGone = !cueId.empty() && fUndone && undoOne() && ed->SubtitleCueCount() == 0 && ed->SelectedSubtitleCueId().empty();
+                // G: blur selected -> newly added zoom clip drops the visual selection
+                if (cueGone)
+                {
+                    std::string blurG;
+                    const bool gBlurAdd = ed->AddBlurAt(sec(0.2), 0.4, &blurG);
+                    const bool gBlur = gBlurAdd && !blurG.empty() && ed->SelectedVisualClipId() == blurG;
+                    const std::string zoomG = gBlur ? ed->AddZoomClipAtId(sec(0.6), 0.4) : std::string();
+                    caseG = !zoomG.empty() && ed->MotionClipSelected() && ed->SelectedMotionClipId() == zoomG &&
+                        ed->SelectedVisualClipId().empty() && ed->VisualClipCount() == 1;
+                    gDelete = caseG && ed->ProcessAccelerator(VK_DELETE, false, false, false) &&
+                        ed->MotionClipCount(mortalsc::MotionClipKind::Zoom) == zoomsBefore && ed->VisualClipCount() == 1 && laneClean();
+                    gUndone = !gBlurAdd || (undoEntries(1 + (zoomG.empty() ? 0 : 1) + (gDelete ? 1 : 0)) &&
+                        ed->VisualClipCount() == 0 && ed->MotionClipCount(mortalsc::MotionClipKind::Zoom) == zoomsBefore && laneClean());
+                }
+                // H: audio selected -> newly added camera segment drops the audio selection
+                if (gUndone)
+                {
+                    const bool hSel = ed->SelectAudioClip(musicTailId) && ed->SelectedAudioClipId() == musicTailId;
+                    std::string camH;
+                    const bool hAdd = hSel && ed->AddCameraMotionClipAt(sec(0.8), 0.4, mortalsc::CameraShapePreset::FullScreen, &camH);
+                    caseH = hAdd && ed->SelectedCameraMotionId() == camH && !ed->AudioClipSelected();
+                    hDelete = caseH && ed->ProcessAccelerator(VK_DELETE, false, false, false) &&
+                        ed->CameraMotionClipCount() == camsBefore && ed->AudioClipCount() == 2 && laneClean();
+                    hUndone = hAdd
+                        ? (undoEntries(hDelete ? 2 : 1) && ed->AudioClipCount() == 2 &&
+                           ed->CameraMotionClipCount() == camsBefore && musicRestored() && laneClean())
+                        : hSel;
+                }
+                const bool deleteRoute = eDelete && fDelete && gDelete && hDelete;
+                const bool clean = aAdd && aBlurGone && bClean && cUndone && dUndone && eUndone && fUndone && cueGone && gUndone && hUndone &&
                     ed->AudioClipCount() == 2 && ed->Timeline()->audio.UsedLaneCount() == 2 && musicRestored() &&
+                    !ed->MotionClipSelected() && ed->SelectedCameraMotionId().empty() &&
                     !ed->AudioClipSelected() && ed->SelectedVisualClipId().empty() && ed->SelectedSubtitleCueId().empty() &&
                     ed->SelectedClipIds().empty();
-                st->selExclusiveOk = caseA && caseB && caseC && caseD && clean;
+                st->selExclusiveOk = caseA && caseB && caseC && caseD && caseE && caseF && caseG && caseH && deleteRoute && clean;
                 logLine(std::string("SMOKE_V11_SEL_EXCLUSIVE ok=") + tf(st->selExclusiveOk) +
                     " audio_clears_visual=" + tf(caseA) + " visual_clears_audio=" + tf(caseB) +
                     " audio_clears_cue=" + tf(caseC) + " visual_clears_cue=" + tf(caseD) +
                     " clean=" + tf(clean) + " clips=" + std::to_string(ed->AudioClipCount()) +
                     " visuals=" + std::to_string(ed->VisualClipCount()) + " cues=" + std::to_string(ed->SubtitleCueCount()) +
                     " lanes=" + std::to_string(ed->Timeline()->audio.UsedLaneCount()) +
-                    " music_restored=" + tf(musicRestored()));
+                    " music_restored=" + tf(musicRestored()) +
+                    " motion_clears_cue=" + tf(caseE) + " camera_clears_cue=" + tf(caseF) +
+                    " motion_clears_visual=" + tf(caseG) + " camera_clears_audio=" + tf(caseH) +
+                    " delete_route=" + tf(deleteRoute));
                 if (!st->selExclusiveOk) { failNow("selection_exclusive_failed"); return; }
                 st->step = 4;
                 st->wait = 0;

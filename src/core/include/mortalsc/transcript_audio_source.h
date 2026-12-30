@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -34,6 +35,13 @@ enum class AudioExtractTrackScope {
 const char* ToString(AudioExtractTrackScope scope) noexcept;
 bool ParseAudioExtractTrackScope(const std::string& text, AudioExtractTrackScope& out) noexcept;
 
+// Phase of AudioExtractChunkHook inside the default provider's chunk loop.
+enum class AudioExtractChunkPhase : uint8_t {
+    BeforeRender, // after the between-chunks cancellation check, right before Render()
+    AfterRender   // after the chunk has been rendered and resampled into the output
+};
+using AudioExtractChunkHook = std::function<void(AudioExtractChunkPhase phase, int64_t renderedFrames, int64_t totalFrames)>;
+
 struct ExtractedMonoAudio {
     uint32_t sampleRate = 16000;
     std::vector<float> samples; // Mono float32 samples in [-1.0, 1.0]
@@ -52,6 +60,15 @@ struct AudioExtractRequest {
     uint32_t targetSampleRate = 16000;      // 8000..96000 Hz (16000 recommended for speech/10ms analysis)
     AudioExtractTrackScope scope = AudioExtractTrackScope::AutoPreferMic;
     const std::atomic<bool>* cancelFlag = nullptr;
+    // Optional per-chunk hook of the default provider's chunked render loop
+    // (V011MixTimelineAudioSource renders one 1 s = 48000-frame chunk at a time).
+    // Invoked on the calling thread twice per chunk: with BeforeRender right
+    // after the between-chunks cancellation check, with AfterRender once the
+    // chunk has been rendered and resampled into the output; renderedFrames is
+    // the number of 48 kHz frames completed before that point. The hook may set
+    // cancelFlag to stop inside the loop (both the between-chunks check and the
+    // Render() abort map to ErrorCode::Cancelled) and must return promptly.
+    AudioExtractChunkHook chunkHook;
 };
 
 class ITranscriptAudioSource {

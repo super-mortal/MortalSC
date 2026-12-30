@@ -525,7 +525,8 @@ Result<ExtractedMonoAudio> V011MixTimelineAudioSource::ExtractTimelineAudioForAn
     // Render in bounded 1-second (48 kHz) chunks and stream-resample directly
     // into out.samples so long timelines never materialize full-length 48 kHz
     // stereo + mono intermediate buffers in RAM, while honoring cancellation
-    // between every chunk.
+    // between every chunk. A cancelled extraction returns Failure, so the
+    // partially resampled buffer is discarded with `out` (nothing is written).
     const int64_t totalFrames48k = engine.TotalFrames();
     const size_t expectedSamples = static_cast<size_t>(std::max<uint64_t>(
         1u,
@@ -556,6 +557,7 @@ Result<ExtractedMonoAudio> V011MixTimelineAudioSource::ExtractTimelineAudioForAn
                 return Result<ExtractedMonoAudio>::Failure(ErrorCode::Cancelled, "时间线音频提取已取消。");
             }
             const uint32_t n = static_cast<uint32_t>(std::min<int64_t>(kChunkFrames, totalFrames48k - chunkStart));
+            if (request.chunkHook) request.chunkHook(AudioExtractChunkPhase::BeforeRender, chunkStart, totalFrames48k);
             if (!engine.Render(chunkStart, n, chunkStereo.data(), buses, request.cancelFlag)) {
                 return Result<ExtractedMonoAudio>::Failure(ErrorCode::Cancelled, "时间线音频提取已取消。");
             }
@@ -587,6 +589,7 @@ Result<ExtractedMonoAudio> V011MixTimelineAudioSource::ExtractTimelineAudioForAn
 
             prevLastSample = chunkMono[n - 1];
             chunkStart = chunkEnd;
+            if (request.chunkHook) request.chunkHook(AudioExtractChunkPhase::AfterRender, chunkStart, totalFrames48k);
         }
     }
     return Result<ExtractedMonoAudio>::Success(std::move(out));
@@ -851,23 +854,27 @@ ErrorInfo CheckTimelineAudioAvailableForAnalysis(
     }
 
     bool mutedSystemHasBroll = false;
+    bool mutedSystemHasMedia = false;
     if (scope == AudioExtractTrackScope::AutoPreferMic ||
         scope == AudioExtractTrackScope::MixedTimeline ||
         scope == AudioExtractTrackScope::SystemAudioOnly) {
         std::error_code ec;
-        if (!timeline.audio.system.muted) {
-            for (const auto& c : timeline.clips) {
-                if (c.kind != EditClipKind::Media) continue;
-                const EditMediaSource* src = timeline.FindSource(c.sourceId);
-                if (!src || src->kind == EditSourceKind::Screen || src->path.empty()) continue;
-                std::filesystem::path p = PathFromUtf8(src->path);
-                if (p.is_relative()) p = (pkgDir / p).lexically_normal();
-                if (std::filesystem::is_regular_file(p, ec)) {
-                    return ErrorInfo::Success();
-                }
+        const bool systemMuted = timeline.audio.system.muted;
+        // v0.8+ media clips (non-screen sources) and v0.12 B-Roll overlay video
+        // audio both route through the system bus: with the bus muted they render
+        // silent, so they only feed the "muted" diagnosis below, never the OK path.
+        for (const auto& c : timeline.clips) {
+            if (c.kind != EditClipKind::Media) continue;
+            const EditMediaSource* src = timeline.FindSource(c.sourceId);
+            if (!src || src->kind == EditSourceKind::Screen || src->path.empty()) continue;
+            std::filesystem::path p = PathFromUtf8(src->path);
+            if (p.is_relative()) p = (pkgDir / p).lexically_normal();
+            if (!std::filesystem::is_regular_file(p, ec)) continue;
+            if (!systemMuted) {
+                return ErrorInfo::Success();
             }
+            mutedSystemHasMedia = true;
         }
-        // v0.12 B-Roll overlay video audio (routed through PackageAudioBusSource system bus).
         for (const auto& ov : timeline.visual.overlays) {
             if (ov.volume <= 1e-6) continue;
             const EditMediaSource* src = timeline.FindSource(ov.sourceId);
@@ -875,7 +882,7 @@ ErrorInfo CheckTimelineAudioAvailableForAnalysis(
             std::filesystem::path p = PathFromUtf8(src->path);
             if (p.is_relative()) p = (pkgDir / p).lexically_normal();
             if (std::filesystem::is_regular_file(p, ec)) {
-                if (!timeline.audio.system.muted) {
+                if (!systemMuted) {
                     return ErrorInfo::Success();
                 }
                 mutedSystemHasBroll = true;
@@ -885,10 +892,10 @@ ErrorInfo CheckTimelineAudioAvailableForAnalysis(
 
     const bool mutedOnly =
         (scope == AudioExtractTrackScope::MicrophoneOnly && micTrackPresent && timeline.audio.microphone.muted) ||
-        (scope == AudioExtractTrackScope::SystemAudioOnly && (sysTrackPresent || mutedSystemHasBroll) && timeline.audio.system.muted) ||
+        (scope == AudioExtractTrackScope::SystemAudioOnly && (sysTrackPresent || mutedSystemHasBroll || mutedSystemHasMedia) && timeline.audio.system.muted) ||
         ((scope == AudioExtractTrackScope::AutoPreferMic || scope == AudioExtractTrackScope::MixedTimeline) &&
          ((micTrackPresent && timeline.audio.microphone.muted) ||
-          ((sysTrackPresent || mutedSystemHasBroll) && timeline.audio.system.muted)));
+          ((sysTrackPresent || mutedSystemHasBroll || mutedSystemHasMedia) && timeline.audio.system.muted)));
     if (mutedOnly) {
         return ErrorInfo::Make(
             ErrorCode::InvalidArgument,

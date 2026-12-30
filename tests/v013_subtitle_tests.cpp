@@ -1711,14 +1711,149 @@ void TestV011AudioMixAndCrossVersionIntegration() {
         EXPECT_TRUE(SaveProjectManifest(PathToUtf8(pkg), mf, true).Ok());
     }
 
-    // Cancellation during chunked V011MixTimelineAudioSource extraction
+    // Cancellation of the chunked V011MixTimelineAudioSource extraction. The 2.0 s
+    // timeline renders as two 48000-frame chunks; the optional chunkHook observes
+    // both chunk boundaries deterministically and raises the flag at a chosen one.
     {
+        // Entry early exit: the flag is already set, no chunk is ever touched.
         std::atomic<bool> cancelFlag{ true };
+        int hookCalls = 0;
         AudioExtractRequest creq = req;
+        creq.scope = AudioExtractTrackScope::MixedTimeline;
         creq.cancelFlag = &cancelFlag;
+        creq.chunkHook = [&hookCalls](AudioExtractChunkPhase, int64_t, int64_t) { ++hookCalls; };
         auto cres = ExtractTimelineAudioForAnalysis(creq);
         EXPECT_TRUE(!cres.Ok());
         EXPECT_EQ(cres.error.code, ErrorCode::Cancelled);
+        EXPECT_EQ(hookCalls, 0);
+        EXPECT_TRUE(cres.value.samples.empty());   // no half-finished buffer leaks out
+
+        // Progress semantics without cancellation: Before/AfterRender per chunk,
+        // 48000 then 96000 of 96000 frames, and a complete result.
+        cancelFlag.store(false);
+        std::vector<std::pair<AudioExtractChunkPhase, int64_t>> phases;
+        AudioExtractRequest preq = creq;
+        preq.chunkHook = [&phases](AudioExtractChunkPhase ph, int64_t rendered, int64_t total) {
+            EXPECT_EQ(total, 96000);
+            phases.emplace_back(ph, rendered);
+        };
+        auto pres = ExtractTimelineAudioForAnalysis(preq);
+        EXPECT_TRUE(pres.Ok());
+        EXPECT_TRUE(phases.size() == 4u);   // 2 chunks x (Before, After)
+        if (phases.size() == 4u) {
+            EXPECT_TRUE(phases[0].first == AudioExtractChunkPhase::BeforeRender && phases[0].second == 0);
+            EXPECT_TRUE(phases[1].first == AudioExtractChunkPhase::AfterRender && phases[1].second == 48000);
+            EXPECT_TRUE(phases[2].first == AudioExtractChunkPhase::BeforeRender && phases[2].second == 48000);
+            EXPECT_TRUE(phases[3].first == AudioExtractChunkPhase::AfterRender && phases[3].second == 96000);
+        }
+        if (pres.Ok()) {
+            EXPECT_TRUE(pres.value.samples.size() >= 31000u);
+            EXPECT_TRUE(windowRms(pres.value, 0.05, 0.45) > 0.05);
+        }
+
+        // Cancel between the chunks: the flag is raised after chunk 1 was rendered
+        // and resampled, so the between-chunks check of chunk 2 returns Cancelled
+        // before Render() is called again.
+        {
+            std::atomic<bool> flag{ false };
+            int before = 0, after = 0;
+            AudioExtractRequest r = creq;
+            r.cancelFlag = &flag;
+            r.chunkHook = [&](AudioExtractChunkPhase ph, int64_t rendered, int64_t) {
+                if (ph == AudioExtractChunkPhase::AfterRender) { ++after; if (rendered >= 48000) flag.store(true); }
+                else ++before;
+            };
+            auto res = ExtractTimelineAudioForAnalysis(r);
+            EXPECT_TRUE(!res.Ok());
+            EXPECT_EQ(res.error.code, ErrorCode::Cancelled);
+            EXPECT_TRUE(res.error.message.find("取消") != std::string::npos);
+            EXPECT_EQ(before, 1);
+            EXPECT_EQ(after, 1);
+            EXPECT_TRUE(res.value.samples.empty());
+        }
+
+        // Cancel inside Render(): the flag is raised right before chunk 2 is handed
+        // to AudioMixEngine::Render, which aborts on its first hop (Render -> false
+        // maps to Cancelled); chunk 2 is never resampled.
+        {
+            std::atomic<bool> flag{ false };
+            int before = 0, after = 0;
+            AudioExtractRequest r = creq;
+            r.cancelFlag = &flag;
+            r.chunkHook = [&](AudioExtractChunkPhase ph, int64_t rendered, int64_t) {
+                if (ph == AudioExtractChunkPhase::BeforeRender) { ++before; if (rendered >= 48000) flag.store(true); }
+                else ++after;
+            };
+            auto res = ExtractTimelineAudioForAnalysis(r);
+            EXPECT_TRUE(!res.Ok());
+            EXPECT_EQ(res.error.code, ErrorCode::Cancelled);
+            EXPECT_EQ(before, 2);
+            EXPECT_EQ(after, 1);
+            EXPECT_TRUE(res.value.samples.empty());
+        }
+
+        // A cancelled pass leaves nothing behind: the same request renders
+        // completely once the flag is cleared again.
+        AudioExtractRequest cleanReq = creq;
+        cleanReq.cancelFlag = &cancelFlag;   // stored false above
+        cleanReq.chunkHook = nullptr;
+        auto cleanRes = ExtractTimelineAudioForAnalysis(cleanReq);
+        EXPECT_TRUE(cleanRes.Ok());
+        if (cleanRes.Ok()) {
+            EXPECT_TRUE(cleanRes.value.samples.size() >= 31000u);
+            EXPECT_TRUE(windowRms(cleanRes.value, 0.05, 0.45) > 0.05);
+            EXPECT_TRUE(windowRms(cleanRes.value, 1.65, 1.95) > 0.03);
+        }
+    }
+
+    // Pre-flight diagnosis (P3-D): a project whose only audio is a media clip
+    // (non-screen source, routed through the system bus) is reported as muted for
+    // the system scope when that bus is muted, not as "no usable track"; the same
+    // timeline unmuted passes, and the microphone scope keeps the generic message.
+    {
+        EditTimeline mediaOnly = tl;
+        mediaOnly.audio.clips.clear();
+        mediaOnly.visual.overlays.clear();
+        EditMediaSource mediaSrc{};
+        mediaSrc.id = "src-media";
+        mediaSrc.kind = EditSourceKind::External;
+        mediaSrc.path = PathToUtf8(brollMp4);   // an existing media file with audio
+        mediaSrc.external = true;
+        mediaSrc.displayName = "Media";
+        mediaSrc.width = 160;
+        mediaSrc.height = 90;
+        mediaSrc.fps = 30.0;
+        mediaSrc.duration100ns = 2 * kSec;
+        mediaSrc.hasAudio = true;
+        mediaOnly.sources.push_back(mediaSrc);
+        EditClip mc = mediaOnly.clips.front();
+        mc.id = "clip-media";
+        mc.sourceId = "src-media";
+        mc.kind = EditClipKind::Media;
+        mediaOnly.clips.push_back(mc);
+        mediaOnly.audio.system.muted = true;
+
+        auto sysChk = CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), mediaOnly, AudioExtractTrackScope::SystemAudioOnly);
+        EXPECT_TRUE(!sysChk.Ok());
+        EXPECT_TRUE(sysChk.message.find("静音") != std::string::npos);
+        EXPECT_TRUE(sysChk.message.find("没有可用的非空音频轨") == std::string::npos);
+        auto mixChk = CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), mediaOnly, AudioExtractTrackScope::MixedTimeline);
+        EXPECT_TRUE(!mixChk.Ok());
+        EXPECT_TRUE(mixChk.message.find("静音") != std::string::npos);
+        auto micChk = CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), mediaOnly, AudioExtractTrackScope::MicrophoneOnly);
+        EXPECT_TRUE(!micChk.Ok());
+        EXPECT_TRUE(micChk.message.find("没有可用的非空音频轨") != std::string::npos);
+
+        mediaOnly.audio.system.muted = false;
+        EXPECT_TRUE(CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), mediaOnly, AudioExtractTrackScope::SystemAudioOnly).Ok());
+        EXPECT_TRUE(CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), mediaOnly, AudioExtractTrackScope::MixedTimeline).Ok());
+
+        // A missing media file is not an audio source at all: the generic message stays.
+        mediaOnly.audio.system.muted = true;
+        mediaOnly.sources.back().path = PathToUtf8(root / L"missing_media.mp4");
+        auto goneChk = CheckTimelineAudioAvailableForAnalysis(PathToUtf8(pkg), mediaOnly, AudioExtractTrackScope::SystemAudioOnly);
+        EXPECT_TRUE(!goneChk.Ok());
+        EXPECT_TRUE(goneChk.message.find("没有可用的非空音频轨") != std::string::npos);
     }
 
     // Acoustic pause analysis over the v0.11 voiceover mix detects the 700 ms silent gap
