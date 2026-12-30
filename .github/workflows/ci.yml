@@ -165,10 +165,10 @@ jobs:
             throw "Could not parse v0.12 visual unit test totals or failures detected."
           }
           $v12Passed = [int]$Matches[2]
-          if ($v12Passed -lt 1520) {
-            throw "v0.12 visual unit assertion count regressed: $v12Passed < 1520."
+          if ($v12Passed -lt 1550) {
+            throw "v0.12 visual unit assertion count regressed: $v12Passed < 1550."
           }
-          Write-Host "v0.12 visual unit assertions PASSED: $v12Passed (CI lower bound 1520)"
+          Write-Host "v0.12 visual unit assertions PASSED: $v12Passed (CI lower bound 1550)"
 
       - name: Run v0.13 subtitle & acoustic unit tests
         shell: pwsh
