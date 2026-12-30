@@ -3619,6 +3619,7 @@ void TestHtmlMotionTools() {
         EXPECT_TRUE(add.ok);
         const std::string codeId = add.structured.GetString("clipId");
         EXPECT_EQ(CountFiles(imageDir), 0u);
+        EXPECT_TRUE(add.structured.Find("images") == nullptr); // no image edit: no images array
         // Rejected apply: the freshly copied file is removed again, the slot stays empty.
         McpToolResult conflict = call(imageArgs(codeId, img), reject);
         EXPECT_EQ(conflict.errorCode, std::string(mcp::kErrRevisionConflict));
@@ -3668,6 +3669,20 @@ void TestHtmlMotionTools() {
         EXPECT_EQ(okImg.structured.GetInt("editCount", 0), 1);
         const std::string stored = okImg.structured.GetString("imagePath");
         EXPECT_EQ(stored, std::string("html-motion/shot.png"));
+        // structuredContent.images reports every image edit in call order
+        // ({elementId, imagePath, copied}); imagePath / imageCopied above are
+        // the single-image compatibility fields (every template has one image
+        // slot today, so the array never exceeds one entry).
+        {
+            const JsonValue* images = okImg.structured.Find("images");
+            EXPECT_TRUE(images != nullptr && images->IsArray() && images->arrayVal.size() == 1u);
+            if (images && images->IsArray() && images->arrayVal.size() == 1u) {
+                const JsonValue& e = images->arrayVal[0];
+                EXPECT_EQ(e.GetString("elementId"), std::string("image"));
+                EXPECT_EQ(e.GetString("imagePath"), stored);
+                EXPECT_TRUE(e.GetBool("copied", false));
+            }
+        }
         EXPECT_EQ(CountFiles(imageDir), 1u);
         EXPECT_TRUE(std::filesystem::exists(pkg / PathFromUtf8(stored)));
         EXPECT_EQ(std::filesystem::file_size(pkg / PathFromUtf8(stored)), std::filesystem::file_size(img));
@@ -3681,6 +3696,16 @@ void TestHtmlMotionTools() {
         EXPECT_TRUE(again.structured.Find("imageCopied") == nullptr);
         EXPECT_EQ(CountFiles(imageDir), 1u);
         EXPECT_EQ(again.structured.GetString("imagePath"), std::string());
+        {
+            // The reference is still reported, with copied = false.
+            const JsonValue* images = again.structured.Find("images");
+            EXPECT_TRUE(images != nullptr && images->IsArray() && images->arrayVal.size() == 1u);
+            if (images && images->IsArray() && images->arrayVal.size() == 1u) {
+                EXPECT_EQ(images->arrayVal[0].GetString("elementId"), std::string("image"));
+                EXPECT_EQ(images->arrayVal[0].GetString("imagePath"), stored);
+                EXPECT_FALSE(images->arrayVal[0].GetBool("copied", true));
+            }
+        }
         McpToolResult againRejected = call(imageArgs(codeId, abs), reject);
         EXPECT_EQ(againRejected.errorCode, std::string(mcp::kErrRevisionConflict));
         EXPECT_EQ(CountFiles(imageDir), 1u);
